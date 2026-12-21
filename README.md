@@ -9,6 +9,7 @@ An open-source BPMN 2.0 / DMN 1.3 workflow engine written in Rust, with PostgreS
 - [01 – Operaton analysis](docs/01-operaton-analysis.md)
 - [02 – Requirements](docs/02-requirements.md)
 - [03 – Architecture](docs/03-architecture.md)
+- [04 – Design system](docs/04-design-system.md)
 - [Architecture Decision Records](docs/adr/README.md)
 
 ## Layout
