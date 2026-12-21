@@ -71,7 +71,8 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 
 - `ParsedBpmn::processes` can be empty: a document with no executable process parses with a warning only. Callers must check for that.
 - Errors are collected in stages. Fixing one error can surface the next.
-- Invisible characters (ZWNJ, ZWJ and similar) are rejected in IDs and derived topics, even where XML allows them. This is deliberate hardening.
+- Control characters and invisible characters (ZWNJ, ZWJ, variation selectors and similar) are rejected in IDs, derived topics and identifier-like literals: topics, users and groups, decision and form references, variable and property names, map keys and version tags. This is deliberate hardening (ADR-0024).
+- Expressions are not checked for such characters. Whoever evaluates them must check the result.
 
 ## Tests and fixtures
 

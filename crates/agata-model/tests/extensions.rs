@@ -76,3 +76,58 @@ fn extension_children_are_classified_on_events_and_gateways() {
     assert_diag(&res, Code::UnsupportedElement, Some("I"));
     assert_diag(&res, Code::UnknownExtension, Some("I"));
 }
+
+/// DEP-3, NFR-15 (S-2): the process version tag is an identifier.
+#[test]
+fn version_tag_with_unsafe_characters_is_rejected() {
+    let xml = |v: &str| with_attrs(&format!(r#"camunda:versionTag="{v}""#));
+    common::assert_unsafe_literals_rejected(&[("versionTag", "P", "versionTag", Box::new(xml))]);
+}
+
+/// ENG-12: the version tag is a literal: trimmed, and absent if empty.
+#[test]
+fn version_tag_is_trimmed_and_empty_is_absent() {
+    let tag = |v: &str| {
+        let xml = with_attrs(&format!(r#"camunda:versionTag="{v}""#));
+        parse(xml).unwrap().processes.remove(0).version_tag
+    };
+    assert_eq!(tag("&#10; v1 &#10;").as_deref(), Some("v1"));
+    assert_eq!(tag(""), None);
+    assert_eq!(tag(" &#10; "), None);
+}
+
+/// NFR-15: the version tag is capped like other names.
+#[test]
+fn version_tag_longer_than_max_name_len_is_error() {
+    let parse_tag = |len: usize| {
+        parse(with_attrs(&format!(
+            r#"camunda:versionTag=" {} ""#,
+            "v".repeat(len)
+        )))
+    };
+    assert!(parse_tag(1024).is_ok());
+    let res = parse_tag(1025);
+    assert_diag(&res, Code::ValueTooLong, Some("P"));
+}
+
+/// DEP-3, DEP-5: under every vendor prefix the version tag is checked, and the
+/// error points at the value, not at the process start tag.
+#[test]
+fn version_tag_errors_point_at_the_value_under_every_prefix() {
+    for prefix in ["camunda", "operaton", "agata"] {
+        for (value, code) in [
+            ("a&#x9B;b".to_owned(), Code::InvalidAttribute),
+            ("v".repeat(1025), Code::ValueTooLong),
+        ] {
+            let xml = with_attrs(&format!("\n{prefix}:versionTag=\"{value}\""));
+            let line = 1 + xml
+                .lines()
+                .position(|l| l.contains(":versionTag="))
+                .unwrap();
+            let d = assert_diag(&parse(xml), code, Some("P"));
+            assert_eq!(d.line, Some(line as u32), "{prefix}");
+            let column = format!("{prefix}:versionTag=\"").len() + 1;
+            assert_eq!(d.column, Some(column as u32), "{prefix}");
+        }
+    }
+}
