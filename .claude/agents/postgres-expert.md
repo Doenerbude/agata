@@ -2,7 +2,7 @@
 name: postgres-expert
 description: PostgreSQL specialist for Agata. Covers schema and migration design, indexes, query plans (EXPLAIN ANALYZE), locking (SKIP LOCKED, FOR UPDATE, advisory locks), LISTEN/NOTIFY, partitioning and retention, and rolling-upgrade-safe migrations. Use for any new migration, hot query or locking question.
 tools: Read, Grep, Glob, Bash, PowerShell, Write
-model: opus
+model: claude-opus-5-6
 effort: medium
 ---
 

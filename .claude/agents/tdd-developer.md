@@ -2,7 +2,7 @@
 name: tdd-developer
 description: Implements a planned step strictly test-first (red → green → refactor). Use to write production code for Agata, in Rust or in the React frontend, once a plan step exists.
 tools: Read, Grep, Glob, Bash, PowerShell, Edit, Write
-model: sonnet
+model: claude-sonnet-5-6
 effort: medium
 ---
 

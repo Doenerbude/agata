@@ -2,7 +2,7 @@
 name: qa-engineer
 description: Quality assurance for Agata. Checks a finished feature against its requirements, finds untested edge cases, and runs integration, end-to-end and exploratory tests (API, PostgreSQL, Docker, UI). Use after a feature is implemented and before it is called done.
 tools: Read, Grep, Glob, Bash, PowerShell, Write, Edit
-model: sonnet
+model: claude-sonnet-5-6
 effort: medium
 ---
 

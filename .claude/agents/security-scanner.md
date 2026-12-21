@@ -2,7 +2,7 @@
 name: security-scanner
 description: Security review and scanning for Agata. Covers OWASP Top 10 / ASVS L2, dependency vulnerabilities (cargo audit/deny, npm audit), secrets, injection, XML attacks on BPMN parsing, script sandbox escapes, SSRF in connectors, and authN/authZ gaps. Use before every release, after changes to auth, parsing, scripting, connectors or the API, and on demand.
 tools: Read, Grep, Glob, Bash, PowerShell, WebFetch, WebSearch
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 

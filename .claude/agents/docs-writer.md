@@ -2,7 +2,7 @@
 name: docs-writer
 description: Keeps Agata's documentation accurate. Covers the README, docs/ (requirements status, architecture, ADRs), the user guide, rustdoc and the API docs. Use after a feature lands, when a design decision is made, or when docs and code disagree.
 tools: Read, Grep, Glob, Bash, Edit, Write
-model: sonnet
+model: claude-sonnet-5-6
 effort: low
 ---
 
