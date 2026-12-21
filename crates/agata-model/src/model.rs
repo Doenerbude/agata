@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ElementIdx(pub u32);
 
+/// Index into the flows of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FlowIdx(pub u32);
+
 /// A validated, self-contained executable process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledProcess {
