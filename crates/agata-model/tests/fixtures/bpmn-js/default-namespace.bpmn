@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" id="Definitions_1" targetNamespace="http://bpmn.io/schema/bpmn">
+  <process id="P" isExecutable="true">
+    <startEvent id="Start" />
+    <endEvent id="End" />
+  </process>
+</definitions>
