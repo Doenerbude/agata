@@ -32,6 +32,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0026 | [Split the development pipeline into five commands with shared stages](0026-split-development-pipelines.md) | Accepted |
 | 0027 | [Model, effort and token budgets per agent](0027-agent-models-and-token-budgets.md) | Accepted |
 | 0028 | [Supply-chain checks with cargo-audit and cargo-deny](0028-supply-chain-checks.md) | Accepted |
-| 0029 | [Short-lived agent contexts and session breaks](0029-short-lived-agent-contexts.md) | Proposed |
+| 0029 | [Short-lived agent contexts and session breaks](0029-short-lived-agent-contexts.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
