@@ -7,4 +7,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+quick-xml = "0.43"
+roxmltree = "0.21"
 serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+serde_json.workspace = true

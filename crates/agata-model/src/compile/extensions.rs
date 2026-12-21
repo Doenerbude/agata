@@ -1,0 +1,459 @@
+//! Extensions shared by all flow nodes: async flags, retries, properties and
+//! I/O mappings (plan section 2.8 rule 14, ADR-0023, ADR-0024).
+
+use roxmltree::{Children, Node};
+
+use super::Sink;
+use super::process::Context;
+use super::tasks::Tc;
+use crate::diagnostics::{Code, quote};
+use crate::expr::ExprId;
+use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
+use crate::model::{
+    Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MappingValue,
+};
+
+/// Vendor attributes read by [`compile`]; `async` is the legacy alias of
+/// `asyncBefore`.
+pub(super) const ASYNC_ATTRS: &[&str] = &["async", "asyncBefore", "asyncAfter", "exclusive"];
+
+/// Deepest nesting of `list` and `map` in one parameter. The model type is
+/// recursive (drop, `Debug`, serde), so the depth must stay small.
+const MAX_MAPPING_DEPTH: usize = 32;
+
+/// The extensions of one flow node.
+pub(super) struct Extensions {
+    pub(super) asynchrony: Async,
+    pub(super) retry_time_cycle: Option<ExprId>,
+    pub(super) io: IoMapping,
+    pub(super) properties: Vec<(String, String)>,
+}
+
+/// Reads the extensions of `node`. `audited` is true for elements whose
+/// attributes were already audited (tasks and start events).
+pub(super) fn compile(
+    node: Node<'_, '_>,
+    idx: ElementIdx,
+    behavior: &Behavior,
+    audited: bool,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Extensions {
+    if !audited {
+        audit_attributes(node, ASYNC_ATTRS, &["jobPriority"], sink);
+    }
+    let mut tc = Tc {
+        node,
+        idx,
+        ctx,
+        sink,
+        process,
+        ok: true,
+    };
+    let mut out = Extensions {
+        asynchrony: tc.asynchrony(),
+        retry_time_cycle: None,
+        io: IoMapping::default(),
+        properties: Vec::new(),
+    };
+    let (inputs, outputs) = io_allowed(behavior);
+    let containers: Vec<_> = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().namespace() == Some(crate::ns::BPMN))
+        .filter(|n| n.tag_name().name() == "extensionElements")
+        .collect();
+    for child in containers
+        .iter()
+        .flat_map(|c| c.children().filter(|n| n.is_element()))
+    {
+        if vendor_of(child).is_none() {
+            continue;
+        }
+        match child.tag_name().name() {
+            "inputOutput" => tc.input_output(child, inputs, outputs, &mut out.io),
+            "properties" => tc.properties(child, &mut out.properties),
+            "failedJobRetryTimeCycle" => {
+                let (text, base) = text_of(child);
+                let vendor = vendor_of(child);
+                out.retry_time_cycle = tc.classify("failedJobRetryTimeCycle", &text, base, vendor);
+            }
+            "connector" | "script" => {
+                let name = child.tag_name().name();
+                let at = child.range().start;
+                tc.error_at(
+                    Code::UnsupportedElement,
+                    format!("<{}> is not supported", quote(name)),
+                    at,
+                );
+            }
+            "formData"
+            | "taskListener"
+            | "executionListener"
+            | "field"
+            | "errorEventDefinition" => {
+                let name = child.tag_name().name();
+                let at = child.range().start;
+                tc.warning(
+                    Code::IgnoredExtension,
+                    format!("<{}> is not executed and is ignored", quote(name)),
+                    at,
+                );
+            }
+            name => {
+                let at = child.range().start;
+                tc.warning(
+                    Code::UnknownExtension,
+                    format!("<{}> is unknown and is ignored", quote(name)),
+                    at,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Which I/O parameters an element allows: (input, output).
+fn io_allowed(behavior: &Behavior) -> (bool, bool) {
+    match behavior {
+        Behavior::StartEvent(_) | Behavior::Gateway(_) => (false, false),
+        Behavior::EndEvent(_) => (true, false),
+        _ => (true, true),
+    }
+}
+
+fn vendor_of(node: Node<'_, '_>) -> Option<VendorNs> {
+    node.tag_name().namespace().and_then(VendorNs::from_uri)
+}
+
+/// The text of `node` (merged) and the offset where it starts.
+fn text_of(node: Node<'_, '_>) -> (String, usize) {
+    let mut text = String::new();
+    let mut start = None;
+    for t in node.children().filter(|n| n.is_text()) {
+        start.get_or_insert(t.range().start);
+        text.push_str(t.text().unwrap_or_default());
+    }
+    (text, start.unwrap_or_else(|| node.range().start))
+}
+
+/// An open `list` or `map` while its items are read.
+struct Frame<'a, 'i> {
+    children: Children<'a, 'i>,
+    list: bool,
+    items: Vec<MappingValue>,
+    entries: Vec<(String, MappingValue)>,
+    /// The key of the entry being read.
+    key: Option<String>,
+    /// Offset of the container, for diagnostics.
+    at: usize,
+}
+
+impl<'a, 'i> Frame<'a, 'i> {
+    fn new(container: Node<'a, 'i>, list: bool) -> Self {
+        Self {
+            children: container.children(),
+            list,
+            items: Vec::new(),
+            entries: Vec::new(),
+            key: None,
+            at: container.range().start,
+        }
+    }
+
+    fn accept(&mut self, value: MappingValue) {
+        if self.list {
+            self.items.push(value);
+        } else {
+            self.entries
+                .push((self.key.take().unwrap_or_default(), value));
+        }
+    }
+
+    fn finish(self) -> MappingValue {
+        if self.list {
+            MappingValue::List(self.items)
+        } else {
+            MappingValue::Map(self.entries)
+        }
+    }
+
+    fn next_child(&mut self) -> Option<Node<'a, 'i>> {
+        self.children
+            .find(|n| n.is_element() && vendor_of(*n).is_some())
+    }
+}
+
+/// The next step of reading a value: a finished value or an opened container.
+enum Step<'a, 'i> {
+    Value(MappingValue),
+    Open(Frame<'a, 'i>),
+}
+
+impl<'a, 'i> Tc<'a, 'i, '_, '_> {
+    /// `asyncBefore`, `asyncAfter`, `exclusive` and the legacy `async`.
+    fn asynchrony(&mut self) -> Async {
+        let flag = |tc: &mut Self, name: &str| -> Option<bool> {
+            let (attr, _) = vendor_attribute(tc.node, name)?;
+            let parsed = parse_bool(attr.value(), true);
+            if parsed.is_none() {
+                tc.error_at(
+                    Code::InvalidAttribute,
+                    format!("attribute '{}' must be a boolean", quote(name)),
+                    attr.range_value().start,
+                );
+            }
+            parsed
+        };
+        let legacy = flag(self, "async").unwrap_or(false);
+        Async {
+            before: flag(self, "asyncBefore").unwrap_or(false) || legacy,
+            after: flag(self, "asyncAfter").unwrap_or(false),
+            exclusive: flag(self, "exclusive").unwrap_or(true),
+        }
+    }
+
+    /// `camunda:properties`: the properties in document order.
+    fn properties(&mut self, node: Node<'a, 'i>, out: &mut Vec<(String, String)>) {
+        for property in node.children().filter(|n| {
+            n.is_element() && n.tag_name().name() == "property" && vendor_of(*n).is_some()
+        }) {
+            let at = property.range().start;
+            let name = property
+                .attribute("name")
+                .map(str::trim)
+                .unwrap_or_default();
+            if name.is_empty() {
+                self.error_at(Code::MissingAttribute, "a property needs a name".into(), at);
+                continue;
+            }
+            if name.len() > self.ctx.limits.max_name_len {
+                let max = self.ctx.limits.max_name_len;
+                self.error_at(
+                    Code::ValueTooLong,
+                    format!("a property name is longer than {max} bytes"),
+                    at,
+                );
+                continue;
+            }
+            let value = property.attribute("value").unwrap_or_default();
+            out.push((name.to_owned(), value.to_owned()));
+        }
+    }
+
+    /// `camunda:inputOutput` (rule 14). A kind the element does not allow is
+    /// reported once and skipped.
+    fn input_output(
+        &mut self,
+        node: Node<'a, 'i>,
+        inputs: bool,
+        outputs: bool,
+        out: &mut IoMapping,
+    ) {
+        let mut reported = (false, false);
+        for param in node
+            .children()
+            .filter(|n| n.is_element() && vendor_of(*n).is_some())
+        {
+            let name = param.tag_name().name();
+            let (allowed, reported, kind) = match name {
+                "inputParameter" => (inputs, &mut reported.0, "input"),
+                "outputParameter" => (outputs, &mut reported.1, "output"),
+                _ => {
+                    self.warning(
+                        Code::UnknownExtension,
+                        format!("<{}> is unknown and is ignored", quote(name)),
+                        param.range().start,
+                    );
+                    continue;
+                }
+            };
+            if !allowed {
+                if !*reported {
+                    *reported = true;
+                    self.error_at(
+                        Code::InvalidIoMapping,
+                        format!("this element does not allow {kind} parameters"),
+                        param.range().start,
+                    );
+                }
+                continue;
+            }
+            let Some(io) = self.io_param(param) else {
+                continue;
+            };
+            if kind == "input" {
+                out.inputs.push(io);
+            } else {
+                out.outputs.push(io);
+            }
+        }
+    }
+
+    fn io_param(&mut self, param: Node<'a, 'i>) -> Option<IoParam> {
+        let at = param.range().start;
+        let name = param.attribute("name").map(str::trim).unwrap_or_default();
+        if name.is_empty() {
+            self.error_at(
+                Code::InvalidIoMapping,
+                "a parameter needs a non-empty name".into(),
+                at,
+            );
+            return None;
+        }
+        let max = self.ctx.limits.max_name_len;
+        if name.len() > max {
+            self.error_at(
+                Code::ValueTooLong,
+                format!("a parameter name is longer than {max} bytes"),
+                at,
+            );
+            return None;
+        }
+        Some(IoParam {
+            name: name.to_owned(),
+            value: self.mapping_value(param),
+        })
+    }
+
+    /// Reads the value of a parameter. Lists and maps are read with an
+    /// explicit stack on the heap, so deep nesting cannot exhaust the thread
+    /// stack; the pre-scan limit `max_depth` bounds the work.
+    fn mapping_value(&mut self, param: Node<'a, 'i>) -> MappingValue {
+        let mut stack: Vec<Frame<'a, 'i>> = Vec::new();
+        let mut step = self.content(param);
+        loop {
+            match step {
+                Step::Open(frame) if stack.len() >= MAX_MAPPING_DEPTH => {
+                    self.error_at(
+                        Code::LimitDepth,
+                        format!("lists and maps are nested deeper than {MAX_MAPPING_DEPTH} levels"),
+                        frame.at,
+                    );
+                    // Skip the subtree: the whole parameter is invalid.
+                    if let Some(top) = stack.last_mut() {
+                        top.accept(MappingValue::Null);
+                    }
+                }
+                Step::Open(frame) => stack.push(frame),
+                Step::Value(value) => match stack.last_mut() {
+                    None => return value,
+                    Some(top) => top.accept(value),
+                },
+            }
+            step = loop {
+                let Some(top) = stack.last_mut() else {
+                    return MappingValue::Null;
+                };
+                if let Some(next) = self.next_step(top) {
+                    break next;
+                }
+                let done = stack.pop().map_or(MappingValue::Null, Frame::finish);
+                match stack.last_mut() {
+                    None => return done,
+                    Some(parent) => parent.accept(done),
+                }
+            };
+        }
+    }
+
+    /// The next item of an open container, `None` when it is exhausted.
+    fn next_step(&mut self, frame: &mut Frame<'a, 'i>) -> Option<Step<'a, 'i>> {
+        loop {
+            let child = frame.next_child()?;
+            if frame.list {
+                return Some(self.item(child));
+            }
+            let name = child.tag_name().name();
+            if name != "entry" {
+                self.error_at(
+                    Code::InvalidIoMapping,
+                    format!("<{}> is not allowed in a map", quote(name)),
+                    child.range().start,
+                );
+                continue;
+            }
+            let Some(key) = child.attribute("key").filter(|k| !k.trim().is_empty()) else {
+                self.error_at(
+                    Code::InvalidIoMapping,
+                    "a map entry needs a key".into(),
+                    child.range().start,
+                );
+                continue;
+            };
+            let max = self.ctx.limits.max_name_len;
+            if key.len() > max {
+                self.error_at(
+                    Code::ValueTooLong,
+                    format!("a map key is longer than {max} bytes"),
+                    child.range().start,
+                );
+                continue;
+            }
+            frame.key = Some(key.to_owned());
+            return Some(self.content(child));
+        }
+    }
+
+    /// An item of a list: `value`, or a nested `list`, `map` or `script`.
+    fn item(&mut self, item: Node<'a, 'i>) -> Step<'a, 'i> {
+        match item.tag_name().name() {
+            "value" => self.content(item),
+            _ => self.container(item),
+        }
+    }
+
+    /// The content of a parameter, `value` or `entry`: text, or one nested
+    /// `list`, `map` or `script`.
+    fn content(&mut self, node: Node<'a, 'i>) -> Step<'a, 'i> {
+        let mut nested = node
+            .children()
+            .filter(|n| n.is_element() && vendor_of(*n).is_some());
+        let Some(first) = nested.next() else {
+            let (text, base) = text_of(node);
+            let value = self
+                .classify("a parameter value", &text, base, vendor_of(node))
+                .map_or(MappingValue::Null, MappingValue::Expr);
+            return Step::Value(value);
+        };
+        if nested.next().is_some() {
+            self.error_at(
+                Code::InvalidIoMapping,
+                "a value has more than one nested element".into(),
+                node.range().start,
+            );
+        }
+        if !text_of(node).0.trim().is_empty() {
+            self.error_at(
+                Code::InvalidIoMapping,
+                "a value has both text and a nested element".into(),
+                node.range().start,
+            );
+        }
+        self.container(first)
+    }
+
+    /// Opens a `list` or `map`; anything else is an error.
+    fn container(&mut self, node: Node<'a, 'i>) -> Step<'a, 'i> {
+        match node.tag_name().name() {
+            "list" => Step::Open(Frame::new(node, true)),
+            "map" => Step::Open(Frame::new(node, false)),
+            "script" => {
+                self.error_at(
+                    Code::UnsupportedElement,
+                    "<script> is not supported".into(),
+                    node.range().start,
+                );
+                Step::Value(MappingValue::Null)
+            }
+            other => {
+                self.error_at(
+                    Code::InvalidIoMapping,
+                    format!("<{}> is not allowed here", quote(other)),
+                    node.range().start,
+                );
+                Step::Value(MappingValue::Null)
+            }
+        }
+    }
+}

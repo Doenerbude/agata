@@ -94,15 +94,17 @@ Parallel joins use a counter on the join's scope (`element_instance` of type `jo
 
 ### 3.5 Model compilation
 
-At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, compiled FEEL ASTs, timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format, see `bincode`/`postcard`) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
+At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023, compiled in M2), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format; the byte format is decided in M4, see ADR-0022) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
 
-Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL by an AST rewriter. Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
+Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL by an AST rewriter. In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
 
 ### 3.6 Java delegates in migrated models
 
 `camunda:class`, `camunda:delegateExpression` and `camunda:expression` on service tasks cannot run in Rust. The policy is set in the configuration:
 - `as-external-task` (default): the task becomes an external task, with the topic taken from the class name (`com.acme.ChargeCard` → topic `com.acme.ChargeCard`). The Java code then runs unchanged as a worker that uses the compatible external-task REST API.
 - `reject`: the deployment fails.
+
+Derived topics are `Literal` expressions (ADR-0025).
 
 `agata migrate check` reports this ahead of time [NFR-14].
 
@@ -245,7 +247,8 @@ Platform and packaging decisions:
 | M | Content |
 |---|---|
 | M0 | Workspace, schema, server skeleton, health, migrations, Docker Compose, UI skeleton ← **this step** |
-| M1 | `agata-model`: BPMN parser and validation for the MVP subset, with the camunda: namespace |
+| M1a | `agata-model`: BPMN parser and validation for the MVP subset (start/end, none throw, exclusive/parallel gateways, tasks), with the camunda: namespace. **Done** |
+| M1b | `agata-model`: events, boundary events, sub-processes, call activities, multi-instance. Planned together with M5 |
 | M2 | `agata-feel`: expressions for conditions and I/O mappings (or a DSNTK evaluation spike) |
 | M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks |
 | M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API |

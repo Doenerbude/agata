@@ -1,0 +1,78 @@
+//! Vendor namespaces and extension attributes (plan step 4).
+
+mod common;
+
+use agata_model::{Code, Severity};
+use common::*;
+
+const OPERATON_NS: &str = "http://operaton.org/schema/1.0/bpmn";
+const AGATA_NS: &str = "http://agata.dev/schema/1.0/bpmn";
+
+fn with_attrs(attrs: &str) -> String {
+    definitions(&format!(
+        r#"<bpmn:process id="P" isExecutable="true" xmlns:operaton="{OPERATON_NS}" xmlns:agata="{AGATA_NS}" xmlns:zeebe="urn:zeebe" xmlns:modeler="urn:modeler" {attrs}><bpmn:startEvent id="S"/></bpmn:process>"#
+    ))
+}
+
+/// DEP-5: `camunda:`, `operaton:` and `agata:` mean the same.
+#[test]
+fn vendor_namespaces_are_equivalent() {
+    for prefix in ["camunda", "operaton", "agata"] {
+        let p = parse(with_attrs(&format!(r#"{prefix}:versionTag="v1""#))).unwrap();
+        assert_eq!(
+            p.processes[0].version_tag.as_deref(),
+            Some("v1"),
+            "{prefix}"
+        );
+        assert!(p.warnings.is_empty(), "{:#?}", p.warnings);
+    }
+}
+
+/// ADR-0024 point 3.
+#[test]
+fn same_attribute_in_two_vendor_namespaces_is_conflict() {
+    let res = parse(with_attrs(
+        r#"camunda:versionTag="a" operaton:versionTag="b""#,
+    ));
+    let d = assert_diag(&res, Code::ConflictingExtension, Some("P"));
+    assert_eq!(d.severity, Severity::Error);
+    assert!(res.is_err());
+}
+
+/// ADR-0024 point 4.
+#[test]
+fn unknown_vendor_attribute_warns_foreign_is_ignored() {
+    let p = parse(with_attrs(
+        r#"camunda:bogus="x" camunda:taskPriority="5" zeebe:foo="1" modeler:executionPlatform="Camunda""#,
+    ))
+    .unwrap();
+    let got: Vec<_> = p.warnings.iter().map(|d| (d.code, d.severity)).collect();
+    assert_eq!(
+        got,
+        [
+            (Code::UnknownExtension, Severity::Warning),
+            (Code::IgnoredExtension, Severity::Warning)
+        ]
+    );
+    assert_eq!(p.warnings[0].element_id.as_deref(), Some("P"));
+    assert!(p.warnings[0].message.contains("bogus"));
+}
+
+/// ADR-0024: extension children are classified on every flow node, not only on tasks.
+#[test]
+fn extension_children_are_classified_on_events_and_gateways() {
+    let xml = common::process(
+        r#"<bpmn:exclusiveGateway id="G"><bpmn:extensionElements><camunda:executionListener class="a.B" event="start"/></bpmn:extensionElements></bpmn:exclusiveGateway>
+<bpmn:endEvent id="E"><bpmn:extensionElements><camunda:connector><camunda:connectorId>x</camunda:connectorId></camunda:connector></bpmn:extensionElements></bpmn:endEvent>
+<bpmn:intermediateThrowEvent id="I"><bpmn:extensionElements><camunda:script scriptFormat="groovy">1</camunda:script><camunda:bogus/></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+<bpmn:task id="T"><bpmn:extensionElements><camunda:executionListener class="a.B" event="start"/></bpmn:extensionElements></bpmn:task>"#,
+    );
+    let res = parse(xml);
+    let g = assert_diag(&res, Code::IgnoredExtension, Some("G"));
+    assert_eq!(g.severity, Severity::Warning);
+    assert_diag(&res, Code::IgnoredExtension, Some("T"));
+    let e = assert_diag(&res, Code::UnsupportedElement, Some("E"));
+    assert_eq!(e.severity, Severity::Error);
+    assert_diag(&res, Code::UnsupportedElement, Some("I"));
+    assert_diag(&res, Code::UnknownExtension, Some("I"));
+}

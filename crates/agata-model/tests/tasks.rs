@@ -1,0 +1,624 @@
+//! Service, user and business rule tasks and start events (plan step 6).
+
+mod common;
+
+use agata_model::expr::{Dialect, ExprId, Expression, Owner};
+use agata_model::model::{
+    Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ExternalTaskDef, FormDef,
+    MapDecisionResult, StartEventDef, TopicOrigin, UserTaskDef,
+};
+use agata_model::parse_bpmn;
+use agata_model::{Code, JavaDelegatePolicy, ParseError, ParseOptions, ParsedBpmn, Severity};
+use common::*;
+
+/// A process `Start -> T -> End` where `T` is `<bpmn:{tag} id="T" {attrs}>{inner}</bpmn:{tag}>`.
+fn task_xml(tag: &str, attrs: &str, inner: &str) -> String {
+    process(&format!(
+        r#"<bpmn:startEvent id="Start"/>
+<bpmn:{tag} id="T" {attrs}>{inner}</bpmn:{tag}>
+<bpmn:endEvent id="End"/>
+<bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="T"/>
+<bpmn:sequenceFlow id="F2" sourceRef="T" targetRef="End"/>"#
+    ))
+}
+
+fn parse_task(tag: &str, attrs: &str, inner: &str) -> Result<ParsedBpmn, ParseError> {
+    parse(task_xml(tag, attrs, inner))
+}
+
+fn ok_task(tag: &str, attrs: &str, inner: &str) -> (CompiledProcess, Vec<agata_model::Diagnostic>) {
+    match parse_task(tag, attrs, inner) {
+        Ok(mut p) => (p.processes.remove(0), p.warnings),
+        Err(e) => panic!("{:#?}", e.diagnostics),
+    }
+}
+
+fn behavior(p: &CompiledProcess, id: &str) -> Behavior {
+    p.elements[p.by_id[id].0 as usize].behavior.clone()
+}
+
+fn expr(p: &CompiledProcess, id: ExprId) -> &Expression {
+    &p.expressions[id.0 as usize]
+}
+
+fn external(p: &CompiledProcess) -> ExternalTaskDef {
+    match behavior(p, "T") {
+        Behavior::ServiceTask(d) => d,
+        other => panic!("not a service task: {other:?}"),
+    }
+}
+
+fn codes(ds: &[agata_model::Diagnostic]) -> Vec<Code> {
+    ds.iter().map(|d| d.code).collect()
+}
+
+/// ENG-12, ADR-0023: `camunda:topic` is a value field.
+#[test]
+fn external_service_task_topic_is_value_field() {
+    let attrs = |topic: &str, extra: &str| {
+        format!(r#"camunda:type="external" camunda:topic="{topic}" {extra}"#)
+    };
+    let (p, w) = ok_task("serviceTask", &attrs("charge-card", ""), "");
+    assert!(w.is_empty(), "{w:#?}");
+    let d = external(&p);
+    assert_eq!(d.origin, TopicOrigin::External);
+    assert_eq!(d.priority, None);
+    let e = expr(&p, d.topic);
+    assert_eq!(
+        (e.dialect, e.source.as_str()),
+        (Dialect::Literal, "charge-card")
+    );
+    assert_eq!(e.owner, Owner::Element(p.by_id["T"]));
+    assert!(e.line > 0);
+
+    let (p, _) = ok_task("serviceTask", &attrs("t-${region}", ""), "");
+    assert_eq!(expr(&p, external(&p).topic).dialect, Dialect::Juel);
+
+    let (p, w) = ok_task(
+        "serviceTask",
+        &attrs("=region", "camunda:taskPriority=\"=p + 1\""),
+        "",
+    );
+    let d = external(&p);
+    let e = expr(&p, d.topic);
+    assert_eq!((e.dialect, e.source.as_str()), (Dialect::Feel, "region"));
+    assert_eq!(
+        codes(&w),
+        [Code::AmbiguousFeelPrefix, Code::AmbiguousFeelPrefix]
+    );
+    let prio = expr(&p, d.priority.unwrap());
+    assert_eq!(
+        (prio.dialect, prio.source.as_str()),
+        (Dialect::Feel, "p + 1")
+    );
+
+    let (p, _) = ok_task("serviceTask", &attrs("t", "camunda:taskPriority=\"5\""), "");
+    assert_eq!(expr(&p, external(&p).priority.unwrap()).source, "5");
+}
+
+/// ENG-12: a task needs exactly one implementation.
+#[test]
+fn external_type_without_topic_is_error() {
+    let res = parse_task("serviceTask", r#"camunda:type="external""#, "");
+    assert_diag(&res, Code::MissingAttribute, Some("T"));
+    let res = parse_task(
+        "serviceTask",
+        r#"camunda:type="external" camunda:topic=" ""#,
+        "",
+    );
+    assert_diag(&res, Code::MissingAttribute, Some("T"));
+}
+
+#[test]
+fn two_implementations_is_error() {
+    for attrs in [
+        r#"camunda:type="external" camunda:topic="t" camunda:class="a.B""#,
+        r#"camunda:class="a.B" camunda:expression="${x}""#,
+        r#"camunda:delegateExpression="${x}" camunda:expression="${y}""#,
+    ] {
+        let res = parse_task("serviceTask", attrs, "");
+        assert_diag(&res, Code::InvalidAttribute, Some("T"));
+    }
+    let res = parse_task(
+        "businessRuleTask",
+        r#"camunda:decisionRef="d" camunda:class="a.B""#,
+        "",
+    );
+    assert_diag(&res, Code::InvalidAttribute, Some("T"));
+    let res = parse_task("serviceTask", r#"camunda:type="mail""#, "");
+    assert_diag(&res, Code::InvalidAttribute, Some("T"));
+}
+
+/// ADR-0025: the four rows of the topic table.
+#[test]
+fn java_delegates_as_external_tasks() {
+    let cases = [
+        (
+            r#"camunda:class=" com.acme.ChargeCard ""#,
+            TopicOrigin::JavaClass,
+            "com.acme.ChargeCard",
+        ),
+        (
+            r#"camunda:delegateExpression="${chargeCardDelegate}""#,
+            TopicOrigin::DelegateExpression,
+            "chargeCardDelegate",
+        ),
+        (
+            r##"camunda:delegateExpression="#{ bean }""##,
+            TopicOrigin::DelegateExpression,
+            "bean",
+        ),
+        (
+            r#"camunda:delegateExpression="${beans.get('x')}""#,
+            TopicOrigin::DelegateExpression,
+            "${beans.get('x')}",
+        ),
+        (
+            r#"camunda:expression="${svc.charge(order)}""#,
+            TopicOrigin::Expression,
+            "${svc.charge(order)}",
+        ),
+    ];
+    for (attrs, origin, topic) in cases {
+        let (p, w) = ok_task("serviceTask", attrs, "");
+        let d = external(&p);
+        assert_eq!(d.origin, origin, "{attrs}");
+        let e = expr(&p, d.topic);
+        assert_eq!(
+            (e.dialect, e.source.as_str()),
+            (Dialect::Literal, topic),
+            "{attrs}"
+        );
+        assert_eq!(codes(&w), [Code::JavaDelegateAsExternalTask], "{attrs}");
+        assert!(w[0].message.contains(topic), "{}", w[0].message);
+        assert_eq!(w[0].severity, Severity::Warning);
+    }
+    // Business rule tasks map the same way.
+    let (p, w) = ok_task("businessRuleTask", r#"camunda:class="a.B""#, "");
+    assert!(matches!(
+        behavior(&p, "T"),
+        Behavior::BusinessRuleTask(BusinessRule::External(ExternalTaskDef {
+            origin: TopicOrigin::JavaClass,
+            ..
+        }))
+    ));
+    assert_eq!(codes(&w), [Code::JavaDelegateAsExternalTask]);
+    // `camunda:field` is ignored.
+    let field = r#"<bpmn:extensionElements><camunda:field name="x"><camunda:string>y</camunda:string></camunda:field></bpmn:extensionElements>"#;
+    let (_, w) = ok_task("serviceTask", r#"camunda:class="a.B""#, field);
+    assert_eq!(
+        codes(&w),
+        [Code::JavaDelegateAsExternalTask, Code::IgnoredExtension]
+    );
+}
+
+/// ADR-0025: the `reject` policy.
+#[test]
+fn java_delegates_rejected_under_reject_policy() {
+    let opts = ParseOptions {
+        java_delegates: JavaDelegatePolicy::Reject,
+        ..ParseOptions::default()
+    };
+    for attrs in [
+        r#"camunda:class="a.B""#,
+        r#"camunda:delegateExpression="${x}""#,
+        r#"camunda:expression="${x}""#,
+    ] {
+        let res = parse_bpmn(task_xml("serviceTask", attrs, "").as_bytes(), &opts);
+        assert_diag(&res, Code::JavaDelegateRejected, Some("T"));
+    }
+    // External tasks are unaffected.
+    let res = parse_bpmn(
+        task_xml(
+            "serviceTask",
+            r#"camunda:type="external" camunda:topic="t""#,
+            "",
+        )
+        .as_bytes(),
+        &opts,
+    );
+    assert!(res.is_ok());
+}
+
+/// Camunda 8 models have no Camunda 7 implementation.
+#[test]
+fn service_task_without_implementation_is_error() {
+    let xml = include_bytes!("fixtures/camunda8/zeebe-service-task.bpmn");
+    let res = parse(xml);
+    let d = assert_diag(&res, Code::ServiceTaskWithoutImplementation, Some("Charge"));
+    assert_eq!(d.line, Some(7));
+    let res = parse_task("serviceTask", "", "");
+    assert_diag(&res, Code::ServiceTaskWithoutImplementation, Some("T"));
+}
+
+#[test]
+fn connector_rejected_error_event_definition_and_result_variable_warn() {
+    let connector = r#"<bpmn:extensionElements><camunda:connector><camunda:connectorId>http</camunda:connectorId></camunda:connector></bpmn:extensionElements>"#;
+    let res = parse_task(
+        "serviceTask",
+        r#"camunda:type="external" camunda:topic="t""#,
+        connector,
+    );
+    assert_diag(&res, Code::UnsupportedElement, Some("T"));
+
+    let ext = r#"<bpmn:extensionElements><camunda:errorEventDefinition id="E" errorRef="Err"/></bpmn:extensionElements>"#;
+    let (_, w) = ok_task(
+        "serviceTask",
+        r#"camunda:type="external" camunda:topic="t" camunda:resultVariable="r""#,
+        ext,
+    );
+    assert_eq!(codes(&w), [Code::IgnoredExtension, Code::IgnoredExtension]);
+}
+
+#[test]
+fn overlong_topic_or_literal_assignee_is_value_too_long() {
+    let long = "x".repeat(1025);
+    let res = parse_task(
+        "serviceTask",
+        &format!(r#"camunda:type="external" camunda:topic="{long}""#),
+        "",
+    );
+    assert_diag(&res, Code::ValueTooLong, Some("T"));
+    let res = parse_task("serviceTask", &format!(r#"camunda:class="{long}""#), "");
+    assert_diag(&res, Code::ValueTooLong, Some("T"));
+    let res = parse_task("userTask", &format!(r#"camunda:assignee="{long}""#), "");
+    assert_diag(&res, Code::ValueTooLong, Some("T"));
+    let items = vec!["u"; 257].join(",");
+    let res = parse_task(
+        "userTask",
+        &format!(r#"camunda:candidateUsers="{items}""#),
+        "",
+    );
+    assert_diag(&res, Code::ValueTooLong, Some("T"));
+    // A long expression is fine up to max_expr_len.
+    let res = parse_task(
+        "serviceTask",
+        &format!(r#"camunda:type="external" camunda:topic="${{{long}}}""#),
+        "",
+    );
+    assert!(res.is_ok());
+}
+
+fn decision(p: &CompiledProcess) -> DecisionRefDef {
+    match behavior(p, "T") {
+        Behavior::BusinessRuleTask(BusinessRule::Decision(d)) => d,
+        other => panic!("not a decision task: {other:?}"),
+    }
+}
+
+/// ENG-12, ADR-0023: `decisionRef` and its attributes.
+#[test]
+fn business_rule_task_decision_ref() {
+    let (p, w) = ok_task(
+        "businessRuleTask",
+        r#"camunda:decisionRef="credit-check""#,
+        "",
+    );
+    assert!(w.is_empty(), "{w:#?}");
+    let d = decision(&p);
+    assert_eq!(expr(&p, d.decision).source, "credit-check");
+    assert_eq!(d.binding, Binding::Latest);
+    assert_eq!(d.tenant_id, None);
+    assert_eq!(d.result_variable, None);
+    assert_eq!(d.map_result, MapDecisionResult::ResultList);
+
+    let (p, _) = ok_task(
+        "businessRuleTask",
+        r#"camunda:decisionRef="${d}" camunda:decisionRefBinding="version" camunda:decisionRefVersion="3"
+           camunda:decisionRefTenantId="t-1" camunda:resultVariable=" out " camunda:mapDecisionResult="singleEntry""#,
+        "",
+    );
+    let d = decision(&p);
+    assert_eq!(expr(&p, d.decision).dialect, Dialect::Juel);
+    let Binding::Version(v) = d.binding else {
+        panic!("{:?}", d.binding)
+    };
+    assert_eq!(expr(&p, v).source, "3");
+    assert_eq!(expr(&p, d.tenant_id.unwrap()).source, "t-1");
+    assert_eq!(d.result_variable.as_deref(), Some("out"));
+    assert_eq!(d.map_result, MapDecisionResult::SingleEntry);
+
+    for (binding, extra) in [
+        ("deployment", ""),
+        ("versionTag", r#"camunda:decisionRefVersionTag="v1""#),
+    ] {
+        let (p, _) = ok_task(
+            "businessRuleTask",
+            &format!(r#"camunda:decisionRef="d" camunda:decisionRefBinding="{binding}" {extra}"#),
+            "",
+        );
+        let b = decision(&p).binding;
+        match binding {
+            "deployment" => assert_eq!(b, Binding::Deployment),
+            _ => assert!(matches!(b, Binding::VersionTag(_)), "{b:?}"),
+        }
+    }
+    for (name, v) in [
+        ("single-entry", "mapDecisionResult"),
+        ("sideways", "decisionRefBinding"),
+    ] {
+        let res = parse_task(
+            "businessRuleTask",
+            &format!(r#"camunda:decisionRef="d" camunda:{v}="{name}""#),
+            "",
+        );
+        assert_diag(&res, Code::InvalidAttribute, Some("T"));
+    }
+    for binding in ["version", "versionTag"] {
+        let res = parse_task(
+            "businessRuleTask",
+            &format!(r#"camunda:decisionRef="d" camunda:decisionRefBinding="{binding}""#),
+            "",
+        );
+        assert_diag(&res, Code::MissingAttribute, Some("T"));
+    }
+}
+
+#[test]
+fn business_rule_task_external_or_delegate() {
+    let (p, w) = ok_task(
+        "businessRuleTask",
+        r#"camunda:type="external" camunda:topic="score" camunda:resultVariable="r""#,
+        "",
+    );
+    let Behavior::BusinessRuleTask(BusinessRule::External(d)) = behavior(&p, "T") else {
+        panic!()
+    };
+    assert_eq!(d.origin, TopicOrigin::External);
+    assert_eq!(codes(&w), [Code::IgnoredExtension]);
+    let (p, _) = ok_task(
+        "businessRuleTask",
+        r#"camunda:delegateExpression="${rules}""#,
+        "",
+    );
+    assert!(matches!(
+        behavior(&p, "T"),
+        Behavior::BusinessRuleTask(BusinessRule::External(_))
+    ));
+    let res = parse_task("businessRuleTask", "", "");
+    assert_diag(&res, Code::ServiceTaskWithoutImplementation, Some("T"));
+}
+
+fn user(p: &CompiledProcess) -> UserTaskDef {
+    match behavior(p, "T") {
+        Behavior::UserTask(d) => d,
+        other => panic!("not a user task: {other:?}"),
+    }
+}
+
+fn sources(p: &CompiledProcess, ids: &[ExprId]) -> Vec<(Dialect, String)> {
+    ids.iter()
+        .map(|id| (expr(p, *id).dialect, expr(p, *id).source.clone()))
+        .collect()
+}
+
+/// Rule 13, ADR-0023: assignment attributes are value fields, lists are split.
+#[test]
+fn user_task_assignment_fields() {
+    let (p, w) = ok_task(
+        "userTask",
+        r#"camunda:assignee="${starter}" camunda:candidateUsers="kermit, ${f(a, b)} ,piggy"
+           camunda:candidateGroups="mgmt,=g" camunda:dueDate="${due}" camunda:followUpDate="2030-01-01T00:00:00"
+           camunda:priority="50""#,
+        "",
+    );
+    // `=g` in a camunda: attribute is ambiguous.
+    assert_eq!(codes(&w), [Code::AmbiguousFeelPrefix]);
+    let d = user(&p);
+    assert_eq!(expr(&p, d.assignee.unwrap()).dialect, Dialect::Juel);
+    assert_eq!(
+        sources(&p, &d.candidate_users),
+        [
+            (Dialect::Literal, "kermit".to_owned()),
+            (Dialect::Juel, "${f(a, b)}".to_owned()),
+            (Dialect::Literal, "piggy".to_owned())
+        ]
+    );
+    assert_eq!(
+        sources(&p, &d.candidate_groups),
+        [
+            (Dialect::Literal, "mgmt".to_owned()),
+            (Dialect::Feel, "g".to_owned())
+        ]
+    );
+    assert_eq!(expr(&p, d.due_date.unwrap()).source, "${due}");
+    assert_eq!(
+        expr(&p, d.follow_up_date.unwrap()).dialect,
+        Dialect::Literal
+    );
+    assert_eq!(expr(&p, d.priority.unwrap()).source, "50");
+    assert_eq!(d.form, None);
+
+    let (p, _) = ok_task("userTask", "", "");
+    assert_eq!(user(&p), UserTaskDef::default());
+}
+
+fn performer(tag: &str, text: &str) -> String {
+    format!(
+        r#"<bpmn:{tag} id="R{tag}"><bpmn:resourceAssignmentExpression><bpmn:formalExpression>{text}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></bpmn:{tag}>"#
+    )
+}
+
+/// Rule 13: `humanPerformer` and `potentialOwner`.
+#[test]
+fn human_performer_and_potential_owner_map_to_assignment() {
+    let inner = format!(
+        "{}{}",
+        performer("humanPerformer", "kermit"),
+        performer("potentialOwner", "user(piggy), group(mgmt), ops, ${grp}")
+    );
+    let (p, w) = ok_task("userTask", "", &inner);
+    assert!(w.is_empty(), "{w:#?}");
+    let d = user(&p);
+    assert_eq!(expr(&p, d.assignee.unwrap()).source, "kermit");
+    assert_eq!(
+        sources(&p, &d.candidate_users),
+        [(Dialect::Literal, "piggy".to_owned())]
+    );
+    assert_eq!(
+        sources(&p, &d.candidate_groups),
+        [
+            (Dialect::Literal, "mgmt".to_owned()),
+            (Dialect::Literal, "ops".to_owned()),
+            (Dialect::Juel, "${grp}".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn conflicting_assignment() {
+    let two = format!(
+        "{}{}",
+        performer("humanPerformer", "a"),
+        performer("humanPerformer", "b").replace("Rhuman", "R2human")
+    );
+    let res = parse_task("userTask", "", &two);
+    assert_diag(&res, Code::ConflictingAssignment, Some("T"));
+    let res = parse_task(
+        "userTask",
+        r#"camunda:assignee="x""#,
+        &performer("humanPerformer", "a"),
+    );
+    assert_diag(&res, Code::ConflictingAssignment, Some("T"));
+}
+
+/// Rule 13: forms.
+#[test]
+fn form_key_and_form_ref_with_binding() {
+    let (p, _) = ok_task("userTask", r#"camunda:formKey="app:forms/order.html""#, "");
+    let Some(FormDef::Key(k)) = user(&p).form else {
+        panic!()
+    };
+    assert_eq!(expr(&p, k).source, "app:forms/order.html");
+
+    let (p, _) = ok_task("userTask", r#"camunda:formRef="order-form""#, "");
+    let Some(FormDef::Ref { form_id, binding }) = user(&p).form else {
+        panic!()
+    };
+    assert_eq!(expr(&p, form_id).source, "order-form");
+    assert_eq!(binding, Binding::Latest);
+
+    let (p, _) = ok_task(
+        "userTask",
+        r#"camunda:formRef="f" camunda:formRefBinding="version" camunda:formRefVersion="2""#,
+        "",
+    );
+    let Some(FormDef::Ref {
+        binding: Binding::Version(v),
+        ..
+    }) = user(&p).form
+    else {
+        panic!()
+    };
+    assert_eq!(expr(&p, v).source, "2");
+    let (p, _) = ok_task(
+        "userTask",
+        r#"camunda:formRef="f" camunda:formRefBinding="deployment""#,
+        "",
+    );
+    assert!(matches!(
+        user(&p).form,
+        Some(FormDef::Ref {
+            binding: Binding::Deployment,
+            ..
+        })
+    ));
+    // Forms have no version-tag binding.
+    let res = parse_task(
+        "userTask",
+        r#"camunda:formRef="f" camunda:formRefBinding="versionTag""#,
+        "",
+    );
+    assert_diag(&res, Code::InvalidAttribute, Some("T"));
+}
+
+#[test]
+fn form_ref_version_binding_requires_version() {
+    let res = parse_task(
+        "userTask",
+        r#"camunda:formRef="f" camunda:formRefBinding="version""#,
+        "",
+    );
+    assert_diag(&res, Code::MissingAttribute, Some("T"));
+}
+
+#[test]
+fn form_key_and_form_ref_together_is_error() {
+    let res = parse_task("userTask", r#"camunda:formKey="k" camunda:formRef="f""#, "");
+    assert_diag(&res, Code::ConflictingFormDefinition, Some("T"));
+}
+
+#[test]
+fn form_data_and_task_listener_warn() {
+    let ext = r#"<bpmn:extensionElements>
+        <camunda:formData><camunda:formField id="a" type="string"/></camunda:formData>
+        <camunda:taskListener event="create" class="a.B"/>
+        <camunda:executionListener event="start" class="a.B"/>
+        <foreign:thing xmlns:foreign="urn:foreign"/>
+    </bpmn:extensionElements>"#;
+    let (_, w) = ok_task("userTask", "", ext);
+    assert_eq!(codes(&w), [Code::IgnoredExtension; 3]);
+    assert!(
+        w.iter()
+            .all(|d| d.severity == Severity::Warning && d.line.is_some())
+    );
+    let (_, w) = ok_task(
+        "userTask",
+        "",
+        r#"<bpmn:extensionElements><camunda:mystery/></bpmn:extensionElements>"#,
+    );
+    assert_eq!(codes(&w), [Code::UnknownExtension]);
+}
+
+/// Rule 13: the start event keeps its initiator and form.
+#[test]
+fn start_event_initiator_and_form_are_stored() {
+    let xml = process(
+        r#"<bpmn:startEvent id="Start" camunda:initiator="starter" camunda:formRef="start-form" camunda:formRefBinding="deployment"/>
+<bpmn:endEvent id="End"/>
+<bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="End"/>"#,
+    );
+    let p = parse(xml).unwrap();
+    let Behavior::StartEvent(StartEventDef { initiator, form }) =
+        behavior(&p.processes[0], "Start")
+    else {
+        panic!()
+    };
+    assert_eq!(initiator.as_deref(), Some("starter"));
+    assert!(matches!(
+        form,
+        Some(FormDef::Ref {
+            binding: Binding::Deployment,
+            ..
+        })
+    ));
+    // Without them: nothing.
+    let p = parse(minimal_process()).unwrap();
+    assert_eq!(
+        behavior(&p.processes[0], "Start"),
+        Behavior::StartEvent(StartEventDef::default())
+    );
+    // A start form key and a form ref conflict.
+    let xml = process(
+        r#"<bpmn:startEvent id="Start" camunda:formKey="k" camunda:formRef="r"/>
+<bpmn:endEvent id="End"/>
+<bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="End"/>"#,
+    );
+    assert_diag(&parse(xml), Code::ConflictingFormDefinition, Some("Start"));
+}
+
+/// Review S-LOW-2: a derived topic with control or bidi characters is
+/// rejected, not echoed.
+#[test]
+fn java_delegate_topic_with_control_or_bidi_characters_is_rejected() {
+    for bad in ["a&#x9F;[31m.B", "a.&#x202E;B", "a&#x85;.B", "a&#x7F;.B"] {
+        let attrs = format!(r#"camunda:class="{bad}""#);
+        let res = parse(task_xml("serviceTask", &attrs, ""));
+        let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+        assert!(
+            !d.message.chars().any(|c| c.is_control() || c == '\u{202E}'),
+            "{:?}",
+            d.message
+        );
+    }
+}

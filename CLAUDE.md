@@ -32,7 +32,17 @@ On Windows, if `cargo` is not on PATH in Git Bash, use `export PATH="$HOME/.carg
 
 ## Development workflow with subagents (`.claude/agents/`)
 
-Run the whole chain with **`/development-pipeline <milestone or feature> [--auto] [--from <stage>] [--no-security]`** (`.claude/skills/development-pipeline/SKILL.md`). The main session orchestrates; subagents cannot call each other. The stages are:
+Pipelines (shared rules and stages in `.claude/pipeline/stages.md`; the main session orchestrates; subagents cannot call each other):
+
+- **`/design <topic|milestone>`**: plan ⇄ challenge → ADRs → approval. No code. Splits milestones into features.
+- **`/feature <feature|plan path>`**: plan ⇄ challenge → approval → TDD → review + security → QA → docs → report.
+- **`/fix <bug>`**: failing test → minimal fix → review → targeted QA.
+- **`/review [target]`**: code-reviewer + security-scanner, findings only.
+- **`/release <version>`**: full security scan → full QA incl. E2E → docs + changelog → version bump.
+
+Which command: new behavior → `/feature`; wrong behavior → `/fix`; an open decision → `/design`; shipping → `/release`.
+
+The agents, by stage:
 
 1. **planner**: writes `docs/plans/<milestone>-<slug>.md` with a TDD test list and ADR drafts.
 2. **devils-advocate**: attacks the plan; the planner revises until the verdict is `PROCEED` or `PROCEED WITH CHANGES`.
