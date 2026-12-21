@@ -1,6 +1,6 @@
 # ADR-0030: GitHub Actions as the CI gate
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-21
 - **Source:** Repository published on GitHub by the project owner; NFR-7, ADR-0018, ADR-0028
 
