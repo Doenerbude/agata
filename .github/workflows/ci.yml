@@ -37,6 +37,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # FEEL conformance (ADR-0038): the pinned commit in the script is the key.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          path: target/dmn-tck
+          key: dmn-tck-${{ hashFiles('scripts/fetch-dmn-tck.sh') }}
+      - name: DMN TCK
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          scripts/fetch-dmn-tck.sh
+          cargo test -p agata-feel --test tck --locked -- --ignored --nocapture
 
   supply-chain:
     name: Supply chain

@@ -8,7 +8,7 @@
 
 FEEL names may contain spaces and operator characters (`first name`, `a-b`). A parser can only read them correctly if it knows which names exist. BPMN expressions are compiled at deployment, when the variables are unknown. DMN models declare their names.
 
-The DMN TCK (checked 2026-12-21) contains 3,523 test cases in 150 models. By our scan, 3,092 cases in 86 models use only literal expressions and need no DMN engine.
+The DMN TCK (checked 2026-12-21) contains 3,523 test cases in 150 models. By our runner's count, 3,011 cases use only literal expressions and need no DMN engine.
 
 ## Decision
 
