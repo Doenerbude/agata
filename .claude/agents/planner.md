@@ -27,3 +27,10 @@ Write the plan to `docs/plans/<milestone>-<slug>.md` with these sections:
 - Prefer the simplest design that meets the requirement priority (M before S before C). Do not plan "C" items unless asked.
 - If the plan conflicts with the architecture doc, say so explicitly and propose the doc change. Do not deviate silently.
 - End your answer with: the plan's path, a 5-line summary, and the sentence "Next: run devils-advocate on this plan."
+
+## Output budget: as much as needed, as little as possible
+- Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
+- Put details in files (plan, ADR, tests, docs). The report points to them by path instead of repeating them.
+- Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
+- Leave out empty sections. "No findings" is a complete answer.
+- Never cut required content (blockers, failing output, open questions) to stay short.

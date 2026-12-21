@@ -23,3 +23,10 @@ Never write production code without a failing test that requires it. Never weake
 - Keep steps small. After each green step, give a one-line summary of what changed.
 - Do not commit; the caller decides.
 - Final report: the tests added (names), the files changed, and the output of the last `cargo test` / `npm test` run (the counts).
+
+## Output budget: as much as needed, as little as possible
+- Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
+- Put details in files (plan, ADR, tests, docs). The report points to them by path instead of repeating them.
+- Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
+- Leave out empty sections. "No findings" is a complete answer.
+- Never cut required content (blockers, failing output, open questions) to stay short.

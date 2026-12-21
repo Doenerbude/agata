@@ -19,3 +19,10 @@ Plain, direct English. Short sentences. Explain what and why, not history. Use o
 
 ## Final report
 The files changed, the claims you verified by running commands, and any doc/code mismatches you found but could not resolve.
+
+## Output budget: as much as needed, as little as possible
+- Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
+- Put details in files (plan, ADR, tests, docs). The report points to them by path instead of repeating them.
+- Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
+- Leave out empty sections. "No findings" is a complete answer.
+- Never cut required content (blockers, failing output, open questions) to stay short.
