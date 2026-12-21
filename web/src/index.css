@@ -1,1 +1,403 @@
 @import "tailwindcss";
+/* If you add shadcn/ui animations: npm i tw-animate-css, then @import "tw-animate-css"; here. */
+
+/* Agata tokens. Raw palette -> semantic tokens -> Tailwind and shadcn/ui names.
+   Components use semantic tokens only. Rules: docs/04-design-system.md, ADR-0029. */
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@font-face {
+  font-family: "Archivo"; font-style: normal; font-display: swap;
+  font-weight: 100 900; font-stretch: 62% 125%;
+  src: url("./fonts/archivo-latin-wdth-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Spline Sans Mono"; font-style: normal; font-display: swap; font-weight: 300 700;
+  src: url("./fonts/spline-sans-mono-latin-wght-normal.woff2") format("woff2");
+}
+
+/* 1. Raw palette. Do not use in components. */
+:root {
+  --mist-0: #fbfcfb;
+  --mist-50: #eceeec;
+  --mist-100: #e4e8e5;
+  --mist-200: #d0d6d2;
+  --mist-300: #b4c0b9;
+  --mist-400: #a5b0aa;
+  --mist-500: #78827c;
+  --mist-600: #4c5852;
+  --mist-650: #43534b;
+  --mist-700: #35423c;
+  --mist-750: #303834;
+  --mist-800: #2a332e;
+  --mist-850: #232a26;
+  --mist-900: #1a1f1c;
+  --mist-925: #17201c;
+  --mist-950: #121614;
+  --mist-975: #0e1210;
+  --moss-50: #edf4f0;
+  --moss-100: #d3e5dc;
+  --moss-200: #a9dcc7;
+  --moss-300: #80cbb0;
+  --moss-400: #63b397;
+  --moss-700: #1c5a48;
+  --moss-800: #154838;
+  --moss-850: #0f382b;
+  --moss-900: #234035;
+  --moss-950: #1b2f28;
+  --moss-975: #0b1512;
+  --blue-100: #dce8f5;
+  --blue-300: #8dbdf2;
+  --blue-700: #1b5a9f;
+  --blue-900: #1b2f45;
+  --red-100: #f8dfda;
+  --red-200: #ffb9ad;
+  --red-300: #ff9d8d;
+  --red-400: #f0806e;
+  --red-700: #ab2a1c;
+  --red-800: #8d2015;
+  --red-850: #711810;
+  --red-900: #46211c;
+  --ochre-100: #f3e5c2;
+  --ochre-300: #e6bd62;
+  --ochre-700: #755000;
+  --ochre-900: #3a2e14;
+  --slate-100: #e6e8e9;
+  --slate-300: #a0a7aa;
+  --slate-600: #5a6165;
+  --slate-900: #25292b;
+  --petrol-50: #e3eef2;
+  --petrol-100: #b9d6df;
+  --petrol-200: #b5e2ee;
+  --petrol-300: #7fb3c3;
+  --petrol-400: #6db0c4;
+  --petrol-500: #36788b;
+  --petrol-600: #2f6a7c;
+  --petrol-700: #124f66;
+  --petrol-800: #254b58;
+  --petrol-900: #1f3138;
+  --white: #ffffff;
+  --shade-55: #0a0e0c8c;
+  --shade-75: #050706bf;
+}
+
+/* 2. Semantic tokens */
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --ground: var(--mist-50);
+  --surface: var(--mist-0);
+  --raised: var(--mist-0);
+  --sunk: var(--mist-100);
+  --hover: var(--mist-50);
+  --line: var(--mist-200);
+  --line-strong: var(--mist-500);
+  --ink: var(--mist-925);
+  --ink-muted: var(--mist-600);
+  --ink-disabled: var(--mist-500);
+  --nav: var(--moss-950);
+  --on-nav: var(--mist-50);
+  --action: var(--moss-700);
+  --action-hover: var(--moss-800);
+  --action-pressed: var(--moss-850);
+  --on-action: var(--white);
+  --focus: var(--moss-700);
+  --selection: var(--moss-100);
+  --on-selection: var(--mist-925);
+  --danger: var(--red-700);
+  --danger-hover: var(--red-800);
+  --danger-pressed: var(--red-850);
+  --on-danger: var(--white);
+  --scrim: var(--shade-55);
+  --on-state: var(--white);
+  --diagram-fill: var(--mist-0);
+  --diagram-stroke: var(--mist-700);
+  --diagram-idle: var(--mist-500);
+  --state-active: var(--blue-700);
+  --state-active-soft: var(--blue-100);
+  --state-suspended: var(--ochre-700);
+  --state-suspended-soft: var(--ochre-100);
+  --state-completed: var(--mist-650);
+  --state-completed-soft: var(--mist-100);
+  --state-canceled: var(--slate-600);
+  --state-canceled-soft: var(--slate-100);
+  --state-incident: var(--red-700);
+  --state-incident-soft: var(--red-100);
+  --job-waiting: var(--slate-600);
+  --job-waiting-soft: var(--slate-100);
+  --job-running: var(--blue-700);
+  --job-running-soft: var(--blue-100);
+  --job-retrying: var(--ochre-700);
+  --job-retrying-soft: var(--ochre-100);
+  --job-failed: var(--red-700);
+  --job-failed-soft: var(--red-100);
+  --task-unassigned: var(--slate-600);
+  --task-unassigned-soft: var(--slate-100);
+  --task-mine: var(--blue-700);
+  --task-mine-soft: var(--blue-100);
+  --task-others: var(--mist-650);
+  --task-others-soft: var(--mist-100);
+  --task-due-soon: var(--ochre-700);
+  --task-due-soon-soft: var(--ochre-100);
+  --task-overdue: var(--red-700);
+  --task-overdue-soft: var(--red-100);
+  --heat-1: var(--petrol-50);
+  --heat-2: var(--petrol-100);
+  --heat-3: var(--petrol-300);
+  --heat-4: var(--petrol-500);
+  --heat-5: var(--petrol-700);
+  --on-heat-low: var(--mist-925);
+  --on-heat-high: var(--white);
+  --shadow-popover: 0 1px 2px rgba(18,22,20,0.10), 0 6px 20px rgba(18,22,20,0.14);
+  --shadow-dialog: 0 2px 4px rgba(18,22,20,0.10), 0 20px 56px rgba(18,22,20,0.24);
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: var(--mist-950);
+  --surface: var(--mist-900);
+  --raised: var(--mist-850);
+  --sunk: var(--mist-975);
+  --hover: var(--mist-800);
+  --line: var(--mist-750);
+  --line-strong: var(--mist-500);
+  --ink: var(--mist-100);
+  --ink-muted: var(--mist-400);
+  --ink-disabled: var(--mist-500);
+  --nav: var(--moss-975);
+  --on-nav: var(--mist-100);
+  --action: var(--moss-300);
+  --action-hover: var(--moss-200);
+  --action-pressed: var(--moss-400);
+  --on-action: var(--moss-975);
+  --focus: var(--moss-300);
+  --selection: var(--moss-900);
+  --on-selection: var(--moss-50);
+  --danger: var(--red-300);
+  --danger-hover: var(--red-200);
+  --danger-pressed: var(--red-400);
+  --on-danger: var(--moss-975);
+  --scrim: var(--shade-75);
+  --on-state: var(--moss-975);
+  --diagram-fill: var(--mist-850);
+  --diagram-stroke: var(--mist-300);
+  --diagram-idle: var(--mist-500);
+  --state-active: var(--blue-300);
+  --state-active-soft: var(--blue-900);
+  --state-suspended: var(--ochre-300);
+  --state-suspended-soft: var(--ochre-900);
+  --state-completed: var(--mist-300);
+  --state-completed-soft: var(--mist-800);
+  --state-canceled: var(--slate-300);
+  --state-canceled-soft: var(--slate-900);
+  --state-incident: var(--red-300);
+  --state-incident-soft: var(--red-900);
+  --job-waiting: var(--slate-300);
+  --job-waiting-soft: var(--slate-900);
+  --job-running: var(--blue-300);
+  --job-running-soft: var(--blue-900);
+  --job-retrying: var(--ochre-300);
+  --job-retrying-soft: var(--ochre-900);
+  --job-failed: var(--red-300);
+  --job-failed-soft: var(--red-900);
+  --task-unassigned: var(--slate-300);
+  --task-unassigned-soft: var(--slate-900);
+  --task-mine: var(--blue-300);
+  --task-mine-soft: var(--blue-900);
+  --task-others: var(--mist-300);
+  --task-others-soft: var(--mist-800);
+  --task-due-soon: var(--ochre-300);
+  --task-due-soon-soft: var(--ochre-900);
+  --task-overdue: var(--red-300);
+  --task-overdue-soft: var(--red-900);
+  --heat-1: var(--petrol-900);
+  --heat-2: var(--petrol-800);
+  --heat-3: var(--petrol-600);
+  --heat-4: var(--petrol-400);
+  --heat-5: var(--petrol-200);
+  --on-heat-low: var(--white);
+  --on-heat-high: var(--moss-975);
+  --shadow-popover: 0 0 0 1px rgba(120,130,124,0.45), 0 8px 24px rgba(0,0,0,0.55);
+  --shadow-dialog: 0 0 0 1px rgba(120,130,124,0.45), 0 24px 64px rgba(0,0,0,0.70);
+}
+
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 6px;
+  --font-sans: "Archivo", system-ui, sans-serif;
+  --font-mono: "Spline Sans Mono", ui-monospace, monospace;
+  --duration-fast: 120ms;  /* color and border changes */
+  --duration-base: 180ms;  /* menus, panels, dialogs */
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Density. Set data-density on the area: compact in Operate, comfortable in Tasks. */
+:root, [data-density="compact"] { --row-h: 28px; --control-h: 28px; }
+[data-density="comfortable"] { --row-h: 40px; --control-h: 36px; }
+@media (pointer: coarse) { :root, [data-density] { --row-h: 44px; --control-h: 44px; } }
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --duration-fast: 0ms; --duration-base: 0ms; }
+}
+
+/* 3. Tailwind names. "inline" keeps the theme switch working at runtime. */
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --color-ground: var(--ground);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-sunk: var(--sunk);
+  --color-hover: var(--hover);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-disabled: var(--ink-disabled);
+  --color-nav: var(--nav);
+  --color-on-nav: var(--on-nav);
+  --color-action: var(--action);
+  --color-action-hover: var(--action-hover);
+  --color-action-pressed: var(--action-pressed);
+  --color-on-action: var(--on-action);
+  --color-focus: var(--focus);
+  --color-selection: var(--selection);
+  --color-on-selection: var(--on-selection);
+  --color-danger: var(--danger);
+  --color-danger-hover: var(--danger-hover);
+  --color-danger-pressed: var(--danger-pressed);
+  --color-on-danger: var(--on-danger);
+  --color-scrim: var(--scrim);
+  --color-on-state: var(--on-state);
+  --color-diagram-fill: var(--diagram-fill);
+  --color-diagram-stroke: var(--diagram-stroke);
+  --color-diagram-idle: var(--diagram-idle);
+  --color-state-active: var(--state-active);
+  --color-state-active-soft: var(--state-active-soft);
+  --color-state-suspended: var(--state-suspended);
+  --color-state-suspended-soft: var(--state-suspended-soft);
+  --color-state-completed: var(--state-completed);
+  --color-state-completed-soft: var(--state-completed-soft);
+  --color-state-canceled: var(--state-canceled);
+  --color-state-canceled-soft: var(--state-canceled-soft);
+  --color-state-incident: var(--state-incident);
+  --color-state-incident-soft: var(--state-incident-soft);
+  --color-job-waiting: var(--job-waiting);
+  --color-job-waiting-soft: var(--job-waiting-soft);
+  --color-job-running: var(--job-running);
+  --color-job-running-soft: var(--job-running-soft);
+  --color-job-retrying: var(--job-retrying);
+  --color-job-retrying-soft: var(--job-retrying-soft);
+  --color-job-failed: var(--job-failed);
+  --color-job-failed-soft: var(--job-failed-soft);
+  --color-task-unassigned: var(--task-unassigned);
+  --color-task-unassigned-soft: var(--task-unassigned-soft);
+  --color-task-mine: var(--task-mine);
+  --color-task-mine-soft: var(--task-mine-soft);
+  --color-task-others: var(--task-others);
+  --color-task-others-soft: var(--task-others-soft);
+  --color-task-due-soon: var(--task-due-soon);
+  --color-task-due-soon-soft: var(--task-due-soon-soft);
+  --color-task-overdue: var(--task-overdue);
+  --color-task-overdue-soft: var(--task-overdue-soft);
+  --color-heat-1: var(--heat-1);
+  --color-heat-2: var(--heat-2);
+  --color-heat-3: var(--heat-3);
+  --color-heat-4: var(--heat-4);
+  --color-heat-5: var(--heat-5);
+  --color-on-heat-low: var(--on-heat-low);
+  --color-on-heat-high: var(--on-heat-high);
+
+  /* shadcn/ui names. "accent" is its hover background, not a brand color. */
+  --color-background: var(--ground);
+  --color-foreground: var(--ink);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--ink);
+  --color-popover: var(--raised);
+  --color-popover-foreground: var(--ink);
+  --color-primary: var(--action);
+  --color-primary-foreground: var(--on-action);
+  --color-secondary: var(--surface);
+  --color-secondary-foreground: var(--ink);
+  --color-muted: var(--sunk);
+  --color-muted-foreground: var(--ink-muted);
+  --color-accent: var(--hover);
+  --color-accent-foreground: var(--ink);
+  --color-destructive: var(--danger);
+  --color-destructive-foreground: var(--on-danger);
+  --color-border: var(--line);
+  --color-input: var(--line-strong);
+  --color-ring: var(--focus);
+  --color-sidebar: var(--ground);
+  --color-sidebar-foreground: var(--ink);
+  --color-sidebar-primary: var(--action);
+  --color-sidebar-primary-foreground: var(--on-action);
+  --color-sidebar-accent: var(--selection);
+  --color-sidebar-accent-foreground: var(--on-selection);
+  --color-sidebar-border: var(--line);
+  --color-sidebar-ring: var(--focus);
+  --color-chart-1: var(--heat-1);
+  --color-chart-2: var(--heat-2);
+  --color-chart-3: var(--heat-3);
+  --color-chart-4: var(--heat-4);
+  --color-chart-5: var(--heat-5);
+
+  --font-sans: "Archivo", system-ui, sans-serif;
+  --font-mono: "Spline Sans Mono", ui-monospace, monospace;
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 6px;
+  --radius-xl: 6px;
+
+  --text-title: 20px;
+  --text-title--line-height: 26px;
+  --text-title--font-weight: 650;
+  --text-heading: 16px;
+  --text-heading--line-height: 22px;
+  --text-heading--font-weight: 650;
+  --text-body: 13px;
+  --text-body--line-height: 18px;
+  --text-body--font-weight: 400;
+  --text-body-strong: 13px;
+  --text-body-strong--line-height: 18px;
+  --text-body-strong--font-weight: 600;
+  --text-reading: 14px;
+  --text-reading--line-height: 21px;
+  --text-reading--font-weight: 400;
+  --text-label: 12px;
+  --text-label--line-height: 16px;
+  --text-label--font-weight: 600;
+  --text-small: 12px;
+  --text-small--line-height: 16px;
+  --text-small--font-weight: 400;
+  --text-code: 12px;
+  --text-code--line-height: 18px;
+
+  --spacing-row: var(--row-h);
+  --spacing-control: var(--control-h);
+}
+
+/* Utilities, not theme keys: Tailwind would bake the light value into a theme shadow. */
+@utility shadow-popover { box-shadow: var(--shadow-popover); }
+@utility shadow-dialog { box-shadow: var(--shadow-dialog); }
+
+@layer base {
+  * { border-color: var(--line); }
+  html { background: var(--ground); }
+  body { margin: 0; background: var(--ground); color: var(--ink); font: 400 13px/18px var(--font-sans); }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  table, time, .tabular { font-variant-numeric: tabular-nums; }
+  code, pre, kbd { font-family: var(--font-mono); font-size: 12px; line-height: 18px; }
+  @media (prefers-reduced-motion: reduce) {
+    *, ::before, ::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  }
+}
+
+@utility condensed { font-stretch: 88%; } /* long labels in tight places, before truncating */

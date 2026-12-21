@@ -11,23 +11,23 @@ const areas = [
 
 const rootRoute = createRootRoute({
   component: () => (
-    <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-      <header className="flex items-center gap-6 border-b border-zinc-200 px-6 py-3 dark:border-zinc-800">
-        <Link to="/" className="text-lg font-semibold tracking-tight">Agata</Link>
-        <nav className="flex gap-4 text-sm">
+    <div className="min-h-screen bg-ground text-ink">
+      <header className="flex h-10 items-stretch gap-6 bg-nav px-4 text-on-nav">
+        <Link to="/" className="flex items-center text-heading font-bold focus-visible:-outline-offset-2 focus-visible:outline-on-nav">Agata</Link>
+        <nav className="flex">
           {areas.map((a) => (
             <Link
               key={a.path}
               to={a.path}
-              className="text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-              activeProps={{ className: 'font-medium !text-zinc-900 dark:!text-zinc-100' }}
+              className="flex items-center border-b-3 border-transparent px-3 text-body hover:underline focus-visible:-outline-offset-2 focus-visible:outline-on-nav"
+              activeProps={{ className: 'font-semibold !border-on-nav' }}
             >
               {a.label}
             </Link>
           ))}
         </nav>
       </header>
-      <main className="p-6">
+      <main className="p-4">
         <Outlet />
       </main>
     </div>

@@ -32,5 +32,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0026 | [Split the development pipeline into five commands with shared stages](0026-split-development-pipelines.md) | Accepted |
 | 0027 | [Model, effort and token budgets per agent](0027-agent-models-and-token-budgets.md) | Accepted |
 | 0028 | [Supply-chain checks with cargo-audit and cargo-deny](0028-supply-chain-checks.md) | Accepted |
+| 0029 | [Agate as the design system of the web UI](0029-agate-design-system.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
