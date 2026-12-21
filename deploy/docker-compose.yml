@@ -1,0 +1,29 @@
+# Quickstart (ADO-3): docker compose -f deploy/docker-compose.yml up
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: agata
+      POSTGRES_PASSWORD: agata
+      POSTGRES_DB: agata
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agata"]
+      interval: 2s
+      retries: 30
+
+  agata:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      AGATA_DATABASE_URL: postgres://agata:agata@postgres:5432/agata
+      AGATA_LOG_FORMAT: json
+    ports: ["8080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    profiles: ["full"]   # `--profile full` also builds and runs the engine
+
+volumes:
+  pgdata:

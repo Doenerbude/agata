@@ -1,0 +1,7 @@
+# Copy to agata.toml. Every key can be overridden with AGATA_<KEY>, e.g. AGATA_DATABASE_URL.
+database_url = "postgres://agata:agata@localhost:5432/agata"
+schema = "agata"
+max_connections = 20
+auto_migrate = true
+bind = "0.0.0.0:8080"
+log_format = "pretty"   # or "json"

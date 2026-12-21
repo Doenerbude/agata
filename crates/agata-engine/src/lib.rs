@@ -1,0 +1,100 @@
+//! The Agata engine, usable as a library (decision D3) or through `agata-server`.
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), agata_engine::EngineError> {
+//! let engine = agata_engine::Engine::start(agata_engine::EngineConfig {
+//!     database_url: "postgres://agata:agata@localhost/agata".into(),
+//!     ..Default::default()
+//! }).await?;
+//! engine.ping().await?;
+//! # Ok(()) }
+//! ```
+
+pub mod clock;
+pub mod id;
+
+use agata_store_pg::{Pool, StoreConfig, StoreError};
+
+pub use clock::{Clock, SystemClock};
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub database_url: String,
+    /// PostgreSQL schema holding all Agata tables (ADO-9).
+    pub schema: String,
+    pub max_connections: u32,
+    /// Apply pending migrations on start (ADO-9).
+    pub auto_migrate: bool,
+    /// Name of this node, used as lock owner. Defaults to a random id.
+    pub node_id: Option<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            database_url: "postgres://agata:agata@localhost:5432/agata".into(),
+            schema: "agata".into(),
+            max_connections: 20,
+            auto_migrate: true,
+            node_id: None,
+        }
+    }
+}
+
+/// A running engine node. Cheap to clone.
+#[derive(Clone)]
+pub struct Engine {
+    pool: Pool,
+    node_id: String,
+}
+
+impl Engine {
+    /// Connects, migrates (if enabled) and registers this node.
+    pub async fn start(cfg: EngineConfig) -> Result<Self, EngineError> {
+        let store = StoreConfig {
+            database_url: cfg.database_url.clone(),
+            schema: cfg.schema.clone(),
+            max_connections: cfg.max_connections,
+        };
+        let pool = agata_store_pg::connect(&store).await?;
+        if cfg.auto_migrate {
+            agata_store_pg::migrate(&pool, &cfg.schema).await?;
+        }
+        let node_id = cfg
+            .node_id
+            .unwrap_or_else(|| format!("node-{}", id::new_id()));
+        sqlx::query(
+            "INSERT INTO node (id, version) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version,
+                 started_at = now(), heartbeat_at = now()",
+        )
+        .bind(&node_id)
+        .bind(env!("CARGO_PKG_VERSION"))
+        .execute(&pool)
+        .await?;
+        tracing::info!(node_id, "engine node started");
+        Ok(Self { pool, node_id })
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Checks database connectivity (readiness probe).
+    pub async fn ping(&self) -> Result<(), EngineError> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+}

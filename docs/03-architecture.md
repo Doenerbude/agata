@@ -1,0 +1,254 @@
+# Agata – Architecture (Draft v0.1, 2026-12-21)
+
+Based on `02-requirements.md` and decisions D1–D6. Requirement IDs are given in brackets.
+
+## 1. Overview
+
+```
+                ┌──────────────────────────────────────────────────────────┐
+  Browser ─────►│ agata-server (single binary)                             │
+  (React SPA)   │  ├─ static UI (embedded)                                 │
+                │  ├─ /api/v1        native REST + OpenAPI      [API-1]    │
+  Workers ─────►│  ├─ /engine-rest   Camunda 7 compat shim      [API-7]    │
+  (any lang)    │  ├─ gRPC           worker streaming           [EXT-2]    │
+                │  ├─ /events        SSE                        [API-5]    │
+                │  ├─ auth (OIDC / API keys)                    [IAM-1..3] │
+                │  └─ agata-engine (library)                    [API-8]    │
+                │       ├─ core: pure execution state machine              │
+                │       ├─ job executor  (SKIP LOCKED + LISTEN/NOTIFY)     │
+                │       ├─ external task broker (long polling)             │
+                │       ├─ services: repository/runtime/task/history/...   │
+                │       └─ agata-store-pg (sqlx)                           │
+                └───────────────────────────┬──────────────────────────────┘
+                                            │
+                                   PostgreSQL ≥ 15
+```
+
+All engine nodes are identical and stateless. They coordinate **only** through PostgreSQL [NFR-2]: row locks, `SKIP LOCKED`, leases, `LISTEN/NOTIFY` and advisory locks for singleton tasks. A cluster needs nothing besides PostgreSQL: no ZooKeeper, Raft or message broker.
+
+## 2. Repository layout
+
+```
+agata/
+├─ Cargo.toml                 workspace
+├─ crates/
+│  ├─ agata-model/            BPMN/DMN XML → typed, validated model; camunda:/operaton: mapping [DEP-3, DEP-5]
+│  ├─ agata-feel/             FEEL lexer/parser/interpreter (or DSNTK adapter) [ENG-12, DMN-2]
+│  ├─ agata-dmn/              decision tables, hit policies, DRG [DMN-*]
+│  ├─ agata-script/           sandboxed JavaScript (rquickjs) [ENG-12]
+│  ├─ agata-engine/           execution core, job executor, ext-task broker, services [ENG-*, JOB-*, EXT-*]
+│  ├─ agata-store-pg/         PostgreSQL persistence + embedded migrations [NFR-5]
+│  ├─ agata-server/           binary: config, HTTP/gRPC, auth, UI hosting
+│  ├─ agata-client/           Rust worker SDK [EXT-5]
+│  └─ agata-cli/              `agata` CLI incl. `migrate check` [API-9, NFR-14]
+├─ migrations/                SQL migrations (embedded into agata-store-pg)
+├─ web/                       React + TypeScript + Vite SPA [UI-*]
+├─ clients/typescript/        TS worker SDK [EXT-5]
+├─ deploy/                    Dockerfile, docker-compose, Helm (later)
+└─ docs/
+```
+
+Dependency direction: `server → engine → {model, feel, dmn, script, store-pg}`, `dmn → feel`. `agata-model` and `agata-feel` have no I/O, so they can be reused (in the CLI, tests or a WASM build for the modeler).
+
+## 3. Execution model
+
+### 3.1 Core idea: a pure core and a transactional shell
+
+The engine core is a **deterministic function**:
+
+```rust
+fn execute(state: InstanceState, cmd: Command, ctx: &Ctx /* clock, ids, defs */)
+    -> Result<(InstanceState, Vec<Effect>), EngineError>
+```
+
+- `InstanceState` holds the process instance row, its active element instances (the token/scope tree) and its variables.
+- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, …
+- `Effect` is a list of persistence and side-effect instructions. Examples: create a job, external task, user task or subscription; record a history event; send an outbox event; start a child instance.
+
+The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then applies state and effects in **one PostgreSQL transaction**.
+
+Benefits:
+- **Testability**: the core runs without a database, using a fake clock and fixed IDs [NFR-10].
+- **Embedding**: the library and the server use exactly the same core [D3].
+- **Replay and debugging**: commands can be logged and executed again.
+
+### 3.2 Concurrency rule: one transaction mutates one process instance
+
+1. A command first takes `SELECT … FROM process_instance WHERE id = $1 FOR UPDATE`. Commands on the same instance therefore run one after another (exclusive jobs, [JOB-4]). Different instances run in parallel without coordination.
+2. Anything that affects **another** instance is not applied directly. Instead, a **job** is written in the same transaction. Examples: a child completes and the parent continues; a call activity starts its child; a signal goes to many instances. This prevents deadlocks and keeps lock scopes small, and the transactional outbox keeps it atomic.
+3. `revision` on `process_instance` adds optimistic locking for API paths that do not hold a lock. A conflict returns HTTP 409 [API-3].
+
+### 3.3 Element instances (token tree)
+
+`element_instance` contains **only active** entries. Each has a `parent_id`, which is its scope: a process, subprocess or multi-instance body. Completed elements are removed from the runtime and kept in history. The runtime tables therefore stay small and fast, no matter how much history accumulates.
+
+Parallel joins use a counter on the join's scope (`element_instance` of type `join_waiting` with `arrived_flows`). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
+
+### 3.4 Variables
+
+- Values are stored as `jsonb` with a type tag (`string`, `number`, `decimal`, `bool`, `date`, `datetime`, `json`, `bytes-ref`) [VAR-1]. Precision is kept: `decimal` is stored as a string.
+- The scope is either the instance or an element instance. Lookup goes up the scope chain [VAR-2].
+- Binary data goes into `blob` (or S3 later). The variable only holds a reference [VAR-3].
+- Sensitive variables are encrypted with AES-GCM using a key from the configuration, and masked in history [VAR-5].
+- Expressions are FEEL. All visible variables form the FEEL context.
+
+### 3.5 Model compilation
+
+At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, compiled FEEL ASTs, timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format, see `bincode`/`postcard`) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
+
+Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL by an AST rewriter. Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
+
+### 3.6 Java delegates in migrated models
+
+`camunda:class`, `camunda:delegateExpression` and `camunda:expression` on service tasks cannot run in Rust. The policy is set in the configuration:
+- `as-external-task` (default): the task becomes an external task, with the topic taken from the class name (`com.acme.ChargeCard` → topic `com.acme.ChargeCard`). The Java code then runs unchanged as a worker that uses the compatible external-task REST API.
+- `reject`: the deployment fails.
+
+`agata migrate check` reports this ahead of time [NFR-14].
+
+## 4. Job executor [JOB-*]
+
+**Table `job`.** It holds timers, async continuations, cross-instance hand-offs and batch chunks.
+
+**Acquisition.** Each node runs one loop:
+
+```sql
+UPDATE job SET lock_owner = $node, lock_expires_at = now() + $lease
+WHERE id IN (
+  SELECT id FROM job
+  WHERE due_at <= now() AND retries > 0 AND NOT suspended
+    AND (lock_expires_at IS NULL OR lock_expires_at < now())
+  ORDER BY priority DESC, due_at
+  LIMIT $n
+  FOR UPDATE SKIP LOCKED)
+RETURNING *;
+```
+
+**Wake-up.**
+- An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`.
+- The loop also sleeps until the next known `due_at`, with a maximum poll interval of 5 s as a safety net.
+- This gives latency in milliseconds instead of Camunda's backoff polling.
+
+**Execution.**
+- A Tokio task pool with a semaphore controls concurrency [JOB-7].
+- Each job runs `execute(...)` in its own transaction and deletes the job when it succeeds.
+- A job for a locked instance (`FOR UPDATE NOWAIT` fails) is released and acquired again after a short delay. No worker thread is blocked while it waits.
+
+**Failure.**
+- In a separate transaction, `retries` is decremented, the error is stored and `due_at` is pushed out by the retry policy (ISO `R3/PT5M` or exponential).
+- At `retries = 0`, the job creates an incident [JOB-5, INC-1].
+
+**Node crash.** The lease expires and another node takes over the job [JOB-3]. Delivery is therefore at-least-once, so the shell makes every handler idempotent: the instance revision and the job ID are checked.
+
+**Singleton tasks** (partition maintenance, history cleanup, metrics roll-up) are guarded by `pg_try_advisory_lock`, so only one node runs each of them.
+
+## 5. External task broker [EXT-*]
+
+- The `external_task` table is filled with `topic`, `priority`, `lock_owner`/`worker_id` and `lock_expires_at`.
+- **fetch-and-lock** uses the same `SKIP LOCKED` pattern, filtered by `topic = ANY($topics)` and the tenant.
+- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). On insert, `pg_notify('agata_ext_task', topic)` is sent. Every node listens, wakes its waiters for that topic, and they try to acquire again. Timeouts follow the client's `asyncResponseTimeout`.
+- **complete / failure / bpmnError / extendLock / unlock** check `worker_id` and the lock. Then they run the matching `Command` on the instance.
+- **In-process Rust handlers** (library mode, D3) use the same mechanism through a local worker. The semantics stay identical whether embedded or remote, durability included.
+- **gRPC streaming** (S): the server pushes activated tasks over the stream, using the same broker underneath.
+
+## 6. Messages and signals [MSG-*]
+
+- Waiting catch events create `event_subscription` rows (`kind`, `name`, `correlation_key`, instance or definition).
+- **Correlate**:
+  1. Look up the subscription by `(name, correlation_key, tenant)`.
+  2. Lock the target instance.
+  3. Run `CorrelateMessage`.
+  - If there is no match and `ttl > 0`, the message goes into `message_buffer`, and a new subscription checks the buffer when it is created [MSG-2].
+  - `message_id` is unique, which makes correlation idempotent [MSG-5].
+- **Signals** produce one job per subscriber (fan-out), so a broadcast never holds a lock on many instances.
+
+## 7. History and retention [HIS-*]
+
+- History is written synchronously in the same transaction as the runtime change. Each history level filters which effects are recorded [HIS-1].
+- Tables: `hist_process_instance`, `hist_element_instance`, `hist_variable_update`, `hist_user_task`, `hist_incident`, `hist_job_log`, `hist_external_task_log`, `hist_decision`, `user_operation_log`.
+- **Partitioning by `removal_time`** (monthly range partitions) [HIS-4]:
+  - While the root instance runs, `removal_time` is `NULL`, so the rows sit in the **DEFAULT partition**. A `CHECK (removal_time IS NULL)` constraint on it means creating new partitions needs no scan.
+  - When the root ends, `removal_time = end + TTL(definition)` is set, and a cleanup job updates every row of the tree. This moves the rows into the monthly partition.
+  - Retention is then `DROP TABLE hist_…_p2027_03`: no `DELETE` storms and no bloat. A singleton task creates partitions in advance.
+  - Trade-off: the rows move once per finished instance. This is the same cost Camunda's removal-time strategy has, but deleting is much cheaper.
+- **Outbox** (`outbox`, `bigserial`): every effect relevant for history, SSE or export is written there as well. Readers include the SSE fan-out and later exporters such as Kafka, webhooks and OpenTelemetry [HIS-5, API-5]. Readers read from a stored offset, and processed entries are deleted after a configurable time.
+
+## 8. API layer
+
+- **Native `/api/v1`**: Axum with OpenAPI generated by `utoipa` [API-1].
+  - Cursor pagination (`?after=<uuidv7>&limit=`), because the IDs are UUIDv7 and sort by time [API-2].
+  - Problem+JSON errors [API-3].
+  - An `Idempotency-Key` header is stored in `idempotency_key` with a 24 h TTL [API-4].
+- **Compat `/engine-rest`** [API-7]: thin adapters onto the same services. Camunda's field names and DTOs (`variables: {x: {value, type}}`), its error format and its paging (`firstResult`/`maxResults`) are replicated. It is built by priority: external-task → process-definition start → message → task → deployment → rest.
+- **Auth** [IAM-*]:
+  - OIDC JWT is checked against a cached JWKS. Group and tenant claims are mapped through the configuration.
+  - API keys are stored as Argon2 hashes in `api_key` for workers.
+  - A built-in user store with password hashing exists for development and small setups.
+- **Authorization**: `authorization` rows (grant/revoke/global, user/group, resource type and ID, permission set).
+  - They are checked in the service layer.
+  - Queries get a SQL filter (`EXISTS` against the authorizations), so lists never leak data [IAM-4].
+  - Multi-tenancy is enforced the same way [TEN-1], with RLS as an option later [TEN-3].
+
+## 9. Frontend [UI-*]
+
+- **Stack**: React 19, TypeScript, Vite, TanStack Router (file-based) and Query, Tailwind CSS v4, shadcn/ui, bpmn-js, dmn-js and form-js.
+- **API client**: generated from the OpenAPI spec with `openapi-typescript` and `openapi-fetch`, so it is type-safe end to end.
+- **Structure**:
+  ```
+  web/src/
+    routes/            operate/, tasks/, decisions/, admin/
+    features/          domain components (instance-diagram, incident-list, task-form…)
+    components/ui/     shadcn primitives
+    lib/api/           generated schema + client
+  ```
+- **Live updates**: an SSE connection invalidates TanStack Query caches.
+- **Hosting**:
+  - In production the server embeds `web/dist` (`rust-embed`) and serves it under `/`, with an SPA fallback.
+  - In development Vite runs on :5173 and proxies `/api` to :8080.
+
+## 10. Deployment and operations
+
+- **Configuration** [NFR-9]: `agata.toml` plus `AGATA_*` environment variables (via `figment`).
+- **Observability** [NFR-6]:
+  - `tracing` + OpenTelemetry OTLP, with the trace context passed through jobs and external tasks (`traceparent` stored on the job).
+  - `/metrics` in Prometheus format, plus `/health/live` and `/health/ready`.
+- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock), or explicitly with `agata db migrate`.
+  - Migrations only move forward.
+  - Schema changes are expand → contract across two minor versions, so rolling upgrades work.
+- **Artifacts**: a static musl binary and a distroless image [NFR-4, NFR-8].
+
+## 10a. Adoption everywhere (P7, ADO-*)
+
+Integration surfaces, from loosest to tightest coupling:
+
+| Level | How | For whom |
+|---|---|---|
+| 1. No code | HTTP/webhook connectors in the model [ADO-8] | simple integrations |
+| 2. REST | `/api/v1` (OpenAPI) or `/engine-rest` (Camunda) | any language, existing Camunda clients |
+| 3. Worker SDKs | TS, Java/Spring, Python, Go, .NET, Rust. Generated from OpenAPI, plus a hand-written polling/retry loop [ADO-5] | services that implement tasks |
+| 4. Embedded | Rust crate `agata-engine`. Bindings for Node, Python and JVM over the same crate [ADO-7] | apps that want the engine in-process |
+
+Platform and packaging decisions:
+- **Pure Rust and portable dependencies**: use `rustls`, not OpenSSL, and no C libraries other than the optional QuickJS. Cross-compiling for every target in ADO-1 then works with `cargo-zigbuild`/`cross` in CI.
+- **`agata dev`** [ADO-2] uses `postgresql_embedded`. It downloads a PostgreSQL binary once into `~/.agata/pg`, starts it on a free port, and enables auto-deploy from a watched `./processes` folder.
+- **Separate schema `agata`**: every table lives in its own PostgreSQL schema, so Agata can share an existing application database [ADO-9]. The schema name is configurable, which also allows one engine per schema for tenant isolation.
+- **Config defaults**: the only setting required is `database_url`. Every other option has a production-ready default.
+
+## 11. IDs, time, numbers
+
+- **IDs**: UUIDv7 everywhere. They sort by time, which keeps the B-tree index local, and they give stable cursors.
+- **Time**: `timestamptz`, UTC inside the engine. Business calendars handle time zones per definition [ENG-20].
+- **Clock**: the `Clock` trait can be swapped (tests, simulation).
+
+## 12. Implementation order (milestones)
+
+| M | Content |
+|---|---|
+| M0 | Workspace, schema, server skeleton, health, migrations, Docker Compose, UI skeleton ← **this step** |
+| M1 | `agata-model`: BPMN parser and validation for the MVP subset, with the camunda: namespace |
+| M2 | `agata-feel`: expressions for conditions and I/O mappings (or a DSNTK evaluation spike) |
+| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks |
+| M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API |
+| M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |
+| M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
+| M7 | OIDC/API keys, authorizations, the `/engine-rest` external-task and start shim |

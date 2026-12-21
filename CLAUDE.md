@@ -1,0 +1,48 @@
+# Agata – project guide for Claude
+
+Agata is a BPMN 2.0 / DMN 1.3 workflow engine written in Rust, with PostgreSQL as its only database and a React UI. It is an alternative to Camunda 7 / Operaton.
+Read `docs/02-requirements.md` (requirement IDs), `docs/03-architecture.md` and `docs/adr/` before larger changes.
+
+## Commands
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+docker compose -f deploy/docker-compose.yml up -d postgres     # PostgreSQL on :5432 (agata/agata)
+cargo run --bin agata                                          # engine on :8080
+cd web && npm run dev | npm run build | npm run lint           # UI on :5173
+```
+
+On Windows, if `cargo` is not on PATH in Git Bash, use `export PATH="$HOME/.cargo/bin:$PATH"`.
+
+## Invariants (do not break without a new ADR)
+
+- The engine core is pure: no I/O in execution logic; time comes from `Clock`, IDs from `id::new_id()` (ADR-0012).
+- One transaction mutates one process instance. Cross-instance effects go through jobs (ADR-0013).
+- PostgreSQL only. SQL binds its parameters; `format!` is used only for validated identifiers (ADR-0003).
+- Migrations live in `migrations/`, are timestamped and forward-only. Never edit an applied migration (ADR-0017).
+- Crate dependencies point one way: `server → engine → {model, feel, dmn, script, store-pg}`. `agata-model` and `agata-feel` do no I/O.
+- Portable dependencies only: `rustls`, not OpenSSL (ADR-0018).
+- No `unwrap`/`expect` outside tests and startup code.
+
+## Decisions → ADRs
+
+**Every significant decision gets its own ADR** in `docs/adr/` (template `docs/adr/template.md`, index `docs/adr/README.md`; see ADR-0001). Write it in the same change as the code. A decision the owner has not confirmed has status `Proposed`. A changed decision supersedes the old ADR; old ADRs are never deleted.
+
+## Development workflow with subagents (`.claude/agents/`)
+
+1. **planner**: writes `docs/plans/<milestone>-<slug>.md` with a TDD test list and ADR drafts.
+2. **devils-advocate**: attacks the plan; the planner revises until the verdict is `PROCEED` or `PROCEED WITH CHANGES`.
+3. **tdd-developer**: implements step by step, red → green → refactor.
+4. **code-reviewer**: reviews the diff (includes the ADR check).
+5. **qa-engineer**: requirement coverage, edge cases, integration/E2E runs.
+6. **security-scanner**: on changes to auth, parsing, scripting, connectors or the API, and before releases.
+7. **docs-writer**: README, guide, requirement status, ADR index, rustdoc.
+
+Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavior, conformance fixtures) and **postgres-expert** (migrations, query plans, locking, partitioning).
+
+## Conventions
+
+- Docs and code comments are in English. Requirement IDs (e.g. `ENG-9`) are cited in plans, tests and ADRs.
+- Commit messages: imperative mood; reference the milestone or requirement IDs where useful.
