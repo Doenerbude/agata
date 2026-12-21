@@ -11,7 +11,7 @@ mod tasks;
 mod validate;
 
 use crate::ParsedBpmn;
-use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity};
+use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity, quote};
 use crate::model::CompiledProcess;
 use crate::options::ParseOptions;
 use crate::xml::positions;
@@ -24,21 +24,16 @@ struct Pending {
     related: Option<u32>,
 }
 
-/// Collects diagnostics during compilation, capped at `max_diagnostics`.
+/// Collects diagnostics during compilation. They are sorted into document
+/// order and capped at `max_diagnostics` afterwards, so the cap keeps the
+/// first ones in the document.
 pub(crate) struct Sink {
-    max: usize,
     items: Vec<Pending>,
-    /// Worst severity among the diagnostics dropped after the cap.
-    dropped: Option<Severity>,
 }
 
 impl Sink {
-    fn new(max: usize) -> Self {
-        Self {
-            max,
-            items: Vec::new(),
-            dropped: None,
-        }
+    fn new() -> Self {
+        Self { items: Vec::new() }
     }
 
     pub(crate) fn error(
@@ -89,19 +84,12 @@ impl Sink {
         offset: usize,
         related: Option<usize>,
     ) {
-        if self.items.len() >= self.max {
-            self.dropped = match (self.dropped, severity) {
-                (Some(Severity::Error), _) | (_, Severity::Error) => Some(Severity::Error),
-                _ => Some(Severity::Warning),
-            };
-            return;
-        }
         self.items.push(Pending {
             diagnostic: Diagnostic {
                 severity,
                 code,
                 message,
-                element_id: element_id.map(str::to_owned),
+                element_id: element_id.map(quote),
                 line: None,
                 column: None,
             },
@@ -130,7 +118,7 @@ pub(crate) fn compile(
     doc: &roxmltree::Document<'_>,
     opts: &ParseOptions,
 ) -> Result<ParsedBpmn, ParseError> {
-    let mut sink = Sink::new(opts.limits.max_diagnostics);
+    let mut sink = Sink::new();
     let mut processes = process::compile_document(doc, opts, &mut sink);
 
     // Document order: diagnostics sorted by offset (stable).
@@ -187,18 +175,6 @@ pub(crate) fn compile(
         }
         collector.push(d);
     }
-    if let Some(severity) = sink.dropped {
-        // The collector is full, so this only adds the overflow marker.
-        collector.push(Diagnostic {
-            severity,
-            code: Code::TooManyDiagnostics,
-            message: String::new(),
-            element_id: None,
-            line: None,
-            column: None,
-        });
-    }
-
     if collector.has_errors() {
         return Err(ParseError {
             diagnostics: collector.into_diagnostics(),

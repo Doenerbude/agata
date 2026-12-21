@@ -37,6 +37,10 @@ pub struct Limits {
     pub max_ns_in_scope: u32,
     /// Namespace declarations on one element (pre-scan).
     pub max_ns_decls_per_element: u32,
+    /// Length of a namespace URI (`xmlns`, `xmlns:*` value) in bytes
+    /// (pre-scan). roxmltree compares URIs as strings, which is quadratic
+    /// work for long ones.
+    pub max_ns_uri_len: usize,
     /// Raw length of one attribute value in bytes (pre-scan).
     pub max_attr_value_len: usize,
     /// Raw length of a merged text run, comment or PI in bytes (pre-scan).
@@ -70,6 +74,7 @@ impl Default for Limits {
             max_attributes: 250_000,
             max_ns_in_scope: 64,
             max_ns_decls_per_element: 32,
+            max_ns_uri_len: 512,
             max_attr_value_len: 64 * KIB,
             max_text_len: 64 * KIB,
             max_expr_len: 64 * KIB,
@@ -99,6 +104,7 @@ mod tests {
         assert_eq!(l.max_attributes, 250_000);
         assert_eq!(l.max_ns_in_scope, 64);
         assert_eq!(l.max_ns_decls_per_element, 32);
+        assert_eq!(l.max_ns_uri_len, 512);
         assert_eq!(l.max_attr_value_len, 64 * 1024);
         assert_eq!(l.max_text_len, 64 * 1024);
         assert_eq!(l.max_expr_len, 64 * 1024);

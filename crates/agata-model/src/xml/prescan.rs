@@ -5,9 +5,9 @@
 //! is O(1) per token, and the open-element stack never exceeds `max_depth`.
 
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesDecl, BytesStart, Event};
 
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, quote};
 use crate::options::Limits;
 
 /// A pre-scan rejection at a byte offset of the decoded text.
@@ -68,9 +68,25 @@ pub(crate) fn prescan(text: &str, limits: &Limits) -> Result<(), Rejection> {
                 return Err(reject(Code::XmlDtdForbidden, start, message));
             }
             Event::Eof => return Ok(()),
-            Event::PI(_) | Event::Decl(_) => {}
+            Event::Decl(d) => check_encoding(&d, start)?,
+            Event::PI(_) => {}
         }
     }
+}
+
+/// Only UTF-8 may be declared (the bytes are decoded as UTF-8 regardless).
+fn check_encoding(decl: &BytesDecl<'_>, offset: usize) -> Result<(), Rejection> {
+    let Some(Ok(enc)) = decl.encoding() else {
+        return Ok(());
+    };
+    if enc.eq_ignore_ascii_case("utf-8") {
+        return Ok(());
+    }
+    let message = format!(
+        "the document declares encoding \"{}\"; only UTF-8 is supported",
+        quote(&enc)
+    );
+    Err(reject(Code::XmlEncoding, offset, message))
 }
 
 /// Document-wide counters.
@@ -156,6 +172,12 @@ impl<'l> Scan<'l> {
             }
             let key = attr.key.as_ref();
             if key == "xmlns" || key.starts_with("xmlns:") {
+                if attr.value.len() > l.max_ns_uri_len {
+                    return fail(
+                        Code::LimitNamespaces,
+                        format!("a namespace URI is longer than {} bytes", l.max_ns_uri_len),
+                    );
+                }
                 decls = decls.saturating_add(1);
                 if decls > l.max_ns_decls_per_element {
                     return fail(

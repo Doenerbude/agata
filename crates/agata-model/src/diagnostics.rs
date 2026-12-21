@@ -142,12 +142,20 @@ impl fmt::Display for Diagnostic {
 ///
 /// `diagnostics` holds all errors and warnings in document order.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("BPMN model is invalid: {} error(s)", self.error_count())]
+#[error("BPMN model is invalid: {} error(s){}", self.error_count(), self.first_error_suffix())]
 pub struct ParseError {
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl ParseError {
+    /// "; first: <diagnostic>" for the first error, if any.
+    fn first_error_suffix(&self) -> String {
+        self.diagnostics
+            .iter()
+            .find(|d| d.severity == Severity::Error)
+            .map_or_else(String::new, |first| format!("; first: {first}"))
+    }
+
     /// Number of diagnostics with severity [`Severity::Error`].
     pub fn error_count(&self) -> usize {
         self.diagnostics
@@ -155,6 +163,38 @@ impl ParseError {
             .filter(|d| d.severity == Severity::Error)
             .count()
     }
+}
+
+/// Longest quoted input in a diagnostic, in characters.
+pub(crate) const MAX_QUOTE: usize = 120;
+
+/// Whether `c` must not reach a log or a terminal as is: control characters
+/// (C0, DEL, C1) and bidirectional formatting characters.
+pub(crate) fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Input echoed in a diagnostic: at most [`MAX_QUOTE`] characters, with
+/// control and bidi characters escaped as `\u{XXXX}`. This is the only way
+/// input gets into a message.
+pub(crate) fn quote(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == MAX_QUOTE {
+            out.push('…');
+            break;
+        }
+        if is_unsafe_char(c) {
+            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Collects diagnostics in document order, up to a cap (`Limits::max_diagnostics`).
@@ -374,6 +414,23 @@ mod tests {
         assert_eq!(c.into_diagnostics().len(), 1);
     }
 
+    /// Review S-LOW-2: echoed input is capped and escaped.
+    #[test]
+    fn quote_caps_and_escapes_control_and_bidi_characters() {
+        assert_eq!(quote("plain äö"), "plain äö");
+        assert_eq!(quote("a\u{1B}[31mb"), "a\\u{001B}[31mb");
+        assert_eq!(quote("a\u{85}b\u{7F}c\n"), "a\\u{0085}b\\u{007F}c\\u{000A}");
+        assert_eq!(
+            quote("x\u{202E}y\u{2066}z\u{200F}"),
+            "x\\u{202E}y\\u{2066}z\\u{200F}"
+        );
+        let long = "é".repeat(500);
+        let q = quote(&long);
+        assert_eq!(q.chars().count(), 121);
+        assert!(q.ends_with('…'));
+        assert_eq!(quote(&"a".repeat(120)), "a".repeat(120));
+    }
+
     /// DEP-3: the error message counts errors only; warnings travel along.
     #[test]
     fn parse_error_counts_errors_not_warnings() {
@@ -385,6 +442,9 @@ mod tests {
             ],
         };
         assert_eq!(err.error_count(), 2);
-        assert_eq!(err.to_string(), "BPMN model is invalid: 2 error(s)");
+        assert_eq!(
+            err.to_string(),
+            "BPMN model is invalid: 2 error(s); first: error[missing-id]: "
+        );
     }
 }

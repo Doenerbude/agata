@@ -8,7 +8,7 @@ use crate::ext::VendorNs;
 use crate::model::{ElementIdx, FlowIdx};
 
 /// Index into [`crate::model::CompiledProcess::expressions`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExprId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,9 @@ pub(crate) fn classify_value<'a>(
     }
     let lead = text.len() - trimmed.len();
     if let Some(rest) = trimmed.strip_prefix('=') {
+        if rest.trim().is_empty() {
+            return Ok(None);
+        }
         return Ok(Some(Classified {
             dialect: Dialect::Feel,
             source: rest,
@@ -100,25 +103,26 @@ pub(crate) fn classify_condition<'a>(
     }
     let lead = text.len() - text.trim_start().len();
     let feel = |trimmed: &'a str, lead: usize| match trimmed.strip_prefix('=') {
-        Some(rest) => (Dialect::Feel, rest, lead + 1),
-        None => (Dialect::Feel, trimmed, lead),
+        Some(rest) if rest.trim().is_empty() => Err(Code::InvalidAttribute),
+        Some(rest) => Ok((Dialect::Feel, rest, lead + 1)),
+        None => Ok((Dialect::Feel, trimmed, lead)),
     };
     if let Some(language) = language {
         return match language.to_ascii_lowercase().as_str() {
             "feel"
             | "https://www.omg.org/spec/feel/20140401"
-            | "http://www.omg.org/spec/feel/20140401" => Ok(feel(trimmed, lead)),
+            | "http://www.omg.org/spec/feel/20140401" => feel(trimmed, lead),
             "juel" => Ok((Dialect::Juel, trimmed, lead)),
             _ => Err(Code::UnsupportedExpressionLanguage),
         };
     }
     let wrapped =
         (trimmed.starts_with("${") || trimmed.starts_with("#{")) && trimmed.ends_with('}');
-    Ok(if wrapped {
-        (Dialect::Juel, trimmed, lead)
+    if wrapped {
+        Ok((Dialect::Juel, trimmed, lead))
     } else {
         feel(trimmed, lead)
-    })
+    }
 }
 
 /// Splits a candidate list on commas outside `${…}`/`#{…}`: trimmed non-empty
@@ -163,6 +167,21 @@ mod tests {
 
     fn value(text: &str) -> Option<Classified<'_>> {
         classify_value(text, None, MAX).unwrap()
+    }
+
+    /// Review R-minor-2: a lone `=` is an empty source, so it is absent.
+    #[test]
+    fn lone_equals_sign_is_empty() {
+        assert_eq!(value("="), None);
+        assert_eq!(value("  =  "), None);
+        assert_eq!(
+            classify_condition("=", None, MAX),
+            Err(Code::InvalidAttribute)
+        );
+        assert_eq!(
+            classify_condition(" = ", Some("feel"), MAX),
+            Err(Code::InvalidAttribute)
+        );
     }
 
     /// ENG-12, ADR-0023: plain text is a literal.

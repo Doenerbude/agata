@@ -33,6 +33,7 @@ Parsing has two passes over the input, in this order. Any failure is a single fa
    - more than `max_elements` (100,000) element starts → `limit-elements`;
    - more than `max_attributes_per_element` (256) on one element, or more than `max_attributes` (250,000) in the whole document → `limit-attributes`;
    - more than `max_ns_decls_per_element` (32) `xmlns`/`xmlns:*` declarations on one element, or more than `max_ns_in_scope` (64) bindings in scope at any element → `limit-namespaces`. The in-scope count is the sum of declarations along the ancestor chain, so a redeclared prefix counts twice and the count is conservative. In roxmltree 0.21.3, every element that declares a namespace copies the inherited bindings as `NamespaceIdx` entries (the values themselves are deduplicated) and checks each one against its own declarations. The work per such element is therefore at most 64 × 32 comparisons, and the memory at most 64 index entries. With at least 12 bytes per declaration, 10 MiB of input bounds the total to tens of millions of cheap operations (measured in step 2: see *Measurements*). A per-document count would wrongly reject harmless files, such as 100 elements that each declare `xmlns:xsi`;
+   - a namespace URI (value of `xmlns` or `xmlns:*`) longer than `max_ns_uri_len` (512 bytes) → `limit-namespaces`. Review round 1 measured that roxmltree 0.21.3 `resolve_attributes` compares URI strings when local names are equal: 63 prefixes bound to 65,000-byte URIs that differ only at the end, plus 3,960 elements using all 63 prefixes (6.3 MB), took 17.4 s of CPU (CWE-407). With the cap the same shape is rejected in the pre-scan, and the worst accepted shape (same elements, 512-byte URIs) takes about 213 ms;
    - a **text run** longer than `max_text_len` (64 KiB) → `limit-value-length`. A text run is the sum of all consecutive `Text`, `GeneralRef` and `CData` events (and comments in between) up to the next start or end tag. quick-xml splits text at every entity reference and emits each CDATA section on its own, while roxmltree merges them into one node, so checking each token separately can be bypassed (measured in challenge round 2: 10.5 MB text nodes);
    - an attribute value longer than `max_attr_value_len` (64 KiB), or a single comment or PI longer than `max_text_len` → `limit-value-length`;
    - malformed tokens → `xml-malformed`.
@@ -70,6 +71,9 @@ Peak heap allocated during `parse_bpmn` (front end only), not counting the input
 | 31 bindings + 7,770 siblings × 32 bindings to one URI | 3.4 MB | ok | 19.5 MB | 45 ms |
 | 100k elements, 200k attributes, 100k text nodes, all entity-escaped | 7.7 MB | ok | 36.0 MB | 98 ms |
 | 63-level chains with 2 attributes, 100k elements | 1.9 MB | ok | 28.8 MB | 26 ms |
+| 63 prefixes on 65,000-byte URIs differing at the end + 3,960 elements using all prefixes (`uri 3960 65000`), without `max_ns_uri_len` | 6.3 MB | ok | not measured | 17.4 s |
+| the same, with `max_ns_uri_len` = 512 | 6.3 MB | `limit-namespaces` | not measured | 0.6 ms |
+| the same shape with 512-byte URIs (`uri 3960 512`), the worst accepted case | 2.3 MB | ok | not measured | 209 ms |
 
 Pre-scan rejections (tests 8–18b) stop at the offending token and allocate almost nothing beyond the input.
 

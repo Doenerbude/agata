@@ -136,6 +136,74 @@ fn rejects_namespace_flood() {
     assert_fatal(&parse(definitions(&body)), Code::LimitNamespaces);
 }
 
+/// Review S-HIGH-1 (CWE-407): roxmltree compares namespace URI strings when
+/// resolving same-named prefixed attributes. 63 long URIs that differ only at
+/// the end plus thousands of elements using all prefixes cost 17 s of CPU. The
+/// URI length cap rejects it in the pre-scan.
+#[test]
+fn rejects_long_namespace_uris() {
+    let uri = |i: usize| format!("{}{i:04}", "u".repeat(65_000 - 4));
+    let mut xml = format!("<bpmn:definitions xmlns:bpmn=\"{BPMN_NS}\"");
+    for i in 1..32 {
+        xml.push_str(&format!(" xmlns:p{i}=\"{}\"", uri(i)));
+    }
+    xml.push_str("><c");
+    for i in 32..64 {
+        xml.push_str(&format!(" xmlns:p{i}=\"{}\"", uri(i)));
+    }
+    xml.push('>');
+    let mut e = String::from("<e");
+    for i in 1..64 {
+        e.push_str(&format!(" p{i}:a=\"\""));
+    }
+    e.push_str("/>");
+    xml.push_str(&e.repeat(3_960));
+    xml.push_str("</c></bpmn:definitions>");
+    guarded(None, move || {
+        let d = assert_fatal(&parse(xml), Code::LimitNamespaces);
+        assert!(d.message.contains("512"), "{}", d.message);
+    });
+
+    // The default xmlns too.
+    let xml = format!("<a xmlns=\"urn:{}\"/>", "x".repeat(600));
+    assert_fatal(&parse(xml), Code::LimitNamespaces);
+    // Exactly at the limit is fine for the pre-scan.
+    let xml = format!("<a xmlns=\"{}\"/>", "x".repeat(512));
+    let res = parse(xml);
+    assert!(
+        res.as_ref()
+            .err()
+            .is_none_or(|e| e.diagnostics[0].code != Code::LimitNamespaces)
+    );
+}
+
+/// Review S-LOW-1: only UTF-8 may be declared.
+#[test]
+fn rejects_non_utf8_encoding_declaration() {
+    for enc in ["ISO-8859-1", "UTF-16", "windows-1252"] {
+        let xml = format!("<?xml version=\"1.0\" encoding=\"{enc}\"?><a/>");
+        assert_fatal(&parse(xml), Code::XmlEncoding);
+    }
+    for enc in ["utf-8", "UTF-8"] {
+        let xml = format!("<?xml version=\"1.0\" encoding=\"{enc}\"?><a/>");
+        let res = parse(xml);
+        assert!(
+            res.as_ref()
+                .err()
+                .is_none_or(|e| e.diagnostics[0].code != Code::XmlEncoding),
+            "{res:#?}"
+        );
+    }
+}
+
+/// Review S-LOW-1: a second BOM is not whitespace.
+#[test]
+fn rejects_second_bom() {
+    let mut input = vec![0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF];
+    input.extend_from_slice(minimal_process().as_bytes());
+    assert_fatal(&parse(&input), Code::XmlEncoding);
+}
+
 /// ADR-0021 (R2-2): the same binding declared on many siblings is harmless.
 #[test]
 fn accepts_repeated_xsi_declarations() {

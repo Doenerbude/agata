@@ -37,6 +37,23 @@ pub struct CompiledProcess {
     pub line: u32,
 }
 
+impl CompiledProcess {
+    /// The element at `idx`. Panics if `idx` is not from this process.
+    pub fn element(&self, idx: ElementIdx) -> &Element {
+        &self.elements[idx.0 as usize]
+    }
+
+    /// The flow at `idx`. Panics if `idx` is not from this process.
+    pub fn flow(&self, idx: FlowIdx) -> &SequenceFlow {
+        &self.flows[idx.0 as usize]
+    }
+
+    /// The expression with `id`. Panics if `id` is not from this process.
+    pub fn expression(&self, id: ExprId) -> &Expression {
+        &self.expressions[id.0 as usize]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Element {
     pub id: String,

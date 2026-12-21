@@ -6,7 +6,7 @@ use roxmltree::Node;
 use super::nodes::Graph;
 use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, to_u32};
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, quote};
 use crate::expr::{ExprId, Owner, classify_condition};
 use crate::ext::vendor_attr;
 use crate::model::{Behavior, CompiledProcess, FlowIdx, GatewayKind, SequenceFlow};
@@ -38,14 +38,14 @@ pub(super) fn compile_flows<'a>(
             if let Some(&idx) = process.by_id.get(reference) {
                 return Some(Some(idx));
             }
-            if graph.rejected.contains(reference) {
+            if graph.dropped || graph.rejected.contains(reference) {
                 return Some(None);
             }
             sink.error(
                 Code::UnresolvedReference,
                 format!(
                     "{attr} '{}' is not a flow node of this process",
-                    excerpt(reference)
+                    quote(reference)
                 ),
                 Some(id),
                 at,
@@ -103,18 +103,19 @@ pub(super) fn compile_flows<'a>(
             continue;
         }
         match process.flow_by_id.get(default).copied() {
+            None if graph.dropped => {}
             None => sink.error(
                 Code::UnresolvedReference,
                 format!(
                     "default '{}' is not a sequence flow of this process",
-                    excerpt(default)
+                    quote(default)
                 ),
                 id.as_deref(),
                 at,
             ),
             Some(f) if process.flows[f.0 as usize].source.0 as usize != ei => sink.error(
                 Code::InvalidDefaultFlow,
-                format!("default '{}' does not leave this element", excerpt(default)),
+                format!("default '{}' does not leave this element", quote(default)),
                 id.as_deref(),
                 at,
             ),
@@ -268,7 +269,7 @@ fn compile_condition(
                     Code::UnsupportedExpressionLanguage,
                     format!(
                         "the condition language '{}' is not supported (planned: ENG-12 (S))",
-                        excerpt(cond.attribute("language").unwrap_or_default())
+                        quote(cond.attribute("language").unwrap_or_default())
                     ),
                 );
             }
@@ -287,11 +288,4 @@ fn compile_condition(
             offset: first.unwrap_or(at) + skip,
         },
     )
-}
-
-fn excerpt(s: &str) -> String {
-    match s.char_indices().nth(120) {
-        None => s.to_owned(),
-        Some((cut, _)) => format!("{}…", &s[..cut]),
-    }
 }

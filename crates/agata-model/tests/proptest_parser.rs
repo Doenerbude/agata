@@ -2,7 +2,12 @@
 
 mod common;
 
-use agata_model::Severity;
+use agata_model::expr::{ExprId, Owner};
+use agata_model::model::{
+    Behavior, Binding, BusinessRule, CompiledProcess, Element, ElementIdx, ExternalTaskDef,
+    FlowIdx, FormDef, MappingValue,
+};
+use agata_model::{Code, Severity};
 use common::*;
 use proptest::prelude::*;
 
@@ -21,17 +26,133 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-/// Whatever the input: no panic; an `Err` has an error; every diagnostic has a code and, if the
-/// document was read, a line.
+/// Every expression ID an element refers to.
+fn element_exprs(e: &Element) -> Vec<ExprId> {
+    fn value(v: &MappingValue, out: &mut Vec<ExprId>) {
+        match v {
+            MappingValue::Null => {}
+            MappingValue::Expr(x) => out.push(*x),
+            MappingValue::List(items) => items.iter().for_each(|i| value(i, out)),
+            MappingValue::Map(entries) => entries.iter().for_each(|(_, i)| value(i, out)),
+        }
+    }
+    fn binding(b: &Binding, out: &mut Vec<ExprId>) {
+        if let Binding::Version(x) | Binding::VersionTag(x) = b {
+            out.push(*x);
+        }
+    }
+    fn form(f: &Option<FormDef>, out: &mut Vec<ExprId>) {
+        match f {
+            Some(FormDef::Key(x)) => out.push(*x),
+            Some(FormDef::Ref {
+                form_id,
+                binding: b,
+            }) => {
+                out.push(*form_id);
+                binding(b, out);
+            }
+            None => {}
+        }
+    }
+    fn external(t: &ExternalTaskDef, out: &mut Vec<ExprId>) {
+        out.push(t.topic);
+        out.extend(t.priority);
+    }
+    let mut out: Vec<ExprId> = e.retry_time_cycle.into_iter().collect();
+    for p in e.io.inputs.iter().chain(&e.io.outputs) {
+        value(&p.value, &mut out);
+    }
+    match &e.behavior {
+        Behavior::StartEvent(d) => form(&d.form, &mut out),
+        Behavior::ServiceTask(t) | Behavior::BusinessRuleTask(BusinessRule::External(t)) => {
+            external(t, &mut out);
+        }
+        Behavior::UserTask(u) => {
+            out.extend(u.assignee);
+            out.extend(&u.candidate_users);
+            out.extend(&u.candidate_groups);
+            out.extend(
+                [u.due_date, u.follow_up_date, u.priority]
+                    .into_iter()
+                    .flatten(),
+            );
+            form(&u.form, &mut out);
+        }
+        Behavior::BusinessRuleTask(BusinessRule::Decision(d)) => {
+            out.push(d.decision);
+            out.extend(d.tenant_id);
+            binding(&d.binding, &mut out);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Structural invariants of a successful parse: indexes are in range, the
+/// lookup maps agree with the arrays and every position is set.
+fn check_process(p: &CompiledProcess) -> Result<(), TestCaseError> {
+    let (ne, nf, nx) = (p.elements.len(), p.flows.len(), p.expressions.len());
+    let element = |i: ElementIdx| (i.0 as usize) < ne;
+    let flow = |i: FlowIdx| (i.0 as usize) < nf;
+    let expr = |i: ExprId| (i.0 as usize) < nx;
+    prop_assert!(p.line >= 1);
+    prop_assert!(p.root.iter().all(|i| element(*i)));
+    for e in &p.elements {
+        prop_assert!(e.line >= 1);
+        prop_assert!(e.parent.is_none_or(element));
+        prop_assert!(e.incoming.iter().chain(&e.outgoing).all(|f| flow(*f)));
+        prop_assert!(e.default_flow.is_none_or(flow));
+        prop_assert!(element_exprs(e).into_iter().all(expr));
+    }
+    for f in &p.flows {
+        prop_assert!(f.line >= 1);
+        prop_assert!(element(f.source) && element(f.target));
+        prop_assert!(f.condition.is_none_or(expr));
+    }
+    for x in &p.expressions {
+        prop_assert!(x.line >= 1);
+        match x.owner {
+            Owner::Process => {}
+            Owner::Element(i) => prop_assert!(element(i)),
+            Owner::Flow(i) => prop_assert!(flow(i)),
+        }
+    }
+    prop_assert_eq!(p.by_id.len(), p.elements.len());
+    for (id, idx) in &p.by_id {
+        prop_assert!(element(*idx));
+        prop_assert_eq!(&p.element(*idx).id, id);
+    }
+    prop_assert_eq!(p.flow_by_id.len(), p.flows.len());
+    for (id, idx) in &p.flow_by_id {
+        prop_assert!(flow(*idx));
+        prop_assert_eq!(&p.flow(*idx).id, id);
+    }
+    Ok(())
+}
+
+/// Whatever the input: no panic; an `Err` has an error; every error has a
+/// position unless it is a limit error; an `Ok` is structurally consistent.
 fn check(doc: &[u8]) -> Result<(), TestCaseError> {
     match parse(doc) {
         Ok(p) => {
             for w in &p.warnings {
                 prop_assert_eq!(w.severity, Severity::Warning);
             }
+            for process in &p.processes {
+                check_process(process)?;
+            }
         }
         Err(e) => {
             prop_assert!(e.diagnostics.iter().any(|d| d.severity == Severity::Error));
+            for d in e
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+            {
+                let limit =
+                    d.code.as_str().starts_with("limit-") || d.code == Code::TooManyDiagnostics;
+                prop_assert!(limit || d.line.is_some(), "no position: {d}");
+            }
         }
     }
     Ok(())

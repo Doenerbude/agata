@@ -6,7 +6,7 @@ use roxmltree::{Children, Node};
 use super::Sink;
 use super::process::Context;
 use super::tasks::Tc;
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, quote};
 use crate::expr::ExprId;
 use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
 use crate::model::{
@@ -83,7 +83,7 @@ pub(super) fn compile(
                 let at = child.range().start;
                 tc.error_at(
                     Code::UnsupportedElement,
-                    format!("<{name}> is not supported"),
+                    format!("<{}> is not supported", quote(name)),
                     at,
                 );
             }
@@ -96,7 +96,7 @@ pub(super) fn compile(
                 let at = child.range().start;
                 tc.warning(
                     Code::IgnoredExtension,
-                    format!("<{name}> is not executed and is ignored"),
+                    format!("<{}> is not executed and is ignored", quote(name)),
                     at,
                 );
             }
@@ -104,7 +104,7 @@ pub(super) fn compile(
                 let at = child.range().start;
                 tc.warning(
                     Code::UnknownExtension,
-                    format!("<{name}> is unknown and is ignored"),
+                    format!("<{}> is unknown and is ignored", quote(name)),
                     at,
                 );
             }
@@ -199,7 +199,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             if parsed.is_none() {
                 tc.error_at(
                     Code::InvalidAttribute,
-                    format!("attribute '{name}' must be a boolean"),
+                    format!("attribute '{}' must be a boolean", quote(name)),
                     attr.range_value().start,
                 );
             }
@@ -262,7 +262,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 _ => {
                     self.warning(
                         Code::UnknownExtension,
-                        format!("<{name}> is unknown and is ignored"),
+                        format!("<{}> is unknown and is ignored", quote(name)),
                         param.range().start,
                     );
                     continue;
@@ -368,7 +368,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             if name != "entry" {
                 self.error_at(
                     Code::InvalidIoMapping,
-                    format!("<{name}> is not allowed in a map"),
+                    format!("<{}> is not allowed in a map", quote(name)),
                     child.range().start,
                 );
                 continue;
@@ -449,7 +449,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             other => {
                 self.error_at(
                     Code::InvalidIoMapping,
-                    format!("<{other}> is not allowed here"),
+                    format!("<{}> is not allowed here", quote(other)),
                     node.range().start,
                 );
                 Step::Value(MappingValue::Null)

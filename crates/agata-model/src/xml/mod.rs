@@ -5,7 +5,7 @@
 pub(crate) mod positions;
 mod prescan;
 
-use crate::diagnostics::{Code, Diagnostic, Severity};
+use crate::diagnostics::{Code, Diagnostic, Severity, quote};
 use crate::options::Limits;
 
 /// Checks and parses untrusted XML.
@@ -103,19 +103,9 @@ fn strip_position(message: &str) -> &str {
     }
 }
 
-/// "malformed XML: …", quoting at most [`MAX_QUOTE`] characters of the
-/// parser's message (which may echo input).
+/// "malformed XML: …", quoting the parser's message (which may echo input).
 pub(crate) fn malformed(detail: &str) -> String {
-    format!("malformed XML: {}", excerpt(detail))
-}
-
-const MAX_QUOTE: usize = 120;
-
-fn excerpt(s: &str) -> std::borrow::Cow<'_, str> {
-    match s.char_indices().nth(MAX_QUOTE) {
-        None => s.into(),
-        Some((cut, _)) => format!("{}…", &s[..cut]).into(),
-    }
+    format!("malformed XML: {}", quote(detail))
 }
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -123,6 +113,13 @@ const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Strips a UTF-8 BOM and checks that the rest is UTF-8.
 fn decode(input: &[u8]) -> Result<&str, Diagnostic> {
     let bytes = input.strip_prefix(UTF8_BOM).unwrap_or(input);
+    if bytes.starts_with(UTF8_BOM) {
+        return Err(fatal(
+            Code::XmlEncoding,
+            "the document starts with more than one byte order mark".into(),
+            Some(position("", 0)),
+        ));
+    }
     std::str::from_utf8(bytes).map_err(|e| {
         let valid = e.valid_up_to();
         // The prefix up to `valid` is UTF-8 by definition.
