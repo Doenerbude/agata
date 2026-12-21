@@ -1,0 +1,631 @@
+//! Recursive-descent parser (DMN 1.3 §10.3.1.2). Its recursion is bounded
+//! by `Limits::max_nesting` (ADR-0037).
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, RangeNode, Span, Test};
+use crate::eval::Expr;
+use crate::lexer::{LexError, Lexer, Token};
+use crate::limits::Limits;
+use crate::names::{Names, normalize};
+use crate::value::Value;
+
+/// Why an expression was rejected, and where.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct CompileError {
+    pub kind: CompileErrorKind,
+    /// Byte range in the source.
+    pub span: Range<usize>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CompileErrorKind {
+    Syntax,
+    /// A function that does not exist. Variables never hold functions.
+    UnknownFunction,
+    /// Wrong number of arguments.
+    WrongArguments,
+    /// The source is too long or nested too deeply.
+    Limit,
+    /// Valid FEEL that Agata does not support (yet).
+    Unsupported,
+}
+
+/// Parses `source`. Names with spaces or operator characters must be listed
+/// in `names` or written in backquotes (ADR-0038).
+pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, CompileError> {
+    if source.len() > limits.max_source_len || u32::try_from(source.len()).is_err() {
+        return Err(CompileError {
+            kind: CompileErrorKind::Limit,
+            span: 0..source.len(),
+            message: format!(
+                "the expression is longer than {} bytes",
+                limits.max_source_len
+            ),
+        });
+    }
+    let mut parser = Parser {
+        lexer: Lexer::new(source),
+        names: names.clone(),
+        token: Token::End,
+        span: 0..0,
+        previous_end: 0,
+        depth: 0,
+        max_depth: limits.max_nesting,
+        in_range_end: false,
+    };
+    parser.advance()?;
+    let root = parser.expression()?;
+    if parser.token != Token::End {
+        return Err(parser.unexpected("the end of the expression"));
+    }
+    Ok(Expr::new(root))
+}
+
+/// Words that cannot be used as a variable name without backquotes.
+const RESERVED: &[&str] = &[
+    "if",
+    "then",
+    "else",
+    "for",
+    "in",
+    "return",
+    "some",
+    "every",
+    "satisfies",
+    "and",
+    "or",
+    "between",
+    "function",
+    "external",
+];
+
+struct Parser<'s> {
+    lexer: Lexer<'s>,
+    names: Names,
+    /// The next token, not yet consumed.
+    token: Token,
+    span: Span,
+    /// End of the last consumed token.
+    previous_end: u32,
+    depth: u32,
+    max_depth: u32,
+    /// Inside the end of a range, where `[` closes the range: `[1..5[`.
+    in_range_end: bool,
+}
+
+type Parsed = Result<Node, CompileError>;
+
+fn error(kind: CompileErrorKind, span: &Span, message: impl Into<String>) -> CompileError {
+    CompileError {
+        kind,
+        span: span.start as usize..span.end as usize,
+        message: message.into(),
+    }
+}
+
+impl From<LexError> for CompileError {
+    fn from(e: LexError) -> Self {
+        error(CompileErrorKind::Syntax, &e.span, e.message)
+    }
+}
+
+impl Parser<'_> {
+    /// Consumes the current token and returns it.
+    fn advance(&mut self) -> Result<Token, CompileError> {
+        let (token, span) = self.lexer.next(&self.names)?;
+        self.previous_end = self.span.end;
+        self.span = span;
+        Ok(std::mem::replace(&mut self.token, token))
+    }
+
+    fn at(&self, symbol: &str) -> bool {
+        matches!(&self.token, Token::Symbol(s) if *s == symbol)
+    }
+
+    fn at_word(&self, word: &str) -> bool {
+        matches!(&self.token, Token::Name(n) if **n == *word)
+    }
+
+    fn eat(&mut self, symbol: &str) -> Result<bool, CompileError> {
+        let found = self.at(symbol);
+        if found {
+            self.advance()?;
+        }
+        Ok(found)
+    }
+
+    fn eat_word(&mut self, word: &str) -> Result<bool, CompileError> {
+        let found = self.at_word(word);
+        if found {
+            self.advance()?;
+        }
+        Ok(found)
+    }
+
+    fn expect(&mut self, symbol: &str) -> Result<(), CompileError> {
+        if self.eat(symbol)? {
+            return Ok(());
+        }
+        Err(self.unexpected(&format!("`{symbol}`")))
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<(), CompileError> {
+        if self.eat_word(word)? {
+            return Ok(());
+        }
+        Err(self.unexpected(&format!("`{word}`")))
+    }
+
+    fn unexpected(&self, expected: &str) -> CompileError {
+        let found = match &self.token {
+            Token::End => "the expression ends here".to_owned(),
+            Token::Symbol(s) => format!("found `{s}`"),
+            Token::Name(_) | Token::QuotedName(_) => "found a name".to_owned(),
+            Token::Number(_) => "found a number".to_owned(),
+            Token::String(_) => "found a string".to_owned(),
+        };
+        let message = format!("expected {expected}, but {found}");
+        error(CompileErrorKind::Syntax, &self.span, message)
+    }
+
+    fn unsupported(&self, what: &str) -> CompileError {
+        let message = format!("{what} is not supported");
+        error(CompileErrorKind::Unsupported, &self.span, message)
+    }
+
+    fn node(&self, start: u32, kind: impl Into<NodeKind>) -> Node {
+        Node {
+            kind: kind.into(),
+            span: start..self.previous_end,
+        }
+    }
+
+    /// Runs `parse` one level deeper.
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, CompileError>,
+    ) -> Result<T, CompileError> {
+        if self.depth >= self.max_depth {
+            let message = format!(
+                "the expression is nested more than {} levels",
+                self.max_depth
+            );
+            return Err(error(CompileErrorKind::Limit, &self.span, message));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
+    /// Like [`Self::nested`], inside brackets: the end of an outer range
+    /// cannot be reached here.
+    fn bracketed<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, CompileError>,
+    ) -> Result<T, CompileError> {
+        let outer = std::mem::replace(&mut self.in_range_end, false);
+        let result = self.nested(parse);
+        self.in_range_end = outer;
+        result
+    }
+
+    fn expression(&mut self) -> Parsed {
+        self.nested(|p| {
+            if p.at_word("if") {
+                return p.if_expression();
+            }
+            for (word, what) in [
+                ("for", "`for`"),
+                ("some", "`some`"),
+                ("every", "`every`"),
+                ("function", "a function definition"),
+            ] {
+                if p.at_word(word) {
+                    return Err(p.unsupported(what));
+                }
+            }
+            p.or()
+        })
+    }
+
+    fn if_expression(&mut self) -> Parsed {
+        let start = self.span.start;
+        self.advance()?;
+        let condition = self.expression()?;
+        self.expect_word("then")?;
+        let then = self.expression()?;
+        self.expect_word("else")?;
+        let otherwise = self.expression()?;
+        Ok(self.node(start, NodeKind::If(Box::new((condition, then, otherwise)))))
+    }
+
+    fn or(&mut self) -> Parsed {
+        self.logic("or", Self::and, NodeKind::Or)
+    }
+
+    fn and(&mut self) -> Parsed {
+        self.logic("and", Self::comparison, NodeKind::And)
+    }
+
+    fn logic(
+        &mut self,
+        word: &str,
+        operand: fn(&mut Self) -> Parsed,
+        kind: fn(Vec<Node>) -> NodeKind,
+    ) -> Parsed {
+        let start = self.span.start;
+        let first = operand(self)?;
+        if !self.at_word(word) {
+            return Ok(first);
+        }
+        let mut operands = vec![first];
+        while self.eat_word(word)? {
+            operands.push(operand(self)?);
+        }
+        Ok(self.node(start, kind(operands)))
+    }
+
+    fn compare_op(&self) -> Option<CompareOp> {
+        let Token::Symbol(symbol) = &self.token else {
+            return None;
+        };
+        Some(match *symbol {
+            "=" => CompareOp::Eq,
+            "!=" => CompareOp::Ne,
+            "<" => CompareOp::Lt,
+            "<=" => CompareOp::Le,
+            ">" => CompareOp::Gt,
+            ">=" => CompareOp::Ge,
+            _ => return None,
+        })
+    }
+
+    fn comparison(&mut self) -> Parsed {
+        let start = self.span.start;
+        let left = self.additive()?;
+        let kind = if let Some(op) = self.compare_op() {
+            self.advance()?;
+            NodeKind::Compare(op, Box::new((left, self.additive()?)))
+        } else if self.eat_word("between")? {
+            let low = self.additive()?;
+            self.expect_word("and")?;
+            NodeKind::Between(Box::new((left, low, self.additive()?)))
+        } else if self.eat_word("in")? {
+            NodeKind::In(Box::new(left), self.tests()?)
+        } else {
+            return Ok(left);
+        };
+        Ok(self.node(start, kind))
+    }
+
+    /// The right side of `in`: one test, or several in parentheses.
+    fn tests(&mut self) -> Result<Vec<Test>, CompileError> {
+        if !self.at("(") {
+            return Ok(vec![match self.compare_op() {
+                Some(op) => {
+                    self.advance()?;
+                    Test::Compare(op, self.additive()?)
+                }
+                None => Test::Matches(self.additive()?),
+            }]);
+        }
+        let start = self.span.start;
+        self.advance()?;
+        self.bracketed(|p| {
+            let mut tests = Vec::new();
+            loop {
+                if let Some(op) = p.compare_op() {
+                    p.advance()?;
+                    tests.push(Test::Compare(op, p.expression()?));
+                } else {
+                    let first = p.expression()?;
+                    // `x in (1..5]`: the parenthesis opened a range.
+                    if tests.is_empty() && p.at("..") {
+                        let range = p.range_end(start, BoundNode::Excluded(first))?;
+                        return Ok(vec![Test::Matches(range)]);
+                    }
+                    tests.push(Test::Matches(first));
+                }
+                if !p.eat(",")? {
+                    p.expect(")")?;
+                    return Ok(tests);
+                }
+            }
+        })
+    }
+
+    fn chain(
+        &mut self,
+        op: fn(&str) -> Option<ArithmeticOp>,
+        operand: fn(&mut Self) -> Parsed,
+    ) -> Parsed {
+        let start = self.span.start;
+        let first = operand(self)?;
+        let mut rest = Vec::new();
+        while let Token::Symbol(symbol) = &self.token {
+            let Some(op) = op(symbol) else { break };
+            self.advance()?;
+            rest.push((op, operand(self)?));
+        }
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        Ok(self.node(start, NodeKind::Arithmetic(Box::new(first), rest)))
+    }
+
+    fn additive(&mut self) -> Parsed {
+        let op = |s: &str| match s {
+            "+" => Some(ArithmeticOp::Add),
+            "-" => Some(ArithmeticOp::Sub),
+            _ => None,
+        };
+        self.chain(op, Self::multiplicative)
+    }
+
+    fn multiplicative(&mut self) -> Parsed {
+        let op = |s: &str| match s {
+            "*" => Some(ArithmeticOp::Mul),
+            "/" => Some(ArithmeticOp::Div),
+            _ => None,
+        };
+        self.chain(op, Self::power)
+    }
+
+    /// `**` is left-associative and binds weaker than the minus sign, so
+    /// `-3 ** 2` is 9 (TCK 0075).
+    fn power(&mut self) -> Parsed {
+        self.chain(|s| (s == "**").then_some(ArithmeticOp::Pow), Self::unary)
+    }
+
+    fn unary(&mut self) -> Parsed {
+        if !self.at("-") {
+            return self.postfix();
+        }
+        let start = self.span.start;
+        self.advance()?;
+        let operand = self.nested(Self::unary)?;
+        Ok(self.node(start, NodeKind::Negate(Box::new(operand))))
+    }
+
+    fn postfix(&mut self) -> Parsed {
+        let start = self.span.start;
+        let mut node = self.primary()?;
+        if self.at(".") {
+            let mut keys = Vec::new();
+            while self.eat(".")? {
+                match self.advance_name()? {
+                    Some(key) => keys.push(key),
+                    None => return Err(self.unexpected("a name")),
+                }
+            }
+            node = self.node(start, NodeKind::Path(Box::new(node), keys));
+        }
+        if self.at("[") && !self.in_range_end {
+            return Err(self.unsupported("a filter"));
+        }
+        if self.at_word("instance") {
+            return Err(self.unsupported("`instance of`"));
+        }
+        if self.at("(") {
+            return Err(self.unsupported("calling a value as a function"));
+        }
+        Ok(node)
+    }
+
+    /// Consumes a name of any kind, including reserved words.
+    fn advance_name(&mut self) -> Result<Option<Arc<str>>, CompileError> {
+        let (Token::Name(name) | Token::QuotedName(name)) = &self.token else {
+            return Ok(None);
+        };
+        let name = name.clone();
+        self.advance()?;
+        Ok(Some(name))
+    }
+
+    fn primary(&mut self) -> Parsed {
+        let start = self.span.start;
+        let span = self.span.clone();
+        match self.token.clone() {
+            Token::Number(text) => {
+                let number: crate::Number = text.parse().map_err(|_| {
+                    error(CompileErrorKind::Syntax, &span, "the number is too large")
+                })?;
+                self.advance()?;
+                Ok(self.node(start, number))
+            }
+            Token::String(text) => {
+                self.advance()?;
+                Ok(self.node(start, NodeKind::Literal(Value::String(text))))
+            }
+            Token::QuotedName(name) => {
+                self.advance()?;
+                Ok(self.node(start, NodeKind::Variable(name)))
+            }
+            Token::Name(name) => self.name(&name, span),
+            Token::Symbol("(") => {
+                self.advance()?;
+                self.bracketed(|p| p.parenthesized(start))
+            }
+            Token::Symbol("[") => {
+                self.advance()?;
+                self.bracketed(|p| p.list(start))
+            }
+            Token::Symbol("]") => {
+                self.advance()?;
+                self.bracketed(|p| {
+                    let first = p.expression()?;
+                    p.range_end(start, BoundNode::Excluded(first))
+                })
+            }
+            Token::Symbol("{") => self.bracketed(|p| p.context(start)),
+            Token::Symbol("@") => Err(self.unsupported("a date or duration literal")),
+            _ => Err(self.unexpected("a value")),
+        }
+    }
+
+    fn name(&mut self, name: &Arc<str>, span: Span) -> Parsed {
+        let literal = match &**name {
+            "true" => Some(Value::Boolean(true)),
+            "false" => Some(Value::Boolean(false)),
+            "null" => Some(Value::Null),
+            _ => None,
+        };
+        if literal.is_none() && RESERVED.contains(&&**name) {
+            return Err(self.unexpected("a value"));
+        }
+        self.advance()?;
+        if let Some(value) = literal {
+            return Ok(self.node(span.start, NodeKind::Literal(value)));
+        }
+        if !self.at("(") {
+            return Ok(self.node(span.start, NodeKind::Variable(name.clone())));
+        }
+        if **name != *"not" {
+            let message = format!("there is no function `{name}`");
+            return Err(error(CompileErrorKind::UnknownFunction, &span, message));
+        }
+        self.advance()?;
+        let mut arguments = self.bracketed(|p| {
+            if p.eat(")")? {
+                return Ok(Vec::new());
+            }
+            let arguments = p.comma_list(None)?;
+            p.expect(")")?;
+            Ok(arguments)
+        })?;
+        match (arguments.pop(), arguments.is_empty()) {
+            (Some(argument), true) => Ok(self.node(span.start, NodeKind::Not(Box::new(argument)))),
+            _ => {
+                let span = span.start..self.previous_end;
+                let message = "`not` takes exactly one argument";
+                Err(error(CompileErrorKind::WrongArguments, &span, message))
+            }
+        }
+    }
+
+    fn comma_list(&mut self, first: Option<Node>) -> Result<Vec<Node>, CompileError> {
+        let mut items = vec![match first {
+            Some(node) => node,
+            None => self.expression()?,
+        }];
+        while self.eat(",")? {
+            items.push(self.expression()?);
+        }
+        Ok(items)
+    }
+
+    /// After `(`: an expression, a range, or a one-sided range `(< 10)`.
+    fn parenthesized(&mut self, start: u32) -> Parsed {
+        if let Some(op) = self.compare_op() {
+            self.advance()?;
+            let value = self.expression()?;
+            self.expect(")")?;
+            let (start_bound, end) = match op {
+                CompareOp::Lt => (BoundNode::Unbounded, BoundNode::Excluded(value)),
+                CompareOp::Le => (BoundNode::Unbounded, BoundNode::Included(value)),
+                CompareOp::Gt => (BoundNode::Excluded(value), BoundNode::Unbounded),
+                CompareOp::Ge => (BoundNode::Included(value), BoundNode::Unbounded),
+                CompareOp::Eq | CompareOp::Ne => {
+                    let message = "only `<`, `<=`, `>` and `>=` form a range";
+                    let span = start..self.previous_end;
+                    return Err(error(CompileErrorKind::Syntax, &span, message));
+                }
+            };
+            let range = RangeNode {
+                start: start_bound,
+                end,
+            };
+            return Ok(self.node(start, NodeKind::Range(Box::new(range))));
+        }
+        let inner = self.expression()?;
+        if self.at("..") {
+            return self.range_end(start, BoundNode::Excluded(inner));
+        }
+        self.expect(")")?;
+        // Keeps the span of the parentheses, but adds no node.
+        Ok(Node {
+            span: start..self.previous_end,
+            ..inner
+        })
+    }
+
+    /// After `[`: a list or a range.
+    fn list(&mut self, start: u32) -> Parsed {
+        if self.eat("]")? {
+            return Ok(self.node(start, NodeKind::List(Vec::new())));
+        }
+        let first = self.expression()?;
+        if self.at("..") {
+            return self.range_end(start, BoundNode::Included(first));
+        }
+        let items = self.comma_list(Some(first))?;
+        self.expect("]")?;
+        Ok(self.node(start, NodeKind::List(items)))
+    }
+
+    /// From `..` to the closing bracket.
+    fn range_end(&mut self, start: u32, first: BoundNode) -> Parsed {
+        self.expect("..")?;
+        self.in_range_end = true;
+        let last = self.expression()?;
+        self.in_range_end = false;
+        let end = if self.eat("]")? {
+            BoundNode::Included(last)
+        } else if self.eat(")")? || self.eat("[")? {
+            BoundNode::Excluded(last)
+        } else {
+            return Err(self.unexpected("`]` or `)`"));
+        };
+        let range = RangeNode { start: first, end };
+        Ok(self.node(start, NodeKind::Range(Box::new(range))))
+    }
+
+    /// At `{`, which is the current token: the lexer stands right after it.
+    fn context(&mut self, start: u32) -> Parsed {
+        let mut entries: Vec<(Arc<str>, Node)> = Vec::new();
+        let mut keys = std::collections::HashSet::new();
+        loop {
+            // The current token is `{` or `,`.
+            let (key, span): (Arc<str>, Span) = match self.lexer.context_key()? {
+                Some((text, span)) => {
+                    let key = normalize(text);
+                    // Later entries and paths can refer to this name.
+                    self.names.insert(&key);
+                    self.advance()?;
+                    (key.into(), span)
+                }
+                None => {
+                    self.advance()?;
+                    let span = self.span.clone();
+                    match self.token.clone() {
+                        Token::Symbol("}") if entries.is_empty() => {
+                            self.advance()?;
+                            return Ok(self.node(start, NodeKind::Context(entries)));
+                        }
+                        Token::String(key) | Token::QuotedName(key) => {
+                            self.advance()?;
+                            (key, span)
+                        }
+                        _ => return Err(self.unexpected("a key")),
+                    }
+                }
+            };
+            if !keys.insert(key.clone()) {
+                let message = format!("the key `{key}` appears twice");
+                return Err(error(CompileErrorKind::Syntax, &span, message));
+            }
+            self.expect(":")?;
+            entries.push((key, self.expression()?));
+            if !self.at(",") {
+                self.expect("}")?;
+                return Ok(self.node(start, NodeKind::Context(entries)));
+            }
+        }
+    }
+}
