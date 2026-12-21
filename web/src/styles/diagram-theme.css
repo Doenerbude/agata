@@ -1,0 +1,118 @@
+/* Agata theme for bpmn-js, dmn-js and form-js.
+   Load after the libraries' own stylesheets. Uses semantic tokens only, so light and dark follow data-theme.
+   Create the viewers with these renderer colors so that shapes read the tokens too:
+
+   new NavigatedViewer({
+     container,
+     textRenderer: { defaultStyle: { fontFamily: 'Archivo', fontSize: 12 }, externalStyle: { fontSize: 12 } },
+     bpmnRenderer: { defaultFillColor: 'var(--diagram-fill)', defaultStrokeColor: 'var(--diagram-stroke)', defaultLabelColor: 'var(--ink)' },
+   })
+   dmn-js: new DmnViewer({ container, drd: { drdRenderer: { ...same three colors } } })
+
+   Element state: canvas.addMarker(id, 'ag-done' | 'ag-active' | 'ag-incident' | 'ag-idle' | 'ag-heat-1' ... 'ag-heat-5')
+   Selection: selection.select(id). The viewers draw no outline by default; add OutlineModule from
+   'bpmn-js/lib/features/outline' to additionalModules.
+   Counts: overlays.add(id, { position, html }) with <span class="ag-marker" data-state="active">. */
+
+/* The three libraries share the --bio-* layer. */
+.bio-theme-parent, .djs-parent, .djs-container, .dmn-js-parent, .fjs-container, .fjs-container .fjs-no-theme, .flatpickr-calendar {
+  --bio-surface: var(--surface);
+  --bio-surface-overlay: var(--raised);
+  --bio-surface-subtle: var(--hover);
+  --bio-surface-medium: var(--sunk);
+  --bio-surface-strong: var(--hover);
+  --bio-surface-inverted: var(--ink);
+  --bio-surface-inverted-subtle: var(--ink-muted);
+  --bio-text: var(--ink);
+  --bio-text-subtle: var(--ink-muted);
+  --bio-text-subtlest: var(--ink-muted);
+  --bio-text-on-inverted: var(--surface);
+  --bio-text-on-primary: var(--on-action);
+  --bio-border: var(--line-strong);
+  --bio-border-input: var(--line-strong);
+  --bio-border-subtle: var(--line);
+  --bio-border-disabled: var(--line);
+  --bio-primary: var(--action);
+  --bio-primary-surface: var(--selection);
+  --bio-focus: var(--focus);
+  --bio-focus-ring: var(--focus);
+  --bio-focus-ring-danger: var(--danger);
+  --bio-focus-surface: var(--surface);
+  --bio-canvas-accent: var(--action);
+  --bio-canvas-accent-subtle: var(--action);
+  --bio-selected-surface: var(--selection);
+  --bio-selected-text: var(--on-selection);
+  --bio-neutral-subtle: var(--line);
+  --bio-neutral-subtle-hover: var(--line-strong);
+  --bio-primary-hover: var(--action-hover);
+  --bio-neutral: var(--ink-muted);
+  --bio-danger: var(--danger);
+  --bio-danger-surface: var(--state-incident-soft);
+  --bio-danger-surface-subtle: var(--state-incident-soft);
+  --bio-radius-sm: var(--radius-sm);
+  --bio-radius-md: var(--radius-md);
+  --bio-radius-lg: var(--radius-lg);
+}
+
+/* ---- Diagrams ---- */
+.djs-container { background: var(--sunk); font-family: var(--font-sans); }
+.djs-container marker path { fill: context-stroke !important; stroke: context-stroke !important; }
+
+.djs-connection.ag-done > .djs-visual > path { stroke: var(--ink) !important; stroke-width: 3px !important; }
+.djs-shape.ag-done > .djs-visual > :first-child:not(text) { fill: var(--state-completed-soft) !important; stroke: var(--ink) !important; }
+.djs-element.ag-idle > .djs-visual > :first-child:not(text),
+.djs-element.ag-idle > .djs-visual > path { stroke: var(--diagram-idle) !important; }
+.djs-connection.ag-idle > .djs-visual > path { stroke-width: 1.5px !important; }
+.djs-shape.ag-idle > .djs-visual text { fill: var(--ink-muted) !important; }
+.djs-shape.ag-active > .djs-visual > :first-child { stroke: var(--state-active) !important; stroke-width: 3px !important; }
+.djs-shape.ag-incident > .djs-visual > :first-child { stroke: var(--state-incident) !important; stroke-width: 3px !important; }
+
+/* Selection is an outer ring, so it combines with every state. */
+.djs-element.selected .djs-outline {
+  visibility: visible !important; fill: none !important; stroke: var(--action) !important; stroke-width: 3px !important; rx: 13px;
+}
+
+.djs-shape.ag-heat-1 > .djs-visual > :first-child { fill: var(--heat-1) !important; }
+.djs-shape.ag-heat-2 > .djs-visual > :first-child { fill: var(--heat-2) !important; }
+.djs-shape.ag-heat-3 > .djs-visual > :first-child { fill: var(--heat-3) !important; }
+.djs-shape.ag-heat-4 > .djs-visual > :first-child { fill: var(--heat-4) !important; }
+.djs-shape.ag-heat-5 > .djs-visual > :first-child { fill: var(--heat-5) !important; }
+:is(.ag-heat-1, .ag-heat-2, .ag-heat-3) > .djs-visual text { fill: var(--on-heat-low) !important; }
+:is(.ag-heat-4, .ag-heat-5) > .djs-visual text { fill: var(--on-heat-high) !important; }
+.ag-heat-4 > .djs-visual > path { stroke: var(--on-heat-high) !important; fill: var(--heat-4) !important; }
+.ag-heat-5 > .djs-visual > path { stroke: var(--on-heat-high) !important; fill: var(--heat-5) !important; }
+
+.ag-marker {
+  display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px;
+  font: 650 12px/20px var(--font-sans); font-variant-numeric: tabular-nums; white-space: nowrap;
+  border-radius: var(--radius-sm); color: var(--on-state); background: var(--marker); --icon-cut: var(--marker);
+}
+.ag-marker[data-state="active"] { --marker: var(--state-active); }
+.ag-marker[data-state="incident"] { --marker: var(--state-incident); }
+.ag-marker[data-state="suspended"] { --marker: var(--state-suspended); }
+.ag-marker[data-state="completed"] { --marker: var(--state-completed); }
+.ag-marker[data-state="canceled"] { --marker: var(--state-canceled); }
+.ag-marker[data-state="heat"] { background: var(--raised); color: var(--ink); border: 1px solid var(--line-strong); }
+
+/* The bpmn.io logo must stay visible and unchanged. It is dark grey, so it always gets a light plate. */
+.bjs-powered-by, .dmn-js-parent .powered-by a, .fjs-powered-by-link {
+  background: #fff; display: inline-block; padding: 3px 5px; line-height: 0; border-radius: 0;
+}
+
+/* ---- DMN decision tables ---- */
+.dmn-js-parent { background: var(--surface); font-family: var(--font-sans); font-size: 13px; }
+.dmn-decision-table-container { font-family: var(--font-sans) !important; color: var(--ink); background: var(--surface); }
+.dmn-decision-table-container .tjs-table { background: var(--surface); }
+.dmn-decision-table-container tbody td { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dmn-decision-table-container .tjs-table :is(td, th), .dmn-definitions { color: var(--ink); }
+.dmn-decision-table-container thead { background: var(--sunk); }
+.dmn-decision-table-container tr.ag-rule-hit > td { background: var(--selection) !important; color: var(--on-selection); }
+
+/* ---- form-js ---- */
+.fjs-container { background: var(--surface); --font-family: var(--font-sans); --font-size-base: 14px; --font-size-label: 12px; --letter-spacing-base: 0; --letter-spacing-input: 0; --letter-spacing-label: 0; --form-field-height: var(--control-h); }
+.fjs-container .fjs-form-field-label { color: var(--ink); font-weight: 600; }
+.fjs-container .fjs-inline-label .fjs-form-field-label, .fjs-container .fjs-inline-label { font-weight: 400; font-size: 14px; }
+.fjs-container .fjs-form-field-description { color: var(--ink-muted); }
+.fjs-container .fjs-form-field-error { color: var(--danger); font-size: 12px; }
+.fjs-container .fjs-has-errors .fjs-input-group { border-color: var(--danger); }
+.fjs-container .fjs-select-display { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
