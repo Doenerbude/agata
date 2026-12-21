@@ -169,23 +169,49 @@ impl ParseError {
 pub(crate) const MAX_QUOTE: usize = 120;
 
 /// Whether `c` must not reach a log or a terminal as is: control characters
-/// (C0, DEL, C1), bidirectional formatting characters, and invisible or
-/// line-separating characters.
+/// (C0, DEL, C1), line and paragraph separators, and every character with the
+/// Unicode property `Default_Ignorable_Code_Point` or general category `Cf`
+/// (format), which covers invisible and bidirectional formatting characters.
+///
+/// The table is the union of those two properties in Unicode 18.0.0. It must be
+/// regenerated on Unicode upgrades.
 pub(crate) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            // bidi formatting
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            // invisible, line and paragraph separators, filler characters
-            | '\u{200B}'..='\u{200D}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
-            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
-            | '\u{180E}' | '\u{3164}' | '\u{115F}' | '\u{1160}'
+            // line and paragraph separators
+            '\u{2028}' | '\u{2029}'
+            // Default_Ignorable_Code_Point or gc=Cf
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
 /// Input echoed in a diagnostic: at most [`MAX_QUOTE`] characters, with
-/// control and bidi characters escaped as `\u{XXXX}`. This is the only way
+/// unsafe characters ([`is_unsafe_char`]) escaped as `\u{XXXX}`. This is the only way
 /// input gets into a message.
 pub(crate) fn quote(s: &str) -> String {
     let mut out = String::new();
@@ -435,6 +461,71 @@ mod tests {
         assert_eq!(q.chars().count(), 121);
         assert!(q.ends_with('…'));
         assert_eq!(quote(&"a".repeat(120)), "a".repeat(120));
+    }
+
+    /// Union of `Default_Ignorable_Code_Point` and `gc=Cf`, Unicode 18.0.0
+    /// (DerivedCoreProperties.txt, DerivedGeneralCategory.txt).
+    const DEFAULT_IGNORABLE_OR_FORMAT: [(u32, u32); 25] = [
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x0600, 0x0605),
+        (0x061C, 0x061C),
+        (0x06DD, 0x06DD),
+        (0x070F, 0x070F),
+        (0x0890, 0x0891),
+        (0x08E2, 0x08E2),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFFB),
+        (0x110BD, 0x110BD),
+        (0x110CD, 0x110CD),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    ];
+
+    /// Every `char`: unsafe exactly if it is default ignorable, a format
+    /// character, a control character or a line or paragraph separator.
+    #[test]
+    fn unsafe_chars_are_exactly_ignorable_format_control_and_separators() {
+        let total: u32 = DEFAULT_IGNORABLE_OR_FORMAT
+            .iter()
+            .map(|(lo, hi)| hi - lo + 1)
+            .sum();
+        assert_eq!(total, 4206);
+
+        let (mut missed, mut extra) = (Vec::new(), Vec::new());
+        for c in '\0'..=char::MAX {
+            let cp = u32::from(c);
+            let expected = c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || DEFAULT_IGNORABLE_OR_FORMAT
+                    .iter()
+                    .any(|&(lo, hi)| (lo..=hi).contains(&cp));
+            match (expected, is_unsafe_char(c)) {
+                (true, false) => missed.push(c),
+                (false, true) => extra.push(c),
+                _ => {}
+            }
+        }
+        let first = |v: &[char]| v.iter().take(5).copied().collect::<Vec<_>>();
+        assert!(
+            missed.is_empty() && extra.is_empty(),
+            "missed {} (first {:?}), over-rejected {} (first {:?})",
+            missed.len(),
+            first(&missed),
+            extra.len(),
+            first(&extra)
+        );
     }
 
     /// DEP-3: the error message counts errors only; warnings travel along.

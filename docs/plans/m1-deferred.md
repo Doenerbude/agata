@@ -52,4 +52,8 @@ The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-exp
 
 ## Security follow-up from the M1a review (round 3)
 
-- `is_unsafe_char` must reject the full Unicode Default_Ignorable_Code_Point set plus gc=Cf (generated from `DerivedCoreProperties.txt`, U+E0000–U+E0FFF as one range). Currently missed: U+00AD, U+034F, U+17B4–17B5, U+180B–180F, U+206A–206F, U+FE00–FE0F, U+FFA0, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0100–E01EF. Reproducers: `sec1/src/bin/inv.rs`, `inv2.rs`. **Do this before IDs or topics reach the UI or the worker API.**
+- **Done** (`fix/unsafe-char-default-ignorable`): `is_unsafe_char` rejects the full Default_Ignorable_Code_Point set plus gc=Cf (Unicode 18.0.0) in IDs and derived topics.
+- **S-1, open, LOW (MEDIUM once the worker API, logs or UI use topics):** a literal `camunda:topic` (service and business rule tasks, `compile/tasks.rs`) is not checked with `is_unsafe_char`, so line breaks, terminal escapes and invisible characters are accepted. Check literals only; the engine must check evaluated topics. **Do this before topics reach the worker API.**
+- **S-2, open, LOW:** the same check is missing for literal `decisionRef`, `decisionRefTenantId`, `resultVariable`, `initiator`, `formKey`, `formRef`, `assignee`, `candidateUsers`, `candidateGroups`, and for `versionTag`, I/O parameter names, map keys and property names. I/O parameter *values* are free text and stay exempt.
+- **Output, open:** `name` attributes stay unrestricted (ZWJ and variation selectors are legitimate). Escape or isolate them in logs and the UI.
+- **Optional:** blank characters outside these sets still pass: U+1680 in IDs; U+00A0, U+2800 and U+3000 in derived topics.
