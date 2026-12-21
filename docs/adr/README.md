@@ -34,5 +34,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0028 | [Supply-chain checks with cargo-audit and cargo-deny](0028-supply-chain-checks.md) | Accepted |
 | 0029 | [Short-lived agent contexts and session breaks](0029-short-lived-agent-contexts.md) | Accepted |
 | 0030 | [GitHub Actions as the CI gate](0030-github-actions-ci.md) | Proposed |
+| 0031 | [Pull requests into a protected main branch](0031-pull-requests-and-branch-rules.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

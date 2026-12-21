@@ -17,8 +17,8 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
   - Challenge findings go to `docs/plans/<slug>.challenge.md`, not into the plan.
   - **Session breaks** (ADR-0029). After APPROVE and after IMPLEMENT, if the plan has more than 3 steps, and always after FINAL: commit the state file and recommend `/clear` to the user. After APPROVE and IMPLEMENT, also give the exact command to continue, e.g. `/feature docs/plans/<slug>.md --from review`, and end the turn. If the user prefers to continue in the same session, do so. With `--auto`, do not stop; mention the break in the progress note.
   - Filter command output to the essentials (counts, errors), e.g. `grep -E "test result|FAILED|^error"`.
-- **Git.** Work on a branch (`feat/<slug>`, `fix/<slug>`, `design/<slug>` or `release/<version>`) created from the current branch; the working tree must be clean, otherwise ask. Commit after each green step, using the project's commit attribution. Never push, merge, tag or rewrite history without the user's explicit yes.
-- **ADRs.** Every significant decision gets its own ADR (ADR-0001). New ADRs start as `Proposed`; only the user sets them to `Accepted`. Pick the next free number from `docs/adr/README.md` at the time of writing.
+- **Git.** Work on a branch (`feat/<slug>`, `fix/<slug>`, `design/<slug>` or `release/<version>`) created from an up-to-date `main` (`git fetch`, then `origin/main`); build on another branch only if the work depends on it. The working tree must be clean, otherwise ask. Commit after each green step, using the project's commit attribution. `main` changes only through pull requests with green CI (ADR-0031, `CONTRIBUTING.md`); never merge into `main` locally. Never push, open or merge a pull request, tag or rewrite history without the user's explicit yes.
+- **ADRs.** Every significant decision gets its own ADR (ADR-0001). New ADRs start as `Proposed`; only the user sets them to `Accepted`. Pick the next free number from `docs/adr/README.md` at the time of writing, and check the open pull requests too. If two branches use the same number, the one merged later renumbers.
 - **Severity mapping.** "Must fix" means: reviewer `blocker`/`major`, security `critical`/`high`/`medium`, QA `critical`/`major`, devils-advocate `blocker`/`major`. Everything else is "minor".
 
 ## Stages
@@ -102,4 +102,4 @@ Run VERIFY and commit `<slug>: docs`.
    - the open minor items
    - the loop rounds per loop
 3. Commit the report.
-4. Tell the user what was delivered, the branch, the open items and the `Proposed` ADRs. Ask whether to accept the ADRs and whether to merge.
+4. Tell the user what was delivered, the branch, the open items and the `Proposed` ADRs. Ask whether to accept the ADRs, and whether to push the branch and open a pull request. Merge it only after a further yes and green CI.
