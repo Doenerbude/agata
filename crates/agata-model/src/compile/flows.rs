@@ -4,10 +4,10 @@
 use roxmltree::Node;
 
 use super::nodes::Graph;
-use super::process::Context;
+use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, to_u32};
 use crate::diagnostics::Code;
-use crate::expr::{ExprId, Expression, Owner, classify_condition};
+use crate::expr::{ExprId, Owner, classify_condition};
 use crate::ext::vendor_attr;
 use crate::model::{Behavior, CompiledProcess, FlowIdx, GatewayKind, SequenceFlow};
 use crate::ns;
@@ -274,29 +274,19 @@ fn compile_condition(
             }
             Err(code) => return invalid(code, "the condition is empty".into()),
         };
-    ctx.expressions = ctx.expressions.saturating_add(1);
-    if ctx.expressions > ctx.limits.max_expressions {
-        if !ctx.expression_limit_reported {
-            ctx.expression_limit_reported = true;
-            return invalid(
-                Code::LimitExpressions,
-                format!(
-                    "the document has more than {} expressions",
-                    ctx.limits.max_expressions
-                ),
-            );
-        }
-        return None;
-    }
-    let id = ExprId(to_u32(process.expressions.len()));
-    process.expressions.push(Expression {
-        dialect,
-        source: source.to_owned(),
-        owner: Owner::Flow(flow),
-        offset: to_u32(first.unwrap_or(at) + skip),
-        line: 0,
-    });
-    Some(id)
+    add_expression(
+        ctx,
+        sink,
+        process,
+        NewExpression {
+            owner: Owner::Flow(flow),
+            element_id: Some(flow_id),
+            at,
+            dialect,
+            source,
+            offset: first.unwrap_or(at) + skip,
+        },
+    )
 }
 
 fn excerpt(s: &str) -> String {

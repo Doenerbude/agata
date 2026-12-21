@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use roxmltree::Node;
 
+use super::extensions;
 use super::process::{Context, count_flow_element, required_id};
 use super::tasks;
 use super::{Sink, to_u32};
@@ -125,6 +126,11 @@ pub(super) fn compile_nodes<'a, 'i>(
             graph.rejected.insert(id);
             continue;
         };
+        let audited = matches!(
+            local,
+            "startEvent" | "serviceTask" | "userTask" | "businessRuleTask"
+        );
+        let ext = extensions::compile(child, idx, &behavior, audited, ctx, sink, process);
         process.elements.push(Element {
             id: id.to_owned(),
             name: child.attribute("name").map(str::to_owned),
@@ -133,6 +139,10 @@ pub(super) fn compile_nodes<'a, 'i>(
             incoming: Vec::new(),
             outgoing: Vec::new(),
             default_flow: None,
+            asynchrony: ext.asynchrony,
+            retry_time_cycle: ext.retry_time_cycle,
+            io: ext.io,
+            properties: ext.properties,
             offset: to_u32(child.range().start),
             line: 0,
         });
