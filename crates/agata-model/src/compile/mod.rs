@@ -8,6 +8,7 @@ mod flows;
 mod nodes;
 mod process;
 mod tasks;
+mod validate;
 
 use crate::ParsedBpmn;
 use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity};

@@ -2,7 +2,28 @@
 //!
 //! This crate is pure (no I/O) so it can be reused by the engine, the CLI
 //! (`agata migrate check`) and a future WASM build for the modeler.
-//! The parser for the MVP element subset is milestone M1 (see docs/03-architecture.md).
+//!
+//! [`parse_bpmn`] turns untrusted BPMN 2.0 XML (Camunda Modeler 5.x, Operaton,
+//! bpmn-js) into validated [`CompiledProcess`] values for the supported
+//! element subset. Every problem and every ignored part is reported as a
+//! [`Diagnostic`] with a stable [`Code`], the element ID and the position.
+//! Expressions are kept as tagged source text and neither parsed nor
+//! evaluated here (ADR-0023). See the crate README for the codes.
+//!
+//! ```
+//! use agata_model::{ParseOptions, parse_bpmn};
+//!
+//! let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+//!   <bpmn:process id="P" isExecutable="true">
+//!     <bpmn:startEvent id="S"/>
+//!     <bpmn:endEvent id="E"/>
+//!     <bpmn:sequenceFlow id="F" sourceRef="S" targetRef="E"/>
+//!   </bpmn:process>
+//! </bpmn:definitions>"#;
+//! let parsed = parse_bpmn(xml.as_bytes(), &ParseOptions::default()).unwrap();
+//! assert_eq!(parsed.processes[0].key, "P");
+//! assert!(parsed.warnings.is_empty());
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +54,11 @@ pub struct ParsedBpmn {
 /// Every problem is reported as a [`Diagnostic`]; any error fails the whole
 /// document. Never panics.
 ///
+/// # Errors
+///
+/// Returns a [`ParseError`] with all diagnostics (errors and warnings, in
+/// document order) if the input is not valid, supported BPMN or exceeds a
+/// limit of [`ParseOptions::limits`].
 pub fn parse_bpmn(xml: &[u8], opts: &ParseOptions) -> Result<ParsedBpmn, ParseError> {
     let document = xml::load(xml, &opts.limits).map_err(|d| ParseError {
         diagnostics: vec![d],

@@ -1,0 +1,72 @@
+# agata-model
+
+BPMN 2.0 parser, validator and compiler for Agata. Pure: no I/O, no FEEL evaluation, no database.
+
+`parse_bpmn(xml, &ParseOptions)` turns untrusted BPMN XML (Camunda Modeler 5.x, Operaton, bpmn-js) into `CompiledProcess` values, or into a `ParseError` that lists every problem. Each `Diagnostic` has a stable `Code`, a severity, the element ID, and a 1-based line and column (the column counts UTF-16 code units). Any error fails the whole document; warnings travel with a successful result in `ParsedBpmn::warnings`. The parser never panics, and all limits are configurable in `Limits`.
+
+```rust
+let parsed = agata_model::parse_bpmn(xml.as_bytes(), &agata_model::ParseOptions::default())?;
+```
+
+## What M1a supports
+
+Start events (none), end events (none, terminate), none intermediate throw events (pass-through), exclusive and parallel gateways, `task`, `manualTask`, `userTask`, `serviceTask` and `businessRuleTask`, sequence flows with conditions and default flows. Extensions in the `camunda:`, `operaton:` and `agata:` namespaces mean the same: async flags, `failedJobRetryTimeCycle`, `inputOutput` (text, `list`, `map`), `properties`, forms, assignment and decision references. Java delegates become external tasks with a warning (ADR-0025). Events, boundary events, sub-processes, call activities and multi-instance are planned for M1b.
+
+Expressions are stored as source text tagged `Literal`, `Feel` or `Juel` (ADR-0023). In value fields a leading `=` means FEEL. M2 compiles them.
+
+## Diagnostic codes
+
+The strings are public API: a code may be added, never renamed. "W" marks codes that are normally warnings.
+
+| Code | Meaning |
+|---|---|
+| `xml-malformed` | The XML is not well-formed. |
+| `xml-dtd-forbidden` | The document has a DTD (XXE and entity expansion are not allowed). |
+| `xml-encoding` | The input is not valid UTF-8. |
+| `limit-size` | The input is larger than `max_bytes`. |
+| `limit-depth` | Elements are nested deeper than `max_depth`, or lists and maps in an I/O parameter are nested deeper than 32. |
+| `limit-elements` | More elements than `max_elements`. |
+| `limit-attributes` | Too many attributes on one element or in the document. |
+| `limit-namespaces` | Too many namespace declarations or bindings in scope. |
+| `limit-value-length` | An attribute value, text run, comment or PI is longer than the limit. |
+| `limit-nodes` | More XML nodes than `max_nodes`. |
+| `limit-flow-elements` | More flow nodes and flows than `max_flow_elements`. |
+| `limit-expressions` | More expressions than `max_expressions` (reported once). |
+| `too-many-diagnostics` | More than `max_diagnostics` diagnostics; the rest were dropped. An error if a dropped one was an error. |
+| `not-bpmn-definitions` | The root element is not `bpmn:definitions`. |
+| `no-executable-process` | W: the document has no executable process. |
+| `missing-is-executable` | W: a process has no `isExecutable` and is skipped. |
+| `missing-id` | A flow node or flow has no `id`. |
+| `duplicate-id` | An `id` is used more than once in the document. |
+| `id-too-long` | An `id` is longer than `max_id_len`. |
+| `value-too-long` | A topic, name, key or literal value is longer than the limit. |
+| `unresolved-reference` | `sourceRef`, `targetRef` or `default` names no element of the same process. |
+| `unsupported-element` | The element is not supported (`planned: M1b` in the message if it is coming). Includes `camunda:connector` and `camunda:script`. |
+| `unsupported-event-definition` | The event definition is not supported on this event. |
+| `unsupported-expression-language` | A condition `language` other than FEEL or JUEL. |
+| `conflicting-extension` | The same attribute is set in two vendor namespaces. |
+| `unknown-extension` | W: an unknown vendor attribute or extension element is ignored. |
+| `ignored-extension` | W: a known extension that is not executed (listeners, `jobPriority`, `formData`, `resultVariable` on delegates) is ignored. |
+| `data-association-ignored` | W: data associations are ignored; use `camunda:inputOutput`. |
+| `invalid-attribute` | An attribute has an invalid value, or is not allowed here. |
+| `missing-attribute` | A required attribute is missing. |
+| `ambiguous-feel-prefix` | W: a `camunda:` or `operaton:` value starts with `=`: FEEL in Agata, a literal in Camunda 7. |
+| `no-start-event` | The process has no start event. |
+| `multiple-none-start-events` | The process has more than one none start event. |
+| `start-event-has-incoming` | A start event has an incoming flow. |
+| `end-event-has-outgoing` | An end event has an outgoing flow. |
+| `gateway-without-outgoing` | A gateway has no outgoing flow. |
+| `invalid-default-flow` | `default` does not name an outgoing flow of the same element. |
+| `exclusive-gateway-flows` | The conditions and default flow of an exclusive gateway are inconsistent (W when one unconditioned flow acts as the default). |
+| `condition-ignored` | W: a condition on this flow is ignored. |
+| `unreachable` | W: no start event reaches this element. |
+| `service-task-without-implementation` | A service or business rule task has no implementation. |
+| `java-delegate-as-external-task` | W: a Java delegate was mapped to an external task. |
+| `java-delegate-rejected` | A Java delegate under the `Reject` policy. |
+| `conflicting-form-definition` | `formKey` and `formRef` are both set. |
+| `conflicting-assignment` | More than one assignee (`humanPerformer`, `camunda:assignee`). |
+| `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter or map entry is malformed. |
+
+## Tests and fixtures
+
+Integration tests are in `tests/`, fixtures in `tests/fixtures/` (`camunda7`, `camunda8`, `bpmn-js`, `agata`, `unsupported`, `hostile`). Run `cargo test -p agata-model`.

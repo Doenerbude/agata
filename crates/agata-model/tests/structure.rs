@@ -109,7 +109,9 @@ fn invalid_is_executable_value_is_error() {
     assert_diag(&res, Code::InvalidAttribute, Some("P"));
     assert!(res.is_err());
 
-    let xml = definitions(r#"<bpmn:process id="P" isExecutable="TRUE"/>"#);
+    let xml = definitions(
+        r#"<bpmn:process id="P" isExecutable="TRUE"><bpmn:startEvent id="S"/></bpmn:process>"#,
+    );
     assert_eq!(ok(xml).processes.len(), 1);
 }
 
@@ -125,7 +127,7 @@ fn no_executable_process_is_ok_with_warning() {
 #[test]
 fn multiple_executable_processes_and_one_bad_fails_all() {
     let good = ok(definitions(
-        r#"<bpmn:process id="A" isExecutable="true"/><bpmn:process id="B" isExecutable="true"/>"#,
+        r#"<bpmn:process id="A" isExecutable="true"><bpmn:startEvent id="SA"/></bpmn:process><bpmn:process id="B" isExecutable="true"><bpmn:startEvent id="SB"/></bpmn:process>"#,
     ));
     assert_eq!(good.processes.len(), 2);
 
@@ -180,7 +182,7 @@ fn id_longer_than_limit_is_error() {
 fn process_attributes() {
     let attrs = |a: &str| {
         definitions(&format!(
-            r#"<bpmn:process id="P" isExecutable="true" {a}/>"#
+            r#"<bpmn:process id="P" isExecutable="true" {a}><bpmn:startEvent id="S"/></bpmn:process>"#
         ))
     };
     let proc = |a: &str| ok(attrs(a)).processes.remove(0);
@@ -209,7 +211,7 @@ fn process_attributes() {
     }
 
     let xml = definitions(
-        r#"<bpmn:process id="P" isExecutable="true" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" operaton:versionTag="o1"/>"#,
+        r#"<bpmn:process id="P" isExecutable="true" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" operaton:versionTag="o1"><bpmn:startEvent id="S"/></bpmn:process>"#,
     );
     assert_eq!(ok(xml).processes[0].version_tag.as_deref(), Some("o1"));
 }
@@ -220,7 +222,10 @@ fn flow_element_limit_is_enforced() {
     let ends = |n: usize| {
         process(
             &(0..n)
-                .map(|i| format!(r#"<bpmn:endEvent id="E{i}"/>"#))
+                .map(|i| match i {
+                    0 => r#"<bpmn:startEvent id="S"/>"#.to_owned(),
+                    _ => format!(r#"<bpmn:endEvent id="E{i}"/>"#),
+                })
                 .collect::<String>(),
         )
     };
