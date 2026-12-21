@@ -11,10 +11,11 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
 - **Concise output.** Agents follow their "Output budget" section: as much as needed, as little as possible. Brief them with paths and the facts they need, not a re-telling. Progress notes to the user are 1–2 lines per stage.
 - **Token economy.**
   - Brief agents with exact references (plan step, section numbers, test numbers, file paths), never with "read the docs".
-  - Resume the same agent with SendMessage for follow-up rounds of the same task, because its context is already loaded. Start a fresh agent when its context has grown beyond about 150k tokens, or when the task changes.
+  - **Resume or start fresh** (ADR-0029). Resume an agent with SendMessage only if it finished less than 5 minutes ago (its prompt cache is still warm), its context is below about 60k tokens, and the task is the same. Otherwise start a fresh agent and brief it with the findings file, how each finding was resolved, and the commit range of the fixes. If you cannot tell the context size, start fresh.
+  - Brief reviewers and QA with the commit range and the list of changed functions (`file: function`), so they do not search for them.
   - Call experts only with concrete questions. Do not ask them to re-check corrections that were already adopted.
   - Challenge findings go to `docs/plans/<slug>.challenge.md`, not into the plan.
-  - After FINAL, recommend `/clear` to the user. A new run resumes from the state file with `--from`.
+  - **Session breaks** (ADR-0029). After APPROVE and after IMPLEMENT, if the plan has more than 3 steps, and always after FINAL: commit the state file and recommend `/clear` to the user. After APPROVE and IMPLEMENT, also give the exact command to continue, e.g. `/feature docs/plans/<slug>.md --from review`, and end the turn. If the user prefers to continue in the same session, do so. With `--auto`, do not stop; mention the break in the progress note.
   - Filter command output to the essentials (counts, errors), e.g. `grep -E "test result|FAILED|^error"`.
 - **Git.** Work on a branch (`feat/<slug>`, `fix/<slug>`, `design/<slug>` or `release/<version>`) created from the current branch; the working tree must be clean, otherwise ask. Commit after each green step, using the project's commit attribution. Never push, merge, tag or rewrite history without the user's explicit yes.
 - **ADRs.** Every significant decision gets its own ADR (ADR-0001). New ADRs start as `Proposed`; only the user sets them to `Accepted`. Pick the next free number from `docs/adr/README.md` at the time of writing.
@@ -23,6 +24,8 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
 ## Stages
 
 ### PREP
+With `--from`: read the state file, check out its branch, and go straight to the named stage. Skip the steps below.
+
 1. Derive a short `<slug>` from the request.
 2. Check `git status`, then create the branch.
 3. Read `CLAUDE.md`, `docs/adr/README.md`, and for milestones `docs/03-architecture.md` §12.
@@ -37,7 +40,7 @@ Run these in parallel:
 - **bpmn-expert**, if the plan touches execution semantics, BPMN/DMN/FEEL or Camunda compatibility.
 - **postgres-expert**, if it adds migrations, hot queries or locking.
 
-If there is any must-fix finding, or the verdict is `REWORK`, send **all** the findings to **planner**, preferably via SendMessage to the same planner agent. The planner revises the plan and ADRs and notes how it resolved each finding. Then repeat. When only minor findings remain, they go into the plan's "Risks" section.
+If there is any must-fix finding, or the verdict is `REWORK`, send **all** the findings to **planner**, resumed or fresh according to the resume rule. The planner revises the plan and ADRs and notes how it resolved each finding. Then repeat. When only minor findings remain, they go into the plan's "Risks" section.
 
 ### APPROVE (gate; skipped with `--auto`)
 Show:
@@ -51,8 +54,9 @@ Then ask with AskUserQuestion: **Approve** (optionally also accept the ADRs) / *
 
 ### IMPLEMENT (one loop per plan step, max 3 attempts per step)
 For each step in the plan:
-1. Run **tdd-developer** with the plan path, the step number and that step's tests.
-2. Run VERIFY. If it is red, send the output back to the same agent. If it is green, commit `<slug>: step N – <title>`.
+1. Run a **fresh tdd-developer** with the plan path, the step number, that step's tests, and the files and functions it builds on. Never carry an agent over to the next step.
+2. Run VERIFY. If it is red, send the filtered output back, resumed or fresh according to the resume rule. If it is green, commit `<slug>: step N – <title>`.
+3. If an agent stops at its context cap with the step unfinished, start a fresh one with its hand-over note. This does not count as a failed attempt.
 
 If the plan turns out to be wrong: pause, let **planner** amend it (with an ADR if a decision changes), then continue.
 
@@ -60,6 +64,10 @@ If the plan turns out to be wrong: pause, let **planner** amend it (with an ADR 
 Run these in parallel, on `git diff <base>...HEAD`:
 - **code-reviewer**
 - **security-scanner**: required on changes to auth, XML/BPMN/DMN parsing, scripting, connectors, the API, SQL or dependencies. Skipped for docs-only changes or with `--no-security` where that is allowed.
+
+For a further round, write the findings and their resolutions to `docs/plans/<slug>.review-rN.md` (in `/fix`, the brief is enough). The next round checks only the fix commits and those findings, not the whole diff again.
+
+Parameter `tests = yes` (used by `/fix`): code-reviewer also checks for test gaps, which replaces a separate QA run.
 
 Parameter `fix`:
 - **yes**: send all must-fix findings to **tdd-developer** as one list (reproduce with a test first, where possible). Fix cheap minor items in the same round. Run VERIFY, commit `<slug>: review fixes (round N)`, and review again.

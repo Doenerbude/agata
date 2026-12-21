@@ -1,6 +1,6 @@
 # ADR-0027: Model, effort and token budgets per agent
 
-- **Status:** Accepted
+- **Status:** Accepted. The resume and `/clear` rules in point 4 are superseded by ADR-0029 (Proposed)
 - **Date:** 2026-12-21
 - **Source:** Project owner, 2026-12-21 (token saving)
 
