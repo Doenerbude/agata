@@ -1,6 +1,6 @@
 # ADR-0037: Resource limits for FEEL expressions
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirement NFR-15; ADR-0021; `docs/plans/m1-deferred.md` §9a
 

@@ -33,7 +33,7 @@ agata/
 ├─ Cargo.toml                 workspace
 ├─ crates/
 │  ├─ agata-model/            BPMN/DMN XML → typed, validated model; camunda:/operaton: mapping [DEP-3, DEP-5]
-│  ├─ agata-feel/             FEEL lexer/parser/interpreter (or DSNTK adapter) [ENG-12, DMN-2]
+│  ├─ agata-feel/             FEEL lexer/parser/interpreter, JUEL → FEEL translation [ENG-12, ENG-21, DMN-2]
 │  ├─ agata-dmn/              decision tables, hit policies, DRG [DMN-*]
 │  ├─ agata-script/           sandboxed JavaScript (rquickjs) [ENG-12]
 │  ├─ agata-engine/           execution core, job executor, ext-task broker, services [ENG-*, JOB-*, EXT-*]
@@ -90,13 +90,14 @@ Parallel joins use a counter on the join's scope (`element_instance` of type `jo
 - The scope is either the instance or an element instance. Lookup goes up the scope chain [VAR-2].
 - Binary data goes into `blob` (or S3 later). The variable only holds a reference [VAR-3].
 - Sensitive variables are encrypted with AES-GCM using a key from the configuration, and masked in history [VAR-5].
-- Expressions are FEEL. All visible variables form the FEEL context.
+- Expressions are FEEL. All visible variables form the FEEL context. FEEL results are stored as `number` if that loses nothing, otherwise as `decimal`; times and durations are stored as ISO 8601 strings (ADR-0034).
+- A condition must evaluate to `true` or `false`; anything else is an error, and the default flow is not taken (ADR-0036).
 
 ### 3.5 Model compilation
 
-At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023, compiled in M2), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format; the byte format is decided in M4, see ADR-0022) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
+At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023; `agata-engine` compiles it into a parallel table and reports errors at deployment, ADR-0036), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format; the byte format is decided in M4, see ADR-0022) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
 
-Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL by an AST rewriter. In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
+Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL source text where a difference in behavior cannot go unnoticed (ADR-0039). In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
 
 ### 3.6 Java delegates in migrated models
 
@@ -250,7 +251,7 @@ Platform and packaging decisions:
 | M0 | Workspace, schema, server skeleton, health, migrations, Docker Compose, UI skeleton ← **this step** |
 | M1a | `agata-model`: BPMN parser and validation for the MVP subset (start/end, none throw, exclusive/parallel gateways, tasks), with the camunda: namespace. **Done** |
 | M1b | `agata-model`: events, boundary events, sub-processes, call activities, multi-instance. Planned together with M5 |
-| M2 | `agata-feel`: expressions for conditions and I/O mappings (or a DSNTK evaluation spike) |
+| M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Designed: `docs/plans/m2-feel.md` (five features) |
 | M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks |
 | M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API |
 | M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |

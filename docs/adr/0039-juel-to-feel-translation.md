@@ -1,6 +1,6 @@
 # ADR-0039: JUEL is translated to FEEL only where a difference cannot go unnoticed
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-21, DEP-5, NFR-14; ADR-0011, ADR-0023
 

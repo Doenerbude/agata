@@ -154,11 +154,11 @@ Tests:
 | [0038](../adr/0038-feel-scope-and-conformance.md) | Scope, names, TCK |
 | [0039](../adr/0039-juel-to-feel-translation.md) | JUEL translation rules |
 
-Doc changes once accepted: architecture §3.4 (decimal results), §3.5 (where compilation happens, "AST rewriter" → FEEL text), §12 (M2 row without DSNTK); requirements §5 (FEEL/DMN row).
+Doc changes (done): architecture §3.4 (decimal results), §3.5 (where compilation happens, "AST rewriter" → FEEL text), §12 (M2 row without DSNTK); requirements §5 (FEEL/DMN row).
 
-## 5. Open question
+## 5. Decided questions
 
-**Q1. How is a time or duration stored when a mapping produces one?** Architecture §3.4 has tags for `date` and `datetime` only. Recommendation: store it as an ISO 8601 string, as `"PT1H"`, and read it back with `duration(x)`. The alternative is two new type tags, which every API client would then have to know.
+**Q1. How is a time or duration stored when a mapping produces one?** As an ISO 8601 string such as `"PT1H"`; expressions read it back with `duration(x)` (owner, 2026-12-22; ADR-0034 point 7).
 
 ## 6. Risks
 

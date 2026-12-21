@@ -1,6 +1,6 @@
 # ADR-0038: FEEL scope of M2, name resolution, and conformance through the DMN TCK
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-12, DMN-2
 
