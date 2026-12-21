@@ -31,9 +31,9 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 |---|---|---|
 | DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI | M |
 | DEP-2 | Version definitions automatically per key. Running instances stay on their version | M |
-| DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements | M |
+| DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements *(M1a: parser part)* | M |
 | DEP-4 | Detect duplicates (unchanged resources do not create a new version) | S |
-| DEP-5 | Accept the `camunda:` and `operaton:` extension namespaces and map them to Agata's own (`agata:`) | M |
+| DEP-5 | Accept the `camunda:` and `operaton:` extension namespaces and map them to Agata's own (`agata:`) *(M1a: parser part)* | M |
 | DEP-6 | Keep an in-memory definition cache that is invalidated across nodes | M |
 | DEP-7 | Delete deployments, with a cascade option | S |
 | DEP-8 | Embed a BPMN/DMN modeler (bpmn-js/dmn-js) in the web UI with Agata-specific property panels | C |
@@ -50,11 +50,11 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
-| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured | M |
+| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(M1a: model only)* | M |
 | ENG-11 | Compensation and cancel semantics | C |
-| ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later | M (FEEL), S (JS), C (WASM) |
+| ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging only)* | M (FEEL), S (JS), C (WASM) |
 | ENG-21 | Camunda JUEL compatibility: translate the common JUEL patterns (`${var}`, comparisons, boolean logic, method-free expressions) to FEEL at deploy time, warn on the rest | S |
-| ENG-13 | Input/output variable mappings per activity | M |
+| ENG-13 | Input/output variable mappings per activity *(M1a: model only)* | M |
 | ENG-14 | Execution listeners and task listeners, modeled as hooks that emit events or webhooks rather than running code | S |
 | ENG-15 | Suspend and activate definitions and instances | M |
 | ENG-16 | Business key and business-key correlation | M |
@@ -105,7 +105,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.7 User tasks & forms
 | ID | Req | Prio |
 |---|---|---|
-| UT-1 | Assignee, candidate users and groups, due and follow-up dates, priority | M |
+| UT-1 | Assignee, candidate users and groups, due and follow-up dates, priority *(M1a: model fields)* | M |
 | UT-2 | Claim, unclaim, delegate, resolve, complete. Comments and attachments | M (claim..complete), S (comments/attachments) |
 | UT-3 | Forms: JSON-based form definition (e.g. form-js compatible) deployed with the process. Generated forms as a fallback | M |
 | UT-4 | Saved task filters (queries) per user or group | S |
@@ -222,8 +222,9 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports | S |
 | NFR-11 | **Quality**: engine test coverage ≥ 80 %. A BPMN conformance test suite (e.g. based on the BPMN MIWG models) | S |
 | NFR-12 | **Documentation**: user guide, API reference (OpenAPI), migration guide from Camunda 7 / Operaton | M |
-| NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions | S |
+| NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions *(M1a: the parser reports unsupported elements, Java delegates and JUEL as diagnostics; the command is not built yet)* | S |
 | NFR-13 | **License**: Apache 2.0 | M |
+| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN)* | M |
 
 ---
 
@@ -231,7 +232,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 
 | Layer | Proposal |
 |---|---|
-| Engine/server | Rust (stable), Tokio, Axum (REST), Tonic (gRPC), sqlx (PostgreSQL, compile-time-checked queries), quick-xml/roxmltree (BPMN parsing), tracing + OpenTelemetry |
+| Engine/server | Rust (stable), Tokio, Axum (REST), Tonic (gRPC), sqlx (PostgreSQL, compile-time-checked queries), quick-xml (pre-scan) + roxmltree (BPMN parsing), tracing + OpenTelemetry |
 | FEEL/DMN | Own crate, or evaluate the existing Rust DMN/FEEL implementation **DSNTK** |
 | Scripting | rquickjs (sandboxed QuickJS). WASM (wasmtime) as a later option |
 | Database | PostgreSQL ≥ 15 (JSONB variables, partitioned history, LISTEN/NOTIFY, SKIP LOCKED) |

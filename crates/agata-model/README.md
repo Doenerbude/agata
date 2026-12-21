@@ -67,6 +67,12 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `conflicting-assignment` | More than one assignee (`humanPerformer`, `camunda:assignee`). |
 | `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter or map entry is malformed. |
 
+## Known limitations
+
+- `ParsedBpmn::processes` can be empty: a document with no executable process parses with a warning only. Callers must check for that.
+- Errors are collected in stages. Fixing one error can surface the next.
+- Invisible characters (ZWNJ, ZWJ and similar) are rejected in IDs and derived topics, even where XML allows them. This is deliberate hardening.
+
 ## Tests and fixtures
 
 Integration tests are in `tests/`, fixtures in `tests/fixtures/` (`camunda7`, `camunda8`, `bpmn-js`, `agata`, `unsupported`, `hostile`). Run `cargo test -p agata-model`.
