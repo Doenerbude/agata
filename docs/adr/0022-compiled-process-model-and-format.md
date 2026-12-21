@@ -31,6 +31,9 @@ Shape changes the engine needs are made in the milestones that need them: the el
 - O(1) lookups. Expressions can be reported and compiled without walking elements. Flows report their own JUEL conditions.
 - Until M4 the model shape can change freely, because nothing is persisted.
 - Architecture §3.5 is changed so that the bytes and their format are "decided in M4".
+- The model enums are deliberately not `#[non_exhaustive]`: all users are in this workspace and benefit from exhaustive matches.
+- `offset` and `line` are part of equality and serialization. This matters for the M4 format ADR: two models that differ only in source positions are not equal.
+- `ParsedBpmn.processes` can be empty (a `no-executable-process` warning only). The engine must check for that.
 
 ## Alternatives considered
 

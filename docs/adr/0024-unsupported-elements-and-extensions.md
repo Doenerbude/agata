@@ -25,6 +25,9 @@ DEP-3 requires that unsupported elements are rejected with clear errors. Real Ca
 - Camunda models with listeners deploy, and the user is told what was dropped. A future strict mode (ENG-21) can turn warnings into errors.
 - A Camunda model that forgot `isExecutable` deploys nothing, which matches C7, and the warning plus the M4 "no definitions" error explain why.
 - The code list must be documented, and its codes stay stable.
+- ZWNJ, ZWJ and other invisible characters are deliberately rejected in IDs and derived topics. This is a hardening choice, even where XML allows them.
+- Error collection is staged, so fixing one error can surface the next.
+- `max_list_items` applies per attribute. The total is bounded by `max_expressions`.
 
 ## Alternatives considered
 

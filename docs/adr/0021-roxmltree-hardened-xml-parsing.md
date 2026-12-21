@@ -55,6 +55,7 @@ The pre-scan is **conservative**: it counts every start tag and every attribute,
 - The pre-scan does not bound the number of **distinct** namespace URIs. roxmltree's own table (`u16`) does, and its `NamespacesLimitReached` maps to `limit-namespaces`. Likewise comments and PIs are not elements, so `max_nodes` is the only limit on them (`limit-nodes`). Both backstops are tested (`maps_roxmltree_limits_to_limit_codes`).
 - Two XML crates are dependencies (both MIT/Apache-2.0, pure Rust, built on `memchr`). The input is tokenized twice, which costs a few milliseconds for typical models of 1 MB or less.
 - Documents with `<!DOCTYPE>`, more than 64 namespace bindings in scope or 32 declarations on one element, or non-UTF-8 encoding are rejected. Camunda Modeler, Operaton and bpmn-js output declare about 10 namespaces and no DTD.
+- `MAX_MAPPING_DEPTH` (32, for nested lists and maps in I/O parameters) is a fixed model invariant, not a configurable limit.
 
 ## Measurements (M1a step 2)
 

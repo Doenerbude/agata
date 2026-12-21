@@ -58,7 +58,7 @@ No `chrono` and no `postcard` in M1a. Add `#![forbid(unsafe_code)]`. **No DB cha
 ### 2.2 Modules
 
 ```
-src/lib.rs          parse_bpmn, re-exports, ns, ElementKind (kept)
+src/lib.rs          parse_bpmn, re-exports, ns (`ElementKind` was removed)
 src/options.rs      ParseOptions, Limits, JavaDelegatePolicy
 src/diagnostics.rs  Diagnostic, Severity, Code, Collector (capped)
 src/xml/prescan.rs  quick-xml limit pass
