@@ -58,5 +58,6 @@ Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavio
 
 ## Conventions
 
+- Git: short-lived branches from `main`, pull requests with green CI, merge commits only. `main` is protected (ADR-0031, `CONTRIBUTING.md`).
 - Docs and code comments are in English. Requirement IDs (e.g. `ENG-9`) are cited in plans, tests and ADRs.
 - Commit messages: imperative mood; reference the milestone or requirement IDs where useful.
