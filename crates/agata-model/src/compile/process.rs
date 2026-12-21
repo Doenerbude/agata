@@ -7,6 +7,7 @@ use roxmltree::{Document, Node};
 
 use super::{Compiled, Sink, to_u32};
 use crate::diagnostics::Code;
+use crate::ext::{audit_attributes, parse_bool, vendor_attr};
 use crate::model::{Behavior, CompiledProcess, Element, ElementIdx, EndResult, StartEventDef};
 use crate::ns;
 use crate::options::Limits;
@@ -43,26 +44,6 @@ fn is_bpmn(node: Node, local: &str) -> bool {
     node.is_element()
         && node.tag_name().namespace() == Some(ns::BPMN)
         && node.tag_name().name() == local
-}
-
-/// The value of a vendor attribute (`camunda:`, `operaton:` or `agata:`).
-fn vendor_attr<'a>(node: Node<'a, '_>, local: &str) -> Option<&'a str> {
-    node.attributes()
-        .find(|a| a.name() == local && a.namespace().is_some_and(ns::is_extension))
-        .map(|a| a.value())
-}
-
-/// BPMN booleans are `true`/`false`; vendor attributes also accept Camunda's
-/// synonyms (ADR-0024 point 5). Case-insensitive.
-fn parse_bool(value: &str, vendor: bool) -> Option<bool> {
-    let v = value.to_ascii_lowercase();
-    match v.as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        "on" | "yes" | "enabled" | "active" if vendor => Some(true),
-        "off" | "no" | "disabled" | "inactive" if vendor => Some(false),
-        _ => None,
-    }
 }
 
 /// `n` or `P<n>D` as days.
@@ -175,6 +156,17 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
     let id = required_id(node, ctx, sink);
     let eid = node.attribute("id");
 
+    audit_attributes(
+        node,
+        &["versionTag", "historyTimeToLive", "isStartableInTasklist"],
+        &[
+            "taskPriority",
+            "jobPriority",
+            "candidateStarterUsers",
+            "candidateStarterGroups",
+        ],
+        sink,
+    );
     let history_ttl_days = vendor_attr(node, "historyTimeToLive").and_then(|v| {
         let days = parse_ttl_days(v);
         if days.is_none() {
