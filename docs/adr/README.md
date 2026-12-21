@@ -36,5 +36,12 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0030 | [GitHub Actions as the CI gate](0030-github-actions-ci.md) | Accepted |
 | 0031 | [Pull requests into a protected main branch](0031-pull-requests-and-branch-rules.md) | Accepted |
 | 0032 | [Agate as the design system of the web UI](0032-agate-design-system.md) | Accepted |
+| 0033 | [Agata implements FEEL itself instead of using DSNTK](0033-own-feel-implementation.md) | Proposed |
+| 0034 | [FEEL numbers are 34-digit decimals on top of bigdecimal](0034-feel-numbers-decimal128.md) | Proposed |
+| 0035 | [jiff replaces chrono for dates and times](0035-jiff-for-dates.md) | Proposed |
+| 0036 | [FEEL errors: rejected at deployment, null with a warning at run time, strict conditions](0036-feel-error-semantics.md) | Proposed |
+| 0037 | [Resource limits for FEEL expressions](0037-feel-resource-limits.md) | Proposed |
+| 0038 | [FEEL scope of M2, name resolution, and conformance through the DMN TCK](0038-feel-scope-and-conformance.md) | Proposed |
+| 0039 | [JUEL is translated to FEEL only where a difference cannot go unnoticed](0039-juel-to-feel-translation.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
