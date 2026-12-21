@@ -76,3 +76,10 @@ fn extension_children_are_classified_on_events_and_gateways() {
     assert_diag(&res, Code::UnsupportedElement, Some("I"));
     assert_diag(&res, Code::UnknownExtension, Some("I"));
 }
+
+/// DEP-3, NFR-15 (S-2): the process version tag is an identifier.
+#[test]
+fn version_tag_with_unsafe_characters_is_rejected() {
+    let xml = |v: &str| with_attrs(&format!(r#"camunda:versionTag="{v}""#));
+    common::assert_unsafe_literals_rejected(&[("versionTag", "P", "versionTag", Box::new(xml))]);
+}

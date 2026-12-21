@@ -52,6 +52,35 @@ const USER_ATTRS: &[&str] = &[
 /// Everything that is not executed on a task or start event.
 const IGNORED_ATTRS: &[&str] = &["jobPriority"];
 
+/// What a value field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Content {
+    /// A literal is an identifier and must not have unsafe characters.
+    Identifier,
+    /// Any characters are allowed.
+    FreeText,
+}
+
+/// Reports `invalid-attribute` if `value` has a character that
+/// [`is_unsafe_char`] rejects. Returns whether it is safe.
+pub(super) fn check_identifier(
+    sink: &mut Sink,
+    element_id: Option<&str>,
+    field: &str,
+    value: &str,
+    at: usize,
+) -> bool {
+    let safe = !value.chars().any(is_unsafe_char);
+    if !safe {
+        let message = format!(
+            "{field} has control or invisible characters: '{}'",
+            quote(value)
+        );
+        sink.error(Code::InvalidAttribute, message, element_id, at);
+    }
+    safe
+}
+
 /// Compiles one element; shared with `extensions.rs`.
 pub(super) struct Tc<'a, 'i, 'c, 'l> {
     pub(super) node: Node<'a, 'i>,
@@ -84,6 +113,13 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         self.sink.warning(code, message, Some(self.id()), at);
     }
 
+    /// [`check_identifier`] for this element.
+    pub(super) fn check_identifier(&mut self, field: &str, value: &str, at: usize) -> bool {
+        let safe = check_identifier(self.sink, self.node.attribute("id"), field, value, at);
+        self.ok &= safe;
+        safe
+    }
+
     /// Adds an expression owned by this element, enforcing `max_expressions`.
     fn push_expr(&mut self, dialect: Dialect, source: &str, offset: usize) -> Option<ExprId> {
         let at = self.at();
@@ -110,6 +146,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     /// field (ADR-0023). `name` is only used in messages.
     pub(super) fn classify(
         &mut self,
+        content: Content,
         name: &str,
         text: &str,
         base: usize,
@@ -145,6 +182,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 return None;
             }
+            if content == Content::Identifier {
+                // The error fails the document; compiling on avoids follow-up errors.
+                self.check_identifier(name, source, base);
+            }
         }
         self.push_expr(c.dialect, source, base + skip)
     }
@@ -153,6 +194,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     fn value(&mut self, name: &str) -> Option<ExprId> {
         let (attr, vendor) = vendor_attribute(self.node, name)?;
         self.classify(
+            Content::Identifier,
             &format!("attribute '{name}'"),
             attr.value(),
             attr.range_value().start,
@@ -176,6 +218,11 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             );
             return None;
         }
+        self.check_identifier(
+            &format!("attribute '{name}'"),
+            value,
+            attr.range_value().start,
+        );
         Some(value.to_owned())
     }
 
@@ -252,15 +299,8 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 return None;
             }
-            if topic.chars().any(is_unsafe_char) {
-                self.error_at(
-                    Code::InvalidAttribute,
-                    format!(
-                        "the topic derived from camunda:{name} has control or invisible characters: '{}'",
-                        quote(topic)
-                    ),
-                    attr.range().start,
-                );
+            let field = format!("the topic derived from camunda:{name}");
+            if !self.check_identifier(&field, topic, attr.range().start) {
                 return None;
             }
             let max = self.ctx.limits.max_name_len;
@@ -381,7 +421,9 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         };
         items
             .into_iter()
-            .filter_map(|(item, at)| self.classify(name, item, base + at, vendor))
+            .filter_map(|(item, at)| {
+                self.classify(Content::Identifier, name, item, base + at, vendor)
+            })
             .collect()
     }
 
@@ -440,7 +482,8 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 }
                 assignee_set = true;
                 let (text, base) = Self::performer_text(child);
-                def.assignee = self.classify("humanPerformer", &text, base, None);
+                def.assignee =
+                    self.classify(Content::Identifier, "humanPerformer", &text, base, None);
             } else if is_bpmn(child, "potentialOwner") {
                 let (text, base) = Self::performer_text(child);
                 let items = match split_list(&text, self.ctx.limits.max_list_items) {
@@ -452,9 +495,13 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 };
                 for (item, at) in items {
                     let (users, inner, shift) = owner_item(item);
-                    if let Some(id) =
-                        self.classify("potentialOwner", inner, base + at + shift, None)
-                    {
+                    if let Some(id) = self.classify(
+                        Content::Identifier,
+                        "potentialOwner",
+                        inner,
+                        base + at + shift,
+                        None,
+                    ) {
                         if users {
                             def.candidate_users.push(id);
                         } else {

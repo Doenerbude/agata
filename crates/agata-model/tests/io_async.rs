@@ -473,3 +473,45 @@ fn expression_limit_is_enforced() {
     let res = parse_bpmn(xml.as_bytes(), &opts(1));
     assert_diag(&res, Code::LimitExpressions, None);
 }
+
+/// DEP-3, NFR-15 (S-2): parameter names, map keys and property names are
+/// identifiers.
+#[test]
+fn names_and_keys_with_unsafe_characters_are_rejected() {
+    fn row(label: &'static str, field: &'static str, ext: &'static str) -> common::UnsafeRow {
+        let xml = move |v: &str| {
+            common::process(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:task id="T"><bpmn:extensionElements>{}</bpmn:extensionElements></bpmn:task>"#,
+                ext.replace("{}", v)
+            ))
+        };
+        (label, "T", field, Box::new(xml))
+    }
+    common::assert_unsafe_literals_rejected(&[
+        row(
+            "inputParameter name",
+            "parameter name",
+            r#"<camunda:inputOutput><camunda:inputParameter name="{}">1</camunda:inputParameter></camunda:inputOutput>"#,
+        ),
+        row(
+            "outputParameter name",
+            "parameter name",
+            r#"<camunda:inputOutput><camunda:outputParameter name="{}">1</camunda:outputParameter></camunda:inputOutput>"#,
+        ),
+        row(
+            "map entry key",
+            "map key",
+            r#"<camunda:inputOutput><camunda:inputParameter name="a"><camunda:map><camunda:entry key="{}">1</camunda:entry></camunda:map></camunda:inputParameter></camunda:inputOutput>"#,
+        ),
+        row(
+            "nested map entry key",
+            "map key",
+            r#"<camunda:inputOutput><camunda:inputParameter name="a"><camunda:list><camunda:map><camunda:entry key="o"><camunda:map><camunda:entry key="{}">1</camunda:entry></camunda:map></camunda:entry></camunda:map></camunda:list></camunda:inputParameter></camunda:inputOutput>"#,
+        ),
+        row(
+            "property name",
+            "property name",
+            r#"<camunda:properties><camunda:property name="{}" value="1"/></camunda:properties>"#,
+        ),
+    ]);
+}
