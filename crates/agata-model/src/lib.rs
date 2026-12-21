@@ -9,6 +9,7 @@
 pub mod diagnostics;
 pub mod model;
 pub mod options;
+mod xml;
 
 pub use diagnostics::{Code, Diagnostic, ParseError, Severity};
 pub use model::CompiledProcess;
@@ -31,10 +32,12 @@ pub struct ParsedBpmn {
 /// Every problem is reported as a [`Diagnostic`]; any error fails the whole
 /// document. Never panics.
 ///
-/// **M1a step 1 stub:** the front end and compiler follow in steps 2 and 3.
-/// Until then every input yields zero processes and `no-executable-process`.
+/// **M1a stub:** the compiler follows in step 3. Until then every input that
+/// passes the XML front end yields zero processes and `no-executable-process`.
 pub fn parse_bpmn(xml: &[u8], opts: &ParseOptions) -> Result<ParsedBpmn, ParseError> {
-    let _ = xml;
+    let _document = xml::load(xml, &opts.limits).map_err(|d| ParseError {
+        diagnostics: vec![d],
+    })?;
     let mut diagnostics = Collector::new(opts.limits.max_diagnostics);
     diagnostics.push(Diagnostic {
         severity: Severity::Warning,
