@@ -607,7 +607,7 @@ fn start_event_initiator_and_form_are_stored() {
     assert_diag(&parse(xml), Code::ConflictingFormDefinition, Some("Start"));
 }
 
-/// Review S-LOW-2: a derived topic with control or bidi characters is
+/// Review S-LOW-2: a derived topic with control or invisible characters is
 /// rejected, not echoed.
 #[test]
 fn java_delegate_topic_with_control_or_bidi_characters_is_rejected() {
@@ -621,4 +621,36 @@ fn java_delegate_topic_with_control_or_bidi_characters_is_rejected() {
             d.message
         );
     }
+}
+
+/// DEP-3, NFR-15: rejecting invisible characters must not hit non-ASCII letters
+/// and combining marks in IDs and derived topics, nor emoji sequences (ZWJ,
+/// U+FE0F) in names and I/O parameter values.
+#[test]
+fn non_ascii_ids_topics_and_emoji_text_are_kept() {
+    for word in ["Prüfung", "Έλεγχος", "审核", "مراجعة", "e\u{300}"] {
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:serviceTask id="{word}" camunda:class="de.{word}"/>"#
+        ));
+        let p = parse(xml).expect(word).processes.remove(0);
+        let Behavior::ServiceTask(d) = behavior(&p, word) else {
+            panic!("{word}: not a service task");
+        };
+        assert_eq!(expr(&p, d.topic).source, format!("de.{word}"));
+    }
+
+    let emoji = "\u{1F469}\u{200D}\u{1F4BB} \u{2764}\u{FE0F}";
+    let (p, _) = ok_task(
+        "serviceTask",
+        &format!(r#"name="{emoji}" camunda:type="external" camunda:topic="t""#),
+        &format!(
+            r#"<bpmn:extensionElements><camunda:inputOutput><camunda:inputParameter name="a">{emoji}</camunda:inputParameter></camunda:inputOutput></bpmn:extensionElements>"#
+        ),
+    );
+    let task = &p.elements[p.by_id["T"].0 as usize];
+    assert_eq!(task.name.as_deref(), Some(emoji));
+    let agata_model::model::MappingValue::Expr(value) = task.io.inputs[0].value else {
+        panic!("not a text value: {:?}", task.io.inputs[0].value);
+    };
+    assert_eq!(expr(&p, value).source, emoji);
 }

@@ -256,7 +256,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 self.error_at(
                     Code::InvalidAttribute,
                     format!(
-                        "the topic derived from camunda:{name} has control or bidi characters: '{}'",
+                        "the topic derived from camunda:{name} has control or invisible characters: '{}'",
                         quote(topic)
                     ),
                     attr.range().start,

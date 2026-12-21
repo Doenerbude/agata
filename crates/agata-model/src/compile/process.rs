@@ -270,8 +270,8 @@ pub(super) fn required_id<'a>(
     Some(id)
 }
 
-/// An XML NCName: a name without colons (BPMN `xsd:ID`). Bidi and control
-/// characters never qualify, whatever the XML name ranges say.
+/// An XML NCName: a name without colons (BPMN `xsd:ID`). Control and
+/// invisible characters never qualify, whatever the XML name ranges say.
 pub(super) fn is_ncname(s: &str) -> bool {
     let start = |c: char| {
         matches!(c,
