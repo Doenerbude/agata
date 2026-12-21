@@ -60,9 +60,9 @@ fn m1a_flow_nodes_compile_with_kinds() {
     assert_eq!(kind("PG"), Behavior::Gateway(GatewayKind::Parallel));
     assert_eq!(kind("T"), Behavior::Task);
     assert_eq!(kind("MT"), Behavior::ManualTask);
-    assert_eq!(kind("UT"), Behavior::UserTask);
-    assert_eq!(kind("ST"), Behavior::ServiceTask);
-    assert_eq!(kind("BT"), Behavior::BusinessRuleTask);
+    assert!(matches!(kind("UT"), Behavior::UserTask(_)));
+    assert!(matches!(kind("ST"), Behavior::ServiceTask(_)));
+    assert!(matches!(kind("BT"), Behavior::BusinessRuleTask(_)));
     assert!(matches!(kind("E"), Behavior::EndEvent(_)));
 
     assert_eq!(p.flows.len(), 4);

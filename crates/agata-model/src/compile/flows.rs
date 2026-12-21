@@ -87,9 +87,9 @@ pub(super) fn compile_flows<'a>(
             element.behavior,
             Behavior::Task
                 | Behavior::ManualTask
-                | Behavior::UserTask
-                | Behavior::ServiceTask
-                | Behavior::BusinessRuleTask
+                | Behavior::UserTask(_)
+                | Behavior::ServiceTask(_)
+                | Behavior::BusinessRuleTask(_)
                 | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Inclusive)
         );
         let id = Some(element.id.clone());

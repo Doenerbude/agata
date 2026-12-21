@@ -6,11 +6,10 @@ use std::collections::HashSet;
 use roxmltree::Node;
 
 use super::process::{Context, count_flow_element, required_id};
+use super::tasks;
 use super::{Sink, to_u32};
 use crate::diagnostics::Code;
-use crate::model::{
-    Behavior, CompiledProcess, Element, ElementIdx, EndResult, GatewayKind, StartEventDef,
-};
+use crate::model::{Behavior, CompiledProcess, Element, ElementIdx, EndResult, GatewayKind};
 use crate::ns;
 
 /// Local names of BPMN flow nodes and flows: they need an ID and count
@@ -121,11 +120,11 @@ pub(super) fn compile_nodes<'a, 'i>(
             graph.flow_nodes.push(child);
             continue;
         }
-        let Some(behavior) = classify(local, child, sink) else {
+        let idx = ElementIdx(to_u32(process.elements.len()));
+        let Some(behavior) = classify(local, child, idx, ctx, sink, process) else {
             graph.rejected.insert(id);
             continue;
         };
-        let idx = ElementIdx(to_u32(process.elements.len()));
         process.elements.push(Element {
             id: id.to_owned(),
             name: child.attribute("name").map(str::to_owned),
@@ -154,7 +153,14 @@ fn reject(sink: &mut Sink, code: Code, node: Node<'_, '_>, what: &str, hint: Opt
 
 /// Compiles one flow node to its behavior. `None` means it was rejected (an
 /// error is reported).
-fn classify<'a>(local: &str, node: Node<'a, '_>, sink: &mut Sink) -> Option<Behavior> {
+fn classify<'a>(
+    local: &str,
+    node: Node<'a, '_>,
+    idx: ElementIdx,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Option<Behavior> {
     if let Some(hint) = rejected_element(local) {
         reject(
             sink,
@@ -166,7 +172,7 @@ fn classify<'a>(local: &str, node: Node<'a, '_>, sink: &mut Sink) -> Option<Beha
         return None;
     }
     let mut result = Some(match local {
-        "startEvent" => Behavior::StartEvent(StartEventDef::default()),
+        "startEvent" => tasks::compile_start_event(node, idx, ctx, sink, process),
         "endEvent" => Behavior::EndEvent(EndResult::None),
         "intermediateThrowEvent" => Behavior::IntermediateThrowEvent,
         "exclusiveGateway" => Behavior::Gateway(GatewayKind::Exclusive),
@@ -189,9 +195,9 @@ fn classify<'a>(local: &str, node: Node<'a, '_>, sink: &mut Sink) -> Option<Beha
         }
         "task" => Behavior::Task,
         "manualTask" => Behavior::ManualTask,
-        "userTask" => Behavior::UserTask,
-        "serviceTask" => Behavior::ServiceTask,
-        "businessRuleTask" => Behavior::BusinessRuleTask,
+        "userTask" | "serviceTask" | "businessRuleTask" => {
+            tasks::compile_task(local, node, idx, ctx, sink, process)
+        }
         _ => unreachable!("not a flow node: {local}"),
     });
     for child in node.children().filter(|n| n.is_element()) {

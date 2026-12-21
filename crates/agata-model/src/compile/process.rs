@@ -12,7 +12,7 @@ use crate::diagnostics::Code;
 use crate::ext::{audit_attributes, parse_bool, vendor_attr};
 use crate::model::CompiledProcess;
 use crate::ns;
-use crate::options::Limits;
+use crate::options::{JavaDelegatePolicy, Limits, ParseOptions};
 
 const BPMNDI: &str = "http://www.omg.org/spec/BPMN/20100524/DI";
 
@@ -36,9 +36,10 @@ fn parse_ttl_days(value: &str) -> Option<u32> {
 
 pub(super) fn compile_document(
     doc: &Document<'_>,
-    limits: &Limits,
+    opts: &ParseOptions,
     sink: &mut Sink,
 ) -> Vec<Compiled> {
+    let limits = &opts.limits;
     let root = doc.root_element();
     if !is_bpmn(root, "definitions") {
         sink.error(
@@ -53,6 +54,7 @@ pub(super) fn compile_document(
 
     let mut ctx = Context {
         limits,
+        java_delegates: opts.java_delegates,
         flow_elements: 0,
         limit_reported: false,
         expressions: 0,
@@ -125,6 +127,7 @@ fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
 
 pub(super) struct Context<'l> {
     pub(super) limits: &'l Limits,
+    pub(super) java_delegates: JavaDelegatePolicy,
     pub(super) flow_elements: u32,
     pub(super) limit_reported: bool,
     pub(super) expressions: u32,

@@ -1,7 +1,7 @@
 //! Vendor extension access (ADR-0024 points 3-5): `camunda:`, `operaton:` and
 //! `agata:` attributes are equivalent (DEP-5).
 
-use roxmltree::Node;
+use roxmltree::{Attribute, Node};
 
 use crate::compile::Sink;
 use crate::diagnostics::Code;
@@ -28,9 +28,19 @@ impl VendorNs {
 /// The first vendor attribute `local` on `node`, in any vendor namespace.
 /// [`audit_attributes`] reports the same name in two namespaces.
 pub(crate) fn vendor_attr<'a>(node: Node<'a, '_>, local: &str) -> Option<&'a str> {
-    node.attributes()
-        .find(|a| a.name() == local && a.namespace().and_then(VendorNs::from_uri).is_some())
-        .map(|a| a.value())
+    vendor_attribute(node, local).map(|(a, _)| a.value())
+}
+
+/// Like [`vendor_attr`], but returns the attribute (for its position) and the
+/// vendor namespace it was found in.
+pub(crate) fn vendor_attribute<'a, 'i>(
+    node: Node<'a, 'i>,
+    local: &str,
+) -> Option<(Attribute<'a, 'i>, VendorNs)> {
+    node.attributes().find_map(|a| {
+        let vendor = a.namespace().and_then(VendorNs::from_uri)?;
+        (a.name() == local).then_some((a, vendor))
+    })
 }
 
 /// Checks the vendor attributes of `node`: the same name in two vendor
