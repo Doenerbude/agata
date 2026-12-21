@@ -1,6 +1,6 @@
 # ADR-0023: Expressions are stored as source text tagged with a dialect; FEEL uses an `=` prefix in value fields
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21 (revised after challenge round 1)
 - **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); requirements ENG-12, ENG-21, DEP-3, DEP-5, NFR-14; ADR-0011; Camunda 7 `BpmnParse` (checked by the bpmn-expert)
 

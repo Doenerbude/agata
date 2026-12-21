@@ -1,6 +1,6 @@
 # ADR-0021: Hardened BPMN XML parsing: a quick-xml limit pre-scan, then roxmltree
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21 (revised after challenge rounds 1 and 2)
 - **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); requirements DEP-3, DEP-5, ADO-10. Treating deployed BPMN as untrusted input is our interpretation of NFR-7. The plan proposes an explicit requirement for it (NFR-15).
 

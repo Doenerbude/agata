@@ -478,6 +478,13 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 | Q3 | `errorCode` and topic: expression or literal? | The topic **is** an expression in C7. `errorCode` is literal only; `${x}` is stored literally, with an optional warning | The topic is a value field (M1a); `errorCode` is literal (M1b) |
 | Q4 | `strict` flag in M1? | (No BX statement.) | No; it comes with ENG-21 in M2 |
 
+**Owner decisions (APPROVE, 2026-12-21):**
+- Plan approved; ADRs 0021–0025 Accepted.
+- Q1: none intermediate throw events are accepted as pass-through **in M1a**.
+- Message throw/end events and send tasks: with `camunda:type="external"` they become external tasks, and without an implementation they are pass-through. Both **in M1b**.
+- Q2/Q4: plan default limits; no strict mode until M2.
+- Q3: the topic is an expression; `errorCode` is literal (as planned).
+
 ---
 
 ## 8. M1b – deferred (plan together with M5)

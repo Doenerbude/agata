@@ -1,6 +1,6 @@
 # ADR-0024: Deployment policy for unsupported elements and vendor extensions, with stable diagnostic codes
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21 (revised after challenge round 1)
 - **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); requirements DEP-3, DEP-5, ENG-14, NFR-14; ADR-0004; Camunda 7 `BpmnParse` (checked by the bpmn-expert)
 

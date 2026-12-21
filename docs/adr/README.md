@@ -24,11 +24,11 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0018 | [Optimize for adoption on every platform and stack](0018-adoption-everywhere.md) | Accepted |
 | 0019 | [OIDC as the primary authentication](0019-oidc-primary-authentication.md) | Accepted |
 | 0020 | [Agent-based development pipeline](0020-development-pipeline.md) | Superseded by 0026 |
-| 0021 | [Hardened BPMN XML parsing: a quick-xml limit pre-scan, then roxmltree](0021-roxmltree-hardened-xml-parsing.md) | Proposed |
-| 0022 | [Compiled process model: an arena per process with an expression table](0022-compiled-process-model-and-format.md) | Proposed |
-| 0023 | [Expressions are stored as source text tagged with a dialect; FEEL uses an `=` prefix in value fields](0023-expression-dialect-tagging.md) | Proposed |
-| 0024 | [Deployment policy for unsupported elements and vendor extensions, with stable diagnostic codes](0024-unsupported-elements-and-extensions.md) | Proposed |
-| 0025 | [Deriving the external-task topic for migrated Java delegates](0025-java-delegate-topic-derivation.md) | Proposed |
+| 0021 | [Hardened BPMN XML parsing: a quick-xml limit pre-scan, then roxmltree](0021-roxmltree-hardened-xml-parsing.md) | Accepted |
+| 0022 | [Compiled process model: an arena per process with an expression table](0022-compiled-process-model-and-format.md) | Accepted |
+| 0023 | [Expressions are stored as source text tagged with a dialect; FEEL uses an `=` prefix in value fields](0023-expression-dialect-tagging.md) | Accepted |
+| 0024 | [Deployment policy for unsupported elements and vendor extensions, with stable diagnostic codes](0024-unsupported-elements-and-extensions.md) | Accepted |
+| 0025 | [Deriving the external-task topic for migrated Java delegates](0025-java-delegate-topic-derivation.md) | Accepted |
 | 0026 | [Split the development pipeline into five commands with shared stages](0026-split-development-pipelines.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
