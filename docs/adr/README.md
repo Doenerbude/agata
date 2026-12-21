@@ -30,5 +30,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0024 | [Deployment policy for unsupported elements and vendor extensions, with stable diagnostic codes](0024-unsupported-elements-and-extensions.md) | Accepted |
 | 0025 | [Deriving the external-task topic for migrated Java delegates](0025-java-delegate-topic-derivation.md) | Accepted |
 | 0026 | [Split the development pipeline into five commands with shared stages](0026-split-development-pipelines.md) | Accepted |
+| 0027 | [Model, effort and token budgets per agent](0027-agent-models-and-token-budgets.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

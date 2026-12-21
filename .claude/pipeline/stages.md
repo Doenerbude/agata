@@ -9,6 +9,13 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
 - **State file.** Keep `docs/plans/<slug>.pipeline.md` up to date: pipeline, stage, loop counters, verdicts, commits, open items. `--from <stage>` resumes from it. (`/review` keeps no state file.)
 - **Loop limits.** Every loop has a maximum. When it is reached, stop and ask the user, showing the unresolved findings. Never loop forever and never quietly accept.
 - **Concise output.** Agents follow their "Output budget" section: as much as needed, as little as possible. Brief them with paths and the facts they need, not a re-telling. Progress notes to the user are 1–2 lines per stage.
+- **Token economy.**
+  - Brief agents with exact references (plan step, section numbers, test numbers, file paths), never with "read the docs".
+  - Resume the same agent with SendMessage for follow-up rounds of the same task, because its context is already loaded. Start a fresh agent when its context has grown beyond about 150k tokens, or when the task changes.
+  - Call experts only with concrete questions. Do not ask them to re-check corrections that were already adopted.
+  - Challenge findings go to `docs/plans/<slug>.challenge.md`, not into the plan.
+  - After FINAL, recommend `/clear` to the user. A new run resumes from the state file with `--from`.
+  - Filter command output to the essentials (counts, errors), e.g. `grep -E "test result|FAILED|^error"`.
 - **Git.** Work on a branch (`feat/<slug>`, `fix/<slug>`, `design/<slug>` or `release/<version>`) created from the current branch; the working tree must be clean, otherwise ask. Commit after each green step, using the project's commit attribution. Never push, merge, tag or rewrite history without the user's explicit yes.
 - **ADRs.** Every significant decision gets its own ADR (ADR-0001). New ADRs start as `Proposed`; only the user sets them to `Accepted`. Pick the next free number from `docs/adr/README.md` at the time of writing.
 - **Severity mapping.** "Must fix" means: reviewer `blocker`/`major`, security `critical`/`high`/`medium`, QA `critical`/`major`, devils-advocate `blocker`/`major`. Everything else is "minor".
