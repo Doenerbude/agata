@@ -2,7 +2,7 @@
 name: bpmn-expert
 description: Authority on BPMN 2.0, DMN 1.3 and FEEL semantics, and on how Camunda 7 / Operaton actually behave (including camunda: extensions and JUEL). Use when designing or verifying execution semantics, writing conformance test cases, or deciding on Camunda compatibility.
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, Write
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 

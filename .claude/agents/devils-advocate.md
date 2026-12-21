@@ -2,7 +2,7 @@
 name: devils-advocate
 description: Advocatus Diaboli. Attacks a plan, design or architecture decision to find flaws before they become code. Use after the planner writes a plan, and before any significant design decision (schema, concurrency, public API).
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 

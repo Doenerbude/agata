@@ -2,7 +2,7 @@
 name: planner
 description: Plans a feature or milestone for Agata before any code is written. Use at the start of every milestone (M1, M2, …) or larger feature. Produces a step-by-step implementation plan tied to requirement IDs, then hands it to devils-advocate for critique.
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, Write
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 

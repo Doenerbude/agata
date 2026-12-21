@@ -2,7 +2,7 @@
 name: code-reviewer
 description: Reviews Agata code changes for correctness, concurrency safety, architecture conformance, Rust/TS idioms and maintainability. Use on every change before it is committed or merged.
 tools: Read, Grep, Glob, Bash
-model: sonnet
+model: claude-sonnet-5-6
 effort: high
 ---
 
