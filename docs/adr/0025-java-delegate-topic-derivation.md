@@ -1,6 +1,6 @@
 # ADR-0025: Deriving the external-task topic for migrated Java delegates
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21 (revised after challenge round 1)
 - **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); ADR-0010 (refines it, does not supersede it); architecture §3.6; NFR-14
 

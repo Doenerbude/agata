@@ -1,6 +1,6 @@
 # ADR-0022: Compiled process model: an arena per process with an expression table
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21 (revised after challenge round 1)
 - **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); architecture §3.3, §3.5; requirements DEP-6, NFR-14
 
