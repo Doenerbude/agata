@@ -1,0 +1,42 @@
+# ADR-0037: Resource limits for FEEL expressions
+
+- **Status:** Proposed
+- **Date:** 2026-12-21
+- **Source:** Plan `docs/plans/m2-feel.md`; requirement NFR-15; ADR-0021; `docs/plans/m1-deferred.md` §9a
+
+## Context
+
+Deployed expressions are untrusted. The input length limit bounds neither recursion nor work. Four attacks shape this decision:
+
+- `((((…` exhausts the stack of a recursive parser.
+- `1+1+1+…` builds a left-deep tree that exhausts the stack during evaluation, although nothing is nested.
+- `for i in 1..1000000, j in 1..1000000 return 1` runs almost forever.
+- `for i in 1..60 return if i = 1 then [1] else [partial[-1], partial[-1]]` doubles the result each round. Shared memory hides the size until the value is serialized or dropped.
+
+## Decision
+
+Limits are configurable. Exceeding one is an error, never `null`.
+
+| Limit | Default | Applies to |
+|---|---|---|
+| `max_nesting` | 64 | syntax tree height, checked in the parser |
+| `max_steps` | 1,000,000 | evaluation steps; built-in functions pay for each element or character they touch |
+| `max_value_depth` | 128 | nesting of any list or context, including input variables (the same as `serde_json`'s recursion limit) |
+| `max_value_weight` | 4 MiB | logical size of a list, context or string **built by the expression**, counting shared parts every time. A large input variable alone does not count, so `order.id` works on a 10 MiB `order` |
+| `max_regex_size` | 1 MiB | compiled regular expression |
+
+- Operator and path chains are stored as flat nodes, so `1+1+1+…` does not add height.
+- Lists and contexts are shared (`Arc`) and store their depth and weight when they are built.
+- Ranges in `for` are iterated lazily.
+- `matches`, `replace` and `split` use the `regex` crate, whose search time is linear in the input. They pay steps for pattern length × input length. Patterns with back-references are not supported and give `null` with a warning.
+
+## Consequences
+
+- Evaluation is deterministic: the same input hits the same limit on every machine.
+- The defaults are estimates. Feature 3 measures the worst case and adjusts them. Target: at most 1 s in a release build when `max_steps` is reached.
+
+## Alternatives considered
+
+- **Wall-clock timeout**: not deterministic, needs a clock in the core, and cannot stop a running thread.
+- **An iterative parser and evaluator without a depth limit**: more complex, and dropping deep values still recurses.
+- **`regex-lite`**: smaller, but without the Unicode classes that FEEL patterns use.

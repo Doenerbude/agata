@@ -8,10 +8,12 @@
 | Stage | Status | Notes |
 |---|---|---|
 | Prep | done | |
-| Plan | in progress | |
-| Challenge | open | round 0/3 |
-| Approve | open | |
+| Plan | done | 5 features; ADR 0033–0039 (Proposed); written by the main session (owner: "do everything yourself") |
+| Challenge | done | round 1: self-review only, no independent agents; 2 blockers and 7 major resolved, 3 minor open |
+| Approve | waiting for the owner | |
 | Docs | open | |
 | Final | open | |
 
 ## Open items
+- Q1 (plan §5): how a time or duration is stored as a variable.
+- JUEL table (ADR-0039) not yet checked against the Camunda 7 source (start of feature 5).

@@ -1,0 +1,10 @@
+[package]
+name = "spike-dsntk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[workspace]
+[dependencies]
+dsntk-feel = "=0.3.0"
+dsntk-feel-parser = "=0.3.0"
+dsntk-feel-evaluator = "=0.3.0"
