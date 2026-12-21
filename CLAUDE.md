@@ -38,7 +38,7 @@ Pipelines (shared rules and stages in `.claude/pipeline/stages.md`; the main ses
 
 - **`/design <topic|milestone>`**: plan ⇄ challenge → ADRs → approval. No code. Splits milestones into features.
 - **`/feature <feature|plan path>`**: plan ⇄ challenge → approval → TDD → review + security → QA → docs → report.
-- **`/fix <bug>`**: failing test → minimal fix → review → targeted QA.
+- **`/fix <bug>`**: failing test → minimal fix → review incl. test gaps → targeted QA for risky changes.
 - **`/review [target]`**: code-reviewer + security-scanner, findings only.
 - **`/release <version>`**: full security scan → full QA incl. E2E → docs + changelog → version bump.
 
@@ -58,5 +58,6 @@ Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavio
 
 ## Conventions
 
+- Git: short-lived branches from `main`, pull requests with green CI, merge commits only. `main` is protected (ADR-0031, `CONTRIBUTING.md`).
 - Docs and code comments are in English. Requirement IDs (e.g. `ENG-9`) are cited in plans, tests and ADRs.
 - Commit messages: imperative mood; reference the milestone or requirement IDs where useful.
