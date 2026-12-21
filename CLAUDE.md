@@ -9,6 +9,7 @@ Read `docs/02-requirements.md` (requirement IDs), `docs/03-architecture.md` and 
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+scripts/fetch-dmn-tck.sh && cargo test -p agata-feel --test tck -- --ignored  # FEEL conformance (ADR-0038)
 cargo deny check                                               # advisories, licenses, bans, sources (ADR-0028)
 cargo audit                                                    # lockfile advisories
 docker compose -f deploy/docker-compose.yml up -d postgres     # PostgreSQL on :5432 (agata/agata)

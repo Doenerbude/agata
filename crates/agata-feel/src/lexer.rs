@@ -1,0 +1,235 @@
+//! Splits the source into tokens on demand.
+
+use std::sync::Arc;
+
+use crate::ast::Span;
+use crate::names::{Names, identifier_len};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Token {
+    /// The digits as written, such as `1.5e3`.
+    Number(String),
+    String(Arc<str>),
+    /// A keyword, an identifier or a known name with several parts.
+    Name(Arc<str>),
+    /// A name in backquotes: never a keyword.
+    QuotedName(Arc<str>),
+    Symbol(&'static str),
+    End,
+}
+
+/// Longer symbols come before their prefixes.
+const SYMBOLS: &[&str] = &[
+    "**", "..", "<=", ">=", "!=", "+", "-", "*", "/", "=", "<", ">", "(", ")", "[", "]", "{", "}",
+    ",", ":", ".", "@",
+];
+
+#[derive(Debug)]
+pub(crate) struct LexError {
+    pub(crate) span: Span,
+    pub(crate) message: &'static str,
+}
+
+pub(crate) struct Lexer<'s> {
+    source: &'s str,
+    pos: usize,
+}
+
+impl<'s> Lexer<'s> {
+    /// `source` must be shorter than 4 GiB.
+    pub(crate) fn new(source: &'s str) -> Self {
+        Self { source, pos: 0 }
+    }
+
+    fn rest(&self) -> &'s str {
+        &self.source[self.pos..]
+    }
+
+    fn span_from(&self, start: usize) -> Span {
+        start as u32..self.pos as u32
+    }
+
+    fn error<T>(&self, start: usize, message: &'static str) -> Result<T, LexError> {
+        Err(LexError {
+            span: self.span_from(start),
+            message,
+        })
+    }
+
+    /// Skips whitespace and comments.
+    fn skip_blank(&mut self) -> Result<(), LexError> {
+        loop {
+            let rest = self.rest();
+            let trimmed = rest.trim_start();
+            self.pos += rest.len() - trimmed.len();
+            if trimmed.starts_with("//") {
+                self.pos += trimmed.find(['\n', '\r']).unwrap_or(trimmed.len());
+            } else if let Some(comment) = trimmed.strip_prefix("/*") {
+                let start = self.pos;
+                match comment.find("*/") {
+                    Some(end) => self.pos += end + 4,
+                    None => {
+                        self.pos = self.source.len();
+                        return self.error(start, "comment is not closed");
+                    }
+                }
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn next(&mut self, names: &Names) -> Result<(Token, Span), LexError> {
+        self.skip_blank()?;
+        let start = self.pos;
+        let rest = self.rest();
+        let Some(first) = rest.chars().next() else {
+            return Ok((Token::End, self.span_from(start)));
+        };
+        let second_is_digit = rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        let token = if first.is_ascii_digit() || (first == '.' && second_is_digit) {
+            self.number()
+        } else if first == '"' {
+            self.string()?
+        } else if first == '`' {
+            match rest[1..].find('`') {
+                Some(0) => {
+                    self.pos += 2;
+                    return self.error(start, "empty name");
+                }
+                Some(end) => {
+                    self.pos += end + 2;
+                    Token::QuotedName(rest[1..=end].into())
+                }
+                None => {
+                    self.pos = self.source.len();
+                    return self.error(start, "name in backquotes is not closed");
+                }
+            }
+        } else if let len @ 1.. = identifier_len(rest) {
+            let identifier = &rest[..len];
+            let (name, len) = names
+                .longest_match(identifier, rest)
+                .unwrap_or((identifier, len));
+            self.pos += len;
+            Token::Name(name.into())
+        } else if let Some(symbol) = SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
+            self.pos += symbol.len();
+            Token::Symbol(symbol)
+        } else {
+            self.pos += first.len_utf8();
+            return self.error(start, "unexpected character");
+        };
+        Ok((token, self.span_from(start)))
+    }
+
+    fn number(&mut self) -> Token {
+        let start = self.pos;
+        self.digits();
+        let bytes = self.rest().as_bytes();
+        // `1..5` is a range, not `1.` followed by `.5`.
+        if bytes.first() == Some(&b'.') && bytes.get(1).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+            self.digits();
+        }
+        let bytes = self.rest().as_bytes();
+        if matches!(bytes.first(), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(bytes.get(1), Some(b'+' | b'-')));
+            if bytes.get(1 + sign).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1 + sign;
+                self.digits();
+            }
+        }
+        Token::Number(self.source[start..self.pos].to_owned())
+    }
+
+    fn digits(&mut self) {
+        let rest = self.rest();
+        self.pos += rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+    }
+
+    fn string(&mut self) -> Result<Token, LexError> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut text = String::new();
+        loop {
+            let rest = self.rest();
+            let Some(end) = rest.find(['"', '\\']) else {
+                self.pos = self.source.len();
+                return self.error(start, "string is not closed");
+            };
+            text.push_str(&rest[..end]);
+            self.pos += end + 1;
+            if rest.as_bytes()[end] == b'"' {
+                return Ok(Token::String(text.into()));
+            }
+            self.escape(&mut text)?;
+        }
+    }
+
+    /// Reads an escape; `pos` is after the backslash.
+    fn escape(&mut self, text: &mut String) -> Result<(), LexError> {
+        let start = self.pos - 1;
+        let Some(c) = self.rest().chars().next() else {
+            return self.error(start, "string is not closed");
+        };
+        self.pos += c.len_utf8();
+        match c {
+            'n' => text.push('\n'),
+            'r' => text.push('\r'),
+            't' => text.push('\t'),
+            '"' | '\'' | '\\' => text.push(c),
+            'u' | 'U' => {
+                let mut code = self.hex(if c == 'u' { 4 } else { 6 });
+                if let Some(high @ 0xD800..=0xDBFF) = code {
+                    // A surrogate pair, written as two \u escapes.
+                    code = None;
+                    if self.rest().starts_with("\\u") {
+                        self.pos += 2;
+                        if let Some(low @ 0xDC00..=0xDFFF) = self.hex(4) {
+                            code = Some(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
+                        }
+                    }
+                }
+                match code.and_then(char::from_u32) {
+                    Some(c) => text.push(c),
+                    None => return self.error(start, "invalid Unicode escape"),
+                }
+            }
+            // Regular expressions are often written with single backslashes.
+            _ => {
+                text.push('\\');
+                text.push(c);
+            }
+        }
+        Ok(())
+    }
+
+    fn hex(&mut self, len: usize) -> Option<u32> {
+        let digits = self.rest().get(..len)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += len;
+        u32::from_str_radix(digits, 16).ok()
+    }
+
+    /// Reads a context key that is not a string: everything up to the `:`.
+    /// It may contain spaces and operator characters.
+    pub(crate) fn context_key(&mut self) -> Result<Option<(&'s str, Span)>, LexError> {
+        self.skip_blank()?;
+        let start = self.pos;
+        let rest = self.rest();
+        if identifier_len(rest) == 0 {
+            return Ok(None);
+        }
+        let end = rest
+            .find([':', ',', '{', '}', '(', ')', '[', ']', '"', '`'])
+            .unwrap_or(rest.len());
+        let key = rest[..end].trim_end();
+        self.pos += key.len();
+        Ok(Some((key, self.span_from(start))))
+    }
+}

@@ -14,6 +14,7 @@ FEEL evaluates most mistakes to `null` (`1 + "a"`, `1/0`, a missing variable). T
    - `feel-syntax`
    - `feel-unknown-function`: variables never hold functions, so an unknown function name is always a mistake
    - `feel-wrong-arguments`
+   - `feel-unsupported`: valid FEEL that Agata does not support (yet)
    - `feel-limit`
 2. **Run time.** Evaluation returns `Evaluated { value, warnings }`. Type errors, division by zero and unknown variables give `null` and a warning, as the specification asks. `Err` is returned only when a limit is exceeded (ADR-0037).
 3. **Conditions are strict.** Only `true` and `false` are accepted. Anything else is an error that carries the warnings; from M3/M6 on it becomes an incident (INC-1). The default flow is **not** taken in that case.

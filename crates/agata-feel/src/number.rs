@@ -1,0 +1,384 @@
+//! FEEL numbers: 34-digit decimals (ADR-0034).
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
+use std::str::FromStr;
+
+use bigdecimal::num_bigint::{BigInt, Sign};
+use bigdecimal::{BigDecimal, One, RoundingMode, Zero};
+
+const PRECISION: u64 = 34;
+/// Precision of intermediate results in [`Number::pow`].
+const WORKING_PRECISION: u64 = 60;
+const MAX_EXPONENT: i64 = 6144;
+const MIN_EXPONENT: i64 = -6143;
+
+/// A decimal number with 34 significant digits, rounded half-even, like IEEE
+/// 754 decimal128. There is no NaN and no infinity: operations whose result
+/// does not exist return `None`.
+// Invariant: at most 34 digits, no trailing zeros, exponent in range.
+#[derive(Clone)]
+pub struct Number(BigDecimal);
+
+impl Number {
+    /// Rounds and checks the range. Underflow gives 0, overflow `None`.
+    fn new(value: BigDecimal) -> Option<Self> {
+        let value = round(value, PRECISION);
+        if value.is_zero() {
+            return Some(Self::zero());
+        }
+        let value = value.normalized();
+        match exponent(&value) {
+            e if e > MAX_EXPONENT => None,
+            e if e < MIN_EXPONENT => Some(Self::zero()),
+            _ => Some(Self(value)),
+        }
+    }
+
+    pub fn zero() -> Self {
+        Self(BigDecimal::zero())
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        if self.is_zero() {
+            return Some(other.clone());
+        }
+        if other.is_zero() {
+            return Some(self.clone());
+        }
+        // Far apart, the smaller operand cannot change the rounded result.
+        // Adding them exactly would create thousands of digits.
+        let gap = exponent(&self.0) - exponent(&other.0);
+        if gap.unsigned_abs() > 2 * PRECISION + 2 {
+            return Some(if gap > 0 { self } else { other }.clone());
+        }
+        Self::new(&self.0 + &other.0)
+    }
+
+    pub fn checked_sub(&self, other: &Self) -> Option<Self> {
+        self.checked_add(&-other)
+    }
+
+    pub fn checked_mul(&self, other: &Self) -> Option<Self> {
+        Self::new(&self.0 * &other.0)
+    }
+
+    /// `None` for a division by zero.
+    pub fn checked_div(&self, other: &Self) -> Option<Self> {
+        if other.is_zero() {
+            return None;
+        }
+        // 100 digits, then rounded to 34. The quotient of two 34-digit
+        // integers cannot have the long run of zeros after a tie that would
+        // make rounding twice wrong.
+        Self::new(&self.0 / &other.0)
+    }
+
+    /// `self` to the power of an integer. `None` if the exponent is not an
+    /// integer, or if the result does not exist.
+    pub fn checked_pow(&self, exp: &Self) -> Option<Self> {
+        let n = exp.to_i64()?;
+        if self.is_zero() {
+            return match n.cmp(&0) {
+                Ordering::Less => None,
+                Ordering::Equal => Some(Self(BigDecimal::one())),
+                Ordering::Greater => Some(Self::zero()),
+            };
+        }
+        let mut result = BigDecimal::one();
+        let mut base = self.0.clone();
+        let mut left = n.unsigned_abs();
+        while left > 0 {
+            if left & 1 == 1 {
+                result = round(result * &base, WORKING_PRECISION);
+            }
+            left >>= 1;
+            if left > 0 {
+                base = round(base.square(), WORKING_PRECISION);
+                // The result only moves further away from 1, so stop before
+                // the exponent itself overflows.
+                let e = exponent(&base);
+                if e.abs() > 2 * MAX_EXPONENT {
+                    return if (e > 0) == (n > 0) {
+                        None
+                    } else {
+                        Some(Self::zero())
+                    };
+                }
+            }
+        }
+        if n < 0 {
+            result = BigDecimal::one() / result;
+        }
+        Self::new(result)
+    }
+
+    /// The value as `i64`, if it is an integer in range.
+    pub fn to_i64(&self) -> Option<i64> {
+        if exponent(&self.0) > 18 {
+            return None;
+        }
+        let (digits, scale) = self.0.as_bigint_and_exponent();
+        if scale > 0 {
+            return None;
+        }
+        let factor = 10_i64.checked_pow(u32::try_from(-scale).ok()?)?;
+        i64::try_from(digits).ok()?.checked_mul(factor)
+    }
+}
+
+fn round(value: BigDecimal, precision: u64) -> BigDecimal {
+    match NonZeroU64::new(precision) {
+        Some(p) if value.digits() > precision => {
+            value.with_precision_round(p, RoundingMode::HalfEven)
+        }
+        _ => value,
+    }
+}
+
+/// The exponent in scientific notation: 3 for 1234.
+fn exponent(value: &BigDecimal) -> i64 {
+    let digits = i64::try_from(value.digits()).unwrap_or(i64::MAX);
+    (digits - 1).saturating_sub(value.fractional_digit_count())
+}
+
+impl std::ops::Neg for &Number {
+    type Output = Number;
+    fn neg(self) -> Number {
+        Number(-&self.0)
+    }
+}
+
+impl From<i64> for Number {
+    fn from(value: i64) -> Self {
+        // At most 19 digits: always exact and in range.
+        Self(BigDecimal::from(value).normalized())
+    }
+}
+
+/// The text is not a number, or it is too large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not a number in the supported range")]
+pub struct ParseNumberError;
+
+impl FromStr for Number {
+    type Err = ParseNumberError;
+
+    /// Reads `[-+]digits[.digits][e[-+]digits]`, also with no digits before
+    /// the point. The exponent is checked before any memory is reserved.
+    fn from_str(text: &str) -> Result<Self, ParseNumberError> {
+        let err = ParseNumberError;
+        let (negative, unsigned) = match text.as_bytes().first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let (mantissa, exp) = match unsigned.find(['e', 'E']) {
+            Some(i) => (&unsigned[..i], Some(&unsigned[i + 1..])),
+            None => (unsigned, None),
+        };
+        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if !all_digits(int) || !all_digits(frac) || (int.is_empty() && frac.is_empty()) {
+            return Err(err);
+        }
+        let exp = match exp {
+            None => 0,
+            Some(e) => {
+                let digits = e.strip_prefix(['-', '+']).unwrap_or(e);
+                if digits.is_empty() || !all_digits(digits) {
+                    return Err(err);
+                }
+                // Out of i64 range: far beyond every limit in either direction.
+                e.parse::<i64>().unwrap_or(if e.starts_with('-') {
+                    i64::MIN / 4
+                } else {
+                    i64::MAX / 4
+                })
+            }
+        };
+        let digits = [int, frac].concat();
+        let digits = digits.trim_start_matches('0');
+        if digits.is_empty() {
+            return Ok(Self::zero());
+        }
+        let scale = i64::try_from(frac.len())
+            .map_err(|_| err)?
+            .saturating_sub(exp);
+        let len = i64::try_from(digits.len()).map_err(|_| err)?;
+        let adjusted = (len - 1).saturating_sub(scale);
+        if adjusted > MAX_EXPONENT {
+            return Err(err);
+        }
+        if adjusted < MIN_EXPONENT - 1 {
+            return Ok(Self::zero());
+        }
+        let sign = if negative { Sign::Minus } else { Sign::Plus };
+        let magnitude = digits.parse().map_err(|_| err)?;
+        Self::new(BigDecimal::new(
+            BigInt::from_biguint(sign, magnitude),
+            scale,
+        ))
+        .ok_or(err)
+    }
+}
+
+impl fmt::Display for Number {
+    /// Plain notation, never with an exponent.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.to_plain_string())
+    }
+}
+
+impl fmt::Debug for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Number({})", self.0.to_scientific_notation())
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Number {}
+
+impl Hash for Number {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Without trailing zeros the representation is unique.
+        self.0.as_bigint_and_exponent().hash(state);
+    }
+}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Number {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (&self.0, &other.0);
+        let sign = |v: &BigDecimal| match v.sign() {
+            Sign::Minus => -1,
+            Sign::NoSign => 0,
+            Sign::Plus => 1,
+        };
+        let by_sign = sign(a).cmp(&sign(b));
+        if by_sign != Ordering::Equal || a.is_zero() {
+            return by_sign;
+        }
+        // Different magnitudes are decided without aligning the digits.
+        match exponent(a).cmp(&exponent(b)) {
+            Ordering::Equal => a.cmp(b),
+            o if sign(a) < 0 => o.reverse(),
+            o => o,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(text: &str) -> Number {
+        text.parse().unwrap()
+    }
+
+    /// ADR-0034 point 2.
+    #[test]
+    fn results_have_34_digits_rounded_half_even() {
+        let div = |a, b| n(a).checked_div(&n(b)).unwrap().to_string();
+        assert_eq!(div("1", "3"), format!("0.{}", "3".repeat(34)));
+        assert_eq!(div("2", "3"), format!("0.{}7", "6".repeat(33)));
+        // 35 digits ending in a tie: to the even neighbor.
+        let head = "123456789012345678901234567890123";
+        assert_eq!(n(&format!("{head}45")).to_string(), format!("{head}40"));
+        assert_eq!(n(&format!("{head}55")).to_string(), format!("{head}60"));
+        assert_eq!(n(&format!("{head}4501")).to_string(), format!("{head}5000"));
+    }
+
+    #[test]
+    fn decimal_fractions_are_exact() {
+        assert_eq!(n("0.1").checked_add(&n("0.2")).unwrap().to_string(), "0.3");
+        assert_eq!(n("0"), n("0.00"));
+        assert_eq!(n("-0"), n("0"));
+        assert_eq!(n("12300"), n("1.23e4"));
+        assert_eq!(n(".5").to_string(), "0.5");
+    }
+
+    /// ADR-0034 point 3: checked before memory is reserved.
+    #[test]
+    fn exponent_range() {
+        for text in [
+            "1e6145",
+            "1e999999999",
+            "1e99999999999999999999999",
+            "-10e6144",
+        ] {
+            assert_eq!(text.parse::<Number>(), Err(ParseNumberError), "{text}");
+        }
+        for text in [
+            "1e-6144",
+            "1e-999999999",
+            "1e-99999999999999999999999",
+            "0e999999999",
+        ] {
+            assert_eq!(n(text), Number::zero(), "{text}");
+        }
+        let max = n("9.999999999999999999999999999999999e6144");
+        assert_eq!(max.checked_add(&max), None);
+        assert_eq!(max.checked_mul(&n("10")), None);
+        assert_eq!(n("1e-6143").checked_div(&n("10")), Some(Number::zero()));
+    }
+
+    #[test]
+    fn rejects_malformed_text() {
+        for text in [
+            "", "-", ".", "1e", "1e+", "e1", "1_0", "0x1", " 1", "1.2.3", "+-1", "1e--1",
+        ] {
+            assert!(text.parse::<Number>().is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn far_apart_operands() {
+        let (big, small) = (n("1e6144"), n("1e-6143"));
+        assert_eq!(big.checked_add(&small), Some(big.clone()));
+        assert_eq!(small.checked_sub(&big), Some(-&big));
+        assert!(small < big && -&big < small && -&big < -&small);
+    }
+
+    #[test]
+    fn powers() {
+        let pow = |a, b| n(a).checked_pow(&n(b));
+        assert_eq!(pow("2", "10"), Some(n("1024")));
+        assert_eq!(pow("2", "-2"), Some(n("0.25")));
+        assert_eq!(pow("-3", "3"), Some(n("-27")));
+        assert_eq!(pow("0", "0"), Some(n("1")));
+        assert_eq!(pow("0", "-1"), None);
+        assert_eq!(pow("2", "0.5"), None);
+        assert_eq!(pow("10", "999999999999"), None);
+        assert_eq!(pow("10", "-999999999999"), Some(Number::zero()));
+        assert_eq!(pow("0.1", "999999999999"), Some(Number::zero()));
+        assert_eq!(pow("0.1", "-999999999999"), None);
+        assert_eq!(pow("1", "999999999999"), Some(n("1")));
+    }
+
+    #[test]
+    fn to_i64_only_for_integers_in_range() {
+        for v in [0, 1, -1, 100, i64::MAX, i64::MIN] {
+            assert_eq!(Number::from(v).to_i64(), Some(v));
+        }
+        for text in ["0.5", "9223372036854775808", "1e6144", "1e-6143"] {
+            assert_eq!(n(text).to_i64(), None, "{text}");
+        }
+    }
+}

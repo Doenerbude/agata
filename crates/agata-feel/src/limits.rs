@@ -1,0 +1,41 @@
+//! Resource limits for untrusted expressions (ADR-0037, NFR-15).
+
+/// Limits for compiling and evaluating one expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// Source length in bytes.
+    pub max_source_len: usize,
+    /// Height of the syntax tree.
+    pub max_nesting: u32,
+    /// Evaluation steps. Operations on strings and lists pay for their size.
+    pub max_steps: u64,
+    /// Nesting of a list or context, including input variables.
+    pub max_value_depth: u32,
+    /// Logical size in bytes of a string, list or context that the
+    /// expression builds. Shared parts count every time.
+    pub max_value_weight: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_source_len: 64 * 1024,
+            max_nesting: 64,
+            max_steps: 1_000_000,
+            max_value_depth: 128,
+            max_value_weight: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// An evaluation was stopped because it exceeded one of the [`Limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LimitExceeded {
+    #[error("the expression needs too many evaluation steps")]
+    Steps,
+    #[error("a value is nested too deeply")]
+    ValueDepth,
+    #[error("the expression builds a value that is too large")]
+    ValueWeight,
+}
