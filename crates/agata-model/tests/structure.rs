@@ -272,7 +272,7 @@ fn echoed_values_are_escaped_and_capped() {
     );
     assert!(d.message.contains("\\u{009F}") && d.message.contains("\\u{202E}"));
 
-    let long = "x".repeat(250);
+    let long = "x".repeat(300);
     let xml = process(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:foo id="{long}"/>"#
     ));
@@ -332,4 +332,71 @@ fn process_accessors_resolve_indexes() {
     let f = p.flow(p.flow_by_id["F1"]);
     assert_eq!(p.element(f.source).id, "Start");
     assert_eq!(p.element(f.target).id, "End");
+}
+
+/// Review R2 R-minor-2: a validated ID is kept unchanged in `element_id`.
+#[test]
+fn valid_long_id_is_kept_unchanged_in_element_id() {
+    let id = "T".repeat(200);
+    let xml = process(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:serviceTask id="{id}"/>"#
+    ));
+    let res = parse(xml);
+    let d = assert_diag(&res, Code::ServiceTaskWithoutImplementation, None);
+    assert_eq!(d.element_id.as_deref(), Some(id.as_str()));
+}
+
+/// Review R2 S-LOW-1: invisible and line-separator characters are unsafe.
+#[test]
+fn invisible_characters_are_rejected_in_ids_and_topics_and_escaped() {
+    let chars = [
+        '\u{200B}',
+        '\u{200C}',
+        '\u{200D}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{FEFF}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0001}',
+        '\u{E007F}',
+        '\u{180E}',
+        '\u{3164}',
+        '\u{115F}',
+        '\u{1160}',
+    ];
+    for c in chars {
+        let hex = format!("&#x{:X};", u32::from(c));
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="a{hex}b"/>"#
+        ));
+        assert_diag(&parse(xml), Code::InvalidAttribute, None);
+
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:serviceTask id="T" camunda:class="a{hex}b"/>"#
+        ));
+        let d = assert_diag(&parse(xml), Code::InvalidAttribute, Some("T"));
+        assert!(!d.message.contains(c), "{c:?} echoed: {}", d.message);
+
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:serviceTask id="T" camunda:type="x{hex}y"/>"#
+        ));
+        let d = assert_diag(&parse(xml), Code::InvalidAttribute, Some("T"));
+        assert!(!d.message.contains(c), "{c:?} echoed: {}", d.message);
+    }
+}
+
+/// Review R2: `get_*` accessors return `None` for foreign indexes.
+#[test]
+fn get_accessors_return_none_out_of_range() {
+    use agata_model::expr::ExprId;
+    use agata_model::model::FlowIdx;
+    let p = &ok(minimal_process()).processes[0];
+    assert!(p.get_element(p.by_id["Start"]).is_some());
+    assert!(p.get_element(ElementIdx(99)).is_none());
+    assert!(p.get_flow(p.flow_by_id["F1"]).is_some());
+    assert!(p.get_flow(FlowIdx(99)).is_none());
+    assert!(p.get_expression(ExprId(99)).is_none());
 }

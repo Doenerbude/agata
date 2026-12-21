@@ -272,7 +272,7 @@ pub(super) fn required_id<'a>(
 
 /// An XML NCName: a name without colons (BPMN `xsd:ID`). Bidi and control
 /// characters never qualify, whatever the XML name ranges say.
-fn is_ncname(s: &str) -> bool {
+pub(super) fn is_ncname(s: &str) -> bool {
     let start = |c: char| {
         matches!(c,
             'A'..='Z' | '_' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'

@@ -10,11 +10,14 @@ mod process;
 mod tasks;
 mod validate;
 
+use std::collections::BinaryHeap;
+
 use crate::ParsedBpmn;
 use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity, quote};
 use crate::model::CompiledProcess;
 use crate::options::ParseOptions;
 use crate::xml::positions;
+use process::is_ncname;
 
 /// A diagnostic whose position is still a byte offset.
 struct Pending {
@@ -24,16 +27,68 @@ struct Pending {
     related: Option<u32>,
 }
 
-/// Collects diagnostics during compilation. They are sorted into document
-/// order and capped at `max_diagnostics` afterwards, so the cap keeps the
-/// first ones in the document.
+/// A [`Pending`] ordered by document position, then by emission order.
+struct Keyed {
+    key: (u32, u64),
+    pending: Pending,
+}
+
+impl PartialEq for Keyed {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for Keyed {}
+impl PartialOrd for Keyed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Keyed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+/// Collects diagnostics during compilation. It keeps at most `max`
+/// diagnostics, the first ones in document order (a max-heap evicts the last),
+/// so memory stays bounded however many diagnostics the input provokes.
 pub(crate) struct Sink {
-    items: Vec<Pending>,
+    max: usize,
+    max_id_len: usize,
+    seq: u64,
+    items: BinaryHeap<Keyed>,
+    /// Worst severity among the evicted diagnostics.
+    dropped: Option<Severity>,
 }
 
 impl Sink {
-    fn new() -> Self {
-        Self { items: Vec::new() }
+    fn new(max: usize, max_id_len: usize) -> Self {
+        Self {
+            max,
+            max_id_len,
+            seq: 0,
+            items: BinaryHeap::new(),
+            dropped: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// The kept diagnostics in document order, and the worst evicted severity.
+    fn finish(self) -> (Vec<Pending>, Option<Severity>) {
+        let items = self.items.into_sorted_vec();
+        (items.into_iter().map(|k| k.pending).collect(), self.dropped)
+    }
+
+    fn evict(&mut self, severity: Severity) {
+        self.dropped = match (self.dropped, severity) {
+            (Some(Severity::Error), _) | (_, Severity::Error) => Some(Severity::Error),
+            _ => Some(Severity::Warning),
+        };
     }
 
     pub(crate) fn error(
@@ -84,17 +139,43 @@ impl Sink {
         offset: usize,
         related: Option<usize>,
     ) {
-        self.items.push(Pending {
-            diagnostic: Diagnostic {
-                severity,
-                code,
-                message,
-                element_id: element_id.map(quote),
-                line: None,
-                column: None,
+        let key = (to_u32(offset), self.seq);
+        self.seq += 1;
+        if self.items.len() >= self.max {
+            match self.items.peek() {
+                Some(last) if key < last.key => {
+                    if let Some(evicted) = self.items.pop() {
+                        self.evict(evicted.pending.diagnostic.severity);
+                    }
+                }
+                _ => {
+                    self.evict(severity);
+                    return;
+                }
+            }
+        }
+        // IDs that passed validation are kept as they are.
+        let element_id = element_id.map(|id| {
+            if id.len() <= self.max_id_len && is_ncname(id) {
+                id.to_owned()
+            } else {
+                quote(id)
+            }
+        });
+        self.items.push(Keyed {
+            key,
+            pending: Pending {
+                diagnostic: Diagnostic {
+                    severity,
+                    code,
+                    message,
+                    element_id,
+                    line: None,
+                    column: None,
+                },
+                offset: key.0,
+                related: related.map(to_u32),
             },
-            offset: to_u32(offset),
-            related: related.map(to_u32),
         });
     }
 }
@@ -118,15 +199,13 @@ pub(crate) fn compile(
     doc: &roxmltree::Document<'_>,
     opts: &ParseOptions,
 ) -> Result<ParsedBpmn, ParseError> {
-    let mut sink = Sink::new();
+    let mut sink = Sink::new(opts.limits.max_diagnostics, opts.limits.max_id_len);
     let mut processes = process::compile_document(doc, opts, &mut sink);
-
-    // Document order: diagnostics sorted by offset (stable).
-    sink.items.sort_by_key(|p| p.offset);
+    let (mut items, dropped) = sink.finish();
 
     let mut offsets = Vec::new();
     let mut slots = Vec::new();
-    for (i, p) in sink.items.iter().enumerate() {
+    for (i, p) in items.iter().enumerate() {
         offsets.push(p.offset);
         slots.push(Slot::Diagnostic(i));
         if let Some(r) = p.related {
@@ -152,12 +231,12 @@ pub(crate) fn compile(
     }
     let resolved = positions::resolve(doc.input_text(), &offsets);
 
-    let mut related_lines = vec![None; sink.items.len()];
+    let mut related_lines = vec![None; items.len()];
     let mut collector = Collector::new(opts.limits.max_diagnostics);
     for (slot, at) in slots.iter().zip(&resolved) {
         match *slot {
             Slot::Diagnostic(i) => {
-                let d = &mut sink.items[i].diagnostic;
+                let d = &mut items[i].diagnostic;
                 d.line = Some(at.line);
                 d.column = Some(at.column);
             }
@@ -168,13 +247,25 @@ pub(crate) fn compile(
             Slot::Expression(pi, xi) => processes[pi].process.expressions[xi].line = at.line,
         }
     }
-    for (p, related) in sink.items.into_iter().zip(related_lines) {
+    for (p, related) in items.into_iter().zip(related_lines) {
         let mut d = p.diagnostic;
         if let Some(line) = related {
             d.message = format!("{} (first defined at line {line})", d.message);
         }
         collector.push(d);
     }
+    if let Some(severity) = dropped {
+        // The collector is full, so this only adds the overflow marker.
+        collector.push(Diagnostic {
+            severity,
+            code: Code::TooManyDiagnostics,
+            message: String::new(),
+            element_id: None,
+            line: None,
+            column: None,
+        });
+    }
+
     if collector.has_errors() {
         return Err(ParseError {
             diagnostics: collector.into_diagnostics(),
@@ -190,4 +281,36 @@ pub(crate) fn compile(
 pub(crate) struct Compiled {
     pub(crate) process: CompiledProcess,
     pub(crate) offset: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review R2 S-MEDIUM-1: the sink keeps the first `max` diagnostics in
+    /// document order and remembers the worst evicted severity.
+    #[test]
+    fn sink_is_bounded_and_keeps_the_first_in_document_order() {
+        let mut sink = Sink::new(3, 255);
+        for offset in (0..100).rev() {
+            let severity = if offset == 50 {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            sink.push(
+                severity,
+                Code::Unreachable,
+                String::new(),
+                None,
+                offset,
+                None,
+            );
+            assert!(sink.len() <= 3);
+        }
+        let (items, dropped) = sink.finish();
+        let offsets: Vec<u32> = items.iter().map(|p| p.offset).collect();
+        assert_eq!(offsets, [0, 1, 2]);
+        assert_eq!(dropped, Some(Severity::Error));
+    }
 }

@@ -74,6 +74,8 @@ Peak heap allocated during `parse_bpmn` (front end only), not counting the input
 | 63 prefixes on 65,000-byte URIs differing at the end + 3,960 elements using all prefixes (`uri 3960 65000`), without `max_ns_uri_len` | 6.3 MB | ok | not measured | 17.4 s |
 | the same, with `max_ns_uri_len` = 512 | 6.3 MB | `limit-namespaces` | not measured | 0.6 ms |
 | the same shape with 512-byte URIs (`uri 3960 512`), the worst accepted case | 2.3 MB | ok | not measured | 209 ms |
+| 970 processes, each with a 130-character supplementary-plane ID and 254 unknown vendor attributes (`diag 970 254`), with an unbounded diagnostic list (fix round 1) | 2.9 MB | `too-many-diagnostics` | 192.5 MB | not measured |
+| the same, with the diagnostic sink bounded at `max_diagnostics` (a heap that evicts the last in document order) | 2.9 MB | 201 diagnostics | 18.4 MB | 171 ms |
 
 Pre-scan rejections (tests 8–18b) stop at the offending token and allocate almost nothing beyond the input.
 
