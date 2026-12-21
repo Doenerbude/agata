@@ -47,10 +47,60 @@ pub struct Element {
     pub incoming: Vec<FlowIdx>,
     pub outgoing: Vec<FlowIdx>,
     pub default_flow: Option<FlowIdx>,
+    pub asynchrony: Async,
+    /// `camunda:failedJobRetryTimeCycle` (a value field).
+    pub retry_time_cycle: Option<ExprId>,
+    pub io: IoMapping,
+    /// `camunda:properties` in document order.
+    pub properties: Vec<(String, String)>,
     /// Byte offset of the start tag in the source.
     pub offset: u32,
     /// 1-based line of the start tag.
     pub line: u32,
+}
+
+/// Async continuations (`camunda:asyncBefore`, `asyncAfter`, `exclusive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Async {
+    pub before: bool,
+    pub after: bool,
+    /// Defaults to true, as in Camunda 7.
+    pub exclusive: bool,
+}
+
+impl Default for Async {
+    fn default() -> Self {
+        Self {
+            before: false,
+            after: false,
+            exclusive: true,
+        }
+    }
+}
+
+/// `camunda:inputOutput`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IoMapping {
+    pub inputs: Vec<IoParam>,
+    pub outputs: Vec<IoParam>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IoParam {
+    /// The target variable; literal only, never an expression.
+    pub name: String,
+    pub value: MappingValue,
+}
+
+/// The value of an I/O parameter: text, `camunda:list` or `camunda:map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MappingValue {
+    /// An empty parameter or item.
+    Null,
+    Expr(ExprId),
+    List(Vec<MappingValue>),
+    /// Entries in document order.
+    Map(Vec<(String, MappingValue)>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

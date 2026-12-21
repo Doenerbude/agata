@@ -9,6 +9,7 @@ use super::flows::compile_flows;
 use super::nodes::compile_nodes;
 use super::{Compiled, Sink, to_u32};
 use crate::diagnostics::Code;
+use crate::expr::{Dialect, ExprId, Expression, Owner};
 use crate::ext::{audit_attributes, parse_bool, vendor_attr};
 use crate::model::CompiledProcess;
 use crate::ns;
@@ -264,4 +265,53 @@ fn excerpt(s: &str) -> String {
         None => s.to_owned(),
         Some((cut, _)) => format!("{}…", &s[..cut]),
     }
+}
+
+/// An expression to add to the table of a process.
+pub(super) struct NewExpression<'a> {
+    pub(super) owner: Owner,
+    /// The element or flow named in a `limit-expressions` diagnostic.
+    pub(super) element_id: Option<&'a str>,
+    /// Where such a diagnostic points.
+    pub(super) at: usize,
+    pub(super) dialect: Dialect,
+    pub(super) source: &'a str,
+    /// Byte offset where `source` starts.
+    pub(super) offset: usize,
+}
+
+/// Adds an expression, enforcing `max_expressions` for the whole document.
+/// Returns `None` once the limit is exceeded; `limit-expressions` is
+/// reported only for the first excess expression.
+pub(super) fn add_expression(
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+    new: NewExpression<'_>,
+) -> Option<ExprId> {
+    ctx.expressions = ctx.expressions.saturating_add(1);
+    if ctx.expressions > ctx.limits.max_expressions {
+        if !ctx.expression_limit_reported {
+            ctx.expression_limit_reported = true;
+            sink.error(
+                Code::LimitExpressions,
+                format!(
+                    "the document has more than {} expressions",
+                    ctx.limits.max_expressions
+                ),
+                new.element_id,
+                new.at,
+            );
+        }
+        return None;
+    }
+    let id = ExprId(to_u32(process.expressions.len()));
+    process.expressions.push(Expression {
+        dialect: new.dialect,
+        source: new.source.to_owned(),
+        owner: new.owner,
+        offset: to_u32(new.offset),
+        line: 0,
+    });
+    Some(id)
 }

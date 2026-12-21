@@ -6,10 +6,11 @@
 
 use roxmltree::{Attribute, Node};
 
-use super::process::Context;
-use super::{Sink, to_u32};
+use super::Sink;
+use super::extensions::ASYNC_ATTRS;
+use super::process::{Context, NewExpression, add_expression};
 use crate::diagnostics::Code;
-use crate::expr::{Dialect, ExprId, Expression, Owner, classify_value, split_list};
+use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
@@ -17,9 +18,6 @@ use crate::model::{
 };
 use crate::ns;
 use crate::options::JavaDelegatePolicy;
-
-/// Attributes handled by the I/O, async and retry step (step 7).
-const COMMON: &[&str] = &["asyncBefore", "asyncAfter", "exclusive"];
 
 const SERVICE_ATTRS: &[&str] = &[
     "resultVariable",
@@ -54,21 +52,22 @@ const USER_ATTRS: &[&str] = &[
 /// Everything that is not executed on a task or start event.
 const IGNORED_ATTRS: &[&str] = &["jobPriority"];
 
-struct Tc<'a, 'i, 'c, 'l> {
-    node: Node<'a, 'i>,
-    idx: ElementIdx,
-    ctx: &'c mut Context<'l>,
-    sink: &'c mut Sink,
-    process: &'c mut CompiledProcess,
-    ok: bool,
+/// Compiles one element; shared with `extensions.rs`.
+pub(super) struct Tc<'a, 'i, 'c, 'l> {
+    pub(super) node: Node<'a, 'i>,
+    pub(super) idx: ElementIdx,
+    pub(super) ctx: &'c mut Context<'l>,
+    pub(super) sink: &'c mut Sink,
+    pub(super) process: &'c mut CompiledProcess,
+    pub(super) ok: bool,
 }
 
 impl<'a, 'i> Tc<'a, 'i, '_, '_> {
-    fn id(&self) -> &'a str {
+    pub(super) fn id(&self) -> &'a str {
         self.node.attribute("id").unwrap_or_default()
     }
 
-    fn at(&self) -> usize {
+    pub(super) fn at(&self) -> usize {
         self.node.range().start
     }
 
@@ -76,44 +75,40 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         self.error_at(code, message, self.at());
     }
 
-    fn error_at(&mut self, code: Code, message: String, at: usize) {
+    pub(super) fn error_at(&mut self, code: Code, message: String, at: usize) {
         self.ok = false;
         self.sink.error(code, message, Some(self.id()), at);
     }
 
-    fn warning(&mut self, code: Code, message: String, at: usize) {
+    pub(super) fn warning(&mut self, code: Code, message: String, at: usize) {
         self.sink.warning(code, message, Some(self.id()), at);
     }
 
-    /// Adds an expression, enforcing `max_expressions`.
+    /// Adds an expression owned by this element, enforcing `max_expressions`.
     fn push_expr(&mut self, dialect: Dialect, source: &str, offset: usize) -> Option<ExprId> {
-        self.ctx.expressions = self.ctx.expressions.saturating_add(1);
-        if self.ctx.expressions > self.ctx.limits.max_expressions {
-            if !self.ctx.expression_limit_reported {
-                self.ctx.expression_limit_reported = true;
-                let max = self.ctx.limits.max_expressions;
-                self.error(
-                    Code::LimitExpressions,
-                    format!("the document has more than {max} expressions"),
-                );
-            }
+        let at = self.at();
+        let id = add_expression(
+            self.ctx,
+            self.sink,
+            self.process,
+            NewExpression {
+                owner: Owner::Element(self.idx),
+                element_id: self.node.attribute("id"),
+                at,
+                dialect,
+                source,
+                offset,
+            },
+        );
+        if id.is_none() {
             self.ok = false;
-            return None;
         }
-        let id = ExprId(to_u32(self.process.expressions.len()));
-        self.process.expressions.push(Expression {
-            dialect,
-            source: source.to_owned(),
-            owner: Owner::Element(self.idx),
-            offset: to_u32(offset),
-            line: 0,
-        });
-        Some(id)
+        id
     }
 
     /// Classifies `text` (starting at byte `base` of the document) as a value
     /// field (ADR-0023). `name` is only used in messages.
-    fn classify(
+    pub(super) fn classify(
         &mut self,
         name: &str,
         text: &str,
@@ -595,7 +590,7 @@ pub(super) fn compile_start_event(
         process,
         ok: true,
     };
-    tc.audit(&[COMMON, FORM_ATTRS, &["initiator"]]);
+    tc.audit(&[ASYNC_ATTRS, FORM_ATTRS, &["initiator"]]);
     Behavior::StartEvent(StartEventDef {
         initiator: tc.literal("initiator"),
         form: tc.form(),
@@ -620,16 +615,16 @@ pub(super) fn compile_task(
     };
     let behavior = match local {
         "serviceTask" => {
-            tc.audit(&[COMMON, SERVICE_ATTRS]);
+            tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS]);
             tc.warn_result_variable();
             tc.external_task(0).map(Behavior::ServiceTask)
         }
         "userTask" => {
-            tc.audit(&[COMMON, FORM_ATTRS, USER_ATTRS]);
+            tc.audit(&[ASYNC_ATTRS, FORM_ATTRS, USER_ATTRS]);
             Some(Behavior::UserTask(tc.user_task()))
         }
         "businessRuleTask" => {
-            tc.audit(&[COMMON, SERVICE_ATTRS, DECISION_ATTRS]);
+            tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS, DECISION_ATTRS]);
             tc.business_rule().map(Behavior::BusinessRuleTask)
         }
         _ => None,
