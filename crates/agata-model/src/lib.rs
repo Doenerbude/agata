@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod compile;
 pub mod diagnostics;
 pub mod model;
 pub mod options;
@@ -14,8 +15,6 @@ mod xml;
 pub use diagnostics::{Code, Diagnostic, ParseError, Severity};
 pub use model::CompiledProcess;
 pub use options::{JavaDelegatePolicy, Limits, ParseOptions};
-
-use diagnostics::Collector;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,30 +31,11 @@ pub struct ParsedBpmn {
 /// Every problem is reported as a [`Diagnostic`]; any error fails the whole
 /// document. Never panics.
 ///
-/// **M1a stub:** the compiler follows in step 3. Until then every input that
-/// passes the XML front end yields zero processes and `no-executable-process`.
 pub fn parse_bpmn(xml: &[u8], opts: &ParseOptions) -> Result<ParsedBpmn, ParseError> {
-    let _document = xml::load(xml, &opts.limits).map_err(|d| ParseError {
+    let document = xml::load(xml, &opts.limits).map_err(|d| ParseError {
         diagnostics: vec![d],
     })?;
-    let mut diagnostics = Collector::new(opts.limits.max_diagnostics);
-    diagnostics.push(Diagnostic {
-        severity: Severity::Warning,
-        code: Code::NoExecutableProcess,
-        message: "no executable process (parser not implemented yet)".into(),
-        element_id: None,
-        line: None,
-        column: None,
-    });
-    if diagnostics.has_errors() {
-        return Err(ParseError {
-            diagnostics: diagnostics.into_diagnostics(),
-        });
-    }
-    Ok(ParsedBpmn {
-        processes: Vec::new(),
-        warnings: diagnostics.into_diagnostics(),
-    })
+    compile::compile(&document, opts)
 }
 
 /// XML namespaces whose extension attributes Agata understands. The three
