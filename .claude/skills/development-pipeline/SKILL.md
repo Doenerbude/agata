@@ -23,6 +23,7 @@ Flags:
 - **Loop limits.** Each feedback loop has a maximum number of rounds (given below). When the limit is hit, stop and ask the user, showing the unresolved findings. Do not loop forever and do not quietly accept.
 - **Progress.** After each stage, tell the user in one or two lines what happened (verdict, counts). Keep the details in the state file.
 - **Git.** Work on a branch `feat/<slug>` (create it from the current branch at the start; the working tree must be clean, otherwise ask). Commit after each green implementation step and after each fix round, using the project's commit attribution. Never push, merge or rewrite history.
+- **Concise output.** Every agent follows its "Output budget" section: as much as needed, as little as possible. Brief agents the same way: give them paths and the facts they need, not a re-telling. Your own progress notes to the user are 1–2 lines per stage. The final report is short and points to the files.
 - **ADRs.** Every significant decision gets its own ADR (ADR-0001). New ADRs start as `Proposed`. Only the user sets them to `Accepted` (at the gate in stage 3 or at the end).
 
 ## Stage 0: Prepare

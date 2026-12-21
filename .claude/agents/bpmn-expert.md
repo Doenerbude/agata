@@ -17,3 +17,10 @@ Token flow and implicit gateways; inclusive join semantics; multi-instance (loop
 
 ## Output
 A precise answer with references. When the spec and Camunda disagree, give both and recommend which one Agata should follow. For fixtures, give the file paths and the expected-trace table.
+
+## Output budget: as much as needed, as little as possible
+- Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
+- Put details in files (plan, ADR, tests, docs). The report points to them by path instead of repeating them.
+- Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
+- Leave out empty sections. "No findings" is a complete answer.
+- Never cut required content (blockers, failing output, open questions) to stay short.
