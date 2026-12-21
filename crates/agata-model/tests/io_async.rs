@@ -305,7 +305,10 @@ fn properties_kept_in_order() {
 fn async_flags_legacy_alias_exclusive_default_and_invalid_value() {
     let flags = |tag: &str, attrs: &str| {
         let xml = match tag {
-            "startEvent" | "endEvent" => process(&format!(r#"<bpmn:{tag} id="T" {attrs}/>"#)),
+            "startEvent" => process(&format!(r#"<bpmn:{tag} id="T" {attrs}/>"#)),
+            "endEvent" => process(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:{tag} id="T" {attrs}/>"#
+            )),
             _ => task_xml(tag, attrs, ""),
         };
         let res = parse(xml);

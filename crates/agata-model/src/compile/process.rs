@@ -7,6 +7,7 @@ use roxmltree::{Document, Node};
 
 use super::flows::compile_flows;
 use super::nodes::compile_nodes;
+use super::validate::validate;
 use super::{Compiled, Sink, to_u32};
 use crate::diagnostics::Code;
 use crate::expr::{Dialect, ExprId, Expression, Owner};
@@ -199,6 +200,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
 
     let graph = compile_nodes(node, ctx, sink, &mut process);
     compile_flows(&graph, ctx, sink, &mut process);
+    validate(at, &graph, sink, &process);
     Compiled {
         process,
         offset: to_u32(at),

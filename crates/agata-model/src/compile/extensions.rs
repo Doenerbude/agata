@@ -78,7 +78,36 @@ pub(super) fn compile(
                 let vendor = vendor_of(child);
                 out.retry_time_cycle = tc.classify("failedJobRetryTimeCycle", &text, base, vendor);
             }
-            _ => {}
+            "connector" | "script" => {
+                let name = child.tag_name().name();
+                let at = child.range().start;
+                tc.error_at(
+                    Code::UnsupportedElement,
+                    format!("<{name}> is not supported"),
+                    at,
+                );
+            }
+            "formData"
+            | "taskListener"
+            | "executionListener"
+            | "field"
+            | "errorEventDefinition" => {
+                let name = child.tag_name().name();
+                let at = child.range().start;
+                tc.warning(
+                    Code::IgnoredExtension,
+                    format!("<{name}> is not executed and is ignored"),
+                    at,
+                );
+            }
+            name => {
+                let at = child.range().start;
+                tc.warning(
+                    Code::UnknownExtension,
+                    format!("<{name}> is unknown and is ignored"),
+                    at,
+                );
+            }
         }
     }
     out

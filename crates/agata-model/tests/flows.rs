@@ -247,9 +247,11 @@ fn unsupported_elements_rejected_with_hint() {
         assert!(d.line.is_some(), "{xml}");
     }
     // A terminate end event is supported.
-    let p = proc(r#"<bpmn:endEvent id="E"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#);
+    let p = proc(
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#,
+    );
     assert!(matches!(
-        p.elements[0].behavior,
+        p.elements[1].behavior,
         Behavior::EndEvent(agata_model::model::EndResult::Terminate)
     ));
 }
@@ -278,7 +280,7 @@ fn inclusive_and_event_based_gateways_parsed_but_rejected() {
 #[test]
 fn data_associations_warn() {
     let p = ok(process(
-        r#"<bpmn:task id="T"><bpmn:dataInputAssociation id="DI"/><bpmn:dataOutputAssociation id="DO"/></bpmn:task>"#,
+        r#"<bpmn:startEvent id="S"/><bpmn:task id="T"><bpmn:dataInputAssociation id="DI"/><bpmn:dataOutputAssociation id="DO"/></bpmn:task><bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#,
     ));
     let got: Vec<_> = p
         .warnings
@@ -466,6 +468,7 @@ fn exclusive_gateway_rules() {
             .unwrap_or_default();
         body += &format!(r#"<bpmn:exclusiveGateway id="X"{attr}/><bpmn:endEvent id="E"/>"#);
         body += &flow("F", "S", "X");
+        body += &flow("FE", "S", "E");
         for (i, c) in conds.iter().enumerate() {
             body += &if *c {
                 cond_flow(&format!("F{i}"), "X", "E", "a")

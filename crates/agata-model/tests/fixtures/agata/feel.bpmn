@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:agata="http://agata.dev/schema/1.0/bpmn" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_Feel" targetNamespace="http://agata.dev/examples">
+  <bpmn:process id="Process_Feel" isExecutable="true">
+    <bpmn:startEvent id="Start" />
+    <bpmn:userTask id="Review" agata:assignee="=reviewer" />
+    <bpmn:exclusiveGateway id="Gateway" default="Flow_Default" />
+    <bpmn:serviceTask id="Work" agata:type="external" agata:topic="=topic" agata:asyncBefore="true">
+      <bpmn:extensionElements>
+        <agata:inputOutput>
+          <agata:inputParameter name="next">=amount + 1</agata:inputParameter>
+        </agata:inputOutput>
+        <agata:failedJobRetryTimeCycle>=R3/PT10M</agata:failedJobRetryTimeCycle>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="Done" />
+    <bpmn:endEvent id="Skipped" />
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="Start" targetRef="Review" />
+    <bpmn:sequenceFlow id="Flow_2" sourceRef="Review" targetRef="Gateway" />
+    <bpmn:sequenceFlow id="Flow_Big" sourceRef="Gateway" targetRef="Work">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=order.amount &gt; 100</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="Flow_Default" sourceRef="Gateway" targetRef="Skipped" />
+    <bpmn:sequenceFlow id="Flow_3" sourceRef="Work" targetRef="Done" />
+  </bpmn:process>
+</bpmn:definitions>

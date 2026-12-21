@@ -183,11 +183,19 @@ fn rejects_overlong_attribute_value_and_text() {
     let long = "v".repeat(max + 1);
     let fits = "v".repeat(max);
 
-    let attr = |v: &str| process(&format!(r#"<bpmn:task id="T" name="{v}" />"#));
+    let attr = |v: &str| {
+        process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:task id="T" name="{v}" />"#
+        ))
+    };
     assert_fatal(&parse(attr(&long)), Code::LimitValueLength);
     assert!(parse(attr(&fits)).is_ok());
 
-    let text = |v: &str| process(&format!("<bpmn:documentation>{v}</bpmn:documentation>"));
+    let text = |v: &str| {
+        process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:documentation>{v}</bpmn:documentation>"#
+        ))
+    };
     assert_fatal(&parse(text(&long)), Code::LimitValueLength);
     assert!(parse(text(&fits)).is_ok());
 

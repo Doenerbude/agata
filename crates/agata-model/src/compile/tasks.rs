@@ -185,49 +185,11 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         (!attr.value().trim().is_empty()).then_some(attr)
     }
 
-    /// Reports vendor attributes outside `known` and walks `extensionElements`.
+    /// Reports vendor attributes outside `known`. Extension children are
+    /// classified by `extensions::compile`.
     fn audit(&mut self, known: &[&[&str]]) {
         let known: Vec<&str> = known.iter().flat_map(|k| k.iter().copied()).collect();
         audit_attributes(self.node, &known, IGNORED_ATTRS, self.sink);
-        for ext in self
-            .node
-            .children()
-            .filter(|n| n.is_element() && is_bpmn(*n, "extensionElements"))
-        {
-            for child in ext.children().filter(|n| n.is_element()) {
-                let Some(uri) = child.tag_name().namespace() else {
-                    continue;
-                };
-                if VendorNs::from_uri(uri).is_none() {
-                    continue;
-                }
-                let name = child.tag_name().name();
-                let at = child.range().start;
-                match name {
-                    "connector" | "script" => self.error_at(
-                        Code::UnsupportedElement,
-                        format!("<{name}> is not supported"),
-                        at,
-                    ),
-                    "formData"
-                    | "taskListener"
-                    | "executionListener"
-                    | "field"
-                    | "errorEventDefinition" => self.warning(
-                        Code::IgnoredExtension,
-                        format!("<{name}> is not executed and is ignored"),
-                        at,
-                    ),
-                    // Step 7.
-                    "inputOutput" | "properties" | "failedJobRetryTimeCycle" => {}
-                    _ => self.warning(
-                        Code::UnknownExtension,
-                        format!("<{name}> is unknown and is ignored"),
-                        at,
-                    ),
-                }
-            }
-        }
     }
 
     /// `camunda:type`, `class`, `delegateExpression` or `expression`
