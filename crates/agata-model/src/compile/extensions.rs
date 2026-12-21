@@ -5,7 +5,7 @@ use roxmltree::{Children, Node};
 
 use super::Sink;
 use super::process::Context;
-use super::tasks::Tc;
+use super::tasks::{Content, Tc};
 use crate::diagnostics::{Code, quote};
 use crate::expr::ExprId;
 use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
@@ -76,7 +76,13 @@ pub(super) fn compile(
             "failedJobRetryTimeCycle" => {
                 let (text, base) = text_of(child);
                 let vendor = vendor_of(child);
-                out.retry_time_cycle = tc.classify("failedJobRetryTimeCycle", &text, base, vendor);
+                out.retry_time_cycle = tc.classify(
+                    Content::FreeText,
+                    "failedJobRetryTimeCycle",
+                    &text,
+                    base,
+                    vendor,
+                );
             }
             "connector" | "script" => {
                 let name = child.tag_name().name();
@@ -236,6 +242,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 continue;
             }
+            self.check_identifier("a property name", name, at);
             let value = property.attribute("value").unwrap_or_default();
             out.push((name.to_owned(), value.to_owned()));
         }
@@ -310,6 +317,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             );
             return None;
         }
+        self.check_identifier("a parameter name", name, at);
         Some(IoParam {
             name: name.to_owned(),
             value: self.mapping_value(param),
@@ -390,6 +398,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 continue;
             }
+            self.check_identifier("a map key", key, child.range().start);
             frame.key = Some(key.to_owned());
             return Some(self.content(child));
         }
@@ -412,7 +421,13 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         let Some(first) = nested.next() else {
             let (text, base) = text_of(node);
             let value = self
-                .classify("a parameter value", &text, base, vendor_of(node))
+                .classify(
+                    Content::FreeText,
+                    "a parameter value",
+                    &text,
+                    base,
+                    vendor_of(node),
+                )
                 .map_or(MappingValue::Null, MappingValue::Expr);
             return Step::Value(value);
         };

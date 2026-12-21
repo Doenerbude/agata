@@ -409,3 +409,30 @@ fn get_accessors_return_none_out_of_range() {
     assert!(p.get_flow(FlowIdx(99)).is_none());
     assert!(p.get_expression(ExprId(99)).is_none());
 }
+
+/// NFR-15: with `max_diagnostics` 0 or 1, a document whose errors were dropped
+/// still fails, with a single `too-many-diagnostics` error.
+#[test]
+fn dropped_unsafe_literal_errors_still_fail_the_document() {
+    // A warning comes first in the document, then two unsafe literals.
+    let xml = process(
+        r#"<bpmn:startEvent id="S" camunda:bogus="x"/>
+<bpmn:userTask id="U1" camunda:assignee="a&#x9B;"/>
+<bpmn:userTask id="U2" camunda:assignee="b&#x9B;"/>"#,
+    );
+    for (max, kept) in [(0, vec![]), (1, vec![Code::UnknownExtension])] {
+        let res = with_limits(
+            xml.clone(),
+            Limits {
+                max_diagnostics: max,
+                ..Limits::default()
+            },
+        );
+        let all = res.unwrap_err().diagnostics;
+        let codes: Vec<_> = all.iter().map(|d| d.code).collect();
+        let mut expected = kept;
+        expected.push(Code::TooManyDiagnostics);
+        assert_eq!(codes, expected, "max {max}: {all:#?}");
+        assert_eq!(all.last().unwrap().severity, Severity::Error);
+    }
+}
