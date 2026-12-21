@@ -9,6 +9,8 @@ Read `docs/02-requirements.md` (requirement IDs), `docs/03-architecture.md` and 
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny check                                               # advisories, licenses, bans, sources (ADR-0028)
+cargo audit                                                    # lockfile advisories
 docker compose -f deploy/docker-compose.yml up -d postgres     # PostgreSQL on :5432 (agata/agata)
 cargo run --bin agata                                          # engine on :8080
 cd web && npm run dev | npm run build | npm run lint           # UI on :5173
