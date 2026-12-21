@@ -654,3 +654,172 @@ fn non_ascii_ids_topics_and_emoji_text_are_kept() {
     };
     assert_eq!(expr(&p, value).source, emoji);
 }
+
+fn task_row(
+    label: &'static str,
+    tag: &'static str,
+    field: &'static str,
+    attrs: &'static str,
+) -> UnsafeRow {
+    let xml = move |v: &str| task_xml(tag, &attrs.replace("{}", v), "");
+    (label, "T", field, Box::new(xml))
+}
+
+fn performer_row(label: &'static str, tag: &'static str, text: &'static str) -> UnsafeRow {
+    let xml = move |v: &str| {
+        let inner = format!(
+            "<bpmn:{tag}><bpmn:resourceAssignmentExpression><bpmn:formalExpression>{}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></bpmn:{tag}>",
+            text.replace("{}", v)
+        );
+        task_xml("userTask", "", &inner)
+    };
+    (label, "T", tag, Box::new(xml))
+}
+
+/// DEP-3, NFR-15 (S-1): a literal topic with control or invisible characters is
+/// rejected, without a `missing-attribute` cascade.
+#[test]
+fn literal_topic_with_unsafe_characters_is_rejected() {
+    const ATTRS: &str = r#"camunda:type="external" camunda:topic="{}""#;
+    assert_unsafe_literals_rejected(&[
+        task_row("serviceTask topic", "serviceTask", "topic", ATTRS),
+        task_row("businessRuleTask topic", "businessRuleTask", "topic", ATTRS),
+    ]);
+}
+
+/// DEP-3, NFR-15 (S-2): the same for the other identifier-like attributes.
+#[test]
+fn literal_identifiers_with_unsafe_characters_are_rejected() {
+    let initiator = |v: &str| {
+        process(&format!(
+            r#"<bpmn:startEvent id="Start" camunda:initiator="{v}"/>"#
+        ))
+    };
+    let brt = "businessRuleTask";
+    let user = "userTask";
+    assert_unsafe_literals_rejected(&[
+        task_row(
+            "decisionRef",
+            brt,
+            "decisionRef",
+            r#"camunda:decisionRef="{}""#,
+        ),
+        task_row(
+            "decisionRefTenantId",
+            brt,
+            "decisionRefTenantId",
+            r#"camunda:decisionRef="d" camunda:decisionRefTenantId="{}""#,
+        ),
+        task_row(
+            "decisionRefVersionTag",
+            brt,
+            "decisionRefVersionTag",
+            r#"camunda:decisionRef="d" camunda:decisionRefBinding="versionTag" camunda:decisionRefVersionTag="{}""#,
+        ),
+        task_row(
+            "resultVariable",
+            brt,
+            "resultVariable",
+            r#"camunda:decisionRef="d" camunda:resultVariable="{}""#,
+        ),
+        ("initiator", "Start", "initiator", Box::new(initiator)),
+        task_row("formKey", user, "formKey", r#"camunda:formKey="{}""#),
+        task_row("formRef", user, "formRef", r#"camunda:formRef="{}""#),
+        task_row("assignee", user, "assignee", r#"camunda:assignee="{}""#),
+        task_row(
+            "candidateUsers item",
+            user,
+            "candidateUsers",
+            r#"camunda:candidateUsers="x, {}""#,
+        ),
+        task_row(
+            "candidateGroups item",
+            user,
+            "candidateGroups",
+            r#"camunda:candidateGroups="{},y""#,
+        ),
+        performer_row("humanPerformer", "humanPerformer", "{}"),
+        performer_row("potentialOwner user()", "potentialOwner", "user({})"),
+        performer_row(
+            "potentialOwner group()",
+            "potentialOwner",
+            "group(g), group({})",
+        ),
+    ]);
+}
+
+/// ADR-0023: expression sources keep their line breaks.
+#[test]
+fn expressions_with_newlines_are_kept() {
+    let (p, _) = ok_task(
+        "serviceTask",
+        r#"camunda:type="external" camunda:topic="${a&#10;}""#,
+        "",
+    );
+    assert_eq!(expr(&p, external(&p).topic).source, "${a\n}");
+    let (p, _) = ok_task("userTask", r#"camunda:assignee="=a&#10;+b""#, "");
+    let Behavior::UserTask(user) = behavior(&p, "T") else {
+        panic!("not a user task");
+    };
+    assert_eq!(expr(&p, user.assignee.unwrap()).source, "a\n+b");
+}
+
+/// DEP-3: values and names are free text, not identifiers.
+#[test]
+fn free_text_with_newlines_and_joiners_is_kept() {
+    let text = "&#10;x&#10;y \u{1F469}\u{200D}\u{1F4BB} \u{2764}\u{FE0F}";
+    let ext = format!(
+        r#"<bpmn:extensionElements>
+<camunda:inputOutput>
+<camunda:inputParameter name="a">{text}</camunda:inputParameter>
+<camunda:inputParameter name="l"><camunda:list><camunda:value>{text}</camunda:value></camunda:list></camunda:inputParameter>
+<camunda:outputParameter name="m"><camunda:map><camunda:entry key="k">{text}</camunda:entry></camunda:map></camunda:outputParameter>
+</camunda:inputOutput>
+<camunda:properties><camunda:property name="p" value="{text}"/></camunda:properties>
+<camunda:failedJobRetryTimeCycle>PT5M,&#10;PT10M</camunda:failedJobRetryTimeCycle>
+</bpmn:extensionElements>"#
+    );
+    let xml = definitions(&format!(
+        r#"<bpmn:process id="P" isExecutable="true" name="n&#x200D;m">
+<bpmn:startEvent id="S"/>
+<bpmn:serviceTask id="T" name="n&#x200D;m" camunda:type="external" camunda:topic="t">{ext}</bpmn:serviceTask>
+</bpmn:process>"#
+    ));
+    let p = parse(xml).unwrap().processes.remove(0);
+    assert_eq!(p.name.as_deref(), Some("n\u{200D}m"));
+    let task = &p.elements[p.by_id["T"].0 as usize];
+    assert_eq!(task.name.as_deref(), Some("n\u{200D}m"));
+    assert_eq!(task.io.inputs.len(), 2);
+    assert_eq!(task.io.outputs.len(), 1);
+    assert!(task.properties[0].1.contains("x\ny \u{1F469}\u{200D}"));
+    let cycle = expr(&p, task.retry_time_cycle.unwrap());
+    assert_eq!(cycle.source, "PT5M,\nPT10M");
+}
+
+/// DEP-3: surrounding whitespace is trimmed before the check.
+#[test]
+fn surrounding_newlines_of_literals_are_trimmed() {
+    let ext = r#"<bpmn:extensionElements>
+<camunda:inputOutput><camunda:inputParameter name="&#10;i&#10;">1</camunda:inputParameter></camunda:inputOutput>
+<camunda:properties><camunda:property name="&#10;p&#10;"/></camunda:properties>
+</bpmn:extensionElements>"#;
+    let (p, _) = ok_task(
+        "serviceTask",
+        r#"camunda:type="external" camunda:topic="&#10;t&#10;""#,
+        ext,
+    );
+    assert_eq!(expr(&p, external(&p).topic).source, "t");
+    let task = &p.elements[p.by_id["T"].0 as usize];
+    assert_eq!(task.io.inputs[0].name, "i");
+    assert_eq!(task.properties[0].0, "p");
+    let (p, _) = ok_task(
+        "businessRuleTask",
+        r#"camunda:decisionRef="&#10;d&#10;" camunda:resultVariable="&#10;r&#10;""#,
+        "",
+    );
+    let Behavior::BusinessRuleTask(BusinessRule::Decision(d)) = behavior(&p, "T") else {
+        panic!("not a decision task");
+    };
+    assert_eq!(expr(&p, d.decision).source, "d");
+    assert_eq!(d.result_variable.as_deref(), Some("r"));
+}

@@ -7,6 +7,7 @@ use roxmltree::{Document, Node};
 
 use super::flows::compile_flows;
 use super::nodes::compile_nodes;
+use super::tasks::check_identifier;
 use super::validate::validate;
 use super::{Compiled, Sink, to_u32};
 use crate::diagnostics::{Code, is_unsafe_char, quote};
@@ -183,10 +184,15 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         }),
     };
 
+    let version_tag = vendor_attr(node, "versionTag");
+    if let Some(tag) = version_tag {
+        check_identifier(sink, eid, "attribute 'versionTag'", tag, at);
+    }
+
     let mut process = CompiledProcess {
         key: id.unwrap_or_default().to_owned(),
         name: node.attribute("name").map(str::to_owned),
-        version_tag: vendor_attr(node, "versionTag").map(str::to_owned),
+        version_tag: version_tag.map(str::to_owned),
         history_ttl_days,
         startable_in_tasklist,
         elements: Vec::new(),
