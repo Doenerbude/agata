@@ -6,6 +6,7 @@
 mod flows;
 mod nodes;
 mod process;
+mod tasks;
 
 use crate::ParsedBpmn;
 use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity};
@@ -128,7 +129,7 @@ pub(crate) fn compile(
     opts: &ParseOptions,
 ) -> Result<ParsedBpmn, ParseError> {
     let mut sink = Sink::new(opts.limits.max_diagnostics);
-    let mut processes = process::compile_document(doc, &opts.limits, &mut sink);
+    let mut processes = process::compile_document(doc, opts, &mut sink);
 
     // Document order: diagnostics sorted by offset (stable).
     sink.items.sort_by_key(|p| p.offset);

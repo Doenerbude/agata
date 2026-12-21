@@ -60,10 +60,10 @@ pub enum Behavior {
     /// A none intermediate throw event: passes through (owner decision Q1).
     IntermediateThrowEvent,
     Gateway(GatewayKind),
-    // The task variants gain their definitions in step 6.
-    ServiceTask,
-    UserTask,
-    BusinessRuleTask,
+    /// An external task; Java delegates map here too (ADR-0025).
+    ServiceTask(ExternalTaskDef),
+    UserTask(UserTaskDef),
+    BusinessRuleTask(BusinessRule),
     ManualTask,
     Task,
 }
@@ -90,7 +90,88 @@ pub struct SequenceFlow {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartEventDef {}
+pub struct StartEventDef {
+    /// `camunda:initiator`: the variable that receives the starting user.
+    pub initiator: Option<String>,
+    pub form: Option<FormDef>,
+}
+
+/// A task handled by external workers, fetched by `topic`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTaskDef {
+    pub topic: ExprId,
+    pub origin: TopicOrigin,
+    /// `camunda:taskPriority`.
+    pub priority: Option<ExprId>,
+}
+
+/// Where an external task's topic came from (ADR-0025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TopicOrigin {
+    /// `camunda:type="external"` with `camunda:topic`.
+    External,
+    /// `camunda:class`.
+    JavaClass,
+    /// `camunda:delegateExpression`.
+    DelegateExpression,
+    /// `camunda:expression`.
+    Expression,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserTaskDef {
+    pub assignee: Option<ExprId>,
+    pub candidate_users: Vec<ExprId>,
+    pub candidate_groups: Vec<ExprId>,
+    pub due_date: Option<ExprId>,
+    pub follow_up_date: Option<ExprId>,
+    pub priority: Option<ExprId>,
+    pub form: Option<FormDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FormDef {
+    /// `camunda:formKey`.
+    Key(ExprId),
+    /// `camunda:formRef` with its binding.
+    Ref { form_id: ExprId, binding: Binding },
+}
+
+/// Which version of a form or decision is used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Binding {
+    Latest,
+    Deployment,
+    Version(ExprId),
+    VersionTag(ExprId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BusinessRule {
+    /// `camunda:decisionRef`.
+    Decision(DecisionRefDef),
+    /// An external task or a mapped Java delegate.
+    External(ExternalTaskDef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRefDef {
+    pub decision: ExprId,
+    pub binding: Binding,
+    pub tenant_id: Option<ExprId>,
+    pub result_variable: Option<String>,
+    pub map_result: MapDecisionResult,
+}
+
+/// `camunda:mapDecisionResult`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapDecisionResult {
+    SingleEntry,
+    SingleResult,
+    CollectEntries,
+    #[default]
+    ResultList,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndResult {
