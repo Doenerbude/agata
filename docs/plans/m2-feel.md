@@ -1,0 +1,175 @@
+# M2: FEEL expressions – feature split
+
+## 1. Goal & scope
+
+Expressions in BPMN models are checked at deployment and can be evaluated by the engine core (M3) without I/O and within fixed limits.
+
+| Req | Prio | Covered by |
+|---|---|---|
+| ENG-12 (FEEL part) | M | Features 1–4 |
+| DMN-2 | M | Features 1–3; the rest with the DMN milestone (ADR-0038) |
+| ENG-13 | M | Feature 4 evaluates mappings; applying them to scopes is M3 |
+| VAR-1 | M | Value conversion in feature 4; storage is M4 |
+| ENG-21 | S | Feature 5 |
+| NFR-15 | M | Limits in every feature |
+| NFR-14 | S | Feature 5 supplies the data; the CLI command is not part of M2 |
+
+**Out of scope:** decision tables and unary tests, JavaScript, timer scheduling, process execution, variable storage, the `migrate check` command.
+
+## 2. Crates
+
+```
+agata-engine::expr ──► agata-model   (expression table, diagnostics)
+        └────────────► agata-feel    (new: number, value, syntax, eval, builtins, juel; no I/O)
+```
+
+`agata-feel` does not depend on `agata-model`. `agata-engine` compiles the table and maps positions (ADR-0022 point 3, ADR-0036).
+
+## 3. Features
+
+Order: 1 → 2 → 3 → 4 → 5. Feature 4 needs only 1 and 2, so it can be done before 3 if M3 is urgent.
+
+### Feature 1
+
+**FEEL core: numbers, parser, evaluator** (ENG-12, DMN-2, NFR-15; ADR-0033, 0034, 0036, 0037, 0038)
+
+Scope:
+- the `agata-feel` crate, with `Number` and `Value`
+- lexer and parser with byte positions: literals, names (backquotes, known names), arithmetic, comparison, three-valued logic, `if`, `between`, `in`, ranges, paths, lists, contexts
+- the evaluator with warnings, steps, depth and weight
+- the TCK download script (pinned commit), the runner with its list of expected failures, and the CI job
+
+Out: date values, loops, filters, built-in functions except `not`.
+
+```rust
+pub struct Names { /* known multi-word names */ }
+pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, CompileError>;
+pub struct CompileError { pub kind: CompileErrorKind, pub span: Range<usize>, pub message: String }
+
+pub trait Variables { fn get(&self, name: &str) -> Option<Value>; }
+pub struct EvalContext<'a> { pub variables: &'a dyn Variables, pub limits: &'a Limits }
+impl Expr { pub fn evaluate(&self, cx: &EvalContext<'_>) -> Result<Evaluated, LimitExceeded>; }
+pub struct Evaluated { pub value: Value, pub warnings: Vec<Warning> }
+```
+
+Tests:
+- numbers: 34 digits, half-even, exponent bounds, `1e999999999` without allocation
+- operator precedence and spans of syntax errors (DMN 1.3 §10.3.1)
+- the ternary logic tables (TCK 0064–0066, 0106, 0107) and equality across types (0068)
+- arithmetic without dates (0100), `if` (0032), `between` (0071), `in` (0072)
+- limits: 64 KiB of `(`, `-`, `[`, `{a:` and `1+` on a 2 MiB stack
+- proptest: the parser never panics
+- benchmark: a typical condition
+
+### Feature 2
+
+**Dates, times and durations; `chrono` removed** (ENG-12, ENG-20 in part, NFR-10; ADR-0035)
+
+Scope:
+- date, time, date and time, both duration types, `@"…"`, their properties and arithmetic
+- the conversion functions `date`, `time`, `date and time`, `duration`, `years and months duration`
+- `now` and `today` from the evaluation context
+- `Clock` on jiff; the `chrono` dependency, the `sqlx` feature and the `deny.toml` exception removed
+
+Out: timer cycles and cron (M1b/M5), the mapping to `timestamptz` (M4).
+
+```rust
+// EvalContext gains: now (instant) and time zone. Exact jiff types: check the 1.1 docs.
+```
+
+Tests:
+- TCK 0093, 0074, 1115–1117, 1120, 1121, 1148, 1149 and the date part of 0100
+- DST gap and overlap in Berlin; leap days; adding a month to January 31
+- years beyond 9999 give `null` with a warning
+- `now()` returns the same value twice within one evaluation
+- `cargo deny check` passes without the exception
+
+### Feature 3
+
+**Iteration and built-in functions** (DMN-2, NFR-15; ADR-0037, 0038)
+
+Scope:
+- `for` (with `partial`), `some`, `every`, filters, `instance of`, named arguments
+- built-in functions for strings, numbers, lists, contexts, dates and ranges
+- the final TCK list, with a reason for each entry
+
+Out: `function(…)`, `sort` with a function argument, unary tests.
+
+Tests:
+- TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
+- the loop and doubling attacks from ADR-0037; dropping the largest allowed value does not overflow the stack
+- regex: a pattern that is too large, back-references, a slow pattern on long input
+- worst case at `max_steps`: at most 1 s in a release build, otherwise adjust the default
+
+### Feature 4
+
+**Expressions in the engine** (ENG-12, ENG-13, VAR-1, DEP-3, NFR-15; ADR-0036)
+
+Scope:
+- `agata_engine::expr`: compiles the table and reports all errors of a model with line and offset
+- strict conditions, mapping values, typed targets
+- `Value` to and from variables (ADR-0034 points 5 and 6)
+- evaluated identifiers (topic, assignee, candidates, references, keys, tenant) pass the same check as literals. `agata-model` makes that check public. This closes the open item in `m1-deferred.md`; M3 must use these functions.
+- until feature 5, JUEL entries compile to "not translated"
+
+```rust
+pub struct CompiledExpressions { /* parallel to CompiledProcess::expressions */ }
+pub fn compile_expressions(p: &CompiledProcess, o: &ExprOptions) -> (CompiledExpressions, Vec<Diagnostic>);
+impl CompiledExpressions {
+    pub fn condition(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<bool, ExprError>;
+    pub fn value(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<Evaluated, ExprError>;
+    pub fn identifier(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<String, ExprError>;
+}
+```
+
+Tests:
+- error positions with a leading `=`, several lines and XML escapes (approximate, ADR-0023)
+- conditions returning null, a number or a string fail and carry the warnings
+- number round trips: `i64` limits, 0.1, 34 digits; dates; contexts
+- an evaluated topic with a bidi character is rejected; the source never appears as a value
+- fixture `agata/feel.bpmn` compiles; time to compile 1,000 expressions is recorded
+
+### Feature 5
+
+**JUEL translation** (ENG-21, NFR-14, DEP-5; ADR-0039)
+
+Scope: the JUEL parser, the translator, composite text, `strict_expressions`, the diagnostics, the FEEL text for `migrate check`. Needs `string join` and `get value` from feature 3.
+
+Tests:
+- one test per row of the ADR-0039 table, and one per untranslatable construct
+- result pairs (JUEL in Camunda 7 vs Agata) for null, strings holding numbers and `empty`: equal, or an error
+- an unknown variable is an error for JUEL and a warning for FEEL
+- the `camunda7/*.bpmn` fixtures: `${amount < 1000}` works, `${payments.charge(order)}` is reported
+- limits and proptest as for FEEL; the translated text is at most 64 KiB
+
+## 4. Decisions → ADRs
+
+| ADR | Decision |
+|---|---|
+| [0033](../adr/0033-own-feel-implementation.md) | Own implementation, not DSNTK |
+| [0034](../adr/0034-feel-numbers-decimal128.md) | 34-digit decimals on `bigdecimal` |
+| [0035](../adr/0035-jiff-for-dates.md) | `jiff` replaces `chrono` |
+| [0036](../adr/0036-feel-error-semantics.md) | Deployment errors, `null` with warnings, strict conditions |
+| [0037](../adr/0037-feel-resource-limits.md) | Deterministic limits |
+| [0038](../adr/0038-feel-scope-and-conformance.md) | Scope, names, TCK |
+| [0039](../adr/0039-juel-to-feel-translation.md) | JUEL translation rules |
+
+Doc changes (done): architecture §3.4 (decimal results), §3.5 (where compilation happens, "AST rewriter" → FEEL text), §12 (M2 row without DSNTK); requirements §5 (FEEL/DMN row).
+
+## 5. Decided questions
+
+**Q1. How is a time or duration stored when a mapping produces one?** As an ISO 8601 string such as `"PT1H"`; expressions read it back with `duration(x)` (owner, 2026-12-22; ADR-0034 point 7).
+
+## 6. Risks
+
+1. **Effort of the built-in functions.** The TCK list shows progress; feature 4 does not depend on feature 3.
+2. **Limits are estimates.** Feature 3 measures them; they are configurable.
+3. **JUEL behavior** is written down from knowledge of Camunda 7 and has not been checked against a running engine. Feature 5 starts by checking the ADR-0039 table against the Camunda 7 source.
+4. **`bigdecimal` edge cases** (`exp`, `log`, large powers): `log` may need our own code. Feature 3 decides from TCK 0052 and 0053.
+5. **TCK license**: the README and the license file disagree, so CI downloads the cases instead of copying them (ADR-0038).
+
+## 7. Weakest points
+
+1. **Strict conditions** may cause many incidents in migrated models. If so: an option per deployment, not a softer default.
+2. **Heap-allocated numbers** could be slow in large decision tables. If so: replace the inside of `Number`.
+3. **Hand-written parser**: names and ranges (`]a..b[`) make FEEL's grammar ambiguous in places. If the TCK shows trouble: compare with DSNTK's grammar.
