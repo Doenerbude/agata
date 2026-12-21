@@ -169,12 +169,18 @@ impl ParseError {
 pub(crate) const MAX_QUOTE: usize = 120;
 
 /// Whether `c` must not reach a log or a terminal as is: control characters
-/// (C0, DEL, C1) and bidirectional formatting characters.
+/// (C0, DEL, C1), bidirectional formatting characters, and invisible or
+/// line-separating characters.
 pub(crate) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
+            // bidi formatting
             '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            // invisible, line and paragraph separators, filler characters
+            | '\u{200B}'..='\u{200D}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
+            | '\u{180E}' | '\u{3164}' | '\u{115F}' | '\u{1160}'
         )
 }
 

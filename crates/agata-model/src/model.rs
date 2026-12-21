@@ -38,6 +38,21 @@ pub struct CompiledProcess {
 }
 
 impl CompiledProcess {
+    /// The element at `idx`, or `None` if `idx` is out of range.
+    pub fn get_element(&self, idx: ElementIdx) -> Option<&Element> {
+        self.elements.get(idx.0 as usize)
+    }
+
+    /// The flow at `idx`, or `None` if `idx` is out of range.
+    pub fn get_flow(&self, idx: FlowIdx) -> Option<&SequenceFlow> {
+        self.flows.get(idx.0 as usize)
+    }
+
+    /// The expression with `id`, or `None` if `id` is out of range.
+    pub fn get_expression(&self, id: ExprId) -> Option<&Expression> {
+        self.expressions.get(id.0 as usize)
+    }
+
     /// The element at `idx`. Panics if `idx` is not from this process.
     pub fn element(&self, idx: ElementIdx) -> &Element {
         &self.elements[idx.0 as usize]
