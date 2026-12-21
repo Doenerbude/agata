@@ -2,7 +2,7 @@
 
 - **Milestone:** M1 (docs/03-architecture.md §12). This run implements **M1a**. **M1b** is planned together with M5 (§8).
 - **Branch:** `feat/m1-bpmn-parser`
-- **Status:** Revised after challenge round 1 (`m1-bpmn-parser.challenge-r1.md`, verdict REWORK) and round 2 (PROCEED WITH CHANGES; rows R2-x). See §6 for how each finding was resolved.
+- **Status:** Revised after challenge round 1 (`m1-bpmn-parser.challenge.md`, verdict REWORK) and round 2 (PROCEED WITH CHANGES; rows R2-x). See §6 for how each finding was resolved.
 - **ADRs (Proposed, revised):**
   - [0021](../adr/0021-roxmltree-hardened-xml-parsing.md) pre-scan + roxmltree, limits, positions
   - [0022](../adr/0022-compiled-process-model-and-format.md) arena model + expression table, byte format deferred to M4
@@ -421,40 +421,9 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 
 ---
 
-## 6. Resolution of challenge rounds 1 and 2
+## 6. Challenge resolutions
 
-| Finding | Resolution |
-|---|---|
-| DA-1 BLOCKER: attribute and xmlns DoS | quick-xml pre-scan with per-element and per-document attribute limits, a namespace limit (metric revised in R2-2), depth, element and value-length limits (ADR-0021, §2.4); tests 13–18; memory measured in step 2; "tens of MB" claim corrected |
-| DA-2 BLOCKER: 17 steps | Split: M1a has 8 steps (§4), using the DA's cut. M1b is in §8. The codec moves to M4 (§9) |
-| DA-3 MAJOR: format, recompile, skew, decode | → **M4**. ADR-0022 point 5 lists the four questions the M4 ADR must answer; ADR-0025 records the topic-stability dependency |
-| DA-4 MAJOR: string and expansion limits | `max_name_len`, `max_id_len`, `max_attr_value_len`/`max_text_len`, `max_list_items`, `max_expressions`; messages and errors interned (ADR-0022, from M1b); positions without a per-line index (O(k) memory) |
-| DA-5 MAJOR: model before engine | (a) multi-instance body identity, (c) multi-instance retry and (d) inclusive reachability → M1b/M5 or when enabled; (b) `Owner::{Process, Element, Flow}` in M1a |
-| DA-6 minor: ADR-0023 | (a) the Zeebe difference is stated; (b) `=` first, plus the full-wrap rule for conditions (tests 36, 39); (c) `offset` is stored (test 37); (d) the override is listed as a rejected alternative |
-| DA-7 minor: depth/recursion | Pre-scan rejects at depth 65 on any input size; test 17 uses 10 MiB on a 2 MiB stack; iterative walks (test 88); list/map recursion bounded by depth |
-| DA-8 minor: flaky timing | No wall-clock asserts; inputs sized so superlinear behavior would be obvious; 10 s guard |
-| DA-9 minor: chrono/WASM | No chrono in M1a. Timer syntax is M1b, with a note to use a hand-written parser or a local `chrono` with `default-features = false` |
-| DA-10 minor: factual errors | The ADR-0021 255/text claim is corrected; Q3 is rewritten (the topic is an expression); NFR-7 is marked "interpreted", and NFR-15 is proposed |
-| DA-11 minor: Camunda deviations | Boolean rules (ADR-0024 point 5); `no-executable-process` is a warning; send task/message throw → M1b and APPROVE (Q1); message-start uniqueness → M1b (in the document) and M4 (across deployments) |
-| DA-12 minor: columns, CR | UTF-16 columns; a lone `\r` is a line break (tests 5, 6) |
-| **R2-1 MAJOR: text limit bypass (W2/W3)** | The pre-scan sums `Text`/`GeneralRef`/`CData` lengths per run between tags (§2.4); `max_expr_len` is checked on the merged string in `expr::classify_*`; tests 18a, 18b, 41a; ADR-0021 records which limits apply per token and which per merged run; M2 hand-over note added (§9a) |
-| R2-2 minor: namespace metric | A per-document count is replaced by `max_ns_in_scope` (64) plus `max_ns_decls_per_element` (32); test 15 updated, plus a harmless-file test; ADR-0021 copy-cost sentence corrected |
-| R2-3 minor: fixture review timing | The bpmn-expert review moves to step 8, where `order-m1a.bpmn` is first used |
-| BX-1 `isExecutable` | Adopted (ADR-0024 point 1; tests 25–30). Fixture uses `isExecutable="true"` |
-| BX-2 defaults and conditions | Adopted: exclusive-gateway errors, activity warnings, event conditions kept, `default` placement, outgoing order, empty conditions (rules 7–11; tests 47, 55–61) |
-| BX-3 I/O matrix | M1a rows adopted (rule 14, test 77). Catch, boundary and multi-instance rows → M1b |
-| BX-4 expressions | Adopted: `=` warning on camunda/operaton attributes, script languages rejected, `camunda:resource`/`xsi:type`, the `\${` note for M2, field lists (ADR-0023) |
-| BX-5 Q1/Q3 | Q1: none throw included, conditional on APPROVE; send task/message throw → M1b. Q3: the topic is an expression; `errorCode` is literal (M1b) |
-| BX-6.1 none + timer start, message names across processes | → M1b (timer and message starts do not exist in M1a) |
-| BX-6.3 `errorRef` warning, QName `messageRef` | → M1b |
-| BX-6.4/6.5 boundary rules | → M1b (kept as they are) |
-| BX-6.6 multi-instance rules and aliases | → M1b |
-| BX-6.7 timers | → M1b |
-| BX-6.8 booleans | Adopted (ADR-0024 point 5) |
-| BX-6.9 receive task message optional | → M1b |
-| BX-6.10 `humanPerformer`/`potentialOwner` | Adopted (rule 13, test 69) |
-| BX-6.11 explicit classification | Adopted: `initiator`, start-event form, `isStartableInTasklist` stored; job/task priority and `errorEventDefinition` warn |
-| BX test changes | 21 → test 26 (inverted); 22 → test 28; 53 → tests 58/59; new tests 47, 61, 69; multi-instance/timer/`errorRef`/`tns:`/receive tests → M1b; the kitchen sink uses a signal throw |
+The resolution table for challenge rounds 1–3 is in [m1-bpmn-parser.challenge.md](m1-bpmn-parser.challenge.md).
 
 ---
 
@@ -487,52 +456,11 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 
 ---
 
-## 8. M1b – deferred (plan together with M5)
+## 8. Deferred scope
 
-The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-expert carried forward:
-
-- **Model:** interned `messages`/`errors` tables (ADR-0022 point 1); the element identity of the multi-instance body as a scope (§3.3; boundary events on a multi-instance activity attach to the body); `MultiInstance.retry_time_cycle`.
-- **Events:**
-  - message start (literal name, unique across all processes in the document; uniqueness across deployments is M4);
-  - timer start (none + timer start together, or two timer starts → error, C7 l.987–996);
-  - error end (missing `errorRef` → error; unresolved `errorRef` → warning, and the ref text becomes the code; `errorCode` is literal, `${x}` kept literally);
-  - intermediate message and timer catch;
-  - `messageRef` resolved as a QName (`tns:` mapped to `targetNamespace`);
-  - receive task with an optional message;
-  - message throw, message end and send task: pass-through without an implementation, external with `camunda:type="external"` (Q1).
-- **Boundary events:** attached to an activity in the same container; `cancelActivity` defaults to true; non-interrupting error → error; error without a ref catches all; `errorCodeVariable`/`errorMessageVariable`; no incoming flows.
-- **Timers:**
-  - exactly one of date, duration or cycle;
-  - warn on `timeCycle` for an interrupting boundary or a catch event;
-  - `xs:duration` (`PnW` only on its own, fractional seconds allowed);
-  - cycles `R[n]/start/dur`, `R[n]/dur/end`, `R[n]/dur`;
-  - Quartz cron with 6–7 fields;
-  - hand-written parser, or a local `chrono` with `default-features = false` (WASM).
-- **Containers:** an embedded subprocess has exactly one none start event, and flows must not cross scopes; event subprocesses are rejected; call activity `calledElement` with binding, version, versionTag and tenant, `camunda:in`/`out` (`all`, `source`/`target`, `sourceExpression`, `local`, `businessKey`), and `variableMappingClass`/`caseRef` rejected.
-- **Multi-instance:**
-  - `loopCardinality` together with a collection → warning, and cardinality wins; neither → error;
-  - `elementVariable` without a collection → error;
-  - the `loopDataInputRef`/`inputDataItem@name` aliases;
-  - `camunda:collection` is a variable name when it contains no `{`;
-  - outputs on a multi-instance activity → error;
-  - `agata:outputCollection`/`outputElement`;
-  - async flags on the body.
-- **I/O matrix rows:** intermediate catch events allow input and output; boundary events and event subprocesses allow neither; a multi-instance activity allows input, and output is an error.
-- **Tests and fixtures:** the full order-fulfillment fixture with events, a subprocess with multi-instance and a call activity; a golden JSON file; the multi-process fixture.
-
-## 9. Deferred to M4
-
-- The persisted format ADR (ADR-0022 point 5 a–d): which source is authoritative, version skew, an encoding-stability guard with committed blobs, and validating indices on decode. Also `encode`/`decode` and the `compiled_format` value.
-- The deploy layer rejects a deployment that has no definitions (it complements the `no-executable-process` warning).
-- Message-start name uniqueness across deployments.
+M1b (planned together with M5), the M4 items and the M2 hand-over notes are in [m1-deferred.md](m1-deferred.md).
 
 ---
-
-## 9a. Hand-over notes to M2
-
-- The FEEL (and JUEL → FEEL) parser needs **its own nesting-depth limit** (parentheses, lists, contexts, function calls), or it must be iterative. A 64 KiB expression of `(` already exhausts a 2 MiB stack with a naive recursive-descent parser. `max_expr_len` bounds only the input size, not the recursion.
-- `Expression.offset` is approximate when the source contained entity references or CDATA boundaries (ADR-0023).
-- `\${` is a JUEL escape (ADR-0023).
 
 ## 10. Self-critique
 

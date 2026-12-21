@@ -1,4 +1,48 @@
-# M1 challenge, round 1: findings
+# M1 challenge: findings and resolutions
+
+## Resolution of challenge rounds 1 and 2
+
+| Finding | Resolution |
+|---|---|
+| DA-1 BLOCKER: attribute and xmlns DoS | quick-xml pre-scan with per-element and per-document attribute limits, a namespace limit (metric revised in R2-2), depth, element and value-length limits (ADR-0021, §2.4); tests 13–18; memory measured in step 2; "tens of MB" claim corrected |
+| DA-2 BLOCKER: 17 steps | Split: M1a has 8 steps (§4), using the DA's cut. M1b is in §8. The codec moves to M4 (§9) |
+| DA-3 MAJOR: format, recompile, skew, decode | → **M4**. ADR-0022 point 5 lists the four questions the M4 ADR must answer; ADR-0025 records the topic-stability dependency |
+| DA-4 MAJOR: string and expansion limits | `max_name_len`, `max_id_len`, `max_attr_value_len`/`max_text_len`, `max_list_items`, `max_expressions`; messages and errors interned (ADR-0022, from M1b); positions without a per-line index (O(k) memory) |
+| DA-5 MAJOR: model before engine | (a) multi-instance body identity, (c) multi-instance retry and (d) inclusive reachability → M1b/M5 or when enabled; (b) `Owner::{Process, Element, Flow}` in M1a |
+| DA-6 minor: ADR-0023 | (a) the Zeebe difference is stated; (b) `=` first, plus the full-wrap rule for conditions (tests 36, 39); (c) `offset` is stored (test 37); (d) the override is listed as a rejected alternative |
+| DA-7 minor: depth/recursion | Pre-scan rejects at depth 65 on any input size; test 17 uses 10 MiB on a 2 MiB stack; iterative walks (test 88); list/map recursion bounded by depth |
+| DA-8 minor: flaky timing | No wall-clock asserts; inputs sized so superlinear behavior would be obvious; 10 s guard |
+| DA-9 minor: chrono/WASM | No chrono in M1a. Timer syntax is M1b, with a note to use a hand-written parser or a local `chrono` with `default-features = false` |
+| DA-10 minor: factual errors | The ADR-0021 255/text claim is corrected; Q3 is rewritten (the topic is an expression); NFR-7 is marked "interpreted", and NFR-15 is proposed |
+| DA-11 minor: Camunda deviations | Boolean rules (ADR-0024 point 5); `no-executable-process` is a warning; send task/message throw → M1b and APPROVE (Q1); message-start uniqueness → M1b (in the document) and M4 (across deployments) |
+| DA-12 minor: columns, CR | UTF-16 columns; a lone `\r` is a line break (tests 5, 6) |
+| **R2-1 MAJOR: text limit bypass (W2/W3)** | The pre-scan sums `Text`/`GeneralRef`/`CData` lengths per run between tags (§2.4); `max_expr_len` is checked on the merged string in `expr::classify_*`; tests 18a, 18b, 41a; ADR-0021 records which limits apply per token and which per merged run; M2 hand-over note added (§9a) |
+| R2-2 minor: namespace metric | A per-document count is replaced by `max_ns_in_scope` (64) plus `max_ns_decls_per_element` (32); test 15 updated, plus a harmless-file test; ADR-0021 copy-cost sentence corrected |
+| R2-3 minor: fixture review timing | The bpmn-expert review moves to step 8, where `order-m1a.bpmn` is first used |
+| BX-1 `isExecutable` | Adopted (ADR-0024 point 1; tests 25–30). Fixture uses `isExecutable="true"` |
+| BX-2 defaults and conditions | Adopted: exclusive-gateway errors, activity warnings, event conditions kept, `default` placement, outgoing order, empty conditions (rules 7–11; tests 47, 55–61) |
+| BX-3 I/O matrix | M1a rows adopted (rule 14, test 77). Catch, boundary and multi-instance rows → M1b |
+| BX-4 expressions | Adopted: `=` warning on camunda/operaton attributes, script languages rejected, `camunda:resource`/`xsi:type`, the `\${` note for M2, field lists (ADR-0023) |
+| BX-5 Q1/Q3 | Q1: none throw included, conditional on APPROVE; send task/message throw → M1b. Q3: the topic is an expression; `errorCode` is literal (M1b) |
+| BX-6.1 none + timer start, message names across processes | → M1b (timer and message starts do not exist in M1a) |
+| BX-6.3 `errorRef` warning, QName `messageRef` | → M1b |
+| BX-6.4/6.5 boundary rules | → M1b (kept as they are) |
+| BX-6.6 multi-instance rules and aliases | → M1b |
+| BX-6.7 timers | → M1b |
+| BX-6.8 booleans | Adopted (ADR-0024 point 5) |
+| BX-6.9 receive task message optional | → M1b |
+| BX-6.10 `humanPerformer`/`potentialOwner` | Adopted (rule 13, test 69) |
+| BX-6.11 explicit classification | Adopted: `initiator`, start-event form, `isStartableInTasklist` stored; job/task priority and `errorEventDefinition` warn |
+| BX test changes | 21 → test 26 (inverted); 22 → test 28; 53 → tests 58/59; new tests 47, 61, 69; multi-instance/timer/`errorRef`/`tns:`/receive tests → M1b; the kitchen sink uses a signal throw |
+
+---
+
+
+
+---
+
+# Round 1 findings (verbatim)
+
 
 These findings come from the devils-advocate (DA) and the bpmn-expert (BX). The planner must resolve every item and record in the plan how each one was resolved.
 
