@@ -9,7 +9,7 @@
 |---|---|---|
 | 0 Prepare | done | |
 | 1 Plan | done | 17 steps, 126 tests, ADR 0021–0025 (Proposed). Note: >8 steps → split question at APPROVE |
-| 2 Challenge | round 1: REWORK (DA: 2 blockers, 3 major, 7 minor; BX: 11 semantic corrections) → findings in m1-bpmn-parser.challenge-r1.md; round 2: plan revised (M1a 8 steps, 94 tests; pre-scan; M1b §8, codec → M4); DA re-check running | |
+| 2 Challenge | round 1: REWORK (DA: 2 blockers, 3 major, 7 minor; BX: 11 semantic corrections) → findings in m1-bpmn-parser.challenge-r1.md; round 2: plan revised (M1a 8 steps, 94 tests; pre-scan; M1b §8, codec → M4); DA round 2: PROCEED WITH CHANGES (1 major: text limit bypass via entity/CDATA split; 2 minor); round 3: planner fixed R2-1..3; DA final check running | |
 | 3 Approval | pending | |
 | 4 Implement | pending | |
 | 5 Review | pending | |
