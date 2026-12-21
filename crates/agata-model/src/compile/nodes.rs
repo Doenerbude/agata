@@ -1,0 +1,266 @@
+//! Flow nodes: the element classification table (ADR-0024 point 2, plan
+//! section 2.7) and their compilation.
+
+use std::collections::HashSet;
+
+use roxmltree::Node;
+
+use super::process::{Context, count_flow_element, required_id};
+use super::{Sink, to_u32};
+use crate::diagnostics::Code;
+use crate::model::{
+    Behavior, CompiledProcess, Element, ElementIdx, EndResult, GatewayKind, StartEventDef,
+};
+use crate::ns;
+
+/// Local names of BPMN flow nodes and flows: they need an ID and count
+/// towards `max_flow_elements`.
+const FLOW_ELEMENTS: &[&str] = &[
+    "startEvent",
+    "endEvent",
+    "intermediateCatchEvent",
+    "intermediateThrowEvent",
+    "boundaryEvent",
+    "exclusiveGateway",
+    "parallelGateway",
+    "inclusiveGateway",
+    "eventBasedGateway",
+    "complexGateway",
+    "task",
+    "serviceTask",
+    "userTask",
+    "manualTask",
+    "scriptTask",
+    "businessRuleTask",
+    "sendTask",
+    "receiveTask",
+    "subProcess",
+    "transaction",
+    "adHocSubProcess",
+    "callActivity",
+    "sequenceFlow",
+];
+
+/// Children of a process that are skipped silently.
+const IGNORED: &[&str] = &[
+    "documentation",
+    "extensionElements",
+    "laneSet",
+    "textAnnotation",
+    "association",
+    "group",
+    "dataObject",
+    "dataObjectReference",
+    "dataStoreReference",
+    "property",
+    "auditing",
+    "monitoring",
+];
+
+const PLANNED_M1B: &str = "planned: M1b";
+const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
+
+/// Rejected flow nodes and their hints.
+fn rejected_element(local: &str) -> Option<Option<&'static str>> {
+    match local {
+        "intermediateCatchEvent"
+        | "boundaryEvent"
+        | "receiveTask"
+        | "sendTask"
+        | "subProcess"
+        | "callActivity" => Some(Some(PLANNED_M1B)),
+        "scriptTask" | "complexGateway" | "transaction" | "adHocSubProcess" => Some(None),
+        _ => None,
+    }
+}
+
+/// The compiled flow nodes of a process, with the XML needed by the flow pass.
+pub(super) struct Graph<'a, 'i> {
+    /// Parallel to `CompiledProcess::elements`.
+    pub(super) element_nodes: Vec<Node<'a, 'i>>,
+    pub(super) flow_nodes: Vec<Node<'a, 'i>>,
+    /// IDs of flow nodes that were rejected: references to them are not
+    /// reported again.
+    pub(super) rejected: HashSet<&'a str>,
+}
+
+pub(super) fn compile_nodes<'a, 'i>(
+    process_node: Node<'a, 'i>,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Graph<'a, 'i> {
+    let mut graph = Graph {
+        element_nodes: Vec::new(),
+        flow_nodes: Vec::new(),
+        rejected: HashSet::new(),
+    };
+    for child in process_node.children().filter(|n| n.is_element()) {
+        if child.tag_name().namespace() != Some(ns::BPMN) {
+            continue;
+        }
+        let local = child.tag_name().name();
+        if !FLOW_ELEMENTS.contains(&local) {
+            if !IGNORED.contains(&local) {
+                sink.error(
+                    Code::UnsupportedElement,
+                    format!("<{local}> is not supported"),
+                    child.attribute("id"),
+                    child.range().start,
+                );
+            }
+            continue;
+        }
+        if !count_flow_element(ctx, sink, child.range().start) {
+            break;
+        }
+        let Some(id) = required_id(child, ctx, sink) else {
+            continue;
+        };
+        if local == "sequenceFlow" {
+            graph.flow_nodes.push(child);
+            continue;
+        }
+        let Some(behavior) = classify(local, child, sink) else {
+            graph.rejected.insert(id);
+            continue;
+        };
+        let idx = ElementIdx(to_u32(process.elements.len()));
+        process.elements.push(Element {
+            id: id.to_owned(),
+            name: child.attribute("name").map(str::to_owned),
+            parent: None,
+            behavior,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            default_flow: None,
+            offset: to_u32(child.range().start),
+            line: 0,
+        });
+        graph.element_nodes.push(child);
+        process.root.push(idx);
+        process.by_id.insert(id.to_owned(), idx);
+    }
+    graph
+}
+
+fn reject(sink: &mut Sink, code: Code, node: Node<'_, '_>, what: &str, hint: Option<&str>) {
+    let message = match hint {
+        Some(h) => format!("{what} is not supported ({h})"),
+        None => format!("{what} is not supported"),
+    };
+    sink.error(code, message, node.attribute("id"), node.range().start);
+}
+
+/// Compiles one flow node to its behavior. `None` means it was rejected (an
+/// error is reported).
+fn classify<'a>(local: &str, node: Node<'a, '_>, sink: &mut Sink) -> Option<Behavior> {
+    if let Some(hint) = rejected_element(local) {
+        reject(
+            sink,
+            Code::UnsupportedElement,
+            node,
+            &format!("<{local}>"),
+            hint,
+        );
+        return None;
+    }
+    let mut result = Some(match local {
+        "startEvent" => Behavior::StartEvent(StartEventDef::default()),
+        "endEvent" => Behavior::EndEvent(EndResult::None),
+        "intermediateThrowEvent" => Behavior::IntermediateThrowEvent,
+        "exclusiveGateway" => Behavior::Gateway(GatewayKind::Exclusive),
+        "parallelGateway" => Behavior::Gateway(GatewayKind::Parallel),
+        "inclusiveGateway" | "eventBasedGateway" => {
+            let (kind, name) = if local == "inclusiveGateway" {
+                (GatewayKind::Inclusive, "<inclusiveGateway>")
+            } else {
+                (GatewayKind::EventBased, "<eventBasedGateway>")
+            };
+            // Parsed (so flows resolve) but rejected.
+            reject(
+                sink,
+                Code::UnsupportedElement,
+                node,
+                name,
+                Some(PLANNED_ENG4),
+            );
+            Behavior::Gateway(kind)
+        }
+        "task" => Behavior::Task,
+        "manualTask" => Behavior::ManualTask,
+        "userTask" => Behavior::UserTask,
+        "serviceTask" => Behavior::ServiceTask,
+        "businessRuleTask" => Behavior::BusinessRuleTask,
+        _ => unreachable!("not a flow node: {local}"),
+    });
+    for child in node.children().filter(|n| n.is_element()) {
+        if child.tag_name().namespace() != Some(ns::BPMN) {
+            continue;
+        }
+        let name = child.tag_name().name();
+        match name {
+            "dataInputAssociation" | "dataOutputAssociation" => sink.warning(
+                Code::DataAssociationIgnored,
+                format!("<{name}> is ignored; use camunda:inputOutput"),
+                node.attribute("id"),
+                child.range().start,
+            ),
+            "multiInstanceLoopCharacteristics" => {
+                reject(
+                    sink,
+                    Code::UnsupportedElement,
+                    child_of(node, child),
+                    "<multiInstanceLoopCharacteristics>",
+                    Some(PLANNED_M1B),
+                );
+                result = None;
+            }
+            "standardLoopCharacteristics" | "ioSpecification" => {
+                reject(
+                    sink,
+                    Code::UnsupportedElement,
+                    child_of(node, child),
+                    &format!("<{name}>"),
+                    None,
+                );
+                result = None;
+            }
+            _ if name.ends_with("EventDefinition") => {
+                if let Some(hint) = event_definition_rejection(local, name) {
+                    reject(
+                        sink,
+                        Code::UnsupportedEventDefinition,
+                        node,
+                        &format!("<{local}> with <{name}>"),
+                        hint,
+                    );
+                    result = None;
+                } else if let (Some(Behavior::EndEvent(r)), "terminateEventDefinition") =
+                    (result.as_mut(), name)
+                {
+                    *r = EndResult::Terminate;
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+/// Errors on a child are reported on the owning element.
+fn child_of<'a, 'i>(owner: Node<'a, 'i>, _child: Node<'a, 'i>) -> Node<'a, 'i> {
+    owner
+}
+
+/// `Some(hint)` if the event definition is not supported on this event.
+fn event_definition_rejection(event: &str, definition: &str) -> Option<Option<&'static str>> {
+    let planned = match (event, definition) {
+        ("startEvent", "messageEventDefinition" | "timerEventDefinition") => true,
+        ("endEvent", "errorEventDefinition" | "messageEventDefinition") => true,
+        ("intermediateThrowEvent", "messageEventDefinition") => true,
+        ("endEvent", "terminateEventDefinition") => return None,
+        _ => false,
+    };
+    Some(planned.then_some(PLANNED_M1B))
+}

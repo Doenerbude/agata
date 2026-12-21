@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::expr::{ExprId, Expression};
+
 /// Index into [`CompiledProcess::elements`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ElementIdx(pub u32);
@@ -23,9 +25,14 @@ pub struct CompiledProcess {
     pub history_ttl_days: Option<u32>,
     pub startable_in_tasklist: bool,
     pub elements: Vec<Element>,
+    /// Sequence flows in document order.
+    pub flows: Vec<SequenceFlow>,
+    /// Every expression of the process (ADR-0023); see [`ExprId`].
+    pub expressions: Vec<Expression>,
     /// Elements that are not nested in another element, in document order.
     pub root: Vec<ElementIdx>,
     pub by_id: BTreeMap<String, ElementIdx>,
+    pub flow_by_id: BTreeMap<String, FlowIdx>,
     /// 1-based line of the `<process>` start tag.
     pub line: u32,
 }
@@ -36,6 +43,10 @@ pub struct Element {
     pub name: Option<String>,
     pub parent: Option<ElementIdx>,
     pub behavior: Behavior,
+    /// In `sequenceFlow` document order, not in `<outgoing>` order.
+    pub incoming: Vec<FlowIdx>,
+    pub outgoing: Vec<FlowIdx>,
+    pub default_flow: Option<FlowIdx>,
     /// Byte offset of the start tag in the source.
     pub offset: u32,
     /// 1-based line of the start tag.
@@ -46,6 +57,36 @@ pub struct Element {
 pub enum Behavior {
     StartEvent(StartEventDef),
     EndEvent(EndResult),
+    /// A none intermediate throw event: passes through (owner decision Q1).
+    IntermediateThrowEvent,
+    Gateway(GatewayKind),
+    // The task variants gain their definitions in step 6.
+    ServiceTask,
+    UserTask,
+    BusinessRuleTask,
+    ManualTask,
+    Task,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatewayKind {
+    Exclusive,
+    Parallel,
+    /// Parsed but always rejected in M1a (ENG-4).
+    Inclusive,
+    /// Parsed but always rejected in M1a (ENG-4).
+    EventBased,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceFlow {
+    pub id: String,
+    pub name: Option<String>,
+    pub source: ElementIdx,
+    pub target: ElementIdx,
+    pub condition: Option<ExprId>,
+    pub offset: u32,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
