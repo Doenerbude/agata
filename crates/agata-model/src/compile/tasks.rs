@@ -6,10 +6,10 @@
 
 use roxmltree::{Attribute, Node};
 
-use super::Sink;
 use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
-use crate::diagnostics::{Code, is_unsafe_char, quote};
+use super::{Sink, check_identifier};
+use crate::diagnostics::{Code, quote};
 use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
@@ -59,26 +59,6 @@ pub(super) enum Content {
     Identifier,
     /// Any characters are allowed.
     FreeText,
-}
-
-/// Reports `invalid-attribute` if `value` has a character that
-/// [`is_unsafe_char`] rejects. Returns whether it is safe.
-pub(super) fn check_identifier(
-    sink: &mut Sink,
-    element_id: Option<&str>,
-    field: &str,
-    value: &str,
-    at: usize,
-) -> bool {
-    let safe = !value.chars().any(is_unsafe_char);
-    if !safe {
-        let message = format!(
-            "{field} has control or invisible characters: '{}'",
-            quote(value)
-        );
-        sink.error(Code::InvalidAttribute, message, element_id, at);
-    }
-    safe
 }
 
 /// Compiles one element; shared with `extensions.rs`.
@@ -184,7 +164,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             }
             if content == Content::Identifier {
                 // The error fails the document; compiling on avoids follow-up errors.
-                self.check_identifier(name, source, base);
+                self.check_identifier(name, source, base + skip);
             }
         }
         self.push_expr(c.dialect, source, base + skip)

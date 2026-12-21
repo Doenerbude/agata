@@ -723,6 +723,32 @@ fn literal_identifiers_with_unsafe_characters_are_rejected() {
             r#"camunda:decisionRef="d" camunda:resultVariable="{}""#,
         ),
         ("initiator", "Start", "initiator", Box::new(initiator)),
+        task_row("dueDate", user, "dueDate", r#"camunda:dueDate="{}""#),
+        task_row(
+            "followUpDate",
+            user,
+            "followUpDate",
+            r#"camunda:followUpDate="{}""#,
+        ),
+        task_row("priority", user, "priority", r#"camunda:priority="{}""#),
+        task_row(
+            "formRefVersion",
+            user,
+            "formRefVersion",
+            r#"camunda:formRef="f" camunda:formRefBinding="version" camunda:formRefVersion="{}""#,
+        ),
+        task_row(
+            "decisionRefVersion",
+            brt,
+            "decisionRefVersion",
+            r#"camunda:decisionRef="d" camunda:decisionRefBinding="version" camunda:decisionRefVersion="{}""#,
+        ),
+        task_row(
+            "taskPriority",
+            "serviceTask",
+            "taskPriority",
+            r#"camunda:type="external" camunda:topic="t" camunda:taskPriority="{}""#,
+        ),
         task_row("formKey", user, "formKey", r#"camunda:formKey="{}""#),
         task_row("formRef", user, "formRef", r#"camunda:formRef="{}""#),
         task_row("assignee", user, "assignee", r#"camunda:assignee="{}""#),
@@ -822,4 +848,38 @@ fn surrounding_newlines_of_literals_are_trimmed() {
     };
     assert_eq!(expr(&p, d.decision).source, "d");
     assert_eq!(d.result_variable.as_deref(), Some("r"));
+}
+
+/// DEP-3: the error points at the value, not at the start of a multi-line text.
+#[test]
+fn unsafe_literal_in_multi_line_performer_text_reports_its_line() {
+    for (tag, text) in [
+        ("humanPerformer", "\n\n  a&#x9B;b\n"),
+        ("potentialOwner", "x,\n\n  user(a&#x9B;b)\n"),
+    ] {
+        let inner = format!(
+            "<bpmn:{tag}><bpmn:resourceAssignmentExpression><bpmn:formalExpression>{text}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></bpmn:{tag}>"
+        );
+        let xml = task_xml("userTask", "", &inner);
+        let line = 1 + xml.lines().position(|l| l.contains("a&#x9B;b")).unwrap();
+        let d = assert_diag(&parse(xml), Code::InvalidAttribute, Some("T"));
+        assert_eq!(d.line, Some(line as u32), "{tag}");
+    }
+}
+
+/// NFR-15: the message names the character even when the echo is cut off.
+#[test]
+fn unsafe_character_beyond_the_quoted_part_is_named() {
+    let topic = format!("{}&#xAD;&#x9B;", "a".repeat(200));
+    let res = parse_task(
+        "serviceTask",
+        &format!(r#"camunda:type="external" camunda:topic="{topic}""#),
+        "",
+    );
+    let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+    assert!(
+        d.message.contains("characters (U+00AD): '"),
+        "{}",
+        d.message
+    );
 }
