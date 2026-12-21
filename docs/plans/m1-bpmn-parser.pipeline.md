@@ -11,8 +11,11 @@
 | 1 Plan | done | 17 steps, 126 tests, ADR 0021–0025 (Proposed). Note: >8 steps → split question at APPROVE |
 | 2 Challenge | done – round 1: REWORK (DA: 2 blockers, 3 major, 7 minor; BX: 11 semantic corrections) → findings in m1-bpmn-parser.challenge-r1.md; round 2: plan revised (M1a 8 steps, 94 tests; pre-scan; M1b §8, codec → M4); DA round 2: PROCEED WITH CHANGES (1 major: text limit bypass via entity/CDATA split; 2 minor); round 3: planner fixed R2-1..3; round 3: DA = PROCEED (1 minor → plan risk 6) |
 | 3 Approval | done | approved; ADR 0021–0025 Accepted; Q1 yes (M1a); send/message external → M1b; default limits |
-| 4 Implement | step 1 running | |
+| 4 Implement | step 1 ✓; step 2 running | step 1: deps added when first used (quick-xml/roxmltree/proptest → step 2); +1 test (error_count) |
 | 5 Review | pending | |
 | 6 QA | pending | |
 | 7 Docs | pending | |
 | 8 Final | pending | |
+
+## Open items
+- ADR-0024: record the severity of the `too-many-diagnostics` marker (warning, or error if any dropped diagnostic was an error) → docs stage.

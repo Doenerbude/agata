@@ -4,7 +4,56 @@
 //! (`agata migrate check`) and a future WASM build for the modeler.
 //! The parser for the MVP element subset is milestone M1 (see docs/03-architecture.md).
 
+#![forbid(unsafe_code)]
+
+pub mod diagnostics;
+pub mod model;
+pub mod options;
+
+pub use diagnostics::{Code, Diagnostic, ParseError, Severity};
+pub use model::CompiledProcess;
+pub use options::{JavaDelegatePolicy, Limits, ParseOptions};
+
+use diagnostics::Collector;
+
 use serde::{Deserialize, Serialize};
+
+/// The result of a successful parse: every executable process, plus the
+/// warnings in document order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedBpmn {
+    pub processes: Vec<CompiledProcess>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Parses untrusted BPMN 2.0 XML into compiled processes (DEP-3, ADR-0021).
+///
+/// Every problem is reported as a [`Diagnostic`]; any error fails the whole
+/// document. Never panics.
+///
+/// **M1a step 1 stub:** the front end and compiler follow in steps 2 and 3.
+/// Until then every input yields zero processes and `no-executable-process`.
+pub fn parse_bpmn(xml: &[u8], opts: &ParseOptions) -> Result<ParsedBpmn, ParseError> {
+    let _ = xml;
+    let mut diagnostics = Collector::new(opts.limits.max_diagnostics);
+    diagnostics.push(Diagnostic {
+        severity: Severity::Warning,
+        code: Code::NoExecutableProcess,
+        message: "no executable process (parser not implemented yet)".into(),
+        element_id: None,
+        line: None,
+        column: None,
+    });
+    if diagnostics.has_errors() {
+        return Err(ParseError {
+            diagnostics: diagnostics.into_diagnostics(),
+        });
+    }
+    Ok(ParsedBpmn {
+        processes: Vec::new(),
+        warnings: diagnostics.into_diagnostics(),
+    })
+}
 
 /// XML namespaces whose extension attributes Agata understands. The three
 /// are treated as equivalent (requirement DEP-5).
