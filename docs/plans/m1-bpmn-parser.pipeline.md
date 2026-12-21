@@ -14,8 +14,8 @@
 | 4 Implement | done – step 1 ✓; step 2 ✓ (34 tests, ADR-0021 measurements); step 3 ✓ (47 tests); step 4 ✓ (61 tests); step 5 ✓ (79 tests); step 6 ✓ (97 tests); mutation check: 17/17 red ✓; step 7 ✓ (106 tests); step 8 ✓ (122 tests, rustdoc clean; fixture corrected by bpmn-expert: DI layout, Modeler 5.40/7.24, flow order) – all 8 steps done |
 | 5 Review | done – round 1: CR = APPROVE WITH NITS (5 minor); SEC = medium (HIGH-1 ns-URI CPU DoS 17 s, 2 LOW) → fix list review-r1.md; fix round 1 ✓ (131 tests; HIGH-1 rejected in 0.6 ms, worst accepted 209 ms); review round 2: CR = APPROVE WITH NITS (2 minor, 1 nit); SEC = medium (MEDIUM-1: unbounded diagnostic sink, 2.9 MB → 192 MB; LOW-1 invisible chars) → review-r2.md; fix round 2 ✓ (135 tests; diag exploit 192 MB → 18 MB); review round 3: CR = APPROVE (1 nit: ZWNJ/ZWJ rejected → docs); SEC = low (residual LOW: more Default_Ignorable chars → M1b) |
 | 6 QA | done – READY (coverage complete, all 94 planned tests present, 25 exploratory files; 3 minor) | |
-| 7 Docs | running | |
-| 8 Final | pending | |
+| 7 Docs | done | |
+| 8 Final | done | report: m1-bpmn-parser.report.md |
 
 ## Open items
 - ADR-0024: record the severity of the `too-many-diagnostics` marker (warning, or error if any dropped diagnostic was an error) → docs stage.
