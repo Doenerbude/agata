@@ -366,6 +366,15 @@ fn invisible_characters_are_rejected_in_ids_and_topics_and_escaped() {
         '\u{3164}',
         '\u{115F}',
         '\u{1160}',
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{0600}',
+        '\u{180B}',
+        '\u{206A}',
+        '\u{FE0F}',
+        '\u{FFA0}',
+        '\u{1D173}',
+        '\u{E0100}',
     ];
     for c in chars {
         let hex = format!("&#x{:X};", u32::from(c));
