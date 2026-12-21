@@ -1,13 +1,15 @@
 //! Expressions are stored as source text tagged with a dialect (ADR-0023).
 //! M1 neither parses nor evaluates them.
-// The classifiers are used by the compiler from step 5 on.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::Code;
 use crate::ext::VendorNs;
 use crate::model::{ElementIdx, FlowIdx};
+
+/// Index into [`crate::model::CompiledProcess::expressions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExprId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dialect {
@@ -38,6 +40,7 @@ pub struct Expression {
 
 /// A classified value: `source` starts `skip` bytes into the input text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // used by the task compiler (step 6)
 pub(crate) struct Classified<'a> {
     pub(crate) dialect: Dialect,
     pub(crate) source: &'a str,
@@ -49,6 +52,7 @@ pub(crate) struct Classified<'a> {
 
 /// Classifies a value field: `=` first, then `${`/`#{`, else literal. An
 /// empty value is absent (`None`).
+#[allow(dead_code)] // used by the task compiler (step 6)
 pub(crate) fn classify_value<'a>(
     text: &'a str,
     vendor: Option<VendorNs>,
@@ -121,6 +125,7 @@ pub(crate) fn classify_condition<'a>(
 
 /// Splits a candidate list on commas outside `${…}`/`#{…}`: trimmed non-empty
 /// items with their byte offsets.
+#[allow(dead_code)] // used by the task compiler (step 6)
 pub(crate) fn split_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
     let mut items = Vec::new();
     let mut depth = 0_usize;

@@ -5,40 +5,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::{Document, Node};
 
+use super::flows::compile_flows;
+use super::nodes::compile_nodes;
 use super::{Compiled, Sink, to_u32};
 use crate::diagnostics::Code;
 use crate::ext::{audit_attributes, parse_bool, vendor_attr};
-use crate::model::{Behavior, CompiledProcess, Element, ElementIdx, EndResult, StartEventDef};
+use crate::model::CompiledProcess;
 use crate::ns;
 use crate::options::Limits;
 
 const BPMNDI: &str = "http://www.omg.org/spec/BPMN/20100524/DI";
-
-/// Local names of BPMN flow nodes and flows: they need an ID and count
-/// towards `max_flow_elements`.
-const FLOW_ELEMENTS: &[&str] = &[
-    "startEvent",
-    "endEvent",
-    "intermediateCatchEvent",
-    "intermediateThrowEvent",
-    "boundaryEvent",
-    "exclusiveGateway",
-    "parallelGateway",
-    "inclusiveGateway",
-    "eventBasedGateway",
-    "complexGateway",
-    "task",
-    "serviceTask",
-    "userTask",
-    "manualTask",
-    "scriptTask",
-    "businessRuleTask",
-    "sendTask",
-    "receiveTask",
-    "subProcess",
-    "callActivity",
-    "sequenceFlow",
-];
 
 fn is_bpmn(node: Node, local: &str) -> bool {
     node.is_element()
@@ -79,6 +55,8 @@ pub(super) fn compile_document(
         limits,
         flow_elements: 0,
         limit_reported: false,
+        expressions: 0,
+        expression_limit_reported: false,
     };
     let mut compiled = Vec::new();
     let mut executable = 0_usize;
@@ -145,10 +123,12 @@ fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
     }
 }
 
-struct Context<'l> {
-    limits: &'l Limits,
-    flow_elements: u32,
-    limit_reported: bool,
+pub(super) struct Context<'l> {
+    pub(super) limits: &'l Limits,
+    pub(super) flow_elements: u32,
+    pub(super) limit_reported: bool,
+    pub(super) expressions: u32,
+    pub(super) expression_limit_reported: bool,
 }
 
 fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -> Compiled {
@@ -205,39 +185,16 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         history_ttl_days,
         startable_in_tasklist,
         elements: Vec::new(),
+        flows: Vec::new(),
+        expressions: Vec::new(),
         root: Vec::new(),
         by_id: BTreeMap::new(),
+        flow_by_id: BTreeMap::new(),
         line: 0,
     };
 
-    for child in node.children().filter(|n| n.is_element()) {
-        let local = child.tag_name().name();
-        if child.tag_name().namespace() != Some(ns::BPMN) || !FLOW_ELEMENTS.contains(&local) {
-            continue;
-        }
-        if !count_flow_element(ctx, sink, child.range().start) {
-            break;
-        }
-        let Some(child_id) = required_id(child, ctx, sink) else {
-            continue;
-        };
-        let behavior = match local {
-            "startEvent" => Behavior::StartEvent(StartEventDef::default()),
-            "endEvent" => Behavior::EndEvent(EndResult::None),
-            _ => continue,
-        };
-        let idx = ElementIdx(to_u32(process.elements.len()));
-        process.elements.push(Element {
-            id: child_id.to_owned(),
-            name: child.attribute("name").map(str::to_owned),
-            parent: None,
-            behavior,
-            offset: to_u32(child.range().start),
-            line: 0,
-        });
-        process.root.push(idx);
-        process.by_id.insert(child_id.to_owned(), idx);
-    }
+    let graph = compile_nodes(node, ctx, sink, &mut process);
+    compile_flows(&graph, ctx, sink, &mut process);
     Compiled {
         process,
         offset: to_u32(at),
@@ -246,7 +203,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
 
 /// Counts one flow node or flow; reports `limit-flow-elements` once.
 /// Returns false when the limit is exceeded.
-fn count_flow_element(ctx: &mut Context<'_>, sink: &mut Sink, at: usize) -> bool {
+pub(super) fn count_flow_element(ctx: &mut Context<'_>, sink: &mut Sink, at: usize) -> bool {
     ctx.flow_elements = ctx.flow_elements.saturating_add(1);
     if ctx.flow_elements <= ctx.limits.max_flow_elements {
         return true;
@@ -267,7 +224,11 @@ fn count_flow_element(ctx: &mut Context<'_>, sink: &mut Sink, at: usize) -> bool
 }
 
 /// The `id` of `node`, reporting `missing-id` and `id-too-long`.
-fn required_id<'a>(node: Node<'a, '_>, ctx: &Context<'_>, sink: &mut Sink) -> Option<&'a str> {
+pub(super) fn required_id<'a>(
+    node: Node<'a, '_>,
+    ctx: &Context<'_>,
+    sink: &mut Sink,
+) -> Option<&'a str> {
     let at = node.range().start;
     let Some(id) = node.attribute("id").filter(|id| !id.is_empty()) else {
         sink.error(

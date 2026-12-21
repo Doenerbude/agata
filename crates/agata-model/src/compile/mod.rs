@@ -3,6 +3,8 @@
 //! The compiler records byte offsets only; one batch position lookup at the
 //! end fills every line and column (ADR-0021).
 
+mod flows;
+mod nodes;
 mod process;
 
 use crate::ParsedBpmn;
@@ -116,6 +118,8 @@ enum Slot {
     Related(usize),
     Process(usize),
     Element(usize, usize),
+    Flow(usize, usize),
+    Expression(usize, usize),
 }
 
 /// Compiles every executable process of `doc`.
@@ -146,6 +150,14 @@ pub(crate) fn compile(
             offsets.push(e.offset);
             slots.push(Slot::Element(pi, ei));
         }
+        for (fi, f) in p.process.flows.iter().enumerate() {
+            offsets.push(f.offset);
+            slots.push(Slot::Flow(pi, fi));
+        }
+        for (xi, x) in p.process.expressions.iter().enumerate() {
+            offsets.push(x.offset);
+            slots.push(Slot::Expression(pi, xi));
+        }
     }
     let resolved = positions::resolve(doc.input_text(), &offsets);
 
@@ -161,6 +173,8 @@ pub(crate) fn compile(
             Slot::Related(i) => related_lines[i] = Some(at.line),
             Slot::Process(pi) => processes[pi].process.line = at.line,
             Slot::Element(pi, ei) => processes[pi].process.elements[ei].line = at.line,
+            Slot::Flow(pi, fi) => processes[pi].process.flows[fi].line = at.line,
+            Slot::Expression(pi, xi) => processes[pi].process.expressions[xi].line = at.line,
         }
     }
     for (p, related) in sink.items.into_iter().zip(related_lines) {
