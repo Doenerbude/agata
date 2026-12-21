@@ -1,34 +1,34 @@
 # ADR-0025: Deriving the external-task topic for migrated Java delegates
 
 - **Status:** Proposed
-- **Date:** 2026-12-21
-- **Source:** Plan `docs/plans/m1-bpmn-parser.md`; ADR-0010 (refines it, does not supersede it); architecture §3.6; NFR-14
+- **Date:** 2026-12-21 (revised after challenge round 1)
+- **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); ADR-0010 (refines it, does not supersede it); architecture §3.6; NFR-14
 
 ## Context
 
-ADR-0010 says that `camunda:class`, `camunda:delegateExpression` and `camunda:expression` on service tasks (and business rule tasks) become external tasks under policy `as-external-task`, "with the class name as the topic". It does not say what the topic is for `delegateExpression` and `expression`, which have no class name.
+ADR-0010 turns `camunda:class`, `camunda:delegateExpression` and `camunda:expression` on service and business rule tasks into external tasks under the policy `as-external-task`, "with the class name as the topic". It does not say what the topic is when there is no class name.
 
 ## Decision
 
-`agata-model` takes a `JavaDelegatePolicy` (`AsExternalTask` by default, or `Reject`) in `ParseOptions`. Under `AsExternalTask`, the topic is a **literal** (it is never evaluated):
+`ParseOptions::java_delegates` is `AsExternalTask` (the default) or `Reject`. Under `AsExternalTask`, the topic is stored as an expression with dialect **`Literal`**, so it is never evaluated, even if it contains `${`. (A normal `camunda:topic` is a value field, and Camunda 7 evaluates it as an expression; ADR-0023.)
 
-| Source | Example | Topic |
+| Source | Example | Topic (literal) |
 |---|---|---|
 | `camunda:class` | `com.acme.ChargeCard` | `com.acme.ChargeCard` (trimmed) |
-| `camunda:delegateExpression`, simple bean form `${name}` or `#{name}` | `${chargeCardDelegate}` | `chargeCardDelegate` |
-| `camunda:delegateExpression`, any other form | `${beans.get('x')}` | the raw attribute text, trimmed |
+| `delegateExpression`, simple bean form `${name}` or `#{name}` | `${chargeCardDelegate}` | `chargeCardDelegate` |
+| `delegateExpression`, any other form | `${beans.get('x')}` | the raw attribute text, trimmed |
 | `camunda:expression` | `${svc.charge(order)}` | the raw attribute text, trimmed |
 
-Each converted task gets a **warning** `java-delegate-as-external-task` with the derived topic. The task records where the topic came from (`TopicOrigin::{External, JavaClass, DelegateExpression, Expression}`), so `migrate check` and the UI can show it. Under `Reject`, each one is an **error** `java-delegate-rejected`. `camunda:field` children produce the warning `ignored-extension`.
+Each converted task gets the warning `java-delegate-as-external-task`, which names the topic. `TopicOrigin::{External, JavaClass, DelegateExpression, Expression}` records where the topic came from. Under `Reject`, each one is an error `java-delegate-rejected`. `camunda:field` → `ignored-extension`. A derived topic longer than `max_name_len` → `value-too-long`.
 
 ## Consequences
 
 - An existing Java delegate can be wrapped by a generic worker that subscribes to its class name or bean name.
-- Raw-expression topics are unusual strings (with `${`, dots and parentheses), but they are deterministic and unique enough to subscribe to.
-- A changed rule would change topics of deployed models. Because definitions are immutable, this would only affect new deployments.
+- Raw-expression topics are unusual strings, but they are deterministic.
+- **Stability:** workers subscribe to these topics, so changing this rule is a breaking change for deployed definitions *if* M4 decides that the stored XML, recompiled by the current parser, is authoritative (ADR-0022 point 5a). The M4 ADR has to keep deployed topics stable, either by treating the compiled bytes as authoritative or by versioning this rule.
 
 ## Alternatives considered
 
-- **Reject `delegateExpression`/`expression` and convert only `class`**: stricter, but blocks many Spring-based Camunda models.
-- **Evaluate the delegate expression at runtime to pick a topic**: this needs JUEL method semantics (ADR-0011) and makes topics unpredictable for workers.
-- **Use one fixed topic (such as `java-delegate`) with the class as a variable**: this hides the routing from the fetch-and-lock filter, so every worker would receive every task.
+- **Reject `delegateExpression` and `expression`; convert only `class`**: this blocks many Spring-based C7 models.
+- **Evaluate the delegate expression at runtime**: this needs JUEL method semantics (ADR-0011) and makes topics unpredictable.
+- **One fixed topic, with the class name passed as a variable**: this hides routing from fetch-and-lock, so every worker receives every task.
