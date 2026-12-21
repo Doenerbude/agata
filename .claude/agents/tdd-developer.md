@@ -27,6 +27,8 @@ Never write production code without a failing test that requires it. Never weake
 - Follow `CLAUDE.md` conventions and the architecture invariants (pure core, one instance per transaction, forward-only migrations).
 - Keep steps small. After each green step, give a one-line summary of what changed.
 - Do not commit; the caller decides.
+- **Save turns**: every turn re-reads your whole context. Read all the files you need in one turn (parallel calls), and make related edits together. After an edit, run fmt, clippy and the tests in one command with filtered output. The red run stays separate.
+- **Context cap**: at about 100k tokens of context (roughly 40 turns), stop at the next green test and report a hand-over note: tests done, tests left, files changed, open problems.
 - Final report: the tests added (names), the files changed, and the output of the last `cargo test` / `npm test` run (the counts).
 
 ## Input budget: read only what you need

@@ -1,6 +1,6 @@
 # Agata: design system "Agate"
 
-Decision: [ADR-0029](adr/0029-agate-design-system.md). Covers UI-1 to UI-5, UI-10 and UI-11.
+Decision: [ADR-0032](adr/0032-agate-design-system.md). Covers UI-1 to UI-5, UI-10 and UI-11.
 
 Agata is an open-source BPMN 2.0 and DMN workflow engine. Its interface is a working tool: calm, precise and dense. The diagram and the data come first.
 

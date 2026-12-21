@@ -1,4 +1,4 @@
-# ADR-0029: Agate as the design system of the web UI
+# ADR-0032: Agate as the design system of the web UI
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
