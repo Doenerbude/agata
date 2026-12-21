@@ -109,3 +109,25 @@ fn version_tag_longer_than_max_name_len_is_error() {
     let res = parse_tag(1025);
     assert_diag(&res, Code::ValueTooLong, Some("P"));
 }
+
+/// DEP-3, DEP-5: under every vendor prefix the version tag is checked, and the
+/// error points at the value, not at the process start tag.
+#[test]
+fn version_tag_errors_point_at_the_value_under_every_prefix() {
+    for prefix in ["camunda", "operaton", "agata"] {
+        for (value, code) in [
+            ("a&#x9B;b".to_owned(), Code::InvalidAttribute),
+            ("v".repeat(1025), Code::ValueTooLong),
+        ] {
+            let xml = with_attrs(&format!("\n{prefix}:versionTag=\"{value}\""));
+            let line = 1 + xml
+                .lines()
+                .position(|l| l.contains(":versionTag="))
+                .unwrap();
+            let d = assert_diag(&parse(xml), code, Some("P"));
+            assert_eq!(d.line, Some(line as u32), "{prefix}");
+            let column = format!("{prefix}:versionTag=\"").len() + 1;
+            assert_eq!(d.column, Some(column as u32), "{prefix}");
+        }
+    }
+}
