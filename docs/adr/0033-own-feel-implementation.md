@@ -1,6 +1,6 @@
 # ADR-0033: Agata implements FEEL itself instead of using DSNTK
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-12, DMN-2, NFR-15; ADR-0011
 

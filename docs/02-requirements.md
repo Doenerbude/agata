@@ -233,7 +233,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | Layer | Proposal |
 |---|---|
 | Engine/server | Rust (stable), Tokio, Axum (REST), Tonic (gRPC), sqlx (PostgreSQL, compile-time-checked queries), quick-xml (pre-scan) + roxmltree (BPMN parsing), tracing + OpenTelemetry |
-| FEEL/DMN | Own crate, or evaluate the existing Rust DMN/FEEL implementation **DSNTK** |
+| FEEL/DMN | Own crate `agata-feel` (ADR-0033; DSNTK was evaluated and not chosen) |
 | Scripting | rquickjs (sandboxed QuickJS). WASM (wasmtime) as a later option |
 | Database | PostgreSQL ≥ 15 (JSONB variables, partitioned history, LISTEN/NOTIFY, SKIP LOCKED) |
 | Frontend | TypeScript + **React** + Vite, TanStack Query/Router, Tailwind + shadcn/ui, **bpmn-js / dmn-js / form-js** for diagrams and forms |

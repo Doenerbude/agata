@@ -1,6 +1,6 @@
 # ADR-0034: FEEL numbers are 34-digit decimals on top of bigdecimal
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements DMN-2, VAR-1; architecture §3.4
 
@@ -23,6 +23,7 @@ DMN defines FEEL numbers as IEEE 754-2008 decimal128: 34 significant digits, rou
 4. There is no NaN and no infinity. Division by zero gives `null` (TCK 0077, 0078).
 5. **Variables to FEEL:** JSON integers convert exactly, JSON floats through their shortest decimal text, and `decimal` variables from their string.
 6. **FEEL to variables:** a result becomes a `number` if it fits `i64` or survives the round trip through `f64` unchanged. Otherwise it becomes a `decimal`. No digit is lost silently.
+7. **Times and durations** have no variable type of their own. A mapping stores them as ISO 8601 text (`"PT1H"`), and an expression reads them back with `duration(x)` or `time(x)` (owner decision 2026-12-22).
 
 ## Consequences
 
