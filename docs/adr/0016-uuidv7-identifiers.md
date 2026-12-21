@@ -1,6 +1,6 @@
 # ADR-0016: UUIDv7 for all identifiers
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Architecture §11
 

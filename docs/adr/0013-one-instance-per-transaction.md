@@ -1,6 +1,6 @@
 # ADR-0013: One transaction mutates one process instance
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Architecture §3.2
 

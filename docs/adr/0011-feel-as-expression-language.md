@@ -1,6 +1,6 @@
 # ADR-0011: FEEL as the single expression language
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Architecture §3.5, requirements ENG-12, ENG-21
 

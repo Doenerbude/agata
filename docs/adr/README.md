@@ -13,15 +13,16 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0007 | [Sandboxed JavaScript for script tasks](0007-sandboxed-javascript-for-scripts.md) | Accepted |
 | 0008 | [React for the web frontend](0008-react-frontend.md) | Accepted |
 | 0009 | [Apache 2.0 license](0009-apache-2-license.md) | Accepted |
-| 0010 | [External tasks as the primary integration model](0010-external-tasks-as-primary-integration.md) | Proposed |
-| 0011 | [FEEL as the single expression language](0011-feel-as-expression-language.md) | Proposed |
-| 0012 | [Pure execution core with a transactional shell](0012-pure-core-transactional-shell.md) | Proposed |
-| 0013 | [One transaction mutates one process instance](0013-one-instance-per-transaction.md) | Proposed |
-| 0014 | [Job acquisition with SKIP LOCKED and LISTEN/NOTIFY](0014-job-acquisition-skip-locked-notify.md) | Proposed |
-| 0015 | [History tables partitioned by removal time](0015-history-partitioned-by-removal-time.md) | Proposed |
-| 0016 | [UUIDv7 for all identifiers](0016-uuidv7-identifiers.md) | Proposed |
-| 0017 | [Dedicated PostgreSQL schema and automatic migrations](0017-dedicated-schema-auto-migrations.md) | Proposed |
+| 0010 | [External tasks as the primary integration model](0010-external-tasks-as-primary-integration.md) | Accepted |
+| 0011 | [FEEL as the single expression language](0011-feel-as-expression-language.md) | Accepted |
+| 0012 | [Pure execution core with a transactional shell](0012-pure-core-transactional-shell.md) | Accepted |
+| 0013 | [One transaction mutates one process instance](0013-one-instance-per-transaction.md) | Accepted |
+| 0014 | [Job acquisition with SKIP LOCKED and LISTEN/NOTIFY](0014-job-acquisition-skip-locked-notify.md) | Accepted |
+| 0015 | [History tables partitioned by removal time](0015-history-partitioned-by-removal-time.md) | Accepted |
+| 0016 | [UUIDv7 for all identifiers](0016-uuidv7-identifiers.md) | Accepted |
+| 0017 | [Dedicated PostgreSQL schema and automatic migrations](0017-dedicated-schema-auto-migrations.md) | Accepted |
 | 0018 | [Optimize for adoption on every platform and stack](0018-adoption-everywhere.md) | Accepted |
-| 0019 | [OIDC as the primary authentication](0019-oidc-primary-authentication.md) | Proposed |
+| 0019 | [OIDC as the primary authentication](0019-oidc-primary-authentication.md) | Accepted |
+| 0020 | [Agent-based development pipeline](0020-development-pipeline.md) | Accepted |
 
-`Proposed` = written from the architecture draft and waiting for the project owner's confirmation.
+`Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

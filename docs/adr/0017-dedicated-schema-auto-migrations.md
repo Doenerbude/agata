@@ -1,6 +1,6 @@
 # ADR-0017: Dedicated PostgreSQL schema and automatic migrations
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Requirement ADO-9, architecture §10, §10a
 
