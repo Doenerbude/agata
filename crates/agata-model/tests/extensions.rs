@@ -83,3 +83,29 @@ fn version_tag_with_unsafe_characters_is_rejected() {
     let xml = |v: &str| with_attrs(&format!(r#"camunda:versionTag="{v}""#));
     common::assert_unsafe_literals_rejected(&[("versionTag", "P", "versionTag", Box::new(xml))]);
 }
+
+/// ENG-12: the version tag is a literal: trimmed, and absent if empty.
+#[test]
+fn version_tag_is_trimmed_and_empty_is_absent() {
+    let tag = |v: &str| {
+        let xml = with_attrs(&format!(r#"camunda:versionTag="{v}""#));
+        parse(xml).unwrap().processes.remove(0).version_tag
+    };
+    assert_eq!(tag("&#10; v1 &#10;").as_deref(), Some("v1"));
+    assert_eq!(tag(""), None);
+    assert_eq!(tag(" &#10; "), None);
+}
+
+/// NFR-15: the version tag is capped like other names.
+#[test]
+fn version_tag_longer_than_max_name_len_is_error() {
+    let parse_tag = |len: usize| {
+        parse(with_attrs(&format!(
+            r#"camunda:versionTag=" {} ""#,
+            "v".repeat(len)
+        )))
+    };
+    assert!(parse_tag(1024).is_ok());
+    let res = parse_tag(1025);
+    assert_diag(&res, Code::ValueTooLong, Some("P"));
+}
