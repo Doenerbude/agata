@@ -1,6 +1,6 @@
 # ADR-0026: Split the development pipeline into five commands with shared stages
 
-- **Status:** Accepted
+- **Status:** Accepted. The QA stage of `/fix` is superseded by ADR-0029 (Proposed)
 - **Date:** 2026-12-21
 - **Source:** Project owner, 2026-12-21. Supersedes ADR-0020.
 
