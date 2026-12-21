@@ -606,3 +606,19 @@ fn start_event_initiator_and_form_are_stored() {
     );
     assert_diag(&parse(xml), Code::ConflictingFormDefinition, Some("Start"));
 }
+
+/// Review S-LOW-2: a derived topic with control or bidi characters is
+/// rejected, not echoed.
+#[test]
+fn java_delegate_topic_with_control_or_bidi_characters_is_rejected() {
+    for bad in ["a&#x9F;[31m.B", "a.&#x202E;B", "a&#x85;.B", "a&#x7F;.B"] {
+        let attrs = format!(r#"camunda:class="{bad}""#);
+        let res = parse(task_xml("serviceTask", &attrs, ""));
+        let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+        assert!(
+            !d.message.chars().any(|c| c.is_control() || c == '\u{202E}'),
+            "{:?}",
+            d.message
+        );
+    }
+}

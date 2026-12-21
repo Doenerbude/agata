@@ -9,7 +9,7 @@ use super::extensions;
 use super::process::{Context, count_flow_element, required_id};
 use super::tasks;
 use super::{Sink, to_u32};
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, quote};
 use crate::model::{Behavior, CompiledProcess, Element, ElementIdx, EndResult, GatewayKind};
 use crate::ns;
 
@@ -82,6 +82,9 @@ pub(super) struct Graph<'a, 'i> {
     /// IDs of flow nodes that were rejected: references to them are not
     /// reported again.
     pub(super) rejected: HashSet<&'a str>,
+    /// A flow node or flow was dropped for a missing or invalid ID. Errors
+    /// that only follow from the missing element are suppressed.
+    pub(super) dropped: bool,
 }
 
 pub(super) fn compile_nodes<'a, 'i>(
@@ -94,6 +97,7 @@ pub(super) fn compile_nodes<'a, 'i>(
         element_nodes: Vec::new(),
         flow_nodes: Vec::new(),
         rejected: HashSet::new(),
+        dropped: false,
     };
     for child in process_node.children().filter(|n| n.is_element()) {
         if child.tag_name().namespace() != Some(ns::BPMN) {
@@ -104,7 +108,7 @@ pub(super) fn compile_nodes<'a, 'i>(
             if !IGNORED.contains(&local) {
                 sink.error(
                     Code::UnsupportedElement,
-                    format!("<{local}> is not supported"),
+                    format!("<{}> is not supported", quote(local)),
                     child.attribute("id"),
                     child.range().start,
                 );
@@ -115,6 +119,7 @@ pub(super) fn compile_nodes<'a, 'i>(
             break;
         }
         let Some(id) = required_id(child, ctx, sink) else {
+            graph.dropped = true;
             continue;
         };
         if local == "sequenceFlow" {
@@ -208,7 +213,17 @@ fn classify<'a>(
         "userTask" | "serviceTask" | "businessRuleTask" => {
             tasks::compile_task(local, node, idx, ctx, sink, process)
         }
-        _ => unreachable!("not a flow node: {local}"),
+        _ => {
+            // Unreachable while `FLOW_ELEMENTS` and this match agree.
+            reject(
+                sink,
+                Code::UnsupportedElement,
+                node,
+                &format!("<{}>", quote(local)),
+                None,
+            );
+            return None;
+        }
     });
     for child in node.children().filter(|n| n.is_element()) {
         if child.tag_name().namespace() != Some(ns::BPMN) {
@@ -218,7 +233,7 @@ fn classify<'a>(
         match name {
             "dataInputAssociation" | "dataOutputAssociation" => sink.warning(
                 Code::DataAssociationIgnored,
-                format!("<{name}> is ignored; use camunda:inputOutput"),
+                format!("<{}> is ignored; use camunda:inputOutput", quote(name)),
                 node.attribute("id"),
                 child.range().start,
             ),
@@ -237,7 +252,7 @@ fn classify<'a>(
                     sink,
                     Code::UnsupportedElement,
                     child_of(node, child),
-                    &format!("<{name}>"),
+                    &format!("<{}>", quote(name)),
                     None,
                 );
                 result = None;
@@ -248,7 +263,7 @@ fn classify<'a>(
                         sink,
                         Code::UnsupportedEventDefinition,
                         node,
-                        &format!("<{local}> with <{name}>"),
+                        &format!("<{}> with <{}>", quote(local), quote(name)),
                         hint,
                     );
                     result = None;

@@ -4,7 +4,7 @@
 use roxmltree::{Attribute, Node};
 
 use crate::compile::Sink;
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, quote};
 use crate::ns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(crate) fn audit_attributes(
         if seen.contains(&name) {
             sink.error(
                 Code::ConflictingExtension,
-                format!("'{name}' is set in more than one vendor namespace"),
+                format!("'{}' is set in more than one vendor namespace", quote(name)),
                 id,
                 at,
             );
@@ -80,7 +80,7 @@ pub(crate) fn audit_attributes(
         } else {
             (Code::UnknownExtension, "is unknown and is ignored")
         };
-        sink.warning(code, format!("attribute '{name}' {what}"), id, at);
+        sink.warning(code, format!("attribute '{}' {what}", quote(name)), id, at);
     }
 }
 

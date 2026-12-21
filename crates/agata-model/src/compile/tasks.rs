@@ -9,7 +9,7 @@ use roxmltree::{Attribute, Node};
 use super::Sink;
 use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
@@ -206,7 +206,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 let value = attr.value().trim().to_owned();
                 self.error_at(
                     Code::InvalidAttribute,
-                    format!("camunda:type '{value}' is not supported; only 'external' is"),
+                    format!(
+                        "camunda:type '{}' is not supported; only 'external' is",
+                        quote(&value)
+                    ),
                     attr.range().start,
                 );
                 return None;
@@ -249,6 +252,17 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 return None;
             }
+            if topic.chars().any(is_unsafe_char) {
+                self.error_at(
+                    Code::InvalidAttribute,
+                    format!(
+                        "the topic derived from camunda:{name} has control or bidi characters: '{}'",
+                        quote(topic)
+                    ),
+                    attr.range().start,
+                );
+                return None;
+            }
             let max = self.ctx.limits.max_name_len;
             if topic.len() > max {
                 self.error_at(
@@ -260,7 +274,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             }
             self.warning(
                 Code::JavaDelegateAsExternalTask,
-                format!("camunda:{name} becomes an external task with the topic '{topic}'"),
+                format!(
+                    "camunda:{name} becomes an external task with the topic '{}'",
+                    quote(topic)
+                ),
                 attr.range().start,
             );
             let lead = attr.value().len() - attr.value().trim_start().len();

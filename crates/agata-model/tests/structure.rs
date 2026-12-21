@@ -237,3 +237,99 @@ fn flow_element_limit_is_enforced() {
     let res = with_limits(ends(4), limits);
     assert_diag(&res, Code::LimitFlowElements, None);
 }
+
+/// Review S-LOW-2: IDs are NCNames (`xsd:ID`).
+#[test]
+fn rejects_ids_that_are_not_ncnames() {
+    for bad in ["1abc", "a b", "a:b", "-x", "a\u{202E}b", "a\u{85}b", "a<b"] {
+        let bad = bad.replace('<', "&lt;");
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="{bad}"/>"#
+        ));
+        let res = parse(xml);
+        let d = assert_diag(&res, Code::InvalidAttribute, None);
+        assert_eq!(d.severity, Severity::Error, "{bad:?}");
+    }
+    let xml = process(
+        r#"<bpmn:startEvent id="_S.1-a"/><bpmn:endEvent id="Ünï"/><bpmn:sequenceFlow id="F" sourceRef="_S.1-a" targetRef="Ünï"/>"#,
+    );
+    ok(xml);
+}
+
+/// Review S-LOW-2: echoed input is capped and escaped; `element_id` is capped.
+#[test]
+fn echoed_values_are_escaped_and_capped() {
+    let xml = process(
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>
+        <bpmn:serviceTask id="T" camunda:type="ex&#x9F;[31m&#x202E;ternal"/>"#,
+    );
+    let res = parse(xml);
+    let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+    assert!(
+        !d.message.chars().any(|c| c.is_control() || c == '\u{202E}'),
+        "{:?}",
+        d.message
+    );
+    assert!(d.message.contains("\\u{009F}") && d.message.contains("\\u{202E}"));
+
+    let long = "x".repeat(250);
+    let xml = process(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:foo id="{long}"/>"#
+    ));
+    let res = parse(xml);
+    let d = assert_diag(&res, Code::UnsupportedElement, None);
+    assert!(d.element_id.as_deref().unwrap().chars().count() <= 121);
+}
+
+/// Review R-minor-1: a dropped node does not cascade.
+#[test]
+fn dropped_flow_node_does_not_cascade() {
+    let res = parse(process(r#"<bpmn:startEvent/><bpmn:endEvent id="E"/>"#));
+    let all = &res.as_ref().unwrap_err().diagnostics;
+    assert_eq!(all.len(), 1, "{all:#?}");
+    assert_eq!(all[0].code, Code::MissingId);
+
+    // A flow to the dropped node is not reported again either.
+    let res = parse(process(
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent/><bpmn:sequenceFlow id="F" sourceRef="S" targetRef="E"/>"#,
+    ));
+    let all = &res.as_ref().unwrap_err().diagnostics;
+    assert_eq!(all.len(), 1, "{all:#?}");
+    assert_eq!(all[0].code, Code::MissingId);
+}
+
+/// Review R-minor-4: the cap keeps the first diagnostics in document order.
+#[test]
+fn diagnostic_cap_keeps_document_order() {
+    // The flow errors are found after the node errors but come first in the
+    // document.
+    let xml = process(
+        r#"<bpmn:startEvent id="S"/>
+<bpmn:sequenceFlow id="F1" sourceRef="S" targetRef="Nowhere"/>
+<bpmn:complexGateway id="G1"/>
+<bpmn:complexGateway id="G2"/>
+<bpmn:complexGateway id="G3"/>"#,
+    );
+    let res = with_limits(
+        xml,
+        Limits {
+            max_diagnostics: 2,
+            ..Limits::default()
+        },
+    );
+    let all = &res.unwrap_err().diagnostics;
+    assert_eq!(all.len(), 3, "{all:#?}");
+    assert_eq!(all[0].code, Code::UnresolvedReference);
+    assert_eq!(all[1].code, Code::UnsupportedElement);
+    assert_eq!(all[2].code, Code::TooManyDiagnostics);
+    assert_eq!(all[2].severity, Severity::Error);
+}
+
+/// Review R-nit: typed accessors for indexes.
+#[test]
+fn process_accessors_resolve_indexes() {
+    let p = &ok(minimal_process()).processes[0];
+    let f = p.flow(p.flow_by_id["F1"]);
+    assert_eq!(p.element(f.source).id, "Start");
+    assert_eq!(p.element(f.target).id, "End");
+}

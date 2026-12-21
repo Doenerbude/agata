@@ -36,8 +36,8 @@ pub(super) fn validate(
         .iter()
         .filter(|e| matches!(e.behavior, Behavior::StartEvent(_)))
         .count();
-    // A rejected start event already failed the parse.
-    if starts == 0 && graph.rejected.is_empty() {
+    // A rejected or dropped start event already failed the parse.
+    if starts == 0 && graph.rejected.is_empty() && !graph.dropped {
         sink.error(
             Code::NoStartEvent,
             "the process has no start event".into(),
@@ -59,7 +59,7 @@ pub(super) fn validate(
 /// explicit stack. Skipped when an element was rejected, because its flows
 /// are missing and the result would be noise.
 fn warn_unreachable(graph: &Graph<'_, '_>, sink: &mut Sink, process: &CompiledProcess) {
-    if !graph.rejected.is_empty() {
+    if !graph.rejected.is_empty() || graph.dropped {
         return;
     }
     let mut seen = vec![false; process.elements.len()];

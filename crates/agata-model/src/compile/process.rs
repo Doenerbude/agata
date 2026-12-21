@@ -9,7 +9,7 @@ use super::flows::compile_flows;
 use super::nodes::compile_nodes;
 use super::validate::validate;
 use super::{Compiled, Sink, to_u32};
-use crate::diagnostics::Code;
+use crate::diagnostics::{Code, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Expression, Owner};
 use crate::ext::{audit_attributes, parse_bool, vendor_attr};
 use crate::model::CompiledProcess;
@@ -82,7 +82,7 @@ pub(super) fn compile_document(
                 }
                 None => sink.error(
                     Code::InvalidAttribute,
-                    format!("isExecutable must be true or false, not '{}'", excerpt(v)),
+                    format!("isExecutable must be true or false, not '{}'", quote(v)),
                     id,
                     at,
                 ),
@@ -116,7 +116,7 @@ fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
         if let Some(&earlier) = first.get(id) {
             sink.error_related(
                 Code::DuplicateId,
-                format!("duplicate id '{}'", excerpt(id)),
+                format!("duplicate id '{}'", quote(id)),
                 Some(id),
                 at,
                 earlier,
@@ -159,7 +159,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
                 Code::InvalidAttribute,
                 format!(
                     "historyTimeToLive must be a number of days or P<n>D, not '{}'",
-                    excerpt(v)
+                    quote(v)
                 ),
                 eid,
                 at,
@@ -174,7 +174,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
                 Code::InvalidAttribute,
                 format!(
                     "isStartableInTasklist must be a boolean, not '{}'",
-                    excerpt(v)
+                    quote(v)
                 ),
                 eid,
                 at,
@@ -250,9 +250,18 @@ pub(super) fn required_id<'a>(
             Code::IdTooLong,
             format!(
                 "the id '{}' is longer than {} bytes",
-                excerpt(id),
+                quote(id),
                 ctx.limits.max_id_len
             ),
+            None,
+            at,
+        );
+        return None;
+    }
+    if !is_ncname(id) {
+        sink.error(
+            Code::InvalidAttribute,
+            format!("the id '{}' is not a valid NCName (xsd:ID)", quote(id)),
             None,
             at,
         );
@@ -261,12 +270,24 @@ pub(super) fn required_id<'a>(
     Some(id)
 }
 
-/// At most 120 characters of input in a message.
-fn excerpt(s: &str) -> String {
-    match s.char_indices().nth(120) {
-        None => s.to_owned(),
-        Some((cut, _)) => format!("{}…", &s[..cut]),
-    }
+/// An XML NCName: a name without colons (BPMN `xsd:ID`). Bidi and control
+/// characters never qualify, whatever the XML name ranges say.
+fn is_ncname(s: &str) -> bool {
+    let start = |c: char| {
+        matches!(c,
+            'A'..='Z' | '_' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}' | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}')
+    };
+    let part = |c: char| {
+        start(c)
+            || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+    };
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| start(c) && !is_unsafe_char(c))
+        && chars.all(|c| part(c) && !is_unsafe_char(c))
 }
 
 /// An expression to add to the table of a process.
