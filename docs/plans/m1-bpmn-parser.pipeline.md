@@ -9,7 +9,7 @@
 |---|---|---|
 | 0 Prepare | done | |
 | 1 Plan | done | 17 steps, 126 tests, ADR 0021–0025 (Proposed). Note: >8 steps → split question at APPROVE |
-| 2 Challenge | round 1 running | devils-advocate + bpmn-expert |
+| 2 Challenge | round 1: REWORK (DA: 2 blockers, 3 major, 7 minor; BX: 11 semantic corrections) → findings in m1-bpmn-parser.challenge-r1.md; round 2: planner revising (split M1a/M1b, codec → M4) | |
 | 3 Approval | pending | |
 | 4 Implement | pending | |
 | 5 Review | pending | |
