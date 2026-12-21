@@ -1,6 +1,6 @@
 # ADR-0010: External tasks as the primary integration model
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Architecture §3.6, §5
 

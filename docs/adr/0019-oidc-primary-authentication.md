@@ -1,6 +1,6 @@
 # ADR-0019: OIDC as the primary authentication
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Requirements IAM-1…IAM-3, architecture §8
 

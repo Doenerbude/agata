@@ -1,6 +1,6 @@
 # ADR-0014: Job acquisition with SKIP LOCKED and LISTEN/NOTIFY
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
 - **Date:** 2026-12-21
 - **Source:** Architecture §4, requirements JOB-2, JOB-3
 
