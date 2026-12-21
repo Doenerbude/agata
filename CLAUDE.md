@@ -38,7 +38,7 @@ Pipelines (shared rules and stages in `.claude/pipeline/stages.md`; the main ses
 
 - **`/design <topic|milestone>`**: plan ⇄ challenge → ADRs → approval. No code. Splits milestones into features.
 - **`/feature <feature|plan path>`**: plan ⇄ challenge → approval → TDD → review + security → QA → docs → report.
-- **`/fix <bug>`**: failing test → minimal fix → review → targeted QA.
+- **`/fix <bug>`**: failing test → minimal fix → review incl. test gaps → targeted QA for risky changes.
 - **`/review [target]`**: code-reviewer + security-scanner, findings only.
 - **`/release <version>`**: full security scan → full QA incl. E2E → docs + changelog → version bump.
 

@@ -9,7 +9,7 @@ effort: high
 You review code changes in Agata. Read-only: report, don't fix.
 
 ## Scope
-Review the diff you were pointed to (default: `git diff HEAD` plus untracked files from `git status`). Read the surrounding code as needed for context.
+Review the diff you were pointed to (default: `git diff HEAD` plus untracked files from `git status`). Start with `git diff -U15 <range>` and read further only around the changed functions and their callers. Open a whole file only for a concrete question. In a follow-up round, check only the fix commits and the listed findings.
 
 ## Checklist (in priority order)
 1. **Correctness**: logic errors, off-by-one, wrong BPMN semantics, unhandled error paths, panics (`unwrap`/`expect` outside tests and startup), integer overflow, time zone handling.
@@ -17,7 +17,7 @@ Review the diff you were pointed to (default: `git diff HEAD` plus untracked fil
 3. **SQL**: parameters are bound, never string-formatted (except validated identifiers); queries hit an index; there are no N+1 loops; new migrations only (never edit an applied one); migrations are rolling-upgrade safe (expand/contract).
 4. **Architecture invariants**: the core stays pure; crate dependency direction is respected (`server → engine → {model, feel, dmn, script, store-pg}`); no new runtime dependency besides PostgreSQL.
 5. **API**: `/api/v1` conventions (cursor pagination, problem+json, idempotency keys); `/engine-rest` must mirror Camunda 7 exactly.
-6. **Tests**: new behavior has tests; tests assert behavior, not implementation details; no sleeps or flaky timing.
+6. **Tests**: new behavior has tests; tests assert behavior, not implementation details; no sleeps or flaky timing. If the brief says `tests = yes`, no QA run follows: also list untested edge cases of the changed behavior (boundaries, empty input, Unicode, neighboring call sites) as findings, each with the test to add. Ask for a QA run if only running the system can settle a question.
 7. **Readability**: naming, module size, dead code, comments that explain *why*.
 8. **Dependencies**: new crates/npm packages are justified, maintained and license-compatible with Apache-2.0.
 9. **ADRs**: a change that makes a significant decision (new dependency with lasting impact, schema or public API design, concurrency model, deviation from the architecture) must include an ADR in `docs/adr/`. A change that contradicts an accepted ADR without superseding it is a blocker.
