@@ -463,10 +463,11 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 **Risks**
 
 1. *Parser differential between quick-xml and roxmltree.* Mitigation: the pre-scan only counts, conservatively; both parsers must accept; the proptest in step 2 checks that "pre-scan OK ⇒ roxmltree within limits".
-2. *Camunda semantics.* The bpmn-expert checked them against `BpmnParse`; the fixture is reviewed in step 3.
+2. *Camunda semantics.* The bpmn-expert checked them against `BpmnParse`; the fixture is reviewed in step 8.
 3. *Model churn before M3.* Acceptable, because nothing is persisted before M4. The M3 planner reviews `model.rs`.
 4. *Behavior loss through warnings* (listeners). Mitigation: clear messages, a future strict mode, and the migration guide.
 5. *Real models exceed the default limits* (for example more than 64 namespace bindings in scope). All limits are configurable. Step 2 checks the defaults against the fixture and the bpmn-expert's experience.
+6. *roxmltree's own limit errors* (`NamespacesLimitReached`, `AttributesLimitReached`) must map to `limit-namespaces`/`limit-attributes`, not `xml-malformed` (challenge round 3, minor). Handle it in step 2 and in the ADR-0021 error mapping.
 
 **Open questions (owner, at APPROVE), with the bpmn-expert recommendation**
 
