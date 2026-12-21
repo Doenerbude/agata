@@ -49,3 +49,7 @@ The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-exp
 - `Expression.offset` is approximate when the source contained entity references or CDATA boundaries (ADR-0023).
 - `\${` is a JUEL escape (ADR-0023).
 
+
+## Security follow-up from the M1a review (round 3)
+
+- `is_unsafe_char` must reject the full Unicode Default_Ignorable_Code_Point set plus gc=Cf (generated from `DerivedCoreProperties.txt`, U+E0000–U+E0FFF as one range). Currently missed: U+00AD, U+034F, U+17B4–17B5, U+180B–180F, U+206A–206F, U+FE00–FE0F, U+FFA0, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0100–E01EF. Reproducers: `sec1/src/bin/inv.rs`, `inv2.rs`. **Do this before IDs or topics reach the UI or the worker API.**
