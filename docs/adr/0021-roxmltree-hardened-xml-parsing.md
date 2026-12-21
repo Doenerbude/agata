@@ -1,7 +1,7 @@
 # ADR-0021: Hardened BPMN XML parsing: a quick-xml limit pre-scan, then roxmltree
 
 - **Status:** Proposed
-- **Date:** 2026-12-21 (revised after challenge round 1)
+- **Date:** 2026-12-21 (revised after challenge rounds 1 and 2)
 - **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); requirements DEP-3, DEP-5, ADO-10. Treating deployed BPMN as untrusted input is our interpretation of NFR-7. The plan proposes an explicit requirement for it (NFR-15).
 
 ## Context
@@ -32,10 +32,13 @@ Parsing has two passes over the input, in this order. Any failure is a single fa
    - more than `max_depth` (64) open elements → `limit-depth`. Rejection happens at the first element that is too deep, so the pre-scan never builds a deep stack;
    - more than `max_elements` (100,000) element starts → `limit-elements`;
    - more than `max_attributes_per_element` (256) on one element, or more than `max_attributes` (250,000) in the whole document → `limit-attributes`;
-   - more than `max_namespace_decls` (64) `xmlns`/`xmlns:*` declarations **in the whole document** → `limit-namespaces`. This bounds roxmltree's copying of inherited namespaces to 64 × 64 entries;
-   - an attribute value longer than `max_attr_value_len`, or a text, CDATA, comment or PI longer than `max_text_len` (both 64 KiB) → `limit-value-length`;
+   - more than `max_ns_decls_per_element` (32) `xmlns`/`xmlns:*` declarations on one element, or more than `max_ns_in_scope` (64) bindings in scope at any element → `limit-namespaces`. The in-scope count is the sum of declarations along the ancestor chain, so a redeclared prefix counts twice and the count is conservative. In roxmltree 0.21.3, every element that declares a namespace copies the inherited bindings as `NamespaceIdx` entries (the values themselves are deduplicated) and checks each one against its own declarations. The work per such element is therefore at most 64 × 32 comparisons, and the memory at most 64 index entries. With at least 12 bytes per declaration, 10 MiB of input bounds the total to tens of millions of cheap operations. Step 2 measures this. A per-document count would wrongly reject harmless files, such as 100 elements that each declare `xmlns:xsi`;
+   - a **text run** longer than `max_text_len` (64 KiB) → `limit-value-length`. A text run is the sum of all consecutive `Text`, `GeneralRef` and `CData` events (and comments in between) up to the next start or end tag. quick-xml splits text at every entity reference and emits each CDATA section on its own, while roxmltree merges them into one node, so checking each token separately can be bypassed (measured in challenge round 2: 10.5 MB text nodes);
+   - an attribute value longer than `max_attr_value_len` (64 KiB), or a single comment or PI longer than `max_text_len` → `limit-value-length`;
    - malformed tokens → `xml-malformed`.
 4. **roxmltree** with `allow_dtd: false`, `nodes_limit: max_nodes` (250,000, a backstop that includes text nodes), and no entity resolver. The DTD and node-limit errors map to the codes above. Any other error → `xml-malformed`.
+
+**Per token or per merged run.** Attribute counts, the length of an attribute value, and the length of a comment or PI are checked per token. An attribute value is one token, and its raw length is at least its decoded length. Text is checked per merged run (see above). Namespace bindings are checked per element and per scope. Depth, element count and total attribute count are checked across the whole document. As a second line of defense, `expr::classify_*` enforces `max_expr_len` (64 KiB) on the decoded, merged string that roxmltree returns.
 
 The pre-scan is **conservative**: it counts every start tag and every attribute, including those in namespaces that are ignored later. Both parsers must accept a document. If they disagree about whether it is well-formed, the stricter one decides, so a disagreement can only lead to a rejection.
 
@@ -46,9 +49,10 @@ The pre-scan is **conservative**: it counts every start tag and every attribute,
 ## Consequences
 
 - XXE and entity expansion cannot happen at all. Attribute and namespace amplification is bounded before roxmltree runs.
+- Downstream parsers of expression text (FEEL in M2) need their own nesting limits. Input length limits do not bound recursion depth.
 - Peak memory is the input plus about 20 MB for the roxmltree nodes and about 16 MB for attributes at the defaults. Step 2 of the plan measures this with the challenge benchmark harness and records the real number here. On small nodes (ADO-10) operators can lower `max_bytes`.
 - Two XML crates are dependencies (both MIT/Apache-2.0, pure Rust, built on `memchr`). The input is tokenized twice, which costs a few milliseconds for typical models of 1 MB or less.
-- Documents with `<!DOCTYPE>`, more than 64 namespace declarations, or non-UTF-8 encoding are rejected. Camunda Modeler, Operaton and bpmn-js output declare about 10 namespaces and no DTD.
+- Documents with `<!DOCTYPE>`, more than 64 namespace bindings in scope or 32 declarations on one element, or non-UTF-8 encoding are rejected. Camunda Modeler, Operaton and bpmn-js output declare about 10 namespaces and no DTD.
 
 ## Alternatives considered
 

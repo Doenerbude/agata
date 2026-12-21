@@ -2,7 +2,7 @@
 
 - **Milestone:** M1 (docs/03-architecture.md §12). This run implements **M1a**. **M1b** is planned together with M5 (§8).
 - **Branch:** `feat/m1-bpmn-parser`
-- **Status:** Revised after challenge round 1 (`m1-bpmn-parser.challenge-r1.md`, verdict REWORK). See §6 for how each finding was resolved.
+- **Status:** Revised after challenge round 1 (`m1-bpmn-parser.challenge-r1.md`, verdict REWORK) and round 2 (PROCEED WITH CHANGES; rows R2-x). See §6 for how each finding was resolved.
 - **ADRs (Proposed, revised):**
   - [0021](../adr/0021-roxmltree-hardened-xml-parsing.md) pre-scan + roxmltree, limits, positions
   - [0022](../adr/0022-compiled-process-model-and-format.md) arena model + expression table, byte format deferred to M4
@@ -29,7 +29,7 @@ Turn untrusted BPMN 2.0 XML (written by Camunda Modeler 5.x, Operaton or bpmn-js
 | ENG-13 | M | `camunda:inputOutput` (text, `list`, `map`) with Camunda's matrix of allowed elements |
 | UT-1, UT-3 | M | Assignee, candidates (including `humanPerformer`/`potentialOwner`), due and follow-up dates, priority, `formKey`/`formRef` |
 | ENG-12/21 | M/S | Expressions stored as `Literal`/`Feel`/`Juel` source with their location (ADR-0023) |
-| NFR-7 (interpreted), proposed NFR-15 | M | Hardened parsing: no DTD, a pre-scan against attribute and namespace amplification, limits on size, depth, elements and value length; never panics |
+| NFR-7 (interpreted), proposed NFR-15 | M | Hardened parsing: no DTD, a pre-scan against attribute, namespace and text-run amplification, limits on size, depth, elements and value length; never panics |
 
 Also covered, conditional on Q1 at APPROVE: **none intermediate throw events** as pass-through elements.
 
@@ -94,9 +94,11 @@ pub struct Limits {               // defaults
     pub max_elements: u32,                 // 100_000   (prescan)
     pub max_attributes_per_element: u32,   // 256       (prescan)
     pub max_attributes: u32,               // 250_000   (prescan, per document)
-    pub max_namespace_decls: u32,          // 64        (prescan, per document)
+    pub max_ns_in_scope: u32,              // 64        (prescan, namespace bindings in scope at any element)
+    pub max_ns_decls_per_element: u32,     // 32        (prescan)
     pub max_attr_value_len: usize,         // 64 KiB    (prescan)
-    pub max_text_len: usize,               // 64 KiB    (prescan: text, CDATA, comment, PI)
+    pub max_text_len: usize,               // 64 KiB    (prescan: merged text run between two tags; comment; PI)
+    pub max_expr_len: usize,               // 64 KiB    (expr::classify_*, on the decoded, merged string)
     pub max_nodes: u32,                    // 250_000   (roxmltree backstop)
     pub max_flow_elements: u32,            // 10_000 flow nodes + flows per document
     pub max_id_len: usize,                 // 255
@@ -133,7 +135,7 @@ pub struct Diagnostic {
 
 1. Size.
 2. Strip the BOM, then UTF-8 → `xml-encoding`.
-3. `prescan(&str, &limits)`. A quick-xml `Reader::from_str` loop with `check_end_names` on. It keeps a depth counter and per-document counters. Attributes are iterated with `with_checks(false)`, stopping at the limit. An `xmlns`/`xmlns:*` key counts as a namespace declaration. `DocType` → `xml-dtd-forbidden`. A tokenizer error → `xml-malformed` at `reader.buffer_position()`.
+3. `prescan(&str, &limits)`. A quick-xml `Reader::from_str` loop with `check_end_names` on. It keeps a depth counter and per-document counters. Attributes are iterated with `with_checks(false)`, stopping at the limit. An `xmlns`/`xmlns:*` key counts as a namespace declaration. A stack of per-element declaration counts gives the bindings in scope (counted conservatively, because a redeclared prefix counts twice). **Text runs:** the lengths of consecutive `Text`, `GeneralRef` and `CData` events (and comments in between) are summed until the next start or end tag, and the sum is checked against `max_text_len`, because roxmltree merges them into one text node. Raw lengths are counted, which is at least the decoded length. `DocType` → `xml-dtd-forbidden`. A tokenizer error → `xml-malformed` at `reader.buffer_position()`.
 4. roxmltree with `allow_dtd: false`, `nodes_limit`.
 
 Positions: `Positions::resolve(text, offsets: &mut [(u32, Slot)])` sorts the requests and scans forward once, handling `\n`, `\r\n` and a lone `\r`. It counts UTF-16 units from the line start, and only for requested offsets. The compiler records `u32` byte offsets. At the end, one `resolve` call fills element and flow `line`s and diagnostic line/column. The cost is O(n + k log k) time and O(k) memory.
@@ -148,6 +150,7 @@ pub struct Expression { pub dialect: Dialect, pub source: String, pub owner: Own
 
 pub(crate) fn classify_value(text: &str, vendor_ns: Option<VendorNs>) -> Classified;   // = first, then ${/#{, else Literal; warns on = in camunda/operaton attrs
 pub(crate) fn classify_condition(text: &str, language: Option<&str>) -> Result<(Dialect, &str, usize /*skip*/), Code>;
+// classify_* return Code::ValueTooLong if the decoded, merged source exceeds max_expr_len (second line of defense behind the pre-scan).
 pub(crate) fn split_list(text: &str, max: usize) -> Result<Vec<(&str, usize)>, Code>;  // comma outside ${…}/#{…}; items + offsets
 ```
 
@@ -266,10 +269,12 @@ Integration tests are in `crates/agata-model/tests/`. *(unit)* tests go in the m
 12. `rejects_empty_internal_dtd`
 13. `rejects_attribute_flood_on_one_element` (15 elements × 65,535 attributes, the measured case) → `limit-attributes`
 14. `rejects_attribute_flood_across_document` (≥ 1,000 elements × 255 attributes) → `limit-attributes`
-15. `rejects_namespace_declaration_flood` (60,000 on the root; also 1 on each of 100k children) → `limit-namespaces`
+15. `rejects_namespace_flood` (60,000 declarations on the root → per-element limit; 33 nested elements each declaring 2 prefixes → in-scope limit) → `limit-namespaces`. Also `accepts_repeated_xsi_declarations` (100 sibling elements that each declare `xmlns:xsi`)
 16. `rejects_element_flood` → `limit-elements`
 17. `rejects_deep_nesting_on_small_stack` (10 MiB of `<a>`, about 3.5M levels, in a thread with a 2 MiB stack) → `limit-depth`
 18. `rejects_overlong_attribute_value_and_text` → `limit-value-length`
+18a. `rejects_text_split_by_entity_refs` (case W2: 60 KB chunks joined by `&amp;`, 10.5 MB in total, inside `conditionExpression`) → `limit-value-length`
+18b. `rejects_adjacent_cdata_sections` (case W3: adjacent 60 KB CDATA sections) → `limit-value-length`
 19. `malformed_xml_reports_line_and_column`
 20. `accepts_camunda_modeler_root_namespaces` (the real set of about 10 `xmlns`)
 21. `proptest_front_end_never_panics` (byte flips, truncation and splices of the fixtures)
@@ -297,6 +302,7 @@ Integration tests are in `crates/agata-model/tests/`. *(unit)* tests go in the m
 39. `condition_full_wrap_is_juel_otherwise_feel` (`${a}` → Juel; `a > 1` → Feel; `"x ${y}" = z` → Feel) *(unit)*
 40. `condition_language_attribute` (feel, FEEL URI and juel accepted; javascript and groovy rejected) *(unit)*
 41. `split_list_respects_braces_and_caps_items` *(unit)*
+41a. `classify_rejects_merged_source_over_max_expr_len` *(unit)* → `value-too-long`
 42. `vendor_namespaces_are_equivalent`
 43. `same_attribute_in_two_vendor_namespaces_is_conflict`
 44. `unknown_vendor_attribute_warns_foreign_is_ignored`
@@ -379,13 +385,13 @@ Each step ends with `cargo fmt --all`, `cargo clippy --workspace --all-targets -
 | # | Step | Tests | Notes |
 |---|---|---|---|
 | 1 | Deps, `forbid(unsafe_code)`, `options.rs`, `diagnostics.rs`; `parse_bpmn` stub | 1–4 | |
-| 2 | Front end: `prescan`, `load`, `Positions`, hostile fixtures, front-end proptest | 5–21 | Security-relevant. Measure peak memory with the challenge benchmark harness at the worst-case generators and record it in ADR-0021 |
-| 3 | `compile/process.rs`: definitions, process selection, ID registry, process attributes, minimal start/end | 22–33 | Ask the bpmn-expert to review the fixture before committing it |
-| 4 | `expr.rs`, `ext.rs` | 34–45 | Pure helpers |
+| 2 | Front end: `prescan`, `load`, `Positions`, hostile fixtures, front-end proptest | 5–21 (incl. 18a, 18b) | Security-relevant. Measure peak memory with the challenge benchmark harness at the worst-case generators and record it in ADR-0021 |
+| 3 | `compile/process.rs`: definitions, process selection, ID registry, process attributes, minimal start/end | 22–33 | |
+| 4 | `expr.rs`, `ext.rs` | 34–45 (incl. 41a) | Pure helpers |
 | 5 | `compile/nodes.rs`, `flows.rs`, classification table, conditions, defaults, exclusive-gateway rules | 46–61 | |
 | 6 | `compile/tasks.rs` | 62–75 | |
 | 7 | `compile/extensions.rs`: I/O, properties, async, retries, expression limit | 76–83 | Bounded recursion for list/map |
-| 8 | `validate.rs`, remaining fixtures, parser proptest, rustdoc, crate README with the code table | 84–94 | `cargo doc -p agata-model --no-deps` clean |
+| 8 | `validate.rs`, remaining fixtures, parser proptest, rustdoc, crate README with the code table | 84–94 | Ask the bpmn-expert to review `camunda7/order-m1a.bpmn` before committing it. `cargo doc -p agata-model --no-deps` clean |
 
 ### Doc changes (for the docs-writer)
 
@@ -415,11 +421,11 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 
 ---
 
-## 6. Resolution of challenge round 1
+## 6. Resolution of challenge rounds 1 and 2
 
 | Finding | Resolution |
 |---|---|
-| DA-1 BLOCKER: attribute and xmlns DoS | quick-xml pre-scan with per-element and per-document attribute limits, a per-document namespace limit, depth, element and value-length limits (ADR-0021, §2.4); tests 13–18; memory measured in step 2; "tens of MB" claim corrected |
+| DA-1 BLOCKER: attribute and xmlns DoS | quick-xml pre-scan with per-element and per-document attribute limits, a namespace limit (metric revised in R2-2), depth, element and value-length limits (ADR-0021, §2.4); tests 13–18; memory measured in step 2; "tens of MB" claim corrected |
 | DA-2 BLOCKER: 17 steps | Split: M1a has 8 steps (§4), using the DA's cut. M1b is in §8. The codec moves to M4 (§9) |
 | DA-3 MAJOR: format, recompile, skew, decode | → **M4**. ADR-0022 point 5 lists the four questions the M4 ADR must answer; ADR-0025 records the topic-stability dependency |
 | DA-4 MAJOR: string and expansion limits | `max_name_len`, `max_id_len`, `max_attr_value_len`/`max_text_len`, `max_list_items`, `max_expressions`; messages and errors interned (ADR-0022, from M1b); positions without a per-line index (O(k) memory) |
@@ -431,6 +437,9 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 | DA-10 minor: factual errors | The ADR-0021 255/text claim is corrected; Q3 is rewritten (the topic is an expression); NFR-7 is marked "interpreted", and NFR-15 is proposed |
 | DA-11 minor: Camunda deviations | Boolean rules (ADR-0024 point 5); `no-executable-process` is a warning; send task/message throw → M1b and APPROVE (Q1); message-start uniqueness → M1b (in the document) and M4 (across deployments) |
 | DA-12 minor: columns, CR | UTF-16 columns; a lone `\r` is a line break (tests 5, 6) |
+| **R2-1 MAJOR: text limit bypass (W2/W3)** | The pre-scan sums `Text`/`GeneralRef`/`CData` lengths per run between tags (§2.4); `max_expr_len` is checked on the merged string in `expr::classify_*`; tests 18a, 18b, 41a; ADR-0021 records which limits apply per token and which per merged run; M2 hand-over note added (§9a) |
+| R2-2 minor: namespace metric | A per-document count is replaced by `max_ns_in_scope` (64) plus `max_ns_decls_per_element` (32); test 15 updated, plus a harmless-file test; ADR-0021 copy-cost sentence corrected |
+| R2-3 minor: fixture review timing | The bpmn-expert review moves to step 8, where `order-m1a.bpmn` is first used |
 | BX-1 `isExecutable` | Adopted (ADR-0024 point 1; tests 25–30). Fixture uses `isExecutable="true"` |
 | BX-2 defaults and conditions | Adopted: exclusive-gateway errors, activity warnings, event conditions kept, `default` placement, outgoing order, empty conditions (rules 7–11; tests 47, 55–61) |
 | BX-3 I/O matrix | M1a rows adopted (rule 14, test 77). Catch, boundary and multi-instance rows → M1b |
@@ -457,14 +466,14 @@ No new ADR is needed. The M1a/M1b split is a planning decision, not an architect
 2. *Camunda semantics.* The bpmn-expert checked them against `BpmnParse`; the fixture is reviewed in step 3.
 3. *Model churn before M3.* Acceptable, because nothing is persisted before M4. The M3 planner reviews `model.rs`.
 4. *Behavior loss through warnings* (listeners). Mitigation: clear messages, a future strict mode, and the migration guide.
-5. *Real models exceed the default limits* (for example more than 64 namespace declarations). All limits are configurable. Step 2 checks the defaults against the fixture and the bpmn-expert's experience.
+5. *Real models exceed the default limits* (for example more than 64 namespace bindings in scope). All limits are configurable. Step 2 checks the defaults against the fixture and the bpmn-expert's experience.
 
 **Open questions (owner, at APPROVE), with the bpmn-expert recommendation**
 
 | # | Question | BX recommendation | Plan default |
 |---|---|---|---|
 | Q1 | Accept none intermediate throw events as pass-through? | **Yes.** C7 accepts them and they are common. Also: message throw/end and send task **without** an implementation are pass-through in C7; **with** `camunda:type="external"` they are external tasks (S, raise at APPROVE) | None throw in M1a; message/send variants in M1b |
-| Q2 | Default limits OK? | (No BX statement.) The defaults cover Modeler output; the namespace limit of 64 is the tightest | As in §2.3 |
+| Q2 | Default limits OK? | (No BX statement.) The defaults cover Modeler output; the limit of 64 namespace bindings in scope is the tightest | As in §2.3 |
 | Q3 | `errorCode` and topic: expression or literal? | The topic **is** an expression in C7. `errorCode` is literal only; `${x}` is stored literally, with an optional warning | The topic is a value field (M1a); `errorCode` is literal (M1b) |
 | Q4 | `strict` flag in M1? | (No BX statement.) | No; it comes with ENG-21 in M2 |
 
@@ -511,8 +520,14 @@ The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-exp
 
 ---
 
+## 9a. Hand-over notes to M2
+
+- The FEEL (and JUEL → FEEL) parser needs **its own nesting-depth limit** (parentheses, lists, contexts, function calls), or it must be iterative. A 64 KiB expression of `(` already exhausts a 2 MiB stack with a naive recursive-descent parser. `max_expr_len` bounds only the input size, not the recursion.
+- `Expression.offset` is approximate when the source contained entity references or CDATA boundaries (ADR-0023).
+- `\${` is a JUEL escape (ADR-0023).
+
 ## 10. Self-critique
 
 1. **Two XML parsers are an unusual design.** The differential is benign by construction (both must accept), but it doubles the attack surface for parser bugs and makes error positions come from two sources. *If it turns out wrong* (for example fuzzing finds disagreements, or the maintenance cost hurts): switch to quick-xml only with our own small tree builder. This is ADR-0021's listed fallback, and it stays behind `xml::load`, so nothing else changes.
 2. **The M1a model has no events, scopes or multi-instance yet**, so the hardest model decisions (multi-instance body identity, interned messages, boundary attachment) are still open. M3 may push for a different element shape before M1b lands. *If it turns out wrong:* nothing is persisted until M4, so reshaping `model.rs` is a contained refactor. The M5/M1b planner owns it, and the M3 planner reviews `model.rs` first.
-3. **The pre-scan defaults are guesses** (64 namespace declarations, 256 attributes per element, 64 KiB values). A real model may exceed one of them (long documentation text, generated models), and users would get a "limit" error for a valid file. *If it turns out wrong:* all limits are configurable. Raise the specific default, record it in ADR-0021, and add the offending shape as a fixture. The step 2 measurement gives the memory headroom for a raise.
+3. **The pre-scan defaults are guesses** (64 namespace bindings in scope, 256 attributes per element, 64 KiB values). A real model may exceed one of them (long documentation text, generated models), and users would get a "limit" error for a valid file. *If it turns out wrong:* all limits are configurable. Raise the specific default, record it in ADR-0021, and add the offending shape as a fixture. The step 2 measurement gives the memory headroom for a raise.
