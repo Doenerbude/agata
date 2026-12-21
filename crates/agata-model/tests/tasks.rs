@@ -607,7 +607,7 @@ fn start_event_initiator_and_form_are_stored() {
     assert_diag(&parse(xml), Code::ConflictingFormDefinition, Some("Start"));
 }
 
-/// Review S-LOW-2: a derived topic with control or bidi characters is
+/// Review S-LOW-2: a derived topic with control or invisible characters is
 /// rejected, not echoed.
 #[test]
 fn java_delegate_topic_with_control_or_bidi_characters_is_rejected() {

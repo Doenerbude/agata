@@ -211,7 +211,7 @@ pub(crate) fn is_unsafe_char(c: char) -> bool {
 }
 
 /// Input echoed in a diagnostic: at most [`MAX_QUOTE`] characters, with
-/// control and bidi characters escaped as `\u{XXXX}`. This is the only way
+/// unsafe characters ([`is_unsafe_char`]) escaped as `\u{XXXX}`. This is the only way
 /// input gets into a message.
 pub(crate) fn quote(s: &str) -> String {
     let mut out = String::new();
