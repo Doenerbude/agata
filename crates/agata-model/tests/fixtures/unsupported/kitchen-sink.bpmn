@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" id="Definitions_Sink" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="Process_Sink" isExecutable="true">
+    <bpmn:startEvent id="Start" />
+    <bpmn:scriptTask id="Script" scriptFormat="groovy" />
+    <bpmn:boundaryEvent id="Boundary" attachedToRef="Script" />
+    <bpmn:intermediateThrowEvent id="Signal">
+      <bpmn:signalEventDefinition />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:inclusiveGateway id="Inclusive" />
+    <bpmn:serviceTask id="Delegate" camunda:class="com.acme.Delegate" />
+    <bpmn:serviceTask id="Empty" />
+    <bpmn:userTask id="Form" camunda:formKey="a" camunda:formRef="b" />
+    <bpmn:endEvent id="EndIo">
+      <bpmn:extensionElements>
+        <camunda:inputOutput>
+          <camunda:outputParameter name="x">1</camunda:outputParameter>
+        </camunda:inputOutput>
+      </bpmn:extensionElements>
+    </bpmn:endEvent>
+    <bpmn:task id="Connector">
+      <bpmn:extensionElements>
+        <camunda:connector>
+          <camunda:connectorId>http-connector</camunda:connectorId>
+        </camunda:connector>
+      </bpmn:extensionElements>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="Xor" />
+    <bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="Xor" />
+  </bpmn:process>
+</bpmn:definitions>

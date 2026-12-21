@@ -1,0 +1,475 @@
+//! I/O mappings, properties, async flags and retries (plan step 7).
+
+mod common;
+
+use agata_model::expr::{Dialect, Owner};
+use agata_model::model::{CompiledProcess, Element, MappingValue};
+use agata_model::{
+    Code, Diagnostic, Limits, ParseError, ParseOptions, ParsedBpmn, Severity, parse_bpmn,
+};
+use common::*;
+
+const EXTERNAL: &str = r#"camunda:type="external" camunda:topic="t""#;
+
+/// `Start -> T -> End` where `T` is `<bpmn:{tag} id="T" {attrs}>{inner}</bpmn:{tag}>`.
+fn task_xml(tag: &str, attrs: &str, inner: &str) -> String {
+    process(&format!(
+        r#"<bpmn:startEvent id="Start"/>
+<bpmn:{tag} id="T" {attrs}>{inner}</bpmn:{tag}>
+<bpmn:endEvent id="End"/>
+<bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="T"/>
+<bpmn:sequenceFlow id="F2" sourceRef="T" targetRef="End"/>"#
+    ))
+}
+
+fn ext(inner: &str) -> String {
+    format!("<bpmn:extensionElements>{inner}</bpmn:extensionElements>")
+}
+
+fn io(inner: &str) -> String {
+    ext(&format!(
+        "<camunda:inputOutput>{inner}</camunda:inputOutput>"
+    ))
+}
+
+fn ok(res: Result<ParsedBpmn, ParseError>) -> (CompiledProcess, Vec<Diagnostic>) {
+    match res {
+        Ok(mut p) => (p.processes.remove(0), p.warnings),
+        Err(e) => panic!("{:#?}", e.diagnostics),
+    }
+}
+
+fn diagnostics(res: &Result<ParsedBpmn, ParseError>) -> &[Diagnostic] {
+    match res {
+        Ok(p) => &p.warnings,
+        Err(e) => &e.diagnostics,
+    }
+}
+
+fn count(res: &Result<ParsedBpmn, ParseError>, code: Code) -> usize {
+    diagnostics(res).iter().filter(|d| d.code == code).count()
+}
+
+fn element<'p>(p: &'p CompiledProcess, id: &str) -> &'p Element {
+    &p.elements[p.by_id[id].0 as usize]
+}
+
+/// A compact rendering: `L:text`, `J:${x}`, `F:x`, `null`, `[a, b]`, `{k=v}`.
+fn show(p: &CompiledProcess, v: &MappingValue) -> String {
+    match v {
+        MappingValue::Null => "null".into(),
+        MappingValue::Expr(id) => {
+            let e = &p.expressions[id.0 as usize];
+            let d = match e.dialect {
+                Dialect::Literal => "L",
+                Dialect::Feel => "F",
+                Dialect::Juel => "J",
+            };
+            format!("{d}:{}", e.source)
+        }
+        MappingValue::List(items) => {
+            let items: Vec<_> = items.iter().map(|i| show(p, i)).collect();
+            format!("[{}]", items.join(", "))
+        }
+        MappingValue::Map(entries) => {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(k, v)| format!("{k}={}", show(p, v)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+    }
+}
+
+fn shown(p: &CompiledProcess, params: &[agata_model::model::IoParam]) -> Vec<String> {
+    params
+        .iter()
+        .map(|i| format!("{}: {}", i.name, show(p, &i.value)))
+        .collect()
+}
+
+/// ENG-13: text, `list` and `map` values, nested and empty ones.
+#[test]
+fn input_output_text_list_map_and_empty_nested() {
+    let (p, w) = ok(parse(task_xml(
+        "serviceTask",
+        EXTERNAL,
+        &io(r#"
+<camunda:inputParameter name="text"> hello </camunda:inputParameter>
+<camunda:inputParameter name="juel">${a}</camunda:inputParameter>
+<camunda:inputParameter name="feel">=a + 1</camunda:inputParameter>
+<camunda:inputParameter name="empty"/>
+<camunda:inputParameter name="list">
+  <camunda:list>
+    <camunda:value>x</camunda:value>
+    <camunda:value>${y}</camunda:value>
+    <camunda:list><camunda:value>n</camunda:value></camunda:list>
+    <camunda:map><camunda:entry key="k">v</camunda:entry></camunda:map>
+    <camunda:value/>
+  </camunda:list>
+</camunda:inputParameter>
+<camunda:inputParameter name="map">
+  <camunda:map>
+    <camunda:entry key="a">1</camunda:entry>
+    <camunda:entry key="l"><camunda:list/></camunda:entry>
+    <camunda:entry key="m"><camunda:map/></camunda:entry>
+    <camunda:entry key="n"><camunda:list><camunda:map><camunda:entry key="d">${z}</camunda:entry></camunda:map></camunda:list></camunda:entry>
+    <camunda:entry key="e"/>
+  </camunda:map>
+</camunda:inputParameter>
+<camunda:outputParameter name="out">${r}</camunda:outputParameter>"#),
+    )));
+    assert_eq!(
+        w.iter().map(|d| d.code).collect::<Vec<_>>(),
+        [Code::AmbiguousFeelPrefix]
+    );
+    let e = element(&p, "T");
+    assert_eq!(
+        shown(&p, &e.io.inputs),
+        [
+            "text: L:hello",
+            "juel: J:${a}",
+            "feel: F:a + 1",
+            "empty: null",
+            "list: [L:x, J:${y}, [L:n], {k=L:v}, null]",
+            "map: {a=L:1, l=[], m={}, n=[{d=J:${z}}], e=null}",
+        ]
+    );
+    assert_eq!(shown(&p, &e.io.outputs), ["out: J:${r}"]);
+    let first = &p.expressions[0];
+    assert_eq!(first.owner, Owner::Element(p.by_id["T"]));
+    assert!(first.line > 0);
+}
+
+/// Nesting is limited, and reading it never needs much stack.
+#[test]
+fn deeply_nested_list_is_limited() {
+    let nested = |depth: usize| {
+        let inner = format!(
+            "{}<camunda:value>x</camunda:value>{}",
+            "<camunda:list>".repeat(depth),
+            "</camunda:list>".repeat(depth)
+        );
+        task_xml(
+            "serviceTask",
+            EXTERNAL,
+            &io(&format!(
+                r#"<camunda:inputParameter name="a">{inner}</camunda:inputParameter>"#
+            )),
+        )
+    };
+    let opts = ParseOptions {
+        limits: Limits {
+            max_depth: 1000,
+            ..Limits::default()
+        },
+        ..ParseOptions::default()
+    };
+    for (depth, limited) in [(32, false), (33, true), (900, true)] {
+        let xml = nested(depth);
+        let opts = opts.clone();
+        let res = guarded(Some(256 * 1024), move || {
+            parse_bpmn(xml.as_bytes(), &opts).map(|p| p.processes.len())
+        });
+        match (limited, res) {
+            (false, Ok(1)) => {}
+            (true, Err(e)) => {
+                assert_eq!(e.diagnostics.len(), 1, "{:#?}", e.diagnostics);
+                assert_eq!(e.diagnostics[0].code, Code::LimitDepth);
+            }
+            (_, other) => panic!("depth {depth}: {other:?}"),
+        }
+    }
+}
+
+/// ENG-13: the matrix of elements that allow input and output.
+#[test]
+fn io_mapping_matrix() {
+    // (element, attributes, input allowed, output allowed)
+    let cases = [
+        ("task", "", true, true),
+        ("manualTask", "", true, true),
+        ("userTask", "", true, true),
+        ("serviceTask", EXTERNAL, true, true),
+        ("businessRuleTask", EXTERNAL, true, true),
+        ("intermediateThrowEvent", "", true, true),
+        ("endEvent", "", true, false),
+        ("startEvent", "", false, false),
+        ("exclusiveGateway", "", false, false),
+        ("parallelGateway", "", false, false),
+    ];
+    for (tag, attrs, input, output) in cases {
+        for (kind, param, allowed) in [
+            ("input", "inputParameter", input),
+            ("output", "outputParameter", output),
+        ] {
+            let xml = process(&format!(
+                r#"<bpmn:{tag} id="T" {attrs}>{}</bpmn:{tag}>"#,
+                io(&format!(r#"<camunda:{param} name="a">1</camunda:{param}>"#))
+            ));
+            let res = parse(xml);
+            let n = count(&res, Code::InvalidIoMapping);
+            assert_eq!(n, usize::from(!allowed), "{tag} {kind}: {res:#?}");
+            if !allowed {
+                let d = assert_diag(&res, Code::InvalidIoMapping, Some("T"));
+                assert_eq!(d.severity, Severity::Error);
+            }
+        }
+    }
+}
+
+/// ENG-13, ADR-0024: scripts are rejected; parameter names are required.
+#[test]
+fn io_script_value_and_empty_name_rejected() {
+    let res = parse(task_xml(
+        "serviceTask",
+        EXTERNAL,
+        &io(
+            r#"<camunda:inputParameter name="a"><camunda:script scriptFormat="groovy">1</camunda:script></camunda:inputParameter>"#,
+        ),
+    ));
+    assert_diag(&res, Code::UnsupportedElement, Some("T"));
+    assert!(res.is_err());
+
+    // A script nested in a list item.
+    let res = parse(task_xml(
+        "serviceTask",
+        EXTERNAL,
+        &io(
+            r#"<camunda:inputParameter name="a"><camunda:list><camunda:script scriptFormat="groovy">1</camunda:script></camunda:list></camunda:inputParameter>"#,
+        ),
+    ));
+    assert_diag(&res, Code::UnsupportedElement, Some("T"));
+
+    for name in [r#"name="""#, r#"name="  ""#, ""] {
+        let res = parse(task_xml(
+            "serviceTask",
+            EXTERNAL,
+            &io(&format!(
+                r#"<camunda:outputParameter {name}>1</camunda:outputParameter>"#
+            )),
+        ));
+        assert_diag(&res, Code::InvalidIoMapping, Some("T"));
+    }
+
+    // Map entries need a key.
+    let res = parse(task_xml(
+        "serviceTask",
+        EXTERNAL,
+        &io(
+            r#"<camunda:inputParameter name="a"><camunda:map><camunda:entry>1</camunda:entry></camunda:map></camunda:inputParameter>"#,
+        ),
+    ));
+    assert_diag(&res, Code::InvalidIoMapping, Some("T"));
+
+    // Text next to a nested element is ambiguous.
+    let res = parse(task_xml(
+        "serviceTask",
+        EXTERNAL,
+        &io(r#"<camunda:inputParameter name="a">oops<camunda:list/></camunda:inputParameter>"#),
+    ));
+    assert_diag(&res, Code::InvalidIoMapping, Some("T"));
+}
+
+/// `camunda:properties` keep their order and duplicates.
+#[test]
+fn properties_kept_in_order() {
+    let (p, w) = ok(parse(task_xml(
+        "userTask",
+        "",
+        &ext(r#"<camunda:properties>
+  <camunda:property name="b" value="2"/>
+  <camunda:property name="a" value="1"/>
+  <camunda:property name="b" value="3"/>
+  <camunda:property name="empty"/>
+</camunda:properties>"#),
+    )));
+    assert!(w.is_empty(), "{w:#?}");
+    let got: Vec<_> = element(&p, "T")
+        .properties
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(got, [("b", "2"), ("a", "1"), ("b", "3"), ("empty", "")]);
+
+    let res = parse(task_xml(
+        "userTask",
+        "",
+        &ext(r#"<camunda:properties><camunda:property value="1"/></camunda:properties>"#),
+    ));
+    assert_diag(&res, Code::MissingAttribute, Some("T"));
+}
+
+/// ENG-10: async flags, the legacy `async` alias and `exclusive`.
+#[test]
+fn async_flags_legacy_alias_exclusive_default_and_invalid_value() {
+    let flags = |tag: &str, attrs: &str| {
+        let xml = match tag {
+            "startEvent" => process(&format!(r#"<bpmn:{tag} id="T" {attrs}/>"#)),
+            "endEvent" => process(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:{tag} id="T" {attrs}/>"#
+            )),
+            _ => task_xml(tag, attrs, ""),
+        };
+        let res = parse(xml);
+        let p = match &res {
+            Ok(p) => p.processes[0].clone(),
+            Err(e) => panic!("{tag} {attrs}: {:#?}", e.diagnostics),
+        };
+        let a = element(&p, "T").asynchrony;
+        (a.before, a.after, a.exclusive)
+    };
+    assert_eq!(flags("task", ""), (false, false, true));
+    assert_eq!(
+        flags("task", r#"camunda:asyncBefore="true""#),
+        (true, false, true)
+    );
+    assert_eq!(
+        flags(
+            "task",
+            r#"camunda:asyncAfter="true" camunda:exclusive="false""#
+        ),
+        (false, true, false)
+    );
+    assert_eq!(
+        flags("task", r#"camunda:async="true""#),
+        (true, false, true)
+    );
+    assert_eq!(
+        flags("task", r#"camunda:async="false" camunda:asyncAfter="yes""#),
+        (false, true, true)
+    );
+    assert_eq!(
+        flags("startEvent", r#"camunda:asyncBefore="true""#),
+        (true, false, true)
+    );
+    assert_eq!(
+        flags("endEvent", r#"camunda:asyncAfter="true""#),
+        (false, true, true)
+    );
+    assert_eq!(
+        flags(
+            "serviceTask",
+            &format!(
+                r#"{EXTERNAL} operaton:asyncBefore="true" xmlns:operaton="http://operaton.org/schema/1.0/bpmn""#
+            )
+        ),
+        (true, false, true)
+    );
+
+    for attr in ["asyncBefore", "asyncAfter", "exclusive", "async"] {
+        for tag in ["task", "endEvent"] {
+            let xml = if tag == "task" {
+                task_xml(tag, &format!(r#"camunda:{attr}="maybe""#), "")
+            } else {
+                process(&format!(
+                    r#"<bpmn:endEvent id="T" camunda:{attr}="maybe"/>"#
+                ))
+            };
+            let res = parse(xml);
+            let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+            assert!(d.message.contains(attr), "{}", d.message);
+        }
+    }
+}
+
+/// ENG-10, ADR-0023: `failedJobRetryTimeCycle` is a value field.
+#[test]
+fn failed_job_retry_time_cycle_is_value_field() {
+    let cycle = |tag: &str, text: &str| {
+        let (p, w) = ok(parse(task_xml(
+            tag,
+            "",
+            &ext(&format!(
+                "<camunda:failedJobRetryTimeCycle>{text}</camunda:failedJobRetryTimeCycle>"
+            )),
+        )));
+        let id = element(&p, "T").retry_time_cycle;
+        (id.map(|i| p.expressions[i.0 as usize].clone()), p, w)
+    };
+    let (e, p, w) = cycle("task", " R3/PT10M ");
+    assert!(w.is_empty(), "{w:#?}");
+    let e = e.unwrap();
+    assert_eq!(
+        (e.dialect, e.source.as_str()),
+        (Dialect::Literal, "R3/PT10M")
+    );
+    assert_eq!(e.owner, Owner::Element(p.by_id["T"]));
+    assert!(e.line > 0);
+
+    let (e, ..) = cycle("userTask", "${cycle}");
+    assert_eq!(e.unwrap().dialect, Dialect::Juel);
+    let (e, _, w) = cycle("manualTask", "=cycle");
+    let e = e.unwrap();
+    assert_eq!((e.dialect, e.source.as_str()), (Dialect::Feel, "cycle"));
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].code, Code::AmbiguousFeelPrefix);
+
+    let (e, ..) = cycle("task", "  ");
+    assert_eq!(e, None);
+    let (p, _) = ok(parse(task_xml("task", "", "")));
+    assert_eq!(element(&p, "T").retry_time_cycle, None);
+}
+
+/// Step 6 warns about `jobPriority` on tasks; every other element must too,
+/// and only once.
+#[test]
+fn job_priority_warns() {
+    let xml = process(
+        r#"<bpmn:exclusiveGateway id="G" camunda:jobPriority="5"/>
+<bpmn:endEvent id="E" camunda:jobPriority="${p}"/>
+<bpmn:serviceTask id="S" camunda:type="external" camunda:topic="t" camunda:jobPriority="1"/>"#,
+    );
+    let res = parse(xml);
+    for id in ["G", "E", "S"] {
+        let d = assert_diag(&res, Code::IgnoredExtension, Some(id));
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(d.message.contains("jobPriority"), "{}", d.message);
+    }
+    assert_eq!(count(&res, Code::IgnoredExtension), 3, "{res:#?}");
+}
+
+/// NFR-15: I/O values and retry cycles count towards `max_expressions`, in
+/// one counter shared with the conditions, and it is reported once.
+#[test]
+fn expression_limit_is_enforced() {
+    let body = format!(
+        "{}{}",
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>"#,
+        r#"<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="E"><bpmn:conditionExpression>a</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+    );
+    let task = |params: usize| {
+        let params: String = (0..params)
+            .map(|i| {
+                format!(r#"<camunda:inputParameter name="p{i}">${{x{i}}}</camunda:inputParameter>"#)
+            })
+            .collect();
+        process(&format!(
+            r#"{body}<bpmn:task id="T">{}</bpmn:task>"#,
+            io(&params)
+        ))
+    };
+    let opts = |n| ParseOptions {
+        limits: Limits {
+            max_expressions: n,
+            ..Limits::default()
+        },
+        ..ParseOptions::default()
+    };
+    // One condition plus three parameters.
+    let xml = task(3);
+    assert!(parse_bpmn(xml.as_bytes(), &opts(4)).is_ok());
+    let res = parse_bpmn(xml.as_bytes(), &opts(3));
+    assert_eq!(count(&res, Code::LimitExpressions), 1, "{res:#?}");
+    let res = parse_bpmn(xml.as_bytes(), &opts(1));
+    assert_eq!(count(&res, Code::LimitExpressions), 1, "{res:#?}");
+
+    // A retry cycle counts too.
+    let xml = process(&format!(
+        r#"{body}<bpmn:task id="T">{}</bpmn:task>"#,
+        ext("<camunda:failedJobRetryTimeCycle>R3/PT1M</camunda:failedJobRetryTimeCycle>")
+    ));
+    assert!(parse_bpmn(xml.as_bytes(), &opts(2)).is_ok());
+    let res = parse_bpmn(xml.as_bytes(), &opts(1));
+    assert_diag(&res, Code::LimitExpressions, None);
+}

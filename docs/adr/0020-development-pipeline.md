@@ -1,6 +1,6 @@
 # ADR-0020: Agent-based development pipeline
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR-0026
 - **Date:** 2026-12-21
 - **Source:** User request, 2026-12-21
 

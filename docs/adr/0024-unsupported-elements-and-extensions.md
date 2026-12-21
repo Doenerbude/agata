@@ -1,0 +1,37 @@
+# ADR-0024: Deployment policy for unsupported elements and vendor extensions, with stable diagnostic codes
+
+- **Status:** Accepted (confirmed by project owner 2026-12-21)
+- **Date:** 2026-12-21 (revised after challenge round 1)
+- **Source:** Plan `docs/plans/m1-bpmn-parser.md` (M1a); requirements DEP-3, DEP-5, ENG-14, NFR-14; ADR-0004; Camunda 7 `BpmnParse` (checked by the bpmn-expert)
+
+## Context
+
+DEP-3 requires that unsupported elements are rejected with clear errors. Real Camunda Modeler files contain diagram data, lanes, pools and annotations, and Camunda extensions that Agata does not execute (listeners, field injection, `formData`). Silently dropping behavior is dangerous. Rejecting every model that has a listener blocks migration. `migrate check` needs a complete report.
+
+## Decision
+
+1. **Process selection follows Camunda 7.** Only `isExecutable="true"` (case-insensitive) processes are compiled. A missing attribute means the process is **skipped** with the warning `missing-is-executable`. `false` means skipped without a warning. Any other value → `invalid-attribute`. Skipped processes produce no other diagnostics, but `duplicate-id` is checked across the whole document. A file without executable processes returns `Ok` with zero processes and the warning `no-executable-process`. The deploy layer (M4) rejects a deployment that yields no definition at all.
+2. **Every BPMN element falls into exactly one class** (one static table):
+   - *Executable*: the subset compiled so far.
+   - *Ignored*: skipped silently. This covers `bpmndi`, `documentation`, `textAnnotation`, `association`, `group`, `category`, lanes, collaboration, participants, message flows, data objects and stores, and foreign-namespace extension elements.
+   - *Unsupported*: an **error** `unsupported-element` or `unsupported-event-definition`, with the element ID, position and a hint naming the milestone or requirement that adds it ("planned: M1b", "planned: ENG-4 (S)"). Inclusive and event-based gateways are parsed but rejected until the engine runs them.
+3. **Vendor namespaces** `camunda:`, `operaton:` and `agata:` are equivalent (DEP-5). The same local name in two of them on one element → `conflicting-extension`.
+4. **Known extensions that Agata does not execute produce warnings** (`ignored-extension`): `executionListener`, `taskListener` (ENG-14, S), `field`, `formData`, `candidateStarterUsers`/`Groups`, `camunda:errorEventDefinition` on external tasks, `resultVariable` on delegate-backed tasks, process-level `jobPriority`/`taskPriority`, and activity `jobPriority`. Unknown vendor attributes or elements → `unknown-extension`. Foreign-namespace attributes (`zeebe:`, `modeler:`) are ignored. Extensions that carry behavior with no mapping produce **errors**: `camunda:connector`, `camunda:script` (in I/O and conditions), `variableMappingClass`/`DelegateExpression`, `caseRef`.
+5. **Booleans.** BPMN attributes (`isExecutable`, `cancelActivity`, `isSequential`, `triggeredByEvent`) accept `true`/`false`, case-insensitive. Vendor attributes also accept Camunda's synonyms (`on`/`off`, `yes`/`no`, `enabled`/`disabled`, `active`/`inactive`). Anything else → `invalid-attribute`.
+6. **Diagnostics** have a severity, a **stable kebab-case code**, a message, an optional element ID, and a line and column. The column counts UTF-16 code units and both are 1-based (ADR-0021). All diagnostics are collected up to `max_diagnostics` (200), then one `too-many-diagnostics` is added. XML-level failures stop the parse at once. The codes are public API (CLI, REST problem details, UI), so renaming one is a breaking change.
+
+## Consequences
+
+- Camunda models with listeners deploy, and the user is told what was dropped. A future strict mode (ENG-21) can turn warnings into errors.
+- A Camunda model that forgot `isExecutable` deploys nothing, which matches C7, and the warning plus the M4 "no definitions" error explain why.
+- The code list must be documented, and its codes stay stable.
+- ZWNJ, ZWJ and other invisible characters are deliberately rejected in IDs and derived topics. This is a hardening choice, even where XML allows them.
+- Error collection is staged, so fixing one error can surface the next.
+- `max_list_items` applies per attribute. The total is bounded by `max_expressions`.
+
+## Alternatives considered
+
+- **Reject anything unknown, including listeners**: most C7 models would fail (D1, D2).
+- **Ignore unknown extensions silently**: behavior disappears without anyone noticing.
+- **Treat a missing `isExecutable` as executable**: friendlier, but differs from C7 (ADR-0004), and bpmn-js writes `false` by default anyway.
+- **Stop at the first error**: fixing a file would take many rounds.
