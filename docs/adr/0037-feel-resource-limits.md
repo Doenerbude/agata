@@ -19,6 +19,7 @@ Limits are configurable. Exceeding one is an error, never `null`.
 
 | Limit | Default | Applies to |
 |---|---|---|
+| `max_source_len` | 64 KiB | source text, checked first (the same as the model parser) |
 | `max_nesting` | 64 | syntax tree height, checked in the parser |
 | `max_steps` | 1,000,000 | evaluation steps; built-in functions pay for each element or character they touch |
 | `max_value_depth` | 128 | nesting of any list or context, including input variables (the same as `serde_json`'s recursion limit) |

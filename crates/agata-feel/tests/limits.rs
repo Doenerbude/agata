@@ -1,0 +1,176 @@
+//! Hostile expressions (NFR-15, ADR-0037). Everything runs on a 2 MiB
+//! stack, the size of a Tokio worker thread.
+
+use agata_feel::{
+    CompileErrorKind, Context, EvalContext, Expr, LimitExceeded, Limits, List, Names, Value,
+    compile,
+};
+
+fn on_small_stack(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn build(source: &str) -> Expr {
+    compile(source, &Names::default(), &Limits::default()).unwrap()
+}
+
+fn evaluate(expr: &Expr, variables: &Context) -> Result<Value, LimitExceeded> {
+    let limits = Limits::default();
+    expr.evaluate(&EvalContext {
+        variables,
+        limits: &limits,
+    })
+    .map(|e| e.value)
+}
+
+#[test]
+fn deep_nesting_is_a_compile_error() {
+    on_small_stack(|| {
+        for unit in [
+            "(",
+            "[",
+            "-",
+            "{a:",
+            "not(",
+            "if ",
+            "]",
+            "1 in (",
+            "(1..",
+            "(<",
+            "1+(",
+            "if a then b else ",
+        ] {
+            let source = unit.repeat(60_000 / unit.len());
+            let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+            assert_eq!(e.kind, CompileErrorKind::Limit, "{unit}: {e}");
+        }
+    });
+}
+
+#[test]
+fn the_deepest_allowed_nesting_works() {
+    on_small_stack(|| {
+        for (open, close) in [
+            ("(", ")"),
+            ("[", "]"),
+            ("{a:", "}"),
+            ("not(", ")"),
+            ("0 + (", ")"),
+        ] {
+            let deepest = (1..100)
+                .take_while(|n| {
+                    let source = format!("{}1{}", open.repeat(*n), close.repeat(*n));
+                    compile(&source, &Names::default(), &Limits::default())
+                        .map(|e| evaluate(&e, &Context::new([])).unwrap())
+                        .is_ok()
+                })
+                .count();
+            assert!(deepest >= 30, "{open}: {deepest}");
+        }
+    });
+}
+
+/// `1+1+…` is not nested and must not overflow the stack either.
+#[test]
+fn long_chains_are_flat() {
+    on_small_stack(|| {
+        let n = 32_000;
+        let sum = build(&vec!["1"; n].join("+"));
+        assert_eq!(evaluate(&sum, &Context::new([])), Ok(Value::from(n as i64)));
+        for source in [
+            format!("a{}", ".b".repeat(n)),
+            vec!["true"; 6_000].join(" and "),
+            vec!["2"; n].join("*"),
+        ] {
+            evaluate(&build(&source), &Context::new([])).unwrap();
+        }
+    });
+}
+
+#[test]
+fn source_length() {
+    let source = " ".repeat(64 * 1024) + "1";
+    let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+    assert_eq!(e.kind, CompileErrorKind::Limit);
+}
+
+#[test]
+fn doubling_a_string_or_list_stops() {
+    let doubling = |item: &str| {
+        let mut source = format!("{{v0: {item}");
+        for i in 0..60 {
+            source += &if item == "[1]" {
+                format!(", v{}: [v{i}, v{i}]", i + 1)
+            } else {
+                format!(", v{}: v{i} + v{i}", i + 1)
+            };
+        }
+        source + "}"
+    };
+    for item in ["\"xxxxxxxx\"", "[1]"] {
+        let result = evaluate(&build(&doubling(item)), &Context::new([]));
+        assert!(
+            matches!(
+                result,
+                Err(LimitExceeded::ValueWeight | LimitExceeded::Steps)
+            ),
+            "{item}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn input_that_is_too_deep_is_rejected_when_used() {
+    let mut deep = Value::from(1);
+    for _ in 0..129 {
+        deep = List::new([deep]).into();
+    }
+    let variables = Context::new([("deep".into(), deep), ("x".into(), Value::from(1))]);
+    assert_eq!(
+        evaluate(&build("deep"), &variables),
+        Err(LimitExceeded::ValueDepth)
+    );
+    assert_eq!(evaluate(&build("x"), &variables), Ok(Value::from(1)));
+}
+
+/// A large variable alone does not count against the weight limit.
+#[test]
+fn reading_one_key_of_a_large_input_works() {
+    let text = Value::from("x".repeat(10 * 1024 * 1024).as_str());
+    let order = Context::new([("id".into(), Value::from(7)), ("blob".into(), text)]);
+    let variables = Context::new([("order".into(), order.into())]);
+    assert_eq!(evaluate(&build("order.id"), &variables), Ok(Value::from(7)));
+    let copy = evaluate(&build("[order]"), &variables);
+    assert_eq!(copy, Err(LimitExceeded::ValueWeight));
+}
+
+/// Shared values must not make a comparison exponential.
+#[test]
+fn comparing_shared_values_pays_for_every_part() {
+    let mut shared = Value::from(1);
+    for _ in 0..60 {
+        shared = List::new([shared.clone(), shared]).into();
+    }
+    let variables = Context::new([("a".into(), shared.clone()), ("b".into(), shared)]);
+    assert_eq!(
+        evaluate(&build("a = b"), &variables),
+        Err(LimitExceeded::Steps)
+    );
+}
+
+#[test]
+fn warnings_are_bounded() {
+    let source = format!("[{}]", vec!["x"; 1_000].join(","));
+    let limits = Limits::default();
+    let variables = Context::new([]);
+    let cx = EvalContext {
+        variables: &variables,
+        limits: &limits,
+    };
+    assert_eq!(build(&source).evaluate(&cx).unwrap().warnings.len(), 32);
+}
