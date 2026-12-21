@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use agata_model::{Code, Diagnostic, ParseError, ParseOptions, ParsedBpmn, parse_bpmn};
+use agata_model::{Code, Diagnostic, ParseError, ParseOptions, ParsedBpmn, Severity, parse_bpmn};
 
 pub const BPMN_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
 pub const CAMUNDA_NS: &str = "http://camunda.org/schema/1.0/bpmn";
@@ -100,3 +100,70 @@ where
         },
     }
 }
+
+/// Character references that a literal identifier must not contain.
+pub const UNSAFE_REFS: [(&str, char); 4] = [
+    ("&#xA;", '\n'),
+    ("&#x9B;", '\u{9B}'),
+    ("&#x202E;", '\u{202E}'),
+    ("&#xAD;", '\u{AD}'),
+];
+
+/// Why `res`, for a literal `a{bad}b`, is not exactly one `invalid-attribute`
+/// error on `element_id` that names `field` and echoes the value escaped.
+fn unsafe_literal_problem(
+    res: &Result<ParsedBpmn, ParseError>,
+    element_id: &str,
+    field: &str,
+    bad: char,
+) -> Option<String> {
+    let Err(e) = res else {
+        return Some("accepted".into());
+    };
+    let errors: Vec<_> = e
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    let escaped = format!("a\\u{{{:04X}}}b", u32::from(bad));
+    match errors.as_slice() {
+        [d] if d.code == Code::InvalidAttribute
+            && d.element_id.as_deref() == Some(element_id)
+            && d.message.contains(field)
+            && d.message.contains(&escaped)
+            && !d.message.contains(bad) =>
+        {
+            None
+        }
+        _ => Some(format!("{errors:?}")),
+    }
+}
+
+/// Parses `xml("a{ref}b")` for every [`UNSAFE_REFS`] entry of every row
+/// `(label, element id, field, xml)` and fails once, listing all bad rows.
+pub fn assert_unsafe_literals_rejected(rows: &[UnsafeRow]) {
+    let mut failures = Vec::new();
+    for (label, element_id, field, xml) in rows {
+        let problems: Vec<_> = UNSAFE_REFS
+            .iter()
+            .filter_map(|(reference, bad)| {
+                let res = parse(xml(&format!("a{reference}b")));
+                let problem = unsafe_literal_problem(&res, element_id, field, *bad)?;
+                Some((reference, problem))
+            })
+            .collect();
+        if let Some((_, first)) = problems.first() {
+            let refs: Vec<_> = problems.iter().map(|(r, _)| **r).collect();
+            failures.push(format!("{label} {refs:?}: {first}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// (label, element id, field named in the message, document for a value)
+pub type UnsafeRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Box<dyn Fn(&str) -> String>,
+);

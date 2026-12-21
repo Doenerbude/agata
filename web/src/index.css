@@ -2,7 +2,7 @@
 /* If you add shadcn/ui animations: npm i tw-animate-css, then @import "tw-animate-css"; here. */
 
 /* Agata tokens. Raw palette -> semantic tokens -> Tailwind and shadcn/ui names.
-   Components use semantic tokens only. Rules: docs/04-design-system.md, ADR-0029. */
+   Components use semantic tokens only. Rules: docs/04-design-system.md, ADR-0032. */
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
