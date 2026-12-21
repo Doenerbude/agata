@@ -8,10 +8,10 @@ use roxmltree::{Document, Node};
 use super::flows::compile_flows;
 use super::nodes::compile_nodes;
 use super::validate::validate;
-use super::{Compiled, Sink, to_u32};
+use super::{Compiled, Sink, check_identifier, to_u32};
 use crate::diagnostics::{Code, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Expression, Owner};
-use crate::ext::{audit_attributes, parse_bool, vendor_attr};
+use crate::ext::{audit_attributes, parse_bool, vendor_attr, vendor_attribute};
 use crate::model::CompiledProcess;
 use crate::ns;
 use crate::options::{JavaDelegatePolicy, Limits, ParseOptions};
@@ -136,6 +136,25 @@ pub(super) struct Context<'l> {
     pub(super) expression_limit_reported: bool,
 }
 
+/// The process `versionTag`, a literal (ADR-0023): trimmed, absent if empty,
+/// capped at `max` bytes and checked like other identifiers.
+fn version_tag(node: Node<'_, '_>, max: usize, sink: &mut Sink) -> Option<String> {
+    let (attr, _) = vendor_attribute(node, "versionTag")?;
+    let value = attr.value().trim();
+    if value.is_empty() {
+        return None;
+    }
+    let eid = node.attribute("id");
+    let at = attr.range_value().start;
+    if value.len() > max {
+        let message = format!("attribute 'versionTag' is longer than {max} bytes");
+        sink.error(Code::ValueTooLong, message, eid, at);
+        return None;
+    }
+    check_identifier(sink, eid, "attribute 'versionTag'", value, at);
+    Some(value.to_owned())
+}
+
 fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -> Compiled {
     let at = node.range().start;
     let id = required_id(node, ctx, sink);
@@ -183,10 +202,12 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         }),
     };
 
+    let version_tag = version_tag(node, ctx.limits.max_name_len, sink);
+
     let mut process = CompiledProcess {
         key: id.unwrap_or_default().to_owned(),
         name: node.attribute("name").map(str::to_owned),
-        version_tag: vendor_attr(node, "versionTag").map(str::to_owned),
+        version_tag,
         history_ttl_days,
         startable_in_tasklist,
         elements: Vec::new(),

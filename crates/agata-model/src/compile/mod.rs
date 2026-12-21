@@ -13,7 +13,9 @@ mod validate;
 use std::collections::BinaryHeap;
 
 use crate::ParsedBpmn;
-use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity, quote};
+use crate::diagnostics::{
+    Code, Collector, Diagnostic, ParseError, Severity, is_unsafe_char, quote,
+};
 use crate::model::CompiledProcess;
 use crate::options::ParseOptions;
 use crate::xml::positions;
@@ -91,6 +93,21 @@ impl Sink {
         };
     }
 
+    /// Whether the sink is full and a new diagnostic at `offset` comes after
+    /// all kept ones. If so, it is counted as dropped and need not be built.
+    fn drop_if_full(&mut self, severity: Severity, offset: usize) -> bool {
+        // A later emission at the same offset also sorts last.
+        let drop = self.items.len() >= self.max
+            && self
+                .items
+                .peek()
+                .is_none_or(|last| to_u32(offset) >= last.key.0);
+        if drop {
+            self.evict(severity);
+        }
+        drop
+    }
+
     pub(crate) fn error(
         &mut self,
         code: Code,
@@ -139,21 +156,16 @@ impl Sink {
         offset: usize,
         related: Option<usize>,
     ) {
+        if self.drop_if_full(severity, offset) {
+            return;
+        }
+        if self.items.len() >= self.max
+            && let Some(evicted) = self.items.pop()
+        {
+            self.evict(evicted.pending.diagnostic.severity);
+        }
         let key = (to_u32(offset), self.seq);
         self.seq += 1;
-        if self.items.len() >= self.max {
-            match self.items.peek() {
-                Some(last) if key < last.key => {
-                    if let Some(evicted) = self.items.pop() {
-                        self.evict(evicted.pending.diagnostic.severity);
-                    }
-                }
-                _ => {
-                    self.evict(severity);
-                    return;
-                }
-            }
-        }
         // IDs that passed validation are kept as they are.
         let element_id = element_id.map(|id| {
             if id.len() <= self.max_id_len && is_ncname(id) {
@@ -178,6 +190,30 @@ impl Sink {
             },
         });
     }
+}
+
+/// Reports `invalid-attribute` if `value` has a character that
+/// [`is_unsafe_char`] rejects. Returns whether it is safe.
+fn check_identifier(
+    sink: &mut Sink,
+    element_id: Option<&str>,
+    field: &str,
+    value: &str,
+    at: usize,
+) -> bool {
+    let Some(bad) = value.chars().find(|c| is_unsafe_char(*c)) else {
+        return true;
+    };
+    // Do not format a message that the full sink would drop.
+    if !sink.drop_if_full(Severity::Error, at) {
+        let message = format!(
+            "{field} has control or invisible characters (U+{:04X}): '{}'",
+            u32::from(bad),
+            quote(value)
+        );
+        sink.error(Code::InvalidAttribute, message, element_id, at);
+    }
+    false
 }
 
 pub(crate) fn to_u32(offset: usize) -> u32 {
@@ -311,6 +347,24 @@ mod tests {
         let (items, dropped) = sink.finish();
         let offsets: Vec<u32> = items.iter().map(|p| p.offset).collect();
         assert_eq!(offsets, [0, 1, 2]);
+        assert_eq!(dropped, Some(Severity::Error));
+    }
+
+    /// NFR-15: a full sink drops an unsafe-literal error, but still counts it
+    /// as an error; an earlier one in document order is still kept.
+    #[test]
+    fn check_identifier_keeps_the_sink_semantics_when_full() {
+        let mut sink = Sink::new(1, 255);
+        sink.warning(Code::Unreachable, String::new(), None, 10);
+        assert!(!check_identifier(&mut sink, None, "f", "a\u{AD}", 10));
+        assert!(!check_identifier(&mut sink, None, "f", "a\u{AD}", 20));
+        assert_eq!(sink.dropped, Some(Severity::Error));
+        assert!(check_identifier(&mut sink, None, "f", "a", 0));
+        assert!(!check_identifier(&mut sink, None, "f", "b\u{9B}", 5));
+        let (items, dropped) = sink.finish();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].offset, 5);
+        assert!(items[0].diagnostic.message.contains("U+009B"));
         assert_eq!(dropped, Some(Severity::Error));
     }
 }
