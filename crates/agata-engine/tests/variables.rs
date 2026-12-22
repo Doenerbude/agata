@@ -1,6 +1,7 @@
 //! Conversion between FEEL values and process variables (ENG-13, VAR-1;
 //! ADR-0034 points 5 to 7, ADR-0048).
 
+use agata_engine::expr::ExprOptions;
 use agata_engine::variable::{VariableError, VariableValue};
 use agata_feel::{
     Bound, Context, Date, DateTime, DaysTimeDuration, LimitExceeded, Limits, List, Number, Range,
@@ -14,7 +15,15 @@ fn number(text: &str) -> Value {
 }
 
 fn stored(value: &Value) -> Result<VariableValue, VariableError> {
-    V::from_value(value, &Limits::default())
+    V::from_value(value, &ExprOptions::default())
+}
+
+/// The default options with room for `size` in a stored value.
+fn max_size(size: usize) -> ExprOptions {
+    ExprOptions {
+        max_variable_size: size,
+        ..ExprOptions::default()
+    }
 }
 
 fn read(variable: &VariableValue) -> Result<Value, VariableError> {
@@ -244,13 +253,17 @@ fn the_depth_is_limited() {
         max_value_depth: 3,
         ..Limits::default()
     };
+    let options = ExprOptions {
+        limits: limits.clone(),
+        ..ExprOptions::default()
+    };
     let too_deep = Err(VariableError::Limit(LimitExceeded::ValueDepth));
     let mut value = Value::from(1);
     let mut variable = V::Integer(1);
     for depth in 1..=4 {
         value = List::new([value]).into();
         variable = V::List(vec![variable]);
-        let stored = V::from_value(&value, &limits);
+        let stored = V::from_value(&value, &options);
         let read = variable.to_value(&limits).map(|_| ());
         if depth <= 3 {
             assert_eq!(stored, Ok(variable.clone()));
@@ -275,15 +288,19 @@ fn a_very_deep_value_does_not_overflow_the_stack() {
     assert_eq!(read(&variable), Err(too_deep));
 }
 
+/// ADR-0048: storing has a size limit of its own.
 #[test]
-fn the_size_is_limited() {
-    let limits = Limits {
-        max_value_weight: 1000,
-        ..Limits::default()
-    };
-    let too_large = VariableError::Limit(LimitExceeded::ValueWeight);
-    let text = "x".repeat(1000);
-    // 2^40 entries in the value, though it is small in memory.
+fn the_size_of_a_stored_value_is_limited() {
+    let options = max_size(1000);
+    let too_large = Err(VariableError::TooLarge { max: 1000 });
+    // A value counts 16 and the length of its text.
+    let fits = "x".repeat(984);
+    assert_eq!(
+        V::from_value(&fits.as_str().into(), &options),
+        Ok(V::String(fits.clone()))
+    );
+    let text = "x".repeat(985);
+    // 2^40 entries, though parts are shared.
     let mut shared = Value::from(1);
     for _ in 0..40 {
         shared = List::new([shared.clone(), shared]).into();
@@ -296,15 +313,88 @@ fn the_size_is_limited() {
         number("1e6000"),
         shared,
     ] {
-        assert_eq!(V::from_value(&value, &limits), Err(too_large.clone()));
+        assert_eq!(V::from_value(&value, &options), too_large);
     }
-    for variable in [
-        V::String(text.clone()),
-        V::Decimal(text.clone()),
-        V::Object(vec![(text.clone(), V::Null)]),
-        V::List(vec![V::Null; 100]),
+}
+
+#[test]
+fn the_default_size_limit_is_16_mib() {
+    assert_eq!(ExprOptions::default().max_variable_size, 16 * 1024 * 1024);
+    let message = VariableError::TooLarge { max: 1000 }.to_string();
+    assert_eq!(message, "the value is larger than 1000 bytes");
+}
+
+/// ADR-0037: input variables do not count towards `max_value_weight`.
+#[test]
+fn reading_has_no_size_limit() {
+    let text = "x".repeat(5 * 1024 * 1024);
+    let variable = V::Object(vec![("a".to_owned(), V::String(text.clone()))]);
+    let limits = Limits {
+        max_value_weight: 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        variable.to_value(&limits),
+        Ok(context([("a", text.as_str().into())]))
+    );
+}
+
+#[test]
+fn an_offset_that_cannot_be_read_back_is_not_stored() {
+    for input in [
+        "1800-01-01T00:00:00@Asia/Manila",
+        "1850-01-01T00:00:00@America/Juneau",
     ] {
-        assert_eq!(variable.to_value(&limits), Err(too_large.clone()));
+        let date_time: DateTime = input.parse().unwrap();
+        let value = List::new([date_time.into()]).into();
+        assert_eq!(stored(&value), Err(VariableError::OffsetOutOfRange));
+    }
+}
+
+/// A stored date and time is local or has an offset, and has a time.
+#[test]
+fn a_date_time_with_a_zone_name_or_without_a_time_is_not_read() {
+    for text in ["2026-01-01T10:00:00@Europe/Berlin", "2026-01-01"] {
+        let error = read(&V::DateTime(text.to_owned())).unwrap_err();
+        assert!(matches!(error, VariableError::InvalidDate(_)), "{text}");
+    }
+}
+
+#[test]
+fn a_nul_character_is_not_read() {
+    for variable in [
+        V::String("a\0".to_owned()),
+        V::List(vec![V::String("\0".to_owned())]),
+        V::Object(vec![("\0".to_owned(), V::Null)]),
+    ] {
+        assert_eq!(read(&variable), Err(VariableError::NulCharacter));
+    }
+}
+
+#[test]
+fn integers_beyond_i64_are_decimals() {
+    for text in ["9223372036854775808", "-9223372036854775809"] {
+        round_trip(number(text), V::Decimal(text.to_owned()));
+    }
+}
+
+#[test]
+fn the_largest_and_smallest_doubles_survive() {
+    for double in [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 5e-324, -5e-324] {
+        round_trip(number(&format!("{double:e}")), V::Double(double));
+    }
+}
+
+#[test]
+fn a_negative_zero_is_zero() {
+    assert_eq!(read(&V::Double(-0.0)), Ok(Value::from(0)));
+}
+
+#[test]
+fn dates_in_year_zero_and_before_survive() {
+    for text in ["0000-02-29", "-0001-12-31", "-9999-01-01"] {
+        let date: Date = text.parse().unwrap();
+        round_trip(date.into(), V::Date(text.to_owned()));
     }
 }
 

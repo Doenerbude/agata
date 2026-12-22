@@ -44,6 +44,10 @@ pub struct ExprOptions {
     /// Most entries of an identifier list; by default as many as the parser
     /// allows for a literal one.
     pub max_list_items: usize,
+    /// Largest value that is stored in a variable, counted like
+    /// [`Limits::max_value_weight`] with numbers written out; 16 MiB by
+    /// default (ADR-0048). Shared parts count every time.
+    pub max_variable_size: usize,
 }
 
 impl Default for ExprOptions {
@@ -56,6 +60,7 @@ impl Default for ExprOptions {
             default_zone: DefaultZone::default(),
             max_identifier_len: model.max_name_len,
             max_list_items: model.max_list_items,
+            max_variable_size: 16 * 1024 * 1024,
         }
     }
 }
