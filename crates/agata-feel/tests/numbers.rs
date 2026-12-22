@@ -189,8 +189,9 @@ fn fractional_exponents() {
         ("1 ** 0.5", "1"),
         ("0 ** 0.5", "0"),
         ("8 ** (1 / 3)", "2"),
-        // An exact result with a tie in the 35th digit goes to the even one.
         ("6.25 ** 1.5", "15.625"),
+        // An exact result with a tie in the 35th digit goes to the even one.
+        ("(300000000005 * 300000000005) ** 1.5", "300000000005 ** 3"),
         ("2 ** (10 ** -6000)", "1"),
         ("0.5 ** (10 ** 30)", "0"),
     ]);
