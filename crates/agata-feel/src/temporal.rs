@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use jiff::civil;
+use jiff::civil::{self, Weekday};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone, TimeZoneDatabase};
 use jiff::{SignedDuration, Span, Timestamp};
 
@@ -362,6 +362,47 @@ impl Date {
             self.0.yesterday()
         };
         day.ok().map(Self)
+    }
+
+    /// From 1 to 366.
+    pub(crate) fn day_of_year(&self) -> i64 {
+        self.0.day_of_year().into()
+    }
+
+    /// The English name.
+    pub(crate) fn day_of_week(&self) -> &'static str {
+        match self.0.weekday() {
+            Weekday::Monday => "Monday",
+            Weekday::Tuesday => "Tuesday",
+            Weekday::Wednesday => "Wednesday",
+            Weekday::Thursday => "Thursday",
+            Weekday::Friday => "Friday",
+            Weekday::Saturday => "Saturday",
+            Weekday::Sunday => "Sunday",
+        }
+    }
+
+    /// The English name.
+    pub(crate) fn month_of_year(&self) -> &'static str {
+        match self.0.month() {
+            1 => "January",
+            2 => "February",
+            3 => "March",
+            4 => "April",
+            5 => "May",
+            6 => "June",
+            7 => "July",
+            8 => "August",
+            9 => "September",
+            10 => "October",
+            11 => "November",
+            _ => "December",
+        }
+    }
+
+    /// The week of ISO 8601, which may belong to the year before or after.
+    pub(crate) fn week_of_year(&self) -> i64 {
+        self.0.iso_week_date().week().into()
     }
 
     pub(crate) fn is_after(&self, other: &Self) -> bool {

@@ -860,3 +860,152 @@ fn every_filter_of_a_chain_costs_steps() {
     let result = evaluate(&build(&source), &Context::new([]));
     assert_eq!(result, Err(LimitExceeded::Steps));
 }
+
+/// A context `c` with `count` keys of `length` bytes that differ at the end.
+fn with_context(source: &str, count: usize, length: usize) -> Result<Value, LimitExceeded> {
+    let context = Context::new((0..count).map(|i| {
+        let key = format!("{i:0>length$}");
+        (key.into(), Value::from(1))
+    }));
+    evaluate(
+        &build(source),
+        &Context::new([("c".into(), context.into())]),
+    )
+}
+
+/// Keys pay as in the comparison of contexts, for a lookup and for a copy.
+#[test]
+fn context_functions_pay_for_their_keys() {
+    let loops = |call: &str| format!("for i in 1..20 return count([{call}])");
+    for call in [
+        "get entries(c)",
+        "context(get entries(c))",
+        "context merge([c])",
+        r#"context put(c, "a", 1)"#,
+        r#"context put({c: c}, ["c", "a"], 1)"#,
+        "is(c, c)",
+    ] {
+        // Many short keys, and a few long ones.
+        for (count, length) in [(20_000, 5), (20, 20_000)] {
+            // `get entries` shares the keys and does not read them.
+            if length > 5 && call == "get entries(c)" {
+                continue;
+            }
+            assert_eq!(
+                with_context(&loops(call), count, length),
+                Err(LimitExceeded::Steps),
+                "{call}: {count} keys"
+            );
+        }
+        assert!(with_context(&loops(call), 20, 5).is_ok(), "{call}");
+    }
+    let key = "x".repeat(20_000);
+    for call in [
+        format!(r#"get value({{a: 1}}, "{key}")"#),
+        format!(r#"context put({{}}, "{key}", 1)"#),
+        format!(r#"context put({{a: 1}}, ["{key}", "a"], 1)"#),
+    ] {
+        assert_eq!(with_steps(&call, 10_000), Err(LimitExceeded::Steps));
+    }
+}
+
+#[test]
+fn merging_pays_for_every_context() {
+    let empty = || (0..100_000).map(|_| Value::from(Context::new([])));
+    let source = "for i in 1..20 return context merge(l)";
+    assert_eq!(with_list(source, empty()), Err(LimitExceeded::Steps));
+}
+
+#[test]
+fn contexts_from_functions_stop_at_the_weight_limit() {
+    let text = Value::from("x".repeat(1024 * 1024).as_str());
+    let context = Context::new(["a", "b", "c", "d", "e"].map(|k| (k.into(), text.clone())));
+    let entries =
+        List::new(["a", "b", "c", "d", "e"].map(|k| {
+            Context::new([("key".into(), k.into()), ("value".into(), text.clone())]).into()
+        }));
+    let same = List::new((0..9).map(|_| Context::new([("a".into(), text.clone())]).into()));
+    let variables = Context::new([
+        ("c".into(), context.into()),
+        ("l".into(), entries.into()),
+        ("same".into(), same.into()),
+    ]);
+    for source in [
+        "get entries(c)",
+        "context(l)",
+        "context merge([{f: c.a, a: c.a}, {b: c.b}, {d: c.d}, {e: c.e}])",
+        "context merge(c)",
+        r#"context put(c, "f", 1)"#,
+    ] {
+        assert_eq!(
+            evaluate(&build(source), &variables),
+            Err(LimitExceeded::ValueWeight),
+            "{source}"
+        );
+    }
+    // A replaced value does not count.
+    for source in [
+        "context merge(same)",
+        r#"context put(context put(context put({}, "a", c.a), "a", c.b), "a", c.c)"#,
+    ] {
+        assert!(evaluate(&build(source), &variables).is_ok(), "{source}");
+    }
+}
+
+/// As with `order.id`, a part of a large input is not built.
+#[test]
+fn get_value_reads_a_large_input() {
+    let text = Value::from("x".repeat(10 * 1024 * 1024).as_str());
+    let order = Context::new([("blob".into(), text)]);
+    let variables = Context::new([("order".into(), order.into())]);
+    let source = r#"string length(get value(order, "blob")) > 0"#;
+    // Counting the characters costs too many steps, but reading does not.
+    assert_eq!(
+        evaluate(&build(source), &variables),
+        Err(LimitExceeded::Steps)
+    );
+    let source = r#"get value(order, "blob") = null"#;
+    assert_eq!(evaluate(&build(source), &variables), Ok(false.into()));
+}
+
+#[test]
+fn context_functions_work_on_the_deepest_value() {
+    on_small_stack(|| {
+        let depth = Limits::default().max_value_depth as usize;
+        let mut value = Value::from(1);
+        for _ in 0..depth {
+            value = Context::new([("a".into(), value)]).into();
+        }
+        let variables = Context::new([("c".into(), value.clone())]);
+        let put = |keys: usize, new: &str| {
+            let keys = vec!["\"a\""; keys].join(", ");
+            evaluate(
+                &build(&format!("context put(c, [{keys}], {new})")),
+                &variables,
+            )
+        };
+        assert_eq!(put(depth, "1"), Ok(value));
+        assert_eq!(put(depth, "[1]"), Err(LimitExceeded::ValueDepth));
+        assert_eq!(put(1, "c"), Err(LimitExceeded::ValueDepth));
+        assert_eq!(put(depth - 1, "c"), Err(LimitExceeded::ValueDepth));
+        assert_eq!(put(depth + 5, "1"), Ok(Value::Null));
+        assert_eq!(evaluate(&build("is(c, c)"), &variables), Ok(true.into()));
+        assert_eq!(
+            evaluate(&build("get entries(c)"), &variables),
+            Err(LimitExceeded::ValueDepth)
+        );
+    });
+}
+
+#[test]
+fn range_functions_pay_for_long_strings() {
+    let text = "x".repeat(20_000);
+    for call in ["before(s, s)", "coincides(s, s)", "includes([s..s], s)"] {
+        let source = format!(r#"{{s: "{text}", r: {call}}}"#);
+        assert_eq!(
+            with_steps(&source, 15_000),
+            Err(LimitExceeded::Steps),
+            "{call}"
+        );
+    }
+}

@@ -539,7 +539,7 @@ fn unknown_names_with_spaces_are_unknown_functions() {
     for (source, name, span) in [
         ("string lenght(x)", "string lenght", 0..13),
         ("1 + upper  /* c */ kase (x)", "upper kase", 4..23),
-        ("day of week(x)", "day of week", 0..11),
+        ("day of weak(x)", "day of weak", 0..11),
         ("not found(x)", "not found", 0..9),
         ("years and months duraton(x, y)", "months duraton", 10..24),
     ] {
