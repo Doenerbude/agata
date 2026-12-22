@@ -465,6 +465,20 @@ fn expensive_operations_cost_more_steps() {
 
 /// A whole exponent costs by its size.
 #[test]
+fn pattern_flags_are_paid_by_their_length() {
+    for last in ["i", "q"] {
+        let flags = "i".repeat(5000) + last;
+        for call in [
+            format!(r#"matches("", "a", "{flags}")"#),
+            format!(r#"replace("", "a", "b", "{flags}")"#),
+        ] {
+            assert_eq!(with_steps(&call, 4000), Err(LimitExceeded::Steps));
+            assert!(with_steps(&call, 10_000).is_ok());
+        }
+    }
+}
+
+#[test]
 fn powers_are_charged_by_the_size_of_the_exponent() {
     let large = "1.000000000000000001 ** 9000000000000000000";
     assert_eq!(with_steps(large, 100), Err(LimitExceeded::Steps));

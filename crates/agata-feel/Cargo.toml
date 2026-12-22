@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 bigdecimal = "0.4"
 jiff.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-gencat"] }
 thiserror.workspace = true
 
 [dev-dependencies]

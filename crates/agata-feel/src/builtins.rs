@@ -1,6 +1,7 @@
 //! The built-in functions (DMN 1.3 §10.3.4).
 
 mod numbers;
+mod patterns;
 mod strings;
 mod text;
 
@@ -56,7 +57,10 @@ pub(crate) struct Signature {
 
 /// Every built-in function.
 pub(crate) fn functions() -> impl Iterator<Item = &'static Function> {
-    FUNCTIONS.iter().chain(numbers::FUNCTIONS)
+    FUNCTIONS
+        .iter()
+        .chain(numbers::FUNCTIONS)
+        .chain(patterns::FUNCTIONS)
 }
 
 static FUNCTIONS: &[Function] = &[
