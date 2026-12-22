@@ -53,5 +53,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0047 | [Converting expression results to identifiers, priorities and dates](0047-typed-targets.md) | Accepted |
 | 0048 | [Date and time values in variables](0048-date-and-time-values-in-variables.md) | Accepted |
 | 0049 | [`max_list_items` limits each candidate field over all its sources](0049-candidate-limit-per-field.md) | Accepted |
+| 0051 | [AI assistants use Agata through the CLI and MCP](0051-access-for-ai-assistants.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
