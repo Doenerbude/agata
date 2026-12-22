@@ -50,3 +50,7 @@ How the pattern functions apply the decision above:
 - A pattern is charged by its real cost: its length with repetitions written out times the input length, and also for compiling it (more for Unicode classes and for case-insensitive large sets), for each captured group and for searching again after each match. The numbers are in `docs/plans/m2-feel.md`, "Feature 3".
 - `max_regex_size` limits the compiled pattern and also its source. Groups and subtracted classes nest at most 32 deep, and one class has at most 10,000 items. Exceeding any of these is an error.
 - The project owner raised the default of `max_regex_size` from 1 MiB to 10 MiB on 2026-12-22. With 1 MiB, common patterns such as `^[\w.-]{1,20}$` or a pattern for email addresses are rejected. Measured with 10 MiB in a release build: at most about 1 s within the step limit, and at most 43 MiB of memory while a pattern is evaluated (samples, not a proof). Installations with little memory can lower the limit.
+
+## Note (2026-12-23, #42)
+
+The defaults are measured, and none changed. On a virtual server with 2 cores, the slowest of about 450 cases takes about 0.7 s at `max_steps` in a release build. To get there, the prices of the number operators follow their measured cost: `+`, `-` and `*` of two numbers cost one step more than other operators, `/` 10 more (30 before, because quotients are computed faster now) and `**` 6 for each bit of a whole exponent (4 before). An expression close to the limit can therefore reach it earlier. Numbers and method: `docs/plans/m2-feel.md`, "Measured limits".
