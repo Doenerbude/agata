@@ -1,6 +1,6 @@
 # ADR-0044: Unattended runs over several issues with one approval
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Project owner's request to take over `/autorun` from another project, issue #14. Extends ADR-0041 and ADR-0043.
 
