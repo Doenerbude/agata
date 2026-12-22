@@ -1,8 +1,9 @@
 //! `agata feel`: the result of one FEEL expression (ENG-12).
 
+use std::io::Write;
 use std::path::PathBuf;
 
-use agata_engine::expr::{ExprOptions, compile_error_code, position};
+use agata_engine::expr::{ExprOptions, compile_error_code, position, warning_code};
 use agata_engine::feel::{
     Context, EvalContext, Evaluated, Names, Now, Value, Warning, WarningKind, compile,
 };
@@ -12,7 +13,10 @@ use serde::ser::Error;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use super::{Failure, JSON_VERSION, Problem, Report, escape, is_valid, read, to_json, variables};
+use super::{
+    Failure, JSON_VERSION, MAX_OUTPUT, Output, Problem, Report, TooLong, is_valid, read, to_json,
+    to_line, variables,
+};
 
 #[derive(clap::Args)]
 pub struct FeelArgs {
@@ -48,7 +52,7 @@ pub(super) fn run(args: &FeelArgs) -> Result<Report, Failure> {
         (None, Some(path)) => variables::parse(&read(path, options.max_variable_size)?, &options)?,
         (None, None) => Context::new([]),
     };
-    let (value, problems) = match evaluate(&args.expression, &variables, &options) {
+    let (value, mut problems) = match evaluate(&args.expression, &variables, &options) {
         Ok(Evaluated { value, warnings }) => {
             let warnings = warnings.into_iter();
             let problems = warnings.map(|w| warning(&args.expression, w)).collect();
@@ -56,24 +60,32 @@ pub(super) fn run(args: &FeelArgs) -> Result<Report, Failure> {
         }
         Err(problem) => (None, vec![problem]),
     };
-    let valid = is_valid(&problems);
-    let text = if args.json {
-        to_json(&Json {
-            version: JSON_VERSION,
-            valid,
-            kind: value.as_ref().map(Value::type_name),
-            value: value.as_ref().map(JsonValue),
-            problems: &problems,
-        })?
-    } else {
-        let result = value.map(|value| escape(&value.to_string()));
-        let lines = result.into_iter();
-        lines
-            .chain(problems.iter().map(Problem::to_line))
-            .map(|line| line + "\n")
-            .collect()
+    let text = match render(value.as_ref(), &problems, args.json) {
+        Ok(text) => text,
+        Err(TooLong) => {
+            let message = format!("the result is longer than {MAX_OUTPUT} bytes");
+            problems.push(failed(Code::FeelLimit.as_str(), message));
+            render(None, &problems, args.json)?
+        }
     };
+    let valid = is_valid(&problems);
     Ok(Report { text, valid })
+}
+
+/// The whole output, or nothing if it is too long.
+fn render(value: Option<&Value>, problems: &[Problem], json: bool) -> Result<String, TooLong> {
+    if json {
+        return to_json(&Json {
+            version: JSON_VERSION,
+            valid: is_valid(problems),
+            kind: value.map(Value::type_name),
+            value: value.map(JsonValue),
+            problems,
+        });
+    }
+    let mut text = value.map(to_line).transpose()?.unwrap_or_default();
+    text.extend(problems.iter().map(Problem::to_text));
+    Ok(text)
 }
 
 fn evaluate(
@@ -98,7 +110,7 @@ fn evaluate(
         instant.subsec_nanosecond(),
         &options.default_zone,
     )
-    .map_err(|error| failed("feel-no-result", error.to_string()))?;
+    .map_err(|error| failed(warning_code(WarningKind::NoResult), error.to_string()))?;
     let context = EvalContext {
         variables,
         limits: &options.limits,
@@ -109,17 +121,8 @@ fn evaluate(
         .map_err(|limit| failed(Code::FeelLimit.as_str(), limit.to_string()))
 }
 
-/// The codes are public, like those of [`Code`].
 fn warning(source: &str, warning: Warning) -> Problem {
-    let code = match warning.kind {
-        WarningKind::UnknownVariable => "feel-unknown-variable",
-        WarningKind::UnknownKey => "feel-unknown-key",
-        WarningKind::TypeMismatch => "feel-type-mismatch",
-        WarningKind::NoResult => "feel-no-result",
-        WarningKind::Truncated => Code::TooManyDiagnostics.as_str(),
-        // `WarningKind` may grow.
-        _ => "feel-warning",
-    };
+    let code = warning_code(warning.kind);
     let start = warning.span.start;
     at(source, start, code, Severity::Warning, warning.message)
 }
@@ -175,11 +178,13 @@ impl Serialize for JsonValue<'_> {
             }
             // A date, time or duration is its text, and a range is FEEL.
             other => {
-                let feel = other.to_string();
+                let mut output = Output::default();
+                write!(output, "{other}").map_err(S::Error::custom)?;
+                let feel = std::str::from_utf8(&output.0).map_err(S::Error::custom)?;
                 let text = feel
                     .strip_prefix("@\"")
                     .and_then(|text| text.strip_suffix('"'));
-                serializer.serialize_str(text.unwrap_or(&feel))
+                serializer.serialize_str(text.unwrap_or(feel))
             }
         }
     }

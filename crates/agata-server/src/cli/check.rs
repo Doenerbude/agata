@@ -22,7 +22,8 @@ pub struct CheckArgs {
 struct Json<'a> {
     version: u32,
     valid: bool,
-    unchecked: usize,
+    /// `None` if the errors of the structure hide the expressions.
+    unchecked: Option<usize>,
     problems: &'a [Problem],
 }
 
@@ -45,12 +46,17 @@ pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
 }
 
 /// The problems in document order, and the number of JUEL expressions, which
-/// are not translated yet (ADR-0039). The expressions are only compiled if the
-/// parser finds no error.
-fn problems(xml: &[u8], options: &ParseOptions) -> (Vec<Problem>, usize) {
+/// are not translated yet (ADR-0039). If the parser finds an error, there is no
+/// number, because the expressions are unknown.
+fn problems(xml: &[u8], options: &ParseOptions) -> (Vec<Problem>, Option<usize>) {
     let parsed = match parse_bpmn(xml, options) {
         Ok(parsed) => parsed,
-        Err(error) => return (error.diagnostics.into_iter().map(Into::into).collect(), 0),
+        Err(error) => {
+            return (
+                error.diagnostics.into_iter().map(Into::into).collect(),
+                None,
+            );
+        }
     };
     let (_, errors) = compile_processes(&parsed.processes, &ExprOptions::default());
     let mut problems: Vec<Problem> = parsed
@@ -67,32 +73,36 @@ fn problems(xml: &[u8], options: &ParseOptions) -> (Vec<Problem>, usize) {
         .flat_map(|process| &process.expressions)
         .filter(|expression| expression.dialect == Dialect::Juel)
         .count();
-    (problems, unchecked)
+    (problems, Some(unchecked))
 }
 
-fn text(file: &str, problems: &[Problem], unchecked: usize) -> String {
-    let mut text = String::new();
-    for problem in problems {
-        text += &problem.to_line();
-        text.push('\n');
-    }
-    if unchecked > 0 {
-        let expressions = plural(unchecked, "JUEL expression");
-        let verb = if unchecked == 1 { "was" } else { "were" };
-        text += &format!("note: {expressions} {verb} not checked\n");
-    }
-    let file = escape(file);
-    if problems.is_empty() {
-        text += &format!("{file}: no problems\n");
+fn text(file: &str, problems: &[Problem], unchecked: Option<usize>) -> String {
+    let mut text: String = problems.iter().map(Problem::to_text).collect();
+    let mut summary = if problems.is_empty() {
+        "no problems".to_owned()
     } else {
         let errors = problems
             .iter()
             .filter(|p| p.severity == Severity::Error)
             .count();
         let warnings = plural(problems.len() - errors, "warning");
-        text += &format!("{file}: {}, {warnings}\n", plural(errors, "error"));
+        format!("{}, {warnings}", plural(errors, "error"))
+    };
+    match unchecked {
+        None => {
+            text += "note: the expressions were not checked\n";
+            summary += ", expressions not checked";
+        }
+        Some(0) => {}
+        Some(count) => {
+            let expressions = plural(count, "JUEL expression");
+            let verb = if count == 1 { "was" } else { "were" };
+            text += &format!("note: {expressions} {verb} not checked\n");
+            summary += &format!(", {expressions} not checked");
+        }
     }
-    text
+    // Fixed text comes first, see `escape`.
+    text + &format!("checked {}: {summary}\n", escape(file))
 }
 
 fn plural(count: usize, noun: &str) -> String {

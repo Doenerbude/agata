@@ -32,6 +32,11 @@ pub(super) fn string(value: &Value, call: &mut Call<'_>) -> Result<Value, Failur
 /// The value as a FEEL literal, which reads back as the same value. Control and
 /// other invisible characters in strings are written as they are, except for
 /// line breaks and tabs.
+///
+/// The length is not limited: a number counts 16 bytes in `max_value_weight`
+/// (ADR-0037) but can have thousands of digits. Write into a sink that stops at
+/// a limit if the value comes from outside. Do not log values, because they may
+/// contain personal data.
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Writer(f).literal(self)

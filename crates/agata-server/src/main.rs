@@ -16,26 +16,29 @@ use config::Config;
 #[derive(Parser)]
 #[command(name = "agata", version, about = "Agata – BPMN/DMN workflow engine")]
 struct Cli {
-    /// Config file (optional; AGATA_* environment variables override it)
-    #[arg(
-        long,
-        short,
-        global = true,
-        default_value = "agata.toml",
-        env = "AGATA_CONFIG"
-    )]
-    config: PathBuf,
+    #[command(flatten)]
+    config: ConfigArgs,
 
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+/// Only for the server. The environment variable is not read by clap, which
+/// would do so for every command and show its value in the help.
+#[derive(clap::Args)]
+struct ConfigArgs {
+    /// Config file (optional; AGATA_* environment variables override it)
+    /// [env: AGATA_CONFIG] [default: agata.toml]
+    #[arg(long, short)]
+    config: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run the engine and HTTP server (default)
-    Serve,
+    Serve(ConfigArgs),
     /// Apply database migrations and exit
-    Migrate,
+    Migrate(ConfigArgs),
     /// Check a BPMN model and its FEEL expressions
     Check(cli::CheckArgs),
     /// Evaluate a FEEL expression
@@ -43,14 +46,32 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<ExitCode> {
-    let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Serve) {
+    let args: Vec<_> = std::env::args_os().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => return Ok(cli::usage_error::<Cli>(&args)),
+        // Help and version.
+        Err(error) => error.exit(),
+    };
+    match cli.command {
         // These need neither a configuration nor a database.
-        Command::Check(args) => Ok(cli::check(&args)),
-        Command::Feel(args) => Ok(cli::feel(&args)),
-        Command::Serve => run_server(&cli.config, true),
-        Command::Migrate => run_server(&cli.config, false),
+        Some(Command::Check(args)) => Ok(cli::check(&args)),
+        Some(Command::Feel(args)) => Ok(cli::feel(&args)),
+        Some(Command::Serve(args)) => run_server(&config_file(args, cli.config), true),
+        Some(Command::Migrate(args)) => run_server(&config_file(args, cli.config), false),
+        None => run_server(&config_file(cli.config, ConfigArgs { config: None }), true),
     }
+}
+
+/// The option after the command, the one before it, the environment variable
+/// if it is not empty, or the default.
+fn config_file(after: ConfigArgs, before: ConfigArgs) -> PathBuf {
+    let variable = || std::env::var_os("AGATA_CONFIG").filter(|value| !value.is_empty());
+    after
+        .config
+        .or(before.config)
+        .or_else(|| variable().map(PathBuf::from))
+        .unwrap_or_else(|| "agata.toml".into())
 }
 
 /// Serves, or only migrates the database.

@@ -598,6 +598,20 @@ pub fn compile_error_code(error: &CompileError) -> Code {
     }
 }
 
+/// The stable code of a warning of an evaluation. The strings are public API,
+/// like those of [`Code`]: one may be added, never renamed.
+pub fn warning_code(kind: WarningKind) -> &'static str {
+    match kind {
+        WarningKind::UnknownVariable => "feel-unknown-variable",
+        WarningKind::UnknownKey => "feel-unknown-key",
+        WarningKind::TypeMismatch => "feel-type-mismatch",
+        WarningKind::NoResult => "feel-no-result",
+        WarningKind::Truncated => Code::TooManyDiagnostics.as_str(),
+        // `WarningKind` may grow.
+        _ => "feel-warning",
+    }
+}
+
 /// The first errors in document order, at most `max` of them.
 struct Report {
     max: usize,
