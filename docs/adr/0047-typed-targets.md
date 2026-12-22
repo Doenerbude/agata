@@ -1,6 +1,6 @@
 # ADR-0047: Converting expression results to identifiers, priorities and dates
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** issue #26; ENG-12, NFR-15; builds on ADR-0036 point 5 and ADR-0042
 
