@@ -59,7 +59,7 @@ fn each_kind_of_mistake_has_its_code() {
         ("=nope(1)", Code::FeelUnknownFunction),
         ("=not(1, 2)", Code::FeelWrongArguments),
         ("=date(a: 1)", Code::FeelWrongArguments),
-        ("=a[1]", Code::FeelUnsupported),
+        ("=function(a) a", Code::FeelUnsupported),
     ] {
         assert_eq!(only_error(assignee).code, code, "{assignee}");
     }

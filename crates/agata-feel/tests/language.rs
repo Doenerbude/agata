@@ -219,7 +219,9 @@ fn compile_errors_have_a_kind_and_a_position() {
         ("foo(1)", UnknownFunction, 0..3),
         ("not()", WrongArguments, 0..5),
         ("not(1, 2)", WrongArguments, 0..9),
-        ("x[1]", Unsupported, 1..2),
+        ("x(1)(2)", UnknownFunction, 0..1),
+        ("1(2)", Unsupported, 1..2),
+        ("x instance of tX", Unsupported, 14..16),
         ("@\"99999-01-01\"", Unsupported, 0..14),
     ] {
         assert_eq!(fail(source), (kind, span), "{source}");

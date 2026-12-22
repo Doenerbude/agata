@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::ast::Span;
 use crate::builtins::functions;
 use crate::names::{Names, identifier_len};
+use crate::types;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Token {
@@ -120,24 +121,13 @@ impl<'s> Lexer<'s> {
     /// time stays linear in the length of the source.
     fn built_in(&self, first: &str) -> Option<(&'static str, usize)> {
         spaced_names().find_map(|(name, only_call)| {
-            let mut words = name.split(' ');
-            if words.next() != Some(first) {
-                return None;
-            }
+            let (_, words) = name.split_once(' ').filter(|(word, _)| *word == first)?;
             let mut ahead = Lexer {
                 source: self.source,
                 pos: self.pos + first.len(),
                 name_work: 0,
             };
-            for word in words {
-                // An unclosed comment is reported when the lexer gets there.
-                ahead.skip_blank().ok()?;
-                let rest = ahead.rest();
-                if &rest[..identifier_len(rest)] != word {
-                    return None;
-                }
-                ahead.pos += word.len();
-            }
+            ahead.pos = ahead.words_follow(words)?;
             let len = ahead.pos - self.pos;
             if only_call {
                 ahead.skip_blank().ok()?;
@@ -326,6 +316,65 @@ impl<'s> Lexer<'s> {
         let (name, end) = self.words_before(self.pos, ':', |_| false)?;
         self.pos = end;
         Some(name)
+    }
+
+    /// The offset after the last token.
+    pub(crate) fn position(&self) -> u32 {
+        self.pos as u32
+    }
+
+    /// Skips `symbol` if it comes next. Types are read without tokens: in
+    /// `list<number>= x`, the `>` is no part of `>=`.
+    pub(crate) fn eat(&mut self, symbol: &str) -> Result<bool, LexError> {
+        self.skip_blank()?;
+        let found = self.rest().starts_with(symbol);
+        if found {
+            self.pos += symbol.len();
+        }
+        Ok(found)
+    }
+
+    /// Reads the name of a type: the longest built-in name, which may have
+    /// spaces, or else an identifier or several with dots. Empty if there is
+    /// none.
+    pub(crate) fn type_name(&mut self) -> Result<(&'s str, Span), LexError> {
+        self.skip_blank()?;
+        let start = self.pos;
+        let len = identifier_len(self.rest());
+        self.pos += len;
+        for name in types::SIMPLE {
+            if let Some((first, words)) = name.split_once(' ')
+                && first == &self.source[start..self.pos]
+                && let Some(end) = self.words_follow(words)
+            {
+                self.pos = end;
+                return Ok((name, self.span_from(start)));
+            }
+        }
+        while len > 0 && self.rest().starts_with('.') {
+            self.pos += 1;
+            self.pos += identifier_len(self.rest());
+        }
+        Ok((&self.source[start..self.pos], self.span_from(start)))
+    }
+
+    /// The offset after `words`, if they come next.
+    fn words_follow(&self, words: &str) -> Option<usize> {
+        let mut ahead = Lexer {
+            source: self.source,
+            pos: self.pos,
+            name_work: 0,
+        };
+        for word in words.split(' ') {
+            // An unclosed comment is reported when the lexer gets there.
+            ahead.skip_blank().ok()?;
+            let rest = ahead.rest();
+            if &rest[..identifier_len(rest)] != word {
+                return None;
+            }
+            ahead.pos += word.len();
+        }
+        Some(ahead.pos)
     }
 
     /// Reads a context key that is not a string: everything up to the `:`.
