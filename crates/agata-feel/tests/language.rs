@@ -824,3 +824,321 @@ fn mixed_local_and_zoned_is_null_with_a_warning() {
         "the bounds of a range cannot be compared: add an offset or zone"
     );
 }
+
+/// Plan test 30 (ADR-0042).
+#[test]
+fn adding_durations_to_dates_and_times() {
+    gives::<DateTime>(
+        r#"@"2021-01-01T23:59:00Z" + @"PT2M""#,
+        "2021-01-02T00:01:00Z",
+    );
+    gives::<DateTime>(
+        r#"@"PT1.5S" + @"2021-01-01T10:00:00+01:00""#,
+        "2021-01-01T10:00:01.5+01:00",
+    );
+    gives::<DateTime>(
+        r#"@"2021-01-01T10:00:00" - @"P1DT1H""#,
+        "2020-12-31T09:00:00",
+    );
+    gives::<DateTime>(
+        r#"@"-2021-01-01T00:00:00@Etc/UTC" + @"P1D""#,
+        "-2021-01-02T00:00:00@Etc/UTC",
+    );
+    gives::<Date>(r#"@"2021-01-01" + @"PT36H""#, "2021-01-02");
+    gives::<Date>(r#"@"2021-01-02" - @"PT1S""#, "2021-01-01");
+    gives::<Date>(r#"@"P1D" + @"-0001-12-31""#, "0000-01-01");
+    gives::<Time>(r#"@"23:00:00+01:00" + @"P1DT2H""#, "01:00:00+01:00");
+    gives::<Time>(
+        r#"@"PT1H1S" + @"23:00:00@Europe/Berlin""#,
+        "00:00:01@Europe/Berlin",
+    );
+    gives::<Time>(r#"@"00:00:00" - @"PT0.5S""#, "23:59:59.5");
+    gives::<Time>(r#"@"00:00:00" - @"-P2DT1S""#, "00:00:01");
+}
+
+/// Plan test 31: a days and time duration is elapsed time (ADR-0042 point 5).
+#[test]
+fn adding_a_day_across_dst_is_24_hours() {
+    gives::<DateTime>(
+        r#"@"2026-03-28T12:00:00@Europe/Berlin" + @"P1D""#,
+        "2026-03-29T13:00:00@Europe/Berlin",
+    );
+    gives::<DateTime>(
+        r#"@"2026-03-29T13:00:00@Europe/Berlin" - @"P1D""#,
+        "2026-03-28T12:00:00@Europe/Berlin",
+    );
+    gives::<DateTime>(
+        r#"@"9999-12-31T00:00:00@Europe/Berlin" + @"PT1H""#,
+        "9999-12-31T01:00:00@Europe/Berlin",
+    );
+    gives::<DateTime>(
+        r#"@"-9999-01-01T00:00:00@Europe/Berlin" + @"PT1H""#,
+        "-9999-01-01T01:00:00@Europe/Berlin",
+    );
+}
+
+/// Plan test 32 (ADR-0042 point 6).
+#[test]
+fn adding_months_limits_the_day() {
+    gives::<Date>(r#"@"2023-01-31" + @"P1M""#, "2023-02-28");
+    gives::<Date>(r#"@"P1M" + @"2024-01-31""#, "2024-02-29");
+    gives::<Date>(r#"@"2024-03-31" - @"P1M""#, "2024-02-29");
+    gives::<Date>(r#"@"2024-02-29" + @"P1Y""#, "2025-02-28");
+    gives::<Date>(r#"@"0000-01-15" - @"P1M""#, "-0001-12-15");
+    gives::<DateTime>(r#"@"2024-01-31T10:00:00" + @"P1M""#, "2024-02-29T10:00:00");
+    gives::<DateTime>(
+        r#"@"2024-01-31T10:00:00Z" - @"P2M""#,
+        "2023-11-30T10:00:00Z",
+    );
+    // 02:30 is skipped on that day.
+    gives::<DateTime>(
+        r#"@"2026-02-28T02:30:00@Europe/Berlin" + @"P1M""#,
+        "2026-03-28T02:30:00@Europe/Berlin",
+    );
+    gives::<DateTime>(
+        r#"@"2026-02-28T02:30:00@Europe/Berlin" + @"P1M" + @"P1D""#,
+        "2026-03-29T03:30:00@Europe/Berlin",
+    );
+    gives::<DateTime>(
+        r#"@"2026-01-29T02:30:00@Europe/Berlin" + @"P2M""#,
+        "2026-03-29T03:30:00@Europe/Berlin",
+    );
+}
+
+/// Plan test 34 (ADR-0042 points 3 and 4).
+#[test]
+fn subtracting_temporal_values() {
+    for (source, expected) in [
+        (r#"@"2024-03-01" - @"2024-02-01""#, "P29D"),
+        (r#"@"-0001-12-31" - @"0000-01-01""#, "-P1D"),
+        (
+            r#"@"2024-01-02T00:00:00" - @"2024-01-01T12:00:00""#,
+            "PT12H",
+        ),
+        // Elapsed time across a DST change.
+        (
+            r#"@"2026-03-29T12:00:00@Europe/Berlin" - @"2026-03-28T12:00:00@Europe/Berlin""#,
+            "PT23H",
+        ),
+        (
+            r#"@"2024-01-01T10:00:00.5+01:00" - @"2024-01-01T10:00:00Z""#,
+            "-PT59M59.5S",
+        ),
+        // A date counts as midnight UTC.
+        (r#"@"2024-01-02" - @"2024-01-01T12:00:00+02:00""#, "PT14H"),
+        (
+            r#"@"2024-01-01T01:00:00@Europe/Berlin" - @"2024-01-01""#,
+            "PT0S",
+        ),
+        (r#"@"10:10:10+11:00" - @"11:10:10+11:00""#, "-PT1H"),
+        (r#"@"23:30:00-01:00" - @"00:15:00Z""#, "P1DT15M"),
+        (r#"@"10:00:00" - @"11:30:00""#, "-PT1H30M"),
+        (
+            r#"@"11:00:00@Europe/Berlin" - @"10:00:00@Europe/Berlin""#,
+            "PT1H",
+        ),
+        (r#"@"P1D" - @"PT36H""#, "-PT12H"),
+    ] {
+        gives::<DaysTimeDuration>(source, expected);
+    }
+    gives::<YearsMonthsDuration>(r#"@"P1Y" - @"P15M""#, "-P3M");
+
+    for source in [
+        r#"@"10:00:00" - @"10:00:00Z""#,
+        r#"@"2024-01-01T10:00:00" - @"2024-01-01T10:00:00Z""#,
+        r#"@"2024-01-01T10:00:00Z" - @"2024-01-01T10:00:00""#,
+        r#"@"2024-01-01" - @"2024-01-01T10:00:00""#,
+        r#"@"2024-01-01T10:00:00" - @"2024-01-01""#,
+    ] {
+        undecided(ADD_ZONE, &[source]);
+    }
+    undecided(SAME_ZONE, &[r#"@"10:00:00@Europe/Berlin" - @"09:00:00Z""#]);
+}
+
+/// `a < b` exactly if `a - b` is negative, and both are undecided together.
+#[test]
+fn difference_agrees_with_order() {
+    let groups = [
+        &[
+            "00:00:00",
+            "23:30:00",
+            "23:30:00-01:00",
+            "00:15:00Z",
+            "01:15:00+01:00",
+            "00:15:00@Etc/UTC",
+            "10:00:00@Europe/Berlin",
+            "09:00:00@Europe/Berlin",
+            "10:00:00@Asia/Kolkata",
+            "11:00:00@Asia/Calcutta",
+        ][..],
+        &[
+            "2024-01-01T10:00:00",
+            "2024-01-02T10:00:00",
+            "2024-01-01T10:00:00Z",
+            "2024-01-01T11:00:00@Europe/Paris",
+            "2024-01-01T12:00:00+01:00",
+        ][..],
+    ];
+    for values in groups {
+        for a in values {
+            for b in values {
+                let pair = format!(r#"@"{a}", @"{b}""#);
+                let (a, b) = (format!("@\"{a}\""), format!("@\"{b}\""));
+                let less = run_with(&format!("{a} < {b}"), &Context::new([]));
+                let difference = format!(r#"{a} - {b} < @"PT0S""#);
+                let negative = run_with(&difference, &Context::new([]));
+                assert_eq!(less.value, negative.value, "{pair}");
+                let advice = |result: &Evaluated| {
+                    let message = &result.warnings.first()?.message;
+                    message.rsplit(": ").next().map(str::to_owned)
+                };
+                assert_eq!(
+                    advice(&less),
+                    advice(&run_with(&format!("{a} - {b}"), &Context::new([]))),
+                    "{pair}"
+                );
+            }
+        }
+    }
+}
+
+/// Plan test 33: the offset is kept where it still fits (ADR-0042 point 6).
+#[test]
+fn adding_months_keeps_the_offset_in_an_overlap() {
+    // 02:30 occurs twice on 2026-10-25, at 00:30Z and at 01:30Z.
+    let second = r#"(@"2026-10-25T02:30:00@Europe/Berlin" + @"PT1H")"#;
+    for (value, instant) in [
+        (second.to_owned(), "2026-10-25T01:30:00Z"),
+        (format!(r#"{second} + @"P0M""#), "2026-10-25T01:30:00Z"),
+        (
+            r#"@"2026-11-25T02:30:00@Europe/Berlin" - @"P1M""#.to_owned(),
+            "2026-10-25T01:30:00Z",
+        ),
+        (
+            r#"@"2026-09-25T02:30:00@Europe/Berlin" + @"P1M""#.to_owned(),
+            "2026-10-25T00:30:00Z",
+        ),
+    ] {
+        let source = format!(r#"{value} - @"{instant}""#);
+        gives::<DaysTimeDuration>(&source, "PT0S");
+    }
+}
+
+/// Plan test 35.
+#[test]
+fn scaling_durations() {
+    for (source, expected) in [
+        (r#"@"P1D" + @"PT12H""#, "P1DT12H"),
+        (r#"@"P1D" * 2.5"#, "P2DT12H"),
+        (r#"-2 * @"PT1.5S""#, "-PT3S"),
+        (r#"@"PT1S" / 3"#, "PT0.333333333S"),
+        (r#"@"PT1S" / -3"#, "-PT0.333333333S"),
+        (r#"@"PT1S" * -0.6666666666"#, "-PT0.666666666S"),
+        // Truncated, although rounding to 34 digits would give 1 ns.
+        (
+            r#"@"PT0.000000001S" * 0.9999999999999999999999999999999999"#,
+            "PT0S",
+        ),
+        (r#"@"PT0.000000001S" * 1e-6000"#, "PT0S"),
+        (r#"@"PT1S" / 1e6000"#, "PT0S"),
+        (r#"-@"P1DT1S""#, "-P1DT1S"),
+        // The longest duration stays exact.
+        (
+            r#"@"PT9223372036854775807.999999999S" * 1"#,
+            "PT9223372036854775807.999999999S",
+        ),
+        (
+            r#"@"PT9223372036854775807.999999999S" / 1"#,
+            "PT9223372036854775807.999999999S",
+        ),
+    ] {
+        gives::<DaysTimeDuration>(source, expected);
+    }
+    for (source, expected) in [
+        (r#"@"P1Y" + @"P1M""#, "P1Y1M"),
+        (r#"@"P1Y" * 1.3"#, "P1Y3M"),
+        (r#"-1.3 * @"P1Y""#, "-P1Y3M"),
+        (r#"@"P1Y1M" / 2"#, "P6M"),
+        (r#"-@"P14M""#, "-P1Y2M"),
+        (r#"@"P9223372036854775807M" / 1"#, "P9223372036854775807M"),
+    ] {
+        gives::<YearsMonthsDuration>(source, expected);
+    }
+    same(r#"@"P1D" / @"PT5H""#, "4.8");
+    same(r#"@"-P1Y" / @"P8M""#, "-1.5");
+    same(
+        r#"@"PT9223372036854775807.999999999S" / @"PT0.000000001S""#,
+        "9223372036854775807999999999",
+    );
+    for (source, kind) in [
+        (r#"@"P1D" / 0"#, WarningKind::NoResult),
+        (r#"@"P1M" / 0"#, WarningKind::NoResult),
+        (r#"@"P1D" / @"PT0S""#, WarningKind::NoResult),
+        (r#"@"P1M" / @"P0M""#, WarningKind::NoResult),
+        (r#"@"P1D" / 1e-6000"#, WarningKind::NoResult),
+        (r#"@"P1D" / @"P1M""#, WarningKind::TypeMismatch),
+        (r#"@"P1D" + @"P1M""#, WarningKind::TypeMismatch),
+        (r#"@"P1D" * @"P1D""#, WarningKind::TypeMismatch),
+        (r#"2 / @"P1D""#, WarningKind::TypeMismatch),
+        (r#"@"P1D" ** 2"#, WarningKind::TypeMismatch),
+        (r#"@"P1D" + 1"#, WarningKind::TypeMismatch),
+        (r#"-@"2024-01-01""#, WarningKind::TypeMismatch),
+    ] {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        assert_eq!(result.warnings[0].kind, kind, "{source}");
+    }
+}
+
+/// Plan test 36.
+#[test]
+fn arithmetic_out_of_range_is_null() {
+    let longest = "PT9223372036854775807.999999999S";
+    let shortest = "-PT9223372036854775808.999999999S";
+    let most_months = "P9223372036854775807M";
+    let fewest_months = "-P9223372036854775808M";
+    let mut sources = vec![
+        r#"@"9999-12-31" + @"P1D""#.to_owned(),
+        r#"@"-9999-01-01" - @"PT1S""#.to_owned(),
+        r#"@"9999-12-31T23:59:59" + @"PT1S""#.to_owned(),
+        r#"@"9999-12-31T23:59:59Z" + @"PT1S""#.to_owned(),
+        r#"@"-9999-01-01T00:00:00@Europe/Berlin" - @"PT1S""#.to_owned(),
+        r#"@"9999-12-01" + @"P1M""#.to_owned(),
+        format!(r#"@"{longest}" + @"{longest}""#),
+        format!(r#"@"{shortest}" - @"PT1S""#),
+        format!(r#"-@"{shortest}""#),
+        format!(r#"-@"{fewest_months}""#),
+        format!(r#"@"{most_months}" + @"P1M""#),
+        r#"@"P1D" * 1e6000"#.to_owned(),
+        r#"@"P1M" * 1e6000"#.to_owned(),
+        r#"@"P1D" / 1e-6000"#.to_owned(),
+        r#"@"P1M" / 1e-6000"#.to_owned(),
+    ];
+    for value in [
+        "2024-01-01",
+        "2024-01-01T10:00:00",
+        "2024-01-01T10:00:00Z",
+        "2024-01-01T10:00:00@Europe/Berlin",
+    ] {
+        for months in ["P999999999M", most_months, fewest_months] {
+            sources.push(format!(r#"@"{value}" + @"{months}""#));
+            sources.push(format!(r#"@"{value}" - @"{months}""#));
+        }
+        for duration in [longest, shortest] {
+            sources.push(format!(r#"@"{value}" + @"{duration}""#));
+            sources.push(format!(r#"@"{value}" - @"{duration}""#));
+        }
+    }
+    for source in sources {
+        let result = run_with(&source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        assert_eq!(result.warnings[0].kind, WarningKind::NoResult, "{source}");
+    }
+    // A time wraps, however long the duration is.
+    gives::<Time>(
+        &format!(r#"@"00:00:00" - @"{shortest}""#),
+        "15:30:08.999999999",
+    );
+}

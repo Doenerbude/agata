@@ -188,9 +188,15 @@ impl Evaluator<'_> {
             }
             NodeKind::Negate(operand) => match self.eval(operand)? {
                 Value::Number(n) => Ok((-&n).into()),
-                other => Ok(self.null(node, WarningKind::TypeMismatch, || {
-                    format!("cannot negate a {}", other.type_name())
-                })),
+                other => match temporal::negate(&other) {
+                    Some(Ok(value)) => self.built(value),
+                    Some(Err(_)) => Ok(self.null(node, WarningKind::NoResult, || {
+                        "`-` has no result in the supported range".to_owned()
+                    })),
+                    None => Ok(self.null(node, WarningKind::TypeMismatch, || {
+                        format!("cannot negate a {}", other.type_name())
+                    })),
+                },
             },
             NodeKind::Arithmetic(first, rest) => {
                 let mut value = self.eval(first)?;
@@ -349,9 +355,7 @@ impl Evaluator<'_> {
                 };
                 Ok(match result {
                     Some(n) => n.into(),
-                    None => self.null(node, WarningKind::NoResult, || {
-                        format!("{} has no result in the supported range", describe(op))
-                    }),
+                    None => self.no_result(node, op),
                 })
             }
             (Value::String(a), Value::String(b)) if op == Add => {
@@ -362,15 +366,23 @@ impl Evaluator<'_> {
                 }
                 self.built(Value::String([&**a, &**b].concat().into()))
             }
-            _ => Ok(self.null(node, WarningKind::TypeMismatch, || {
-                format!(
-                    "{} does not accept a {} and a {}",
-                    describe(op),
-                    a.type_name(),
-                    b.type_name()
-                )
-            })),
+            _ => match temporal::arithmetic(op, a, b) {
+                Some(Ok(value)) => self.built(value),
+                Some(Err(temporal::Failure::NoResult)) => Ok(self.no_result(node, op)),
+                Some(Err(temporal::Failure::Undecided(advice))) => {
+                    Ok(self.null(node, WarningKind::TypeMismatch, || {
+                        format!("{}: {advice}", not_accepted(op, a, b))
+                    }))
+                }
+                None => Ok(self.null(node, WarningKind::TypeMismatch, || not_accepted(op, a, b))),
+            },
         }
+    }
+
+    fn no_result(&mut self, node: &Node, op: ArithmeticOp) -> Value {
+        self.null(node, WarningKind::NoResult, || {
+            format!("{} has no result in the supported range", describe(op))
+        })
     }
 
     /// Compares, and warns if there is no answer.
@@ -609,6 +621,15 @@ fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     and(a.map(|a| !a), b.map(|b| !b)).map(|r| !r)
+}
+
+fn not_accepted(op: ArithmeticOp, a: &Value, b: &Value) -> String {
+    format!(
+        "{} does not accept a {} and a {}",
+        describe(op),
+        a.type_name(),
+        b.type_name()
+    )
 }
 
 fn describe(op: ArithmeticOp) -> &'static str {

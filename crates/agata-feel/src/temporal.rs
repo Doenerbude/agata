@@ -7,8 +7,10 @@ use std::sync::LazyLock;
 
 use jiff::civil;
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone, TimeZoneDatabase};
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 
+use crate::ast::ArithmeticOp;
+use crate::number::Number;
 use crate::value::Value;
 
 /// The bundled database, so that the host's zone files do not matter.
@@ -58,6 +60,194 @@ pub(crate) fn order(a: &Value, b: &Value) -> Option<Result<Ordering, &'static st
     })
 }
 
+/// An operation with a temporal operand. `None` if it does not accept these
+/// types.
+pub(crate) fn arithmetic(op: ArithmeticOp, a: &Value, b: &Value) -> Option<Result<Value, Failure>> {
+    let subtract = match op {
+        ArithmeticOp::Add => false,
+        ArithmeticOp::Sub => true,
+        ArithmeticOp::Mul => return multiply(a, b),
+        ArithmeticOp::Div => return divide(a, b),
+        ArithmeticOp::Pow => return None,
+    };
+    // Two values of the same kind, or a date and a date and time.
+    let combined = if subtract {
+        difference(a, b)
+    } else {
+        sum(a, b)
+    };
+    if combined.is_some() {
+        return combined;
+    }
+    // A value moved by a duration; only a sum can name the duration first.
+    match (a, b) {
+        (value, Value::YearsMonthsDuration(months)) => add_months(value, months, subtract),
+        (value, Value::DaysTimeDuration(duration)) => add_days_time(value, duration, subtract),
+        (Value::YearsMonthsDuration(months), value) if !subtract => {
+            add_months(value, months, subtract)
+        }
+        (Value::DaysTimeDuration(duration), value) if !subtract => {
+            add_days_time(value, duration, subtract)
+        }
+        _ => None,
+    }
+}
+
+/// A date, a time, or a date and time, moved by days and time.
+fn add_days_time(
+    value: &Value,
+    duration: &DaysTimeDuration,
+    subtract: bool,
+) -> Option<Result<Value, Failure>> {
+    let duration = duration.0;
+    let result = match value {
+        Value::Date(date) => date.shift(duration, subtract).map(Value::from),
+        Value::Time(time) => Some(time.shift(duration, subtract).into()),
+        Value::DateTime(value) => value.shift(duration, subtract).map(Value::from),
+        _ => return None,
+    };
+    Some(result.ok_or(Failure::NoResult))
+}
+
+/// `a + b` for two durations of one kind.
+fn sum(a: &Value, b: &Value) -> Option<Result<Value, Failure>> {
+    Some(match (a, b) {
+        (Value::DaysTimeDuration(a), Value::DaysTimeDuration(b)) => days_time(a.0.checked_add(b.0)),
+        (Value::YearsMonthsDuration(a), Value::YearsMonthsDuration(b)) => {
+            years_months(a.0.checked_add(b.0))
+        }
+        _ => return None,
+    })
+}
+
+/// A duration times a number, in either order.
+fn multiply(a: &Value, b: &Value) -> Option<Result<Value, Failure>> {
+    Some(match (a, b) {
+        (Value::DaysTimeDuration(d), Value::Number(n))
+        | (Value::Number(n), Value::DaysTimeDuration(d)) => {
+            nanoseconds(n.mul_trunc(d.0.as_nanos()))
+        }
+        (Value::YearsMonthsDuration(d), Value::Number(n))
+        | (Value::Number(n), Value::YearsMonthsDuration(d)) => months(n.mul_trunc(d.0.into())),
+        _ => return None,
+    })
+}
+
+/// A duration divided by a number or by a duration of the same kind.
+fn divide(a: &Value, b: &Value) -> Option<Result<Value, Failure>> {
+    let ratio = |a: i128, b: i128| {
+        let ratio = Number::from_i128(a)
+            .zip(Number::from_i128(b))
+            .and_then(|(a, b)| a.checked_div(&b));
+        ratio.map(Value::from).ok_or(Failure::NoResult)
+    };
+    Some(match (a, b) {
+        (Value::DaysTimeDuration(a), Value::Number(b)) => {
+            nanoseconds(b.div_into_trunc(a.0.as_nanos()))
+        }
+        (Value::YearsMonthsDuration(a), Value::Number(b)) => months(b.div_into_trunc(a.0.into())),
+        (Value::DaysTimeDuration(a), Value::DaysTimeDuration(b)) => {
+            ratio(a.0.as_nanos(), b.0.as_nanos())
+        }
+        (Value::YearsMonthsDuration(a), Value::YearsMonthsDuration(b)) => {
+            ratio(a.0.into(), b.0.into())
+        }
+        _ => return None,
+    })
+}
+
+/// The days and time duration of so many nanoseconds. `None` also stands for
+/// a division by zero.
+fn nanoseconds(count: Option<i128>) -> Result<Value, Failure> {
+    let duration = count.and_then(SignedDuration::try_from_nanos_i128);
+    duration
+        .map(|duration| DaysTimeDuration(duration).into())
+        .ok_or(Failure::NoResult)
+}
+
+/// The years and months duration of so many months, as [`nanoseconds`].
+fn months(count: Option<i128>) -> Result<Value, Failure> {
+    let months = count.and_then(|count| i64::try_from(count).ok());
+    months
+        .map(|months| YearsMonthsDuration(months).into())
+        .ok_or(Failure::NoResult)
+}
+
+/// `-value`. `None` if `value` cannot be negated.
+pub(crate) fn negate(value: &Value) -> Option<Result<Value, Failure>> {
+    Some(match value {
+        Value::DaysTimeDuration(d) => days_time(d.0.checked_neg()),
+        Value::YearsMonthsDuration(d) => years_months(d.0.checked_neg()),
+        _ => return None,
+    })
+}
+
+/// `a - b` for two values of one kind, and for a date and a date and time.
+fn difference(a: &Value, b: &Value) -> Option<Result<Value, Failure>> {
+    let between = |positions: Result<(SignedDuration, SignedDuration), &'static str>| {
+        let (a, b) = positions.map_err(Failure::Undecided)?;
+        days_time(a.checked_sub(b))
+    };
+    Some(match (a, b) {
+        (Value::Date(a), Value::Date(b)) => days_time(Some(
+            a.0.to_datetime(civil::Time::midnight())
+                .duration_since(b.0.to_datetime(civil::Time::midnight())),
+        )),
+        (Value::Time(a), Value::Time(b)) => between(a.positions(b)),
+        (Value::DateTime(a), Value::DateTime(b)) => between(a.positions(b)),
+        (Value::Date(a), Value::DateTime(b)) => between(DateTime::midnight_utc(a).positions(b)),
+        (Value::DateTime(a), Value::Date(b)) => between(a.positions(&DateTime::midnight_utc(b))),
+        (Value::DaysTimeDuration(a), Value::DaysTimeDuration(b)) => days_time(a.0.checked_sub(b.0)),
+        (Value::YearsMonthsDuration(a), Value::YearsMonthsDuration(b)) => {
+            years_months(a.0.checked_sub(b.0))
+        }
+        _ => return None,
+    })
+}
+
+fn days_time(duration: Option<SignedDuration>) -> Result<Value, Failure> {
+    let duration = duration.ok_or(Failure::NoResult)?;
+    Ok(DaysTimeDuration(duration).into())
+}
+
+fn years_months(months: Option<i64>) -> Result<Value, Failure> {
+    let months = months.ok_or(Failure::NoResult)?;
+    Ok(YearsMonthsDuration(months).into())
+}
+
+/// A date, or a date and time, moved by calendar months.
+fn add_months(
+    value: &Value,
+    months: &YearsMonthsDuration,
+    subtract: bool,
+) -> Option<Result<Value, Failure>> {
+    let months = if subtract {
+        months.0.checked_neg()
+    } else {
+        Some(months.0)
+    };
+    let result = match value {
+        Value::Date(date) => months
+            .and_then(|months| shift_months(date.0, months))
+            .map(|date| Date(date).into()),
+        Value::DateTime(value) => months
+            .and_then(|months| value.shift_months(months))
+            .map(Value::from),
+        _ => return None,
+    };
+    Some(result.ok_or(Failure::NoResult))
+}
+
+/// Why an operation that accepts its operands has no result.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Failure {
+    /// The operands cannot be compared; says what to do about it.
+    Undecided(&'static str),
+    /// The result does not exist, as after a division by zero, or is beyond
+    /// the calendar or the range of a duration.
+    NoResult,
+}
+
 /// A calendar date, without a time zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Date(civil::Date);
@@ -69,6 +259,12 @@ impl Date {
         let month = i8::try_from(month).ok()?;
         let day = i8::try_from(day).ok()?;
         civil::Date::new(year, month, day).ok().map(Self)
+    }
+
+    /// The day that `duration` after or before the midnight of this one falls on.
+    fn shift(&self, duration: SignedDuration, subtract: bool) -> Option<Self> {
+        let midnight = self.0.to_datetime(civil::Time::midnight());
+        shift_local(midnight, duration, subtract).map(|local| Self(local.date()))
     }
 }
 
@@ -127,16 +323,32 @@ impl Time {
         Some(Self { time, zone })
     }
 
-    /// Times with an offset compare as clock time minus offset, not wrapped
-    /// at midnight; otherwise only times in the same zone compare.
-    fn order(&self, other: &Self) -> Result<Ordering, &'static str> {
+    /// Wraps around midnight and keeps the zone.
+    fn shift(&self, duration: SignedDuration, subtract: bool) -> Self {
+        const DAY: i128 = 86_400 * 1_000_000_000;
+        let duration = duration.as_nanos() % DAY;
+        let duration = if subtract { -duration } else { duration };
+        let clock = self.time.duration_since(civil::Time::midnight());
+        let nanos = (clock.as_nanos() + duration).rem_euclid(DAY);
+        // Less than a day of nanoseconds, so it fits and does not wrap.
+        let since_midnight = SignedDuration::from_nanos(nanos as i64);
+        Self {
+            time: civil::Time::midnight().wrapping_add(since_midnight),
+            zone: self.zone.clone(),
+        }
+    }
+
+    /// Where two times stand on a common scale, if they have one: with an
+    /// offset, clock time minus offset, not wrapped at midnight; otherwise
+    /// the clock time, only for times in the same zone.
+    fn positions(&self, other: &Self) -> Result<(SignedDuration, SignedDuration), &'static str> {
         let clock = |time: &Self| time.time.duration_since(civil::Time::midnight());
         let utc = |time: &Self| {
             let offset = time.zone.fixed_offset()?;
             clock(time).checked_sub(SignedDuration::from_secs(offset.seconds().into()))
         };
         if let (Some(a), Some(b)) = (utc(self), utc(other)) {
-            return Ok(a.cmp(&b));
+            return Ok((a, b));
         }
         // jiff's `==` takes aliases for the same zone.
         let same_zone = match (&self.zone, &other.zone) {
@@ -145,12 +357,16 @@ impl Time {
             _ => false,
         };
         if same_zone {
-            Ok(clock(self).cmp(&clock(other)))
+            Ok((clock(self), clock(other)))
         } else if self.zone.changes_offset() || other.zone.changes_offset() {
             Err(SAME_ZONE)
         } else {
             Err(ADD_ZONE)
         }
+    }
+
+    fn order(&self, other: &Self) -> Result<Ordering, &'static str> {
+        self.positions(other).map(|(a, b)| a.cmp(&b))
     }
 }
 
@@ -190,12 +406,50 @@ impl DateTime {
         self.local.duration_since(EPOCH).checked_sub(offset)
     }
 
-    /// Local values compare by the calendar, others by instant.
-    fn order(&self, other: &Self) -> Result<Ordering, &'static str> {
+    /// Elapsed time, or the calendar for a local value.
+    fn shift(&self, duration: SignedDuration, subtract: bool) -> Option<Self> {
+        let Some(instant) = self.instant() else {
+            let local = shift_local(self.local, duration, subtract)?;
+            return Self::resolve(local, self.zone.clone(), None);
+        };
+        let instant = if subtract {
+            instant.checked_sub(duration)
+        } else {
+            instant.checked_add(duration)
+        };
+        Self::at(instant?, self.zone.clone())
+    }
+
+    /// Calendar months on the local value, in the same zone.
+    fn shift_months(&self, months: i64) -> Option<Self> {
+        let date = shift_months(self.local.date(), months)?;
+        let local = date.to_datetime(self.local.time());
+        Self::resolve(local, self.zone.clone(), self.offset)
+    }
+
+    /// Where two values stand on a common scale, if they have one: local
+    /// values on the calendar, others by instant.
+    fn positions(&self, other: &Self) -> Result<(SignedDuration, SignedDuration), &'static str> {
         match (self.instant(), other.instant()) {
-            (Some(a), Some(b)) => Ok(a.cmp(&b)),
-            (None, None) => Ok(self.local.cmp(&other.local)),
+            (Some(a), Some(b)) => Ok((a, b)),
+            (None, None) => Ok((
+                self.local.duration_since(EPOCH),
+                other.local.duration_since(EPOCH),
+            )),
             _ => Err(ADD_ZONE),
+        }
+    }
+
+    fn order(&self, other: &Self) -> Result<Ordering, &'static str> {
+        self.positions(other).map(|(a, b)| a.cmp(&b))
+    }
+
+    /// The midnight that starts `date` in UTC.
+    fn midnight_utc(date: &Date) -> Self {
+        Self {
+            local: date.0.to_datetime(civil::Time::midnight()),
+            zone: Zone::Offset(Offset::UTC),
+            offset: Some(Offset::UTC),
         }
     }
 
@@ -224,14 +478,20 @@ impl DateTime {
 
     /// The value at `local` time in `zone`. A time that a zone skips moves
     /// forward by the length of the gap, and a time that occurs twice is the
-    /// earlier one (ADR-0035).
-    fn resolve(mut local: civil::DateTime, zone: Zone) -> Option<Self> {
+    /// one with the offset `prefer`, or else the earlier one (ADR-0035).
+    fn resolve(mut local: civil::DateTime, zone: Zone, prefer: Option<Offset>) -> Option<Self> {
         let offset = match &zone {
             Zone::Local => None,
             Zone::Offset(offset) => Some(*offset),
             Zone::Named(named) => Some(match named.to_ambiguous_zoned_datetime(local).offset() {
                 AmbiguousOffset::Unambiguous { offset } => offset,
-                AmbiguousOffset::Fold { before, .. } => before,
+                AmbiguousOffset::Fold { before, after } => {
+                    if prefer == Some(after) {
+                        after
+                    } else {
+                        before
+                    }
+                }
                 AmbiguousOffset::Gap { before, after } => {
                     let gap = i64::from(after.seconds() - before.seconds());
                     local = local.checked_add(SignedDuration::from_secs(gap)).ok()?;
@@ -251,7 +511,7 @@ impl DateTime {
     /// `date` at the time, and in the zone, of `time`. `None` if that is
     /// beyond the calendar.
     pub(crate) fn on(date: &Date, time: &Time) -> Option<Self> {
-        Self::resolve(date.0.to_datetime(time.time), time.zone.clone())
+        Self::resolve(date.0.to_datetime(time.time), time.zone.clone(), None)
     }
 
     /// The local date, whatever the zone.
@@ -286,7 +546,7 @@ impl FromStr for DateTime {
             zone = scanner.zone()?;
         }
         scanner.end()?;
-        Self::resolve(date.to_datetime(time), zone).ok_or(TemporalError::OutOfRange)
+        Self::resolve(date.to_datetime(time), zone, None).ok_or(TemporalError::OutOfRange)
     }
 }
 
@@ -547,6 +807,26 @@ impl PartialEq for Zone {
 }
 
 impl Eq for Zone {}
+
+/// The same day `months` later, or the last day of a shorter month.
+fn shift_months(date: civil::Date, months: i64) -> Option<civil::Date> {
+    let months = Span::new().try_months(months).ok()?;
+    date.checked_add(months).ok()
+}
+
+/// `local` moved by `duration` on the calendar.
+fn shift_local(
+    local: civil::DateTime,
+    duration: SignedDuration,
+    subtract: bool,
+) -> Option<civil::DateTime> {
+    if subtract {
+        local.checked_sub(duration)
+    } else {
+        local.checked_add(duration)
+    }
+    .ok()
+}
 
 fn write_time(f: &mut fmt::Formatter<'_>, time: civil::Time) -> fmt::Result {
     let (hour, minute, second) = (time.hour(), time.minute(), time.second());
