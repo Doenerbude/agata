@@ -9,6 +9,7 @@ use crate::eval::Expr;
 use crate::lexer::{LexError, Lexer, Token};
 use crate::limits::Limits;
 use crate::names::{Names, normalize};
+use crate::temporal::{Date, DateTime, DaysTimeDuration, TemporalError, Time, YearsMonthsDuration};
 use crate::value::Value;
 
 /// Why an expression was rejected, and where.
@@ -99,6 +100,26 @@ struct Parser<'s> {
 }
 
 type Parsed = Result<Node, CompileError>;
+
+/// The value of an `@"…"` literal. The form of the text alone decides the
+/// type, so that the error is the one of that type.
+fn temporal_value(text: &str) -> Result<Value, TemporalError> {
+    // A zone name may contain any letter.
+    let head = text.split_once('@').map_or(text, |(head, _)| head);
+    Ok(if head.starts_with('P') || head.starts_with("-P") {
+        if head.contains(['D', 'T']) {
+            text.parse::<DaysTimeDuration>()?.into()
+        } else {
+            text.parse::<YearsMonthsDuration>()?.into()
+        }
+    } else if head.contains('T') {
+        text.parse::<DateTime>()?.into()
+    } else if head.contains(':') {
+        text.parse::<Time>()?.into()
+    } else {
+        text.parse::<Date>()?.into()
+    })
+}
 
 fn error(kind: CompileErrorKind, span: &Span, message: impl Into<String>) -> CompileError {
     CompileError {
@@ -464,9 +485,27 @@ impl Parser<'_> {
                 })
             }
             Token::Symbol("{") => self.bracketed(|p| p.context(start)),
-            Token::Symbol("@") => Err(self.unsupported("a date or duration literal")),
+            Token::Symbol("@") => self.at_literal(start),
             _ => Err(self.unexpected("a value")),
         }
+    }
+
+    /// `@"…"`, at the `@`. It is checked here (ADR-0042 point 1).
+    fn at_literal(&mut self, start: u32) -> Parsed {
+        self.advance()?;
+        let Token::String(text) = &self.token else {
+            return Err(self.unexpected("a string"));
+        };
+        let value = temporal_value(text);
+        self.advance()?;
+        let value = value.map_err(|e| {
+            let kind = match e {
+                TemporalError::Invalid => CompileErrorKind::Syntax,
+                TemporalError::OutOfRange => CompileErrorKind::Unsupported,
+            };
+            error(kind, &(start..self.previous_end), e.to_string())
+        })?;
+        Ok(self.node(start, NodeKind::Literal(value)))
     }
 
     fn name(&mut self, name: &Arc<str>, span: Span) -> Parsed {

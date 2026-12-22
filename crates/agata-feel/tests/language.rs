@@ -1,7 +1,8 @@
 //! Behavior of the FEEL core (ENG-12, DMN-2; ADR-0036, ADR-0038).
 
 use agata_feel::{
-    CompileErrorKind, Context, EvalContext, Evaluated, Limits, Names, Value, WarningKind, compile,
+    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, EvalContext, Evaluated, Limits,
+    Names, Time, Value, WarningKind, YearsMonthsDuration, compile,
 };
 
 fn run_with(source: &str, variables: &Context) -> Evaluated {
@@ -209,8 +210,66 @@ fn compile_errors_have_a_kind_and_a_position() {
         ("not(1, 2)", WrongArguments, 0..9),
         ("for x in y return x", Unsupported, 0..3),
         ("x[1]", Unsupported, 1..2),
-        ("@\"P1D\"", Unsupported, 0..1),
+        ("@\"99999-01-01\"", Unsupported, 0..14),
     ] {
         assert_eq!(fail(source), (kind, span), "{source}");
     }
+}
+
+/// ADR-0042 point 1.
+#[test]
+fn invalid_at_literals_are_compile_errors() {
+    use CompileErrorKind::{Syntax, Unsupported};
+    let digits = "9".repeat(30);
+    for (text, kind) in [
+        ("foo", Syntax),
+        ("", Syntax),
+        ("2023-02-29", Syntax),
+        ("25:00:00", Syntax),
+        ("2023-01-01T10:00:00@Europe/Nowhere", Syntax),
+        ("P1Y1D", Syntax),
+        ("99999-01-01", Unsupported),
+        ("99999-01-01T10:00:00Z", Unsupported),
+        ("9999-12-31T24:00:00", Unsupported),
+        ("10:00:00.1234567891", Unsupported),
+        (&format!("P{digits}D"), Unsupported),
+        (&format!("-PT{digits}S"), Unsupported),
+        (&format!("P{digits}Y"), Unsupported),
+    ] {
+        let source = format!("@\"{text}\"");
+        assert_eq!(fail(&source), (kind, 0..source.len()), "{source}");
+    }
+    assert_eq!(fail("1 = @\"foo\" "), (Syntax, 4..10));
+    assert_eq!(fail("@1"), (Syntax, 1..2));
+    assert_eq!(fail("@"), (Syntax, 1..1));
+    assert_eq!(fail("@\"P1D"), (Syntax, 1..5));
+}
+
+/// The form of the text decides the type.
+#[test]
+fn at_literals() {
+    fn check<T>(text: &str, type_name: &str)
+    where
+        T: std::str::FromStr<Err: std::fmt::Debug> + Into<Value>,
+    {
+        let value = run(&format!("@\"{text}\""));
+        assert_eq!(value, text.parse::<T>().unwrap().into(), "{text}");
+        assert_eq!(value.type_name(), type_name, "{text}");
+    }
+    check::<Date>("2012-12-24", "date");
+    check::<Date>("-2012-12-24", "date");
+    check::<Time>("23:59:00", "time");
+    check::<Time>("10:30:00+02:00", "time");
+    check::<Time>("10:30:00@Europe/Tallinn", "time");
+    check::<DateTime>("2012-12-24T23:59:00", "date and time");
+    check::<DateTime>("9999-12-31T23:59:59Z", "date and time");
+    check::<DateTime>("2012-12-24T23:59:00@Europe/Berlin", "date and time");
+    check::<DaysTimeDuration>("P1D", "days and time duration");
+    check::<DaysTimeDuration>("-PT5M", "days and time duration");
+    check::<DaysTimeDuration>("P1DT2H", "days and time duration");
+    check::<YearsMonthsDuration>("P1Y", "years and months duration");
+    check::<YearsMonthsDuration>("-P2M", "years and months duration");
+    // Escapes work as in every string.
+    same(r#"@"P\u0031D""#, r#"@"P1D""#);
+    same(r#"[@ "P1D"]"#, r#"[@"P1D"]"#);
 }

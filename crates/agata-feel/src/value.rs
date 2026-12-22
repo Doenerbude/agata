@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::number::Number;
+use crate::temporal::{Date, DateTime, DaysTimeDuration, Time, YearsMonthsDuration};
 
 /// A FEEL value. Cloning is cheap: large values are shared.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,11 @@ pub enum Value {
     Boolean(bool),
     Number(Number),
     String(Arc<str>),
+    Date(Date),
+    Time(Time),
+    DateTime(DateTime),
+    DaysTimeDuration(DaysTimeDuration),
+    YearsMonthsDuration(YearsMonthsDuration),
     List(List),
     Context(Context),
     Range(Arc<Range>),
@@ -26,6 +32,11 @@ impl Value {
             Self::Boolean(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
+            Self::Date(_) => "date",
+            Self::Time(_) => "time",
+            Self::DateTime(_) => "date and time",
+            Self::DaysTimeDuration(_) => "days and time duration",
+            Self::YearsMonthsDuration(_) => "years and months duration",
             Self::List(_) => "list",
             Self::Context(_) => "context",
             Self::Range(_) => "range",
@@ -99,6 +110,36 @@ impl From<Number> for Value {
 impl From<&str> for Value {
     fn from(value: &str) -> Self {
         Self::String(value.into())
+    }
+}
+
+impl From<Date> for Value {
+    fn from(value: Date) -> Self {
+        Self::Date(value)
+    }
+}
+
+impl From<Time> for Value {
+    fn from(value: Time) -> Self {
+        Self::Time(value)
+    }
+}
+
+impl From<DateTime> for Value {
+    fn from(value: DateTime) -> Self {
+        Self::DateTime(value)
+    }
+}
+
+impl From<DaysTimeDuration> for Value {
+    fn from(value: DaysTimeDuration) -> Self {
+        Self::DaysTimeDuration(value)
+    }
+}
+
+impl From<YearsMonthsDuration> for Value {
+    fn from(value: YearsMonthsDuration) -> Self {
+        Self::YearsMonthsDuration(value)
     }
 }
 

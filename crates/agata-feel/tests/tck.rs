@@ -11,10 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use agata_feel::{
-    CompileErrorKind, Context, EvalContext, Limits, List, Names, Number, Value, compile,
+    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, EvalContext, Limits, List, Names,
+    Number, Time, Value, YearsMonthsDuration, compile,
 };
 use roxmltree::{Document, Node};
 
@@ -287,8 +289,22 @@ fn value(node: Node<'_, '_>) -> Result<Value, String> {
                 .map_err(|_| format!("bad number {text}"))?;
             Ok(number.into())
         }
+        "date" => temporal::<Date>(text),
+        "time" => temporal::<Time>(text),
+        "dateTime" => temporal::<DateTime>(text),
+        "duration" => {
+            temporal::<DaysTimeDuration>(text).or_else(|_| temporal::<YearsMonthsDuration>(text))
+        }
         other => Err(format!("type {other} is not supported")),
     }
+}
+
+fn temporal<T: FromStr + Into<Value>>(text: &str) -> Result<Value, String> {
+    let value: T = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad temporal value {text}"))?;
+    Ok(value.into())
 }
 
 /// Equal, with numbers compared to 8 decimal places: the TCK writes
