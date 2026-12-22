@@ -308,8 +308,8 @@ fn comparing_contexts_counts_towards_the_step_limit() {
         };
         expr.evaluate(&cx).map(|result| result.value)
     };
-    assert_eq!(run(4_000), Err(LimitExceeded::Steps));
-    assert_eq!(run(20_000), Ok(Value::from(true)));
+    assert_eq!(run(150), Err(LimitExceeded::Steps));
+    assert_eq!(run(300), Ok(Value::from(true)));
     assert_eq!(
         evaluate(&build("{x: 1, y: \"a\"} = {y: \"a\", x: 1}"), &variables),
         Ok(Value::from(true))
@@ -417,8 +417,64 @@ fn comparing_contexts_counts_comparisons_exactly() {
         };
         build("a = b").evaluate(&cx).map(|result| result.value)
     };
-    assert_eq!(run(18_000), Err(LimitExceeded::Steps));
-    assert_eq!(run(21_000), Ok(Value::from(true)));
+    // Three steps for the expression and one for the contexts. For each key
+    // one for the value and one for the search, and 15 for each comparison of
+    // 1,000 bytes.
+    let needed = 4 + 5 * (1 + 1 + 4 * 15);
+    assert_eq!(run(needed - 1), Err(LimitExceeded::Steps));
+    assert_eq!(run(needed), Ok(Value::from(true)));
+}
+
+/// Every way to find a key costs more in a wide context than in a small one.
+#[test]
+fn lookups_pay_for_the_size_of_the_context() {
+    let context = |entries: i64| {
+        Value::from(Context::new(
+            (0..entries).map(|i| (format!("k{i}").into(), Value::from(i))),
+        ))
+    };
+    let run = |source: &str, variables: &Context| {
+        let limits = Limits {
+            max_steps: 5_000,
+            ..Limits::default()
+        };
+        build(source)
+            .evaluate(&EvalContext {
+                variables,
+                limits: &limits,
+                now: &epoch(),
+            })
+            .map(|_| ())
+    };
+    let many = |lookup: &str| format!("[{}]", vec![lookup; 1_000].join(", "));
+    for source in [
+        many("c.k1"),
+        format!("c[{} = null]", many("k1")),
+        format!(
+            "c instance of context<{}>",
+            (0..1_000)
+                .map(|i| format!("k{i}: Any"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let of = |entries| run(&source, &Context::new([("c".into(), context(entries))]));
+        assert_eq!(of(4), Ok(()), "{}", &source[..30]);
+        assert_eq!(of(100_000), Err(LimitExceeded::Steps), "{}", &source[..30]);
+    }
+    let Value::Context(variables) = context(100_000) else {
+        unreachable!()
+    };
+    let limit = Limits {
+        max_steps: 4_000,
+        ..Limits::default()
+    };
+    let result = build(&many("k1")).evaluate(&EvalContext {
+        variables: &variables,
+        limits: &limit,
+        now: &epoch(),
+    });
+    assert_eq!(result.err(), Some(LimitExceeded::Steps));
 }
 
 /// Extreme arguments end in a value or in `null`, in bounded time.
@@ -515,15 +571,19 @@ fn undecided_elements_before_a_match_cost_steps() {
 #[test]
 fn an_ordinary_condition_works_on_a_long_list() {
     let order = |i: i64| -> Value {
-        Context::new([
-            ("amount".into(), Value::from(i)),
-            ("status".into(), Value::from("open")),
-        ])
+        Context::new(
+            [
+                ("amount".into(), Value::from(i)),
+                ("status".into(), Value::from("open")),
+            ]
+            .into_iter()
+            .chain((0..18).map(|i| (format!("further entry {i}").into(), Value::from(i)))),
+        )
         .into()
     };
-    let source = r#"count(orders[amount * 1.19 / 2 > 100 and status = "open"])"#;
+    let source = r#"count(orders[amount * 1.19 / 2 > 5900 and status = "open"])"#;
     let variables = Context::new([("orders".into(), List::new((0..10_000).map(order)).into())]);
-    assert_eq!(evaluate(&build(source), &variables), Ok(Value::from(9_831)));
+    assert_eq!(evaluate(&build(source), &variables), Ok(Value::from(84)));
 }
 
 #[test]
@@ -916,7 +976,7 @@ fn with_context(source: &str, count: usize, length: usize) -> Result<Value, Limi
 /// Keys pay as in the comparison of contexts, for a lookup and for a copy.
 #[test]
 fn context_functions_pay_for_their_keys() {
-    let loops = |call: &str| format!("for i in 1..20 return count([{call}])");
+    let loops = |call: &str| format!("for i in 1..100 return count([{call}])");
     for call in [
         "get entries(c)",
         "context(get entries(c))",
@@ -945,7 +1005,7 @@ fn context_functions_pay_for_their_keys() {
         format!(r#"context put({{}}, "{key}", 1)"#),
         format!(r#"context put({{a: 1}}, ["{key}", "a"], 1)"#),
     ] {
-        assert_eq!(with_steps(&call, 10_000), Err(LimitExceeded::Steps));
+        assert_eq!(with_steps(&call, 300), Err(LimitExceeded::Steps));
     }
 }
 
