@@ -1,6 +1,6 @@
 # ADR-0046: Limits for compiling FEEL
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Issue #24; requirement NFR-15; extends ADR-0037
 
