@@ -34,6 +34,7 @@ mod builtins;
 mod eval;
 mod lexer;
 mod limits;
+mod loops;
 mod names;
 mod number;
 mod parser;

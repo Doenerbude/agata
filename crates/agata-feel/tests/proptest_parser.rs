@@ -127,6 +127,7 @@ proptest! {
         "a-b", "+", "-", "*", "/", "**", "=", "!=", "<", ">=", "(", ")", "[", "]", "{", "}", ",",
         ":", ".", "..", "in", "between", "and", "or", "not(", "if", "then", "else", "null",
         "true", "k:", "//", "/*", "*/", "\n", "@", "é", "\\",
+        "for", "some", "every", "return", "satisfies", "partial", "3", "9223372036854775807",
     ]), 0..40)) {
         check(&tokens.join(" "));
         check(&tokens.concat());
@@ -144,6 +145,7 @@ proptest! {
         for source in [
             "a + b", "b + a", "a - b", "b - a", "a * b", "b * a", "a / b", "b / a", "a ** b",
             "-a", "-b", "a + b - a", "a = b", "a < b",
+            "some x in a..b satisfies true", "some x in (a..b) satisfies x = b and false or true",
         ] {
             let expr = compile(source, &Names::default(), &limits).unwrap();
             let result = expr.evaluate(&cx).unwrap();

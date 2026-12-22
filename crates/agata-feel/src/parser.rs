@@ -1,10 +1,14 @@
 //! Recursive-descent parser (DMN 1.3 §10.3.1.2). Its recursion is bounded
 //! by `Limits::max_nesting` (ADR-0037).
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, RangeNode, Span, Test};
+use crate::ast::{
+    ArithmeticOp, BoundNode, CompareOp, Domain, Iteration, Loop, Node, NodeKind, RangeNode, Span,
+    Test,
+};
 use crate::builtins::{Function, NameError, Signature, order};
 use crate::eval::Expr;
 use crate::lexer::{LexError, Lexer, Token};
@@ -268,15 +272,17 @@ impl Parser<'_> {
             if p.at_word("if") {
                 return p.if_expression();
             }
-            for (word, what) in [
-                ("for", "`for`"),
-                ("some", "`some`"),
-                ("every", "`every`"),
-                ("function", "a function definition"),
-            ] {
-                if p.at_word(word) {
-                    return Err(p.unsupported(what));
-                }
+            if p.at_word("for") {
+                return p.for_expression();
+            }
+            if p.at_word("some") {
+                return p.quantified(false);
+            }
+            if p.at_word("every") {
+                return p.quantified(true);
+            }
+            if p.at_word("function") {
+                return Err(p.unsupported("a function definition"));
             }
             p.or()
         })
@@ -291,6 +297,89 @@ impl Parser<'_> {
         self.expect_word("else")?;
         let otherwise = self.expression()?;
         Ok(self.node(start, NodeKind::If(Box::new((condition, then, otherwise)))))
+    }
+
+    fn for_expression(&mut self) -> Parsed {
+        let start = self.span.start;
+        self.advance()?;
+        let over = self.loop_over("return")?;
+        Ok(self.node(start, NodeKind::For(Box::new(over))))
+    }
+
+    fn quantified(&mut self, every: bool) -> Parsed {
+        let start = self.span.start;
+        self.advance()?;
+        let over = Box::new(self.loop_over("satisfies")?);
+        Ok(self.node(start, NodeKind::Quantified { every, over }))
+    }
+
+    /// `x in a, y in b..c`, then `word` and the body.
+    fn loop_over(&mut self, word: &str) -> Result<Loop, CompileError> {
+        let mut iterations: Vec<Iteration> = Vec::new();
+        let mut names = HashSet::new();
+        loop {
+            let span = self.span.clone();
+            let name = self.loop_variable()?;
+            if !names.insert(name.clone()) {
+                let message = format!("the name `{}` appears twice", quote_name(&name));
+                return Err(error(CompileErrorKind::Syntax, &span, message));
+            }
+            self.expect_word("in")?;
+            let first = self.expression()?;
+            let domain = if self.eat("..")? {
+                Domain::Between(Box::new((first, self.expression()?)))
+            } else {
+                Domain::Of(first)
+            };
+            iterations.push(Iteration { name, domain });
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.expect_word(word)?;
+        let body = self.expression()?;
+        Ok(Loop {
+            iterations,
+            body,
+            shows_partial: !names.contains("partial"),
+        })
+    }
+
+    /// The name before `in`. As a context key, it may have several words.
+    fn loop_variable(&mut self) -> Result<Arc<str>, CompileError> {
+        fn word(token: &Token) -> Option<&Arc<str>> {
+            match token {
+                Token::Name(name)
+                    if !RESERVED.contains(&&**name)
+                        && !matches!(&**name, "true" | "false" | "null") =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            }
+        }
+        if let Token::QuotedName(name) = &self.token {
+            let name = name.clone();
+            self.advance()?;
+            return Ok(name);
+        }
+        let Some(first) = word(&self.token).cloned() else {
+            return Err(self.unexpected("a name"));
+        };
+        self.advance()?;
+        let mut name = String::from(&*first);
+        while let Some(next) = word(&self.token) {
+            name.push(' ');
+            name.push_str(next);
+            self.advance()?;
+        }
+        if name.len() == first.len() {
+            return Ok(first);
+        }
+        // The domains of later variables and the body refer to it.
+        let work = self.names.add(&name);
+        self.lexer.charge(work)?;
+        Ok(name.into())
     }
 
     fn or(&mut self) -> Parsed {
@@ -744,7 +833,7 @@ impl Parser<'_> {
     /// At `{`, which is the current token: the lexer stands right after it.
     fn context(&mut self, start: u32) -> Parsed {
         let mut entries: Vec<(Arc<str>, Node)> = Vec::new();
-        let mut keys = std::collections::HashSet::new();
+        let mut keys = HashSet::new();
         loop {
             // The current token is `{` or `,`.
             let (key, span): (Arc<str>, Span) = match self.lexer.context_key()? {

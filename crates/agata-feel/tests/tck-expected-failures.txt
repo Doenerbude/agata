@@ -19,7 +19,7 @@
 0075-feel-exponent: decision_011  # function definitions: DMN milestone
 0080-feel-getvalue-function: decision_001 decision_002 decision_003 decision_004 decision_005 decision_006 decision_007 decision_008 decision_009 decision_010 decision_011 decision_012 decision_013 decision_014  # feature 3
 0081-feel-getentries-function: decision_001 decision_002 decision_003 decision_004 decision_005 decision_006 decision_007 decision_008 decision_009  # feature 3
-0084-feel-for-loops: decision_001 decision_002 decision_003 decision_007 decision_008 decision_009 decision_010 decision_011 decision_012 decision_013 decision_014 decision_015 decision_016 decision_017 decision_018 decision_019 decision_019_a decision_020 decision_020_a decision_021 decision_021_a decision_022 decision_022_a decision_025  # feature 3
+0084-feel-for-loops: decision_013  # needs a filter (feature 3)
 0093-feel-at-literals: date_001 datetime_001 datetime_003 datetime_005 dt_duration_001 test_001 time_001 time_003 time_005 ym_duration_001  # `instance of`: feature 3; `test_001`: an invalid literal is rejected at deployment (ADR-0042)
 0094-feel-product-function: 001 002 003 003_a 004 005 006 007 008 008_a 011 012 013  # feature 3
 0095-feel-day-of-year-function: date_001 date_002 date_003 date_004 date_005 date_006 datetime_001 datetime_002 datetime_003 datetime_004 datetime_005 null_001 null_002 null_003 null_004 null_005 null_006 null_007 null_008  # feature 3
