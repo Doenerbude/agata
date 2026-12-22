@@ -108,7 +108,7 @@ Tests:
 Scope:
 - `agata_engine::expr`: compiles the table and reports all errors of a model with line and offset
 - strict conditions, mapping values, typed targets
-- `Value` to and from variables (ADR-0034 points 5 and 6)
+- `Value` to and from variables (ADR-0034 points 5 to 7, ADR-0048), as `agata_engine::variable`
 - evaluated identifiers (topic, assignee, candidates, references, keys, tenant) pass the same check as literals. `agata-model` makes that check public. This closes the open item in `m1-deferred.md`; M3 must use these functions.
 - until feature 5, JUEL entries compile to "not translated"
 

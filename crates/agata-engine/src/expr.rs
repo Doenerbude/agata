@@ -3,8 +3,9 @@
 //! [`compile_expressions`] turns the expression table of a
 //! [`CompiledProcess`] into a parallel table and reports every mistake in it
 //! (DEP-3, ADR-0036). The result evaluates gateway conditions, which are
-//! strict: nothing but `true` and `false` is accepted, and typed targets
-//! (identifiers, priority, dates), which convert the result or fail.
+//! strict: nothing but `true` and `false` is accepted. It also evaluates the
+//! sources of mappings, which take any value, and typed targets (identifiers,
+//! priority, dates), which convert the result or fail.
 
 use std::collections::BTreeMap;
 
@@ -195,6 +196,23 @@ impl CompiledExpressions {
             Value::Boolean(holds) => Ok(Condition { holds, warnings }),
             other => Err(wrong_type("boolean", &other, warnings)),
         }
+    }
+
+    /// Evaluates the source of an input or output mapping (ENG-13). Any
+    /// result is accepted, also `null`, and its warnings are kept.
+    /// [`VariableValue::from_value`](crate::variable::VariableValue::from_value)
+    /// turns it into a variable.
+    ///
+    /// # Errors
+    ///
+    /// Only if there is no result at all.
+    pub fn value(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Evaluated, ExprError> {
+        self.evaluate(id, variables, clock)
     }
 
     /// Evaluates an identifier: a topic, assignee, key, reference or tenant.

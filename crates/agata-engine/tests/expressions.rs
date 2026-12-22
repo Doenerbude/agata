@@ -477,3 +477,21 @@ fn names_in_feel_messages_are_escaped_like_quoted_input() {
         );
     }
 }
+
+/// Mappings (ENG-13) take any value, also `null`, and keep the warnings.
+#[test]
+fn a_mapping_value_may_be_null_and_keeps_its_warnings() {
+    let value = |text: &str| {
+        condition_table(text, &ExprOptions::default()).value(
+            ExprId(0),
+            &variables("n", Value::from(2)),
+            &clock_at("2026-01-15T12:00:00Z"),
+        )
+    };
+    let result = value("n * 3").expect("a value");
+    assert_eq!(result.value, Value::from(6));
+    assert!(result.warnings.is_empty());
+    let null = value("typo").expect("a value");
+    assert_eq!(null.value, Value::Null);
+    assert!(!null.warnings.is_empty());
+}

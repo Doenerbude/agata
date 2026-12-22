@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- The engine can convert between expression results and process variables, and evaluate the source of a mapping, which may also be `null`. Numbers keep every digit, lists and contexts keep the type of every entry, and times and durations become ISO 8601 text. A date and time with a zone name is stored with its offset, without the name (ADR-0048). What cannot be stored, such as a range or a value beyond the depth and size limits, is an error. Mappings and variable storage will use this from M3 and M4 on (#27).
 - The engine can turn expression results into identifiers (topic, assignee, candidates, references, keys, tenant), priorities and due or follow-up dates. Evaluated identifiers pass the same check as literal ones, a result of the wrong type is an error, the candidates of one field share their limits, and a date without an offset is in the configured default zone. Dates must lie between year 1 and the end of the timestamp range (ADR-0047). Tasks will use this from M3 on (#26).
 - The engine can evaluate gateway conditions. They are strict: only `true` and `false` are accepted, anything else is an error that carries the FEEL warnings. `now()` and `today()` follow the engine's clock and a configurable time zone, UTC by default (#25).
 - Names in FEEL messages are escaped and shortened, comparing contexts counts towards the step limit, `if` with a `null` condition adds a warning, and dropped warnings are marked by a final one (#25).

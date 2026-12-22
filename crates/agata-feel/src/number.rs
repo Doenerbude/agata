@@ -37,6 +37,30 @@ impl Number {
         }
     }
 
+    /// Like [`str::parse`], but fails instead of rounding to 34 digits or
+    /// becoming 0.
+    pub fn parse_exact(text: &str) -> Result<Self, ParseNumberError> {
+        let number: Self = text.parse()?;
+        let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
+        // The digits without leading zeros, and the length up to the last
+        // one that is not zero.
+        let digits = mantissa
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .skip_while(|digit| *digit == b'0');
+        let significant = digits
+            .enumerate()
+            .filter(|(_, digit)| *digit != b'0')
+            .last()
+            .map_or(0, |(last, _)| last + 1);
+        let rounded = significant as u64 > PRECISION;
+        let underflow = number.is_zero() && significant > 0;
+        if rounded || underflow {
+            return Err(ParseNumberError);
+        }
+        Ok(number)
+    }
+
     pub fn zero() -> Self {
         Self(BigDecimal::zero())
     }
