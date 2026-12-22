@@ -23,10 +23,10 @@ OP was compared with C7 by diff for the operators, conversions, properties, iden
 | `a[0]` | Confirmed for lists and arrays, null outside the list. On a map, JUEL looks for the number as a key, while FEEL takes the map as a list of one. Only for literals without a sign: `a[-1]` is null in JUEL and the last element in FEEL | EL `ListELResolver`, `ArrayELResolver`, `MapELResolver`; FEEL `eval.rs` `filter`, `at_position` |
 | `== != < <= > >=` and words | Operators confirmed. Types are converted, also for `==` | C7 `juel/Scanner.java`, `juel/BooleanOperations.java` |
 | `&& \|\| !` and words | Confirmed; the operands become booleans, null is false | C7 `juel/AstBinary.java`, `juel/AstUnary.java`, `juel/TypeConverterImpl.java` |
-| `- * /` | Confirmed; `/` is never an integer division (`5 / 2` is 2.5). `div` was missing | C7 `juel/NumberOperations.java`, `juel/Scanner.java` |
+| `- * /` | Confirmed; `5 / 2` is 2.5, because integers are divided as doubles. Only `BigInteger` and `BigDecimal` keep the scale of the dividend, so with scale 0 they round to a whole number (5 / 2 is 3). `div` was missing | C7 `juel/NumberOperations.java`, `juel/Scanner.java` |
 | `a + b` | Confirmed: always adds, never joins. A string literal does not count as numeric: `"1" + a` | C7 `juel/NumberOperations.java` |
 | `c ? x : y` | **Wrong** for null: JUEL takes `y`; the FEEL text silently gives null | C7 `juel/AstChoice.java` |
-| `empty x` | Values confirmed: null, `""`, empty list, array or map; `false` for numbers, booleans and dates. The text relies on type errors, which ADR-0053 forbids | C7 `juel/BooleanOperations.java` |
+| `empty x` | Values confirmed: null, `""`, empty list, array or map; `false` for numbers, booleans and dates. The text relies on failed comparisons, which are errors by ADR-0053 | C7 `juel/BooleanOperations.java` |
 | `Order ${id}` | Confirmed, null becomes empty | C7 `juel/AstComposite.java`, `juel/TypeConverterImpl.java` |
 | `\${` | Confirmed, also `\#{`. A backslash elsewhere stays | C7 `juel/Scanner.java` `nextText` |
 | `now()` | Confirmed, the engine clock as a `Date` | C7 `el/DateTimeFunctions.java`, `cfg/ProcessEngineConfigurationImpl.java` |
@@ -48,7 +48,7 @@ OP was compared with C7 by diff for the operators, conversions, properties, iden
 
 ## Result pairs
 
-"Error" under FEEL means strict mode (ADR-0053). "Old" is the result by ADR-0039 where it was another plausible value. Where JUEL fails, no working model depends on the result, so FEEL may give any value.
+The FEEL column is the result in JUEL mode (ADR-0053). "Old" is the result by ADR-0039 where it was another plausible value. Where JUEL fails, no working model depends on the result, so FEEL may give any value.
 
 ### Comparison
 
@@ -65,45 +65,74 @@ OP was compared with C7 by diff for the operators, conversions, properties, iden
 | | "yes" | false | error |
 | | null | false | false |
 | `a == b` | null, null | true | true |
-| `a > 1` | "5" | true | error |
-| | null | false | error |
-| `a <= b` | null, null | true | error |
-| `a < b` | "5", "10" | false | false |
-| `(a > 1) == false` | null | true | error (old: false) |
+| `a > 1`, `a < 1`, `a >= 1`, `a <= 1` | null | false | false |
+| | "5" | by number | error |
+| `a < b`, `a > b` | null, null | false | false |
+| `a <= b`, `a >= b` | null, null | true | true |
+| `a < b` | null, any type | false | false |
+| | "5", "10" | false | false |
+| `(a > 1) == false` | null | true | true (old: false) |
 | any | unknown variable, if it is evaluated | error | error |
 
 ### Logic
 
 | Expression | Values | JUEL | FEEL |
 |---|---|---|---|
-| `!a` | null, "" | true | error |
+| `!a` | null | true | true |
+| | "" | true | error |
 | | "true" | false | error |
 | | 5, date, list | error | error |
-| `a && b` | null, true | false | error |
-| | null, false | false | false |
+| `!(a > 5)` | null | true | true |
+| `a && b` | null, true | false | false |
+| | null, unknown | false | false |
+| | "true", false | false | false |
+| | "true", true | true | error |
 | `a \|\| b` | null, true | true | true |
-| | null, false | false | error |
+| | null, false | false | false |
 | | "true", false | true | error |
-| `!a == b` | null, true | true | error (old: false) |
-| `a ? x : y` | null | y | error (old: null, and empty in text) |
+| | true, unknown | true | true |
+| `amount > 1000 \|\| vip` | null, true | true | true |
+| `!a == b` | null, true | true | true (old: false) |
+| `a ? x : y` | null | y | y (old: null, and empty in text) |
+| | "" | y | error |
 | | "true" | x | error |
 
 ### Arithmetic
 
 | Expression | Values | JUEL | FEEL |
 |---|---|---|---|
-| `a + 1` | "5" | 6 | error |
-| | null, "" | 1 | error |
+| `a + 1`, `a - 1`, `a * 1`, `a / 1` | null | 1, -1, 0, 0 | the same |
+| `a + 1.5`, `a - 1.5`, `a * 1.5`, `a / 1.5` | null | 1.5, -1.5, 0, 0 | the same |
+| `a + b`, `a - b`, `a * b`, `a / b` (`+` with one side in parentheses, see ADR-0039) | null, null | 0 each | 0 each |
+| `-a` | null | 0 | 0 |
+| `1 / a` | null | Infinity | error |
+| `0 / a`, `a / 0` | null | NaN | error |
+| `a + 1` | "5", "" | 6, 1 | error |
 | | date, list, true | error | error |
-| `a + 1 == 1` | null | true | error (old: false) |
-| `a - b != 0` | null, null | false | error (old: true) |
-| `-a` | null | 0 | error |
+| `a - b` | null, date | error | error |
+| `a + 1 == 1` | null | true | true (old: false) |
+| `a - b != 0` | null, null | false | false (old: true) |
 | `a / 2` | 5 | 2.5 | 2.5 |
-| `a / 0` | 5 | Infinity | error |
-| `a / 0 != 1` | 5 | true | error |
-| `Order ${a + 1}` | null | `Order 1` | error (old: `Order `) |
-| `0.1 + 0.2 == 0.3` | – | false | **true** (accepted, ADR-0053 point 4) |
-| `a * 1.1 > 110` | 100 | true | **false** (accepted, ADR-0053 point 4) |
+| `a / 0 > 1`, `a / 0 != 1` | 5 | true | error |
+| `Order ${a + 1}` | null | `Order 1` | `Order 1` (old: `Order `) |
+| `0.1 + 0.2 == 0.3` | – | false | **true** (accepted exception) |
+| `a * 1.1 > 110` | 100 | true | **false** (accepted exception) |
+| `a / 3 * 3 == a` | 1 | true | **false** (accepted exception) |
+| `a * -1.5 == 0` | null, 0 | false (memory) | **true** (accepted exception) |
+
+The results with null come from `NumberOperations` (two nulls give 0 before anything is converted) and `TypeConverterImpl` (null becomes 0 of the type of the other side).
+
+**Counterexamples looked for, one per operator:**
+
+| Operator | Case tried | Result |
+|---|---|---|
+| `<`, `>`, `<=`, `>=` | null against text, a date, a list, null | none: JUEL looks for null before the types |
+| `==`, `!=` | null against 0, "", false | none: null equals only null |
+| `&&`, `\|\|` | null first and an unknown variable second | none: `&&` stops, `\|\|` fails in both |
+| `!`, `? :` | null, and an operand that failed | none: a failure is an error before it could count as false |
+| `+`, `*`, unary `-` | null with a whole number, a double, null | none that null causes. `null * -1.5` is -0.0 in JUEL, and `==` finds -0.0 and 0 different (memory). A stored 0 gives the same, so this belongs to decimal arithmetic |
+| `-` | null and a date | none: an error in both, so null counts as 0 only next to a number or null |
+| `/` | null / null | **null as 0 would be `0 / 0`, an error; JUEL gives 0.** ADR-0053 names it |
 
 ### `empty`
 
@@ -111,7 +140,7 @@ OP was compared with C7 by diff for the operators, conversions, properties, iden
 |---|---|---|
 | null, "", empty list, empty map | true | true |
 | 0, 5, 5.0, true, false, "5", date, list with entries | false | false |
-| `empty (a + 1)`, `a` = null | false | error (old: true) |
+| `empty (a + 1)`, `a` = null | false | false (old: true) |
 
 ### Dates
 
@@ -152,12 +181,14 @@ OP was compared with C7 by diff for the operators, conversions, properties, iden
 ## Rare differences that stay silent
 
 - Whole numbers beyond 64 bits wrap around in JUEL, and beyond 2^53 lose digits when compared with a double. Agata is exact.
-- `BigDecimal` values, which only Java code creates: C7 finds 5 and 5.0 unequal, and `/` keeps the scale of the dividend.
-- Lists compared with `==`: Java also compares the number types of the entries, so `[5]` and `[5.0]` differ (memory). In Agata they are equal.
-- `<` and `>` on strings compare UTF-16 units in Java (memory) and Unicode code points in Agata. This matters only for characters beyond U+FFFF.
+- `BigDecimal` values, which only Java code creates: C7 finds 5 and 5.0 unequal, and `/` keeps the scale of the dividend; `BigInteger` counts as scale 0. So 5 / 2 is 3 in JUEL and 2.5 in Agata.
+- Lists and maps compared with `==`: Java also compares the number types of the entries, so `[5]` and `[5.0]` differ, and so do `{a: 5}` and `{a: 5.0}` (memory). In Agata they are equal.
+- A Java `Date` has milliseconds (memory). `now()` and stored dates can be finer in Agata, so two moments within one millisecond can differ.
+- Doubles have a negative zero, which `==` finds unequal to 0 (memory): `0 / -5 == 0` is false in JUEL and true in Agata.
+- `<`, `>`, `<=` and `>=` on strings compare UTF-16 units in Java (memory) and Unicode code points in Agata. This matters only for characters beyond U+FFFF.
 - `empty x` is `true` in FEEL for the one list `[null, "", [], {}]`.
 
-## For the translator (#18)
+## For the translator (#72)
 
 - **Always write parentheses** around operands. In JUEL `!a == b` is `(!a) == b`, `a == b == c` is allowed, and `==` binds weaker than `<` (C7 `juel/Parser.java`). The variables in `date and time` would otherwise read as one FEEL name (not tried).
 - JUEL reads `5.` and `.5` as numbers; the FEEL lexer has no `5.`.

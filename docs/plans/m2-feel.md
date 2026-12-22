@@ -209,6 +209,8 @@ Recorded (2026-12-22, release build, 2 cores): 1,000 conditions of the form `if 
 
 Scope: the JUEL parser, the translator, composite text, `strict_expressions`, the diagnostics, the FEEL text for `migrate check`. Needs `string join` and `get value` from feature 3.
 
+The translator (#72) starts only after the owner has decided on ADR-0053. #72 includes the JUEL mode in the evaluator.
+
 Tests:
 - the result pairs of juel-table.md
 - one test per row of the ADR-0039 table, and one per untranslatable construct
