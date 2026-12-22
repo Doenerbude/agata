@@ -26,6 +26,7 @@ A mapping stores FEEL results in process variables, dates and times as ISO 8601 
 - M4 must choose a `jsonb` encoding that keeps the tags of nested entries. APIs that hand out plain JSON (external tasks, REST) must define how tags map to it.
 - `jsonb` does not keep the order of object keys. A context needs an array encoding, or it loses its order.
 - Nested tags take several JSON levels for each FEEL level. The decoder must set its depth limit explicitly instead of relying on a library default.
+- Point 6 limits only values that come from FEEL. The REST and worker APIs (M4) must limit the size of the variables they accept.
 - `VariableValue` prints its contents with `Debug`. It must not be logged once sensitive variables exist (VAR-5).
 
 ## Alternatives considered
