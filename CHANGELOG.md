@@ -21,3 +21,4 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 ### Fixed
 
 - A FEEL expression with commas, such as `=["a","b"]`, is no longer cut apart in `candidateUsers`, `candidateGroups` and `potentialOwner` (#29).
+- The limit of 256 candidate users and 256 candidate groups now applies to each of them per task over all sources (`camunda:candidateUsers`/`Groups` and every `potentialOwner`), so too many candidates fail at deployment. A model with more than 256 spread over several sources parsed before and is now rejected (#30, ADR-0049).
