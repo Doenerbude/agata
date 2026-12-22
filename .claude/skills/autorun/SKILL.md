@@ -40,7 +40,11 @@ Show the queue as a table (number, title, branch type, exclusive) and the issues
 ## 4. One issue
 
 1. **Brief.** Write `.claude/autorun/<date>-<n>.md`, at most 40 lines: issue text, branch (named as in `/pipeline`), the likely files, matching ADRs by file name, a reserved ADR number, and the test database `agata_test_<n>` if PostgreSQL is needed.
-2. **Start** `Agent(subagent_type: "general-purpose", model: "sonnet", isolation: "worktree", description: "Autorun #<n>")` with this prompt:
+2. **Choose the model** by the hardest part of the issue (ADR-0052), and write it with the reason into the brief:
+   - `opus`: parsing or running untrusted input, limits, concurrency, SQL, locking and migrations, numeric algorithms, engine semantics, auth, or no pattern in the code to follow.
+   - `sonnet`: everything else, such as documentation, small fixes, tests, UI texts and work along an existing pattern.
+   - An issue on `sonnet` that still has a must-fix finding after round 1 gets its fixes from a fresh `opus` agent in the same worktree.
+3. **Start** `Agent(subagent_type: "general-purpose", model: "<model>", isolation: "worktree", description: "Autorun #<n>")` with this prompt:
 
 > Issue #<n>. Read your brief `<absolute path>` first. In your worktree, run `git fetch origin && git checkout -b <branch> origin/dev`. Follow `.claude/skills/pipeline/SKILL.md` with these changes:
 > 1. Skip Stage 4 (Reviewer), the push and the pull request. The orchestrator does them. Start no agents.
@@ -50,10 +54,10 @@ Show the queue as a table (number, title, branch type, exclusive) and the issues
 > 5. Commit locally. Do not push and do not open a pull request. Stop every process you started.
 > 6. Report in at most 15 lines: status (done / paused / stopped), branch, last commit, results of the checks with test counts, changed files (at most 10), design choices, open points.
 
-3. **Review.** Do Stage 4 on `origin/dev...<branch>` with a fresh **code-reviewer** (including test gaps), plus **security-scanner** for changes to auth, parsing, scripting, connectors, the API, SQL or dependencies. At most 2 rounds. Must fix: `blocker`/`major` from the reviewer, `medium` or higher from security. Post the Reviewer comment. Fixes go back to the issue's agent, or to a fresh one in the same worktree if the first finished more than 5 minutes ago. If a must-fix finding is left, open no pull request and report it. Never put details of a vulnerability into the issue or the pull request.
-4. **Pull request.** `git push -u origin <branch>`, then `gh pr create --base dev` with `Closes #<n>`, a short summary, the design choices to check and any `Proposed` ADR. Check CI once it has finished. One attempt to fix a red run; after that, report it.
-5. **Clean up.** Remove the worktree when its branch is pushed and `git status --short` in it is empty. Otherwise keep it and name it in the report.
-6. **Log** one line, check the limit again, and start the next issue.
+4. **Review.** Do Stage 4 on `origin/dev...<branch>` with a fresh **code-reviewer** (including test gaps), plus **security-scanner** for changes to auth, parsing, scripting, connectors, the API, SQL or dependencies. At most 2 rounds. Must fix: `blocker`/`major` from the reviewer, `medium` or higher from security. Post the Reviewer comment. Fixes go back to the issue's agent, or to a fresh one in the same worktree if the first finished more than 5 minutes ago. If a must-fix finding is left, open no pull request and report it. Never put details of a vulnerability into the issue or the pull request.
+5. **Pull request.** `git push -u origin <branch>`, then `gh pr create --base dev` with `Closes #<n>`, a short summary, the design choices to check and any `Proposed` ADR. Check CI once it has finished. One attempt to fix a red run; after that, report it.
+6. **Clean up.** Remove the worktree when its branch is pushed and `git status --short` in it is empty. Otherwise keep it and name it in the report.
+7. **Log** one line, check the limit again, and start the next issue.
 
 ## 5. Limit
 
@@ -76,4 +80,4 @@ Base: origin/dev @ <sha>
 
 ## 7. Report
 
-A table with issue, result and pull request. Below it: design choices and ADRs to check, issues left out and why, the usage value and the path of the log. Next step for the user: look at the pull requests, then `/merge-queue`.
+A table with issue, model, result and pull request. Below it: design choices and ADRs to check, issues left out and why, the usage value and the path of the log. Next step for the user: look at the pull requests, then `/merge-queue`.
