@@ -24,8 +24,8 @@ use crate::Clock;
 
 /// How to compile and evaluate the expressions of a process.
 ///
-/// The caps apply to one process. A caller that compiles several processes,
-/// such as those of one deployment, must share them out.
+/// The caps apply to one process, or to all processes that are given to
+/// [`compile_processes`] together, such as those of one document.
 #[derive(Debug, Clone)]
 pub struct ExprOptions {
     /// Limits for each FEEL expression (ADR-0037).
