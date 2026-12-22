@@ -1,6 +1,6 @@
 # ADR-0041: One problem, one ticket, one pull request
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Project owner's request, 2026-12-22; extends ADR-0026 and ADR-0040
 
