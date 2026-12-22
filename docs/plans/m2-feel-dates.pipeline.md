@@ -9,8 +9,8 @@
 | Stage | Status | Notes |
 |---|---|---|
 | Prep | done | |
-| Plan | in progress | m2-feel.md is the design split; this run writes the step plan |
-| Challenge | open | |
+| Plan | done | 8 steps, 31 tests; ADR-0042 (Proposed) |
+| Challenge | in progress | round 1: devils-advocate, bpmn-expert |
 | Approve | open | |
 | Implement | open | |
 | Review | open | security-scanner required (parsing, dependencies) |
