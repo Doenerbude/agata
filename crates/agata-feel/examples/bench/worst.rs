@@ -18,6 +18,9 @@ const PER_ROUND: usize = 20;
 pub struct Case {
     name: String,
     source: String,
+    /// What the source repeats. Its warnings show a case that is `null` early
+    /// and so does not measure what it says.
+    operations: Vec<String>,
 }
 
 /// `operation`, repeated in a loop that never ends by itself.
@@ -30,6 +33,7 @@ fn several(name: &str, operations: &[&str], times: usize) -> Case {
     Case {
         name: name.to_owned(),
         source: format!("some i in 1..100000000 satisfies [{list}] = 0"),
+        operations: operations.iter().map(|&o| o.to_owned()).collect(),
     }
 }
 
@@ -39,10 +43,16 @@ fn chain(name: &str, first: &str, rest: &str) -> Case {
     repeated(name, &format!("{first}{}", rest.repeat(40)))
 }
 
+/// `operation` in each round of a loop, for one that takes many steps.
+fn looped(name: &str, operation: &str) -> Case {
+    several(name, &[operation], 1)
+}
+
 fn once(name: &str, source: &str) -> Case {
     Case {
         name: name.to_owned(),
         source: source.to_owned(),
+        operations: Vec::new(),
     }
 }
 
@@ -56,6 +66,8 @@ pub const GROUPS: &[&str] = &[
     "zones",
     "strings",
     "patterns",
+    "long patterns",
+    "wide",
     "lists",
     "contexts",
     "ranges",
@@ -72,7 +84,8 @@ fn cases(group: &str) -> Vec<Case> {
             chain("a + far", "a", " + far"),
             chain("a + b", "a", " + b"),
             chain("a + 1", "a", " + one"),
-            chain("big + big", "big", " + big"),
+            chain("large + large", "large", " + large"),
+            chain("a - far", "a", " - far"),
             chain("p * q", "p", " * q"),
             chain("p * -q", "p", " * -q"),
             chain("p / q", "p", " / q"),
@@ -85,8 +98,8 @@ fn cases(group: &str) -> Vec<Case> {
             chain("p ** 3", "p", " ** three"),
             chain("p ** 7", "p", " ** 7"),
             chain("p ** -1", "p", " ** -1"),
-            chain("p ** i64 max", "p", " ** 9223372036854775807"),
-            chain("p ** i64 min", "p", " ** -9223372036854775807"),
+            repeated("p ** i64 max", "p ** 9223372036854775807"),
+            repeated("p ** i64 min", "p ** -9223372036854775807"),
             chain(
                 "p ** fraction",
                 "p",
@@ -110,7 +123,7 @@ fn cases(group: &str) -> Vec<Case> {
             "decimal(a, 3)",
             "decimal(a, 33)",
             "decimal(b, -1)",
-            "decimal(big, -6120)",
+            "decimal(big, -6111)",
             "decimal(tiny, 6150)",
             "decimal(tiny, 0)",
             "floor(a)",
@@ -126,6 +139,7 @@ fn cases(group: &str) -> Vec<Case> {
             "modulo(big, a)",
             "modulo(big, tiny)",
             "modulo(-big, whole)",
+            "modulo(-big, tiny)",
             "modulo(a, tiny)",
             "odd(big)",
             "even(whole)",
@@ -138,6 +152,8 @@ fn cases(group: &str) -> Vec<Case> {
             "log(a)",
             "log(big)",
             "log(tiny)",
+            "log(5.999999999999999999999999999999999)",
+            "5.999999999999999999999999999999999 ** 0.7071067811865475244008443621048490",
             "exp(a)",
             "exp(14000)",
             "exp(-14000.123456789012345678901234567)",
@@ -242,10 +258,19 @@ fn cases(group: &str) -> Vec<Case> {
                 "is(1, 1)",
             ]);
             cases.extend([
-                once(
-                    "sort many",
-                    "some i in 1..100000 satisfies median(many) = 0",
+                looped("sort 50,000", "median(sublist(many, 1, 50000))"),
+                repeated(
+                    "a context with long keys",
+                    &format!(
+                        "{{{}}}",
+                        (0..8)
+                            .map(|i| format!("{}{i}: 1", "k".repeat(62)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                 ),
+                looped("a long name in deep scopes", &in_scopes(&"n".repeat(63))),
+                looped("a longer name in deep scopes", &in_scopes(&"n".repeat(640))),
                 once(
                     "largest of many",
                     "some i in 1..100000 satisfies max(many) = 0",
@@ -327,7 +352,7 @@ fn cases(group: &str) -> Vec<Case> {
             "week of year(day)",
             "day.year",
             "day.weekday",
-            "dt.time",
+            "dt.hour",
             "clock.hour",
             "span.seconds",
             "months.years",
@@ -355,6 +380,11 @@ fn cases(group: &str) -> Vec<Case> {
             "string(day)",
             "string(dt)",
             "string(span)",
+            "duration(long duration)",
+            "duration(long fraction)",
+            "time(long time)",
+            "date and time(long time)",
+            "date(digits)",
             "string(months)",
             "string(clock)",
             "for d in day..day2 return 1",
@@ -363,7 +393,7 @@ fn cases(group: &str) -> Vec<Case> {
         "zones" => calls(&[
             "time(\"10:00:00@Europe/Berlin\")",
             "time(\"10:00:00@America/Argentina/ComodRivadavia\")",
-            "time(\"1:00:00@Zulu\")",
+            "time(\"01:00:00@Zulu\")",
             "date and time(\"2026-07-22T10:00:00@Europe/Berlin\")",
             "date and time(\"9998-07-22T10:00:00@Pacific/Chatham\")",
             "far zoned + span",
@@ -374,7 +404,7 @@ fn cases(group: &str) -> Vec<Case> {
             "far zoned - near zoned",
             "far zoned < near zoned",
             "far zoned = near zoned",
-            "far zoned.time",
+            "far zoned.hour",
             "far zoned.timezone",
             "far zoned.time offset",
             "string(far zoned)",
@@ -392,6 +422,11 @@ fn cases(group: &str) -> Vec<Case> {
             "is(zoned time, zoned time2)",
             "day = day2",
             "far zoned in [near zoned..far zoned]",
+            "max(alias times)",
+            "distinct values(alias times)",
+            "min(zoned)",
+            "max(zoned)",
+            "distinct values(zoned)",
         ]),
         "strings" => calls(&[
             "string length(\"\")",
@@ -429,6 +464,72 @@ fn cases(group: &str) -> Vec<Case> {
             "number(\"1\", \",\", \".\")",
             "number(digits, null, null)",
         ]),
+        "long patterns" => {
+            let mut cases = Vec::new();
+            for (name, pattern, flags, longest) in [
+                (".{1000}", ".{1000}", "", 900),
+                ("\\w{100}", "\\w{100}", "", 8_000),
+                ("\\w{100}, i", "\\w{100}", "i", 8_000),
+                ("(\\w+){30}!", "(\\w+){30}!", "", 15_000),
+                ("[ab]*a[ab]{200}", "[ab]*a[ab]{200}", "", 4_000),
+                ("\\w{300}", "\\w{300}", "", 2_000),
+                ("\\p{L}{900}", "\\p{L}{900}", "", 80),
+                (
+                    "all characters {100}, i",
+                    "[\u{1}-\u{10ffff}]{100}",
+                    "i",
+                    9_000,
+                ),
+                ("^(a+)+$", "^(a+)+$", "", 60_000),
+            ] {
+                for length in [1, longest / 2, longest] {
+                    for (of, unit) in [
+                        ("a", "a"),
+                        ("letters", "a\u{e9}\u{4e2d}!"),
+                        ("word characters", "ab\u{e9}\u{4e2d}"),
+                    ] {
+                        let input = unit.repeat(length / unit.len() + 1);
+                        cases.push(looped(
+                            &format!("matches {name}, {length} bytes of {of}"),
+                            &format!("matches(\"{input}\", \"{pattern}\", \"{flags}\")"),
+                        ));
+                    }
+                }
+            }
+            cases
+        }
+        // Lookups in contexts that do not fit into the caches.
+        "wide" => {
+            let shuffled = |i: usize| format!("k{}", i * 7_919 % WIDEST);
+            let join = |count: usize, separator: &str, part: &dyn Fn(usize) -> String| {
+                (0..count).map(part).collect::<Vec<_>>().join(separator)
+            };
+            let types = join(4_000, ", ", &|i| format!("{}: Any", shuffled(i)));
+            let names = join(6_000, ", ", &shuffled);
+            let paths = join(4_000, ", ", &|i| format!("widest.{}", shuffled(i)));
+            let values = join(2_000, ", ", &|i| {
+                format!("get value(widest, \"{}\")", shuffled(i))
+            });
+            vec![
+                looped(
+                    "instance of a wide type",
+                    &format!("widest instance of context<{types}>"),
+                ),
+                looped("variables of a wide scope", &format!("[{names}]")),
+                looped(
+                    "entries of a wide element",
+                    &format!("widest[[{names}] = []]"),
+                ),
+                looped("paths of a wide context", &format!("[{paths}]")),
+                looped("get value of a wide context", &format!("[{values}]")),
+                looped("path of 20,000 contexts", "own records.k7"),
+                looped("filter 20,000 contexts", "own records[k7 = 0]"),
+                looped(
+                    "instance of for 20,000 contexts",
+                    "own records instance of list<context<k7: number>>",
+                ),
+            ]
+        }
         "patterns" => calls(&[
             "matches(\"a\", \"a\")",
             "matches(\"abc\", \"[a-z]+\")",
@@ -513,6 +614,7 @@ fn cases(group: &str) -> Vec<Case> {
             "context put({}, \"a\", 1)",
             "context put(empty, \"\", 1)",
             "context put(record, \"k7\", 1)",
+            "context put(deep, deep path, 1)",
             "context put({a: {b: 1}}, [\"a\", \"b\"], 2)",
             "context merge([])",
             "context merge([empty, empty])",
@@ -562,10 +664,12 @@ fn cases(group: &str) -> Vec<Case> {
                 "p ** 9223372036854775807",
                 "sqrt(tiny)",
                 "modulo(a, tiny)",
-                "log(tiny)",
+                "modulo(-big, tiny)",
+                "log(5.999999999999999999999999999999999)",
                 "sum(a)",
                 "matches(\"abc\", \"\\w\")",
                 "{a: 1}",
+                "one",
             ];
             let mut pairs = Vec::new();
             for (i, a) in slowest.iter().enumerate() {
@@ -577,6 +681,15 @@ fn cases(group: &str) -> Vec<Case> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Keys of the widest context.
+const WIDEST: usize = 500_000;
+
+/// `name`, looked up through as many scopes as the nesting allows.
+fn in_scopes(name: &str) -> String {
+    let scopes = "some x in [1] satisfies ".repeat(50);
+    format!("({scopes}[{}] = 0)", vec![name; 40].join(", "))
 }
 
 fn number(text: &str) -> Value {
@@ -593,7 +706,7 @@ fn record(tag: usize, keys: usize) -> Value {
 
 /// Variables that make operations expensive: 34 digits, the ends of the range
 /// of numbers, zones with rules, and wide lists and contexts.
-fn variables(names: &mut Names, limits: &Limits, now: &Now) -> Context {
+fn variables(names: &mut Names, limits: &Limits, now: &Now, wide: bool) -> Context {
     let digits = |i: usize| number(&format!("1.{:033}", i * 7_919_919 + 1));
     let mut all: Vec<(std::sync::Arc<str>, Value)> = vec![
         ("one".into(), Value::from(1)),
@@ -616,6 +729,10 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now) -> Context {
         (
             "big".into(),
             number("9.876543210987654321098765432109877e6143"),
+        ),
+        (
+            "large".into(),
+            number("9.876543210987654321098765432109877e6100"),
         ),
         ("big1".into(), number("9.8e6143")),
         (
@@ -687,6 +804,31 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now) -> Context {
         ),
     ];
     names.insert("many people");
+    let mut deep = Value::from(0);
+    for _ in 0..100 {
+        deep = Context::new([("k".into(), deep)]).into();
+    }
+    all.push(("deep".into(), deep));
+    names.insert("deep path");
+    all.push(("deep path".into(), list((0..100).map(|_| "k".into()))));
+    let digits = "9".repeat(10_000);
+    for (name, text) in [
+        ("long duration", format!("P{}1D", "0".repeat(10_000))),
+        ("long fraction", format!("PT1.{digits}S")),
+        ("long time", format!("2026-12-22T10:00:00.{digits}Z")),
+    ] {
+        names.insert(name);
+        all.push((name.into(), text.as_str().into()));
+    }
+    if wide {
+        names.insert("own records");
+        all.push((
+            "own records".into(),
+            list((0..20_000).map(|i| record(i, 100))),
+        ));
+        all.push(("widest".into(), record(0, WIDEST)));
+        all.extend((0..WIDEST).map(|i| (format!("k{i}").into(), Value::from(1))));
+    }
     for (name, source) in [
         ("day", "date(\"2026-01-31\")"),
         ("day2", "date(\"9998-12-30\")"),
@@ -704,6 +846,16 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now) -> Context {
             "date and time(\"1980-07-22T10:00:00@Europe/Berlin\")",
         ),
         ("zoned time", "time(\"10:00:00@Asia/Calcutta\")"),
+        (
+            "alias times",
+            "for i in 1..1000 return if odd(i) then @\"10:00:00@Asia/Calcutta\" \
+             else @\"10:00:00@Asia/Kolkata\"",
+        ),
+        (
+            "zoned",
+            "for i in 1..1000 return @\"1980-07-22T10:00:00@Europe/Berlin\" \
+             + duration(\"P\" + string(i * 7919 - 1000 * floor(i * 7.919)) + \"D\")",
+        ),
         ("zoned time2", "time(\"10:00:00@Asia/Kolkata\")"),
         (
             "r",
@@ -748,13 +900,15 @@ pub fn run(wanted: &str) {
     let zone: DefaultZone = "Z".parse().expect("valid");
     let now = Now::new(0, 0, &zone).expect("valid");
     let mut names = Names::default();
-    let variables = variables(&mut names, &limits, &now);
-    let cx = EvalContext {
-        variables: &variables,
-        limits: &limits,
-        now: &now,
-    };
-    let measure = |case: &Case| -> (Duration, String) {
+    names.insert("own records");
+    // The widest inputs take seconds to build, so only one group has them.
+    let input = variables(&mut names, &limits, &now, false);
+    let measure = |case: &Case, variables: &Context| -> (Duration, String) {
+        let cx = EvalContext {
+            variables,
+            limits: &limits,
+            now: &now,
+        };
         let expr = match compile(&case.source, &names, &limits) {
             Ok(expr) => expr,
             Err(e) => panic!("{}: {e}", case.name),
@@ -771,12 +925,22 @@ pub fn run(wanted: &str) {
                 Ok(_) => " (ends before the limit)".to_owned(),
             };
         }
+        for operation in &case.operations {
+            let result = compile(operation, &names, &limits).map(|expr| expr.evaluate(&cx));
+            if let Ok(Ok(result)) = result
+                && let Some(warning) = result.warnings.first()
+            {
+                end += &format!(" (null: {})", warning.message);
+            }
+        }
         (best, end)
     };
     for group in GROUPS.iter().filter(|g| wanted == "all" || wanted == **g) {
+        let widest =
+            (*group == "wide").then(|| variables(&mut Names::default(), &limits, &now, true));
         let mut results: Vec<_> = cases(group)
             .into_iter()
-            .map(|case| (measure(&case), case))
+            .map(|case| (measure(&case, widest.as_ref().unwrap_or(&input)), case))
             .collect();
         results.sort_by_key(|((time, _), _)| std::cmp::Reverse(*time));
         println!("## {group}");
