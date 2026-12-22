@@ -18,17 +18,18 @@ Another project of the owner runs all stages in one session, tests only the chan
 
 1. **Two modes.** `solo` is the default for up to 3 plan steps and for `/fix`: the main session plans, implements, tests and documents. Only the review uses fresh agents. `agents` stays for larger or riskier work.
 2. **Small consecutive steps on the same files may share one tdd-developer**, up to the existing context cap.
-3. **The reading limits apply to every way of reading**, including `cat`, `sed` and `git diff` in Bash.
+3. **The reading limits apply to every way of reading**, including `cat`, `sed` and `git diff` in Bash. A hook blocks Read, `cat` and `sed` calls that print more than 400 lines, with a documented way around it.
 4. **Research needs a written question.** Experts run only if the plan leaves one open.
 5. **Scoped tests during a step**, the whole workspace once in VERIFY.
 6. **`docs/learnings.md`** collects facts that cost time, so nobody researches them twice.
-7. **New commands:** `/create-ticket`, `/improve` and `/merge-queue`. They load only when typed. The rules of ADR-0040 and ADR-0041 stay: no push, pull request or merge without the owner's yes.
+7. **New commands:** `/pipeline`, `/decide`, `/create-ticket`, `/improve` and `/merge-queue`. They load only when typed. The rules of ADR-0040 and ADR-0041 stay: no push, pull request or merge without the owner's yes.
 
 ## Consequences
 
 - Fewer cold starts and smaller contexts. The saving is not measured yet; compare the next `/feature` and `/fix` with the numbers above.
 - In `solo` mode the main session grows faster, so the session breaks of ADR-0029 matter more.
 - Risk: planning and QA by the author are less independent. The review stays independent, and risky work uses `agents`.
+- The hook needs Node.js, which the web UI needs anyway. Without it, the hook reports an error and the call goes through.
 - Risk: a narrow reading range can hide a problem. Reviewers may still widen it for a concrete question.
 
 ## Alternatives considered

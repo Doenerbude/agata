@@ -6,5 +6,15 @@
       "Read(./web/package-lock.json)",
       "Read(./.env)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Bash",
+        "hooks": [
+          { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/read-guard.mjs\"", "timeout": 10 }
+        ]
+      }
+    ]
   }
 }

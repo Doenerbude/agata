@@ -43,7 +43,7 @@ Pipelines (shared rules and stages in `.claude/pipeline/stages.md`). Work with u
 - **`/review [target]`**: code-reviewer + security-scanner, findings only.
 - **`/release <version>`**: full security scan → full QA incl. E2E → docs + changelog → version bump.
 
-Also: **`/create-ticket <idea>`** (scope check and devil's advocate before an issue), **`/improve [area]`** (ranked proposals, no code), **`/merge-queue`** (merges ready pull requests into `dev` after your yes).
+Also: **`/pipeline <issue>`** (picks `/fix`, `/feature` or `/design` for an issue and runs it), **`/decide <decision>`** (records one decision as an ADR), **`/create-ticket <idea>`** (scope check and devil's advocate before an issue), **`/improve [area]`** (ranked proposals, no code), **`/merge-queue`** (merges ready pull requests into `dev` after your yes).
 
 Which command: new behavior → `/feature`; wrong behavior → `/fix`; an open decision → `/design`; shipping → `/release`.
 
@@ -61,7 +61,7 @@ Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavio
 
 ## Reading and searching (token budget)
 
-- These limits also apply to `cat`, `sed -n` and `git diff` in Bash. Read a diff per file, and never read the same range twice.
+- These limits also apply to `cat`, `sed -n` and `git diff` in Bash. A hook (`.claude/hooks/read-guard.mjs`) blocks reads of more than 400 lines at once; if you really need the whole file, pass a `limit` or add `# full-read` to the command. Read a diff per file, and never read the same range twice.
 - Files over 200 lines: always read with an explicit offset and limit. Find the symbol first (`grep -n`), read about 30 lines around it, and widen only if what you need is not in range.
 - Cap every search: `grep -n PATTERN … | head -50`, or `head_limit: 50` in the Grep tool. Narrow the path or file type before raising the cap.
 - 50 lines back means the result is probably cut off. Never conclude "no other uses" from it: narrow the pattern, or list the files with `grep -l`. When every match matters (callers, renames, security checks), work through the complete file list.
