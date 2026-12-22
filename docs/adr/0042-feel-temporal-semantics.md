@@ -32,6 +32,7 @@ Not every rule below fills a gap. Some deviate on purpose, because the rule of t
    - Two times in the same zone compare by clock time. Aliases such as `Asia/Calcutta` and `Asia/Kolkata` are the same zone.
    - Everything else gives `null` with a warning, because the offset of the zone depends on the date.
    - `time(date and time)` keeps the zone name, not the offset of that day.
+   - The property `timezone` is the zone name. For a local value and one with `Z` or an offset it is `null` without a warning; `time offset` gives the offset.
 5. **A days and time duration is elapsed time.** `P1D` is 24 hours, also across a DST change.
 6. **Adding months keeps the day or takes the last day of the month**, as Camunda does. January 31 plus `P1M` is February 28 or 29. The offset is kept if it is still valid for the new local time; otherwise ADR-0035 point 4 applies.
 
