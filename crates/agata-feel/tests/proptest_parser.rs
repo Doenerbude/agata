@@ -148,6 +148,9 @@ proptest! {
             "a + b", "b + a", "a - b", "b - a", "a * b", "b * a", "a / b", "b / a", "a ** b",
             "-a", "-b", "a + b - a", "a = b", "a < b",
             "some x in a..b satisfies true", "some x in (a..b) satisfies x = b and false or true",
+            "is(a, b)", "is(a, a)", "before(a, b)", "after(a, [b..a])", "overlaps([a..b], (b..a))",
+            "includes([a..b], a)", "coincides(a, b)", "day of year(a)", "day of week(a)",
+            "month of year(a)", "week of year(a)",
         ] {
             let expr = compile(source, &Names::default(), &limits).unwrap();
             let result = expr.evaluate(&cx).unwrap();
