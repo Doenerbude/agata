@@ -129,11 +129,30 @@ pub(crate) fn classify_condition<'a>(
 /// offsets. An item starting with `=` is split only outside FEEL brackets,
 /// quotes and comments, any other item outside `${…}`/`#{…}` (ADR-0023).
 pub(crate) fn split_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
+    split(text, max_items, &[])
+}
+
+/// [`split_list`] for `potentialOwner`, where the FEEL `=` may also follow
+/// `user(` or `group(`. The wrapper's bracket then counts as open.
+pub(crate) fn split_owner_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
+    split(text, max_items, &["user(", "group("])
+}
+
+fn split<'t>(
+    text: &'t str,
+    max_items: usize,
+    wrappers: &[&str],
+) -> Result<Vec<(&'t str, usize)>, Code> {
     let mut items = Vec::new();
     let mut start = 0;
     loop {
         let rest = &text[start..];
-        let len = if rest.trim_start().starts_with('=') {
+        let head = rest.trim_start();
+        let value = wrappers
+            .iter()
+            .find_map(|w| head.strip_prefix(w))
+            .map_or(head, str::trim_start);
+        let len = if value.starts_with('=') {
             feel_item_len(rest)
         } else {
             item_len(rest)
@@ -173,8 +192,6 @@ fn item_len(text: &str) -> usize {
 fn feel_item_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut depth = 0_usize;
-    // The depth at which `..` was read: there, `[` closes the range.
-    let mut range = None;
     let mut i = 0;
     while i < bytes.len() {
         let next = bytes.get(i + 1).copied();
@@ -198,21 +215,8 @@ fn feel_item_len(text: &str) -> usize {
                 Some(end) => i += end + 3,
                 None => break,
             },
-            b'.' if next == Some(b'.') => {
-                range = Some(depth);
-                i += 1;
-            }
-            b'[' if range == Some(depth) => {
-                depth = depth.saturating_sub(1);
-                range = None;
-            }
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                if range == Some(depth) {
-                    range = None;
-                }
-                depth = depth.saturating_sub(1);
-            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => return i,
             _ => {}
         }
@@ -414,14 +418,51 @@ mod tests {
         assert_eq!(split("a=[1,2]"), ["a=[1", "2]"]);
     }
 
-    /// FEEL ranges may use `[` as a closing and `]` as an opening bracket.
+    /// Ranges whose brackets pair up need no special rule.
     #[test]
     fn split_list_reads_feel_ranges() {
-        for range in ["[1..5]", "[1..5)", "(1..5]", "[1..5[", "]1..5[", "]1..5]"] {
-            let item = format!("=x in {range}");
-            assert_eq!(split(&format!("{item}, b")), [item.as_str(), "b"]);
+        let mut items: Vec<String> = ["[1..5]", "(1..5)", "[1..5)", "(1..5]"]
+            .iter()
+            .flat_map(|r| [format!("=x in {r}"), format!("=f([{r}, 2], 3)")])
+            .collect();
+        items.extend(
+            [
+                "={r: (1..2], s: 3}",
+                "={a..b: [1, 2]}",
+                "=[for i in 1..3 return [i, 2]]",
+                "=[[], 1]",
+            ]
+            .map(str::to_owned),
+        );
+        for item in items {
+            assert_eq!(split(&format!("{item}, x")), [item.as_str(), "x"]);
         }
-        assert_eq!(split("=[[1..f(a, b)[, c], d"), ["=[[1..f(a, b)[, c]", "d"]);
+    }
+
+    /// Reversed brackets are not read as ranges: a wrong cut leaves a FEEL
+    /// item that the compiler rejects.
+    #[test]
+    fn split_list_never_hides_a_cut_at_reversed_brackets() {
+        let unbalanced = |item: &str| {
+            let count = |set: [char; 3]| item.matches(set).count();
+            count(['(', '[', '{']) != count([')', ']', '}'])
+        };
+        for item in [
+            "=x in ]1..5[",
+            "=x in [1..5[",
+            "=f(]1..5], b)",
+            "=f(]1..5[, b)",
+            "={r: ]1..2], s: 3}",
+        ] {
+            let text = format!("{item}, x");
+            let items = split(&text);
+            assert!(
+                items == [item, "x"]
+                    || items == [text.as_str()]
+                    || items.iter().any(|i| i.starts_with('=') && unbalanced(i)),
+                "{items:?}"
+            );
+        }
     }
 
     /// NFR-15: unbalanced input gives one item, or items that FEEL rejects.

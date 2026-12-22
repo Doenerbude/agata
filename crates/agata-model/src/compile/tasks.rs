@@ -10,7 +10,7 @@ use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, check_identifier};
 use crate::diagnostics::{Code, quote};
-use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list};
+use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list, split_owner_list};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
@@ -466,7 +466,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                     self.classify(Content::Identifier, "humanPerformer", &text, base, None);
             } else if is_bpmn(child, "potentialOwner") {
                 let (text, base) = Self::performer_text(child);
-                let items = match split_list(&text, self.ctx.limits.max_list_items) {
+                let items = match split_owner_list(&text, self.ctx.limits.max_list_items) {
                     Ok(items) => items,
                     Err(code) => {
                         self.error_at(code, "potentialOwner has too many items".into(), base);

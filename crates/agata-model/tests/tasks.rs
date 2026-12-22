@@ -912,3 +912,37 @@ fn feel_candidate_list_is_one_expression() {
         ]
     );
 }
+
+/// ADR-0023: a FEEL expression in `user(…)` or `group(…)` is one item.
+#[test]
+fn potential_owner_keeps_wrapped_feel_together() {
+    let owners = |text: &str| {
+        let (p, _) = ok_task("userTask", "", &performer("potentialOwner", text));
+        let d = user(&p);
+        (
+            sources(&p, &d.candidate_users),
+            sources(&p, &d.candidate_groups),
+        )
+    };
+    let feel = |s: &str| (Dialect::Feel, s.to_owned());
+    let literal = |s: &str| (Dialect::Literal, s.to_owned());
+    for wrapper in ["user(=", "user( = "] {
+        let (users, groups) = owners(&format!(r#"{wrapper}f("a", admins, "b")), group(y)"#));
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert_eq!(users[0].0, Dialect::Feel);
+        assert_eq!(users[0].1.trim(), r#"f("a", admins, "b")"#);
+        assert_eq!(groups, [literal("y")]);
+    }
+    assert_eq!(
+        owners(r#"group(=["a", "b"]), user(x)"#),
+        (vec![literal("x")], vec![feel(r#"["a", "b"]"#)])
+    );
+    assert_eq!(
+        owners("=f(a, b), user(x)"),
+        (vec![literal("x")], vec![feel("f(a, b)")])
+    );
+    assert_eq!(
+        owners("user(x), group(y)"),
+        (vec![literal("x")], vec![literal("y")])
+    );
+}
