@@ -102,6 +102,13 @@ String functions (#35), where DMN 1.3 leaves a choice:
 - `string` of a list, context or range is a FEEL literal: quoted strings and keys, `@"…"` for dates, times and durations.
 - `string` of the second occurrence of a repeated hour in a named zone has the offset instead of the zone name (`2026-10-25T02:30:00+01:00`), so that it reads back as the same instant.
 
+Loops (#38), where DMN 1.3 leaves a choice:
+- A domain is a list, or a range of whole numbers (within `i64`) or of dates, written `a..b` or as a range value; open ends are left out, and a start after the end counts down. Anything else, also a single value, makes the whole expression `null` with a warning.
+- `some` and `every` also take `a..b`. A condition that is no boolean counts as `null`, with a warning. They stop at the first round that decides.
+- The variables of one loop must have different names.
+- `partial` is the list of all results so far, over all variables. A variable of this name hides it, and outside a `for` body it is a plain name. It is copied only if the body keeps it, at one step per element.
+- Each value of each variable costs a step. Names and keys cost a step per 64 bytes where they are bound or looked up, and `/` costs 10 more steps.
+
 Number functions (#36), where DMN 1.3 leaves a choice:
 - A scale is from -6111 to 6176, else `null`; a fraction of it is cut off.
 - `log` is the natural logarithm. A negative number has no fractional power (`null`).

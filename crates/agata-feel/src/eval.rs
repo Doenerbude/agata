@@ -3,12 +3,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::ops::Range as Span;
+use std::ops::{ControlFlow, Range as Span};
 use std::sync::Arc;
 
-use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
-use crate::builtins::{Call, Failure, Function, SERIES_STEPS};
+use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Domain, Loop, Node, NodeKind, Test};
+use crate::builtins::{Call, DIVISION_STEPS, Failure, Function, SERIES_STEPS};
 use crate::limits::{self, LimitExceeded, Limits};
+use crate::loops::Cursor;
 use crate::number::Number;
 use crate::quote::quote_name;
 use crate::temporal::{self, Now};
@@ -91,6 +92,7 @@ impl Expr {
             cx: *cx,
             steps_left: cx.limits.max_steps,
             scopes: Vec::new(),
+            partial: "partial".into(),
             warnings: Vec::new(),
         };
         let value = evaluator.eval(&self.root)?;
@@ -100,6 +102,10 @@ impl Expr {
         })
     }
 }
+
+/// Bytes of a name or key that one step pays for hashing and comparing. Loops
+/// repeat this work without limit, so long names are not free.
+const NAME_BYTES_PER_STEP: usize = 64;
 
 /// Steps of a power, paid before the work. A whole exponent takes one
 /// multiplication or two for each of its bits; any other power costs as much
@@ -114,8 +120,11 @@ fn power_steps(exponent: &Number) -> usize {
 struct Evaluator<'a> {
     cx: EvalContext<'a>,
     steps_left: u64,
-    /// Entries of the contexts being built, innermost last.
+    /// Entries of the contexts being built and variables of the loops being
+    /// run, innermost last.
     scopes: Vec<HashMap<Arc<str>, Value>>,
+    /// The name under which a `for` body sees the results so far.
+    partial: Arc<str>,
     warnings: Vec<Warning>,
 }
 
@@ -124,6 +133,10 @@ type Eval<T = Value> = Result<T, LimitExceeded>;
 impl Evaluator<'_> {
     fn pay(&mut self, steps: usize) -> Eval<()> {
         limits::pay(&mut self.steps_left, steps)
+    }
+
+    fn pay_name(&mut self, name: &str) -> Eval<()> {
+        self.pay(name.len() / NAME_BYTES_PER_STEP)
     }
 
     /// Adds a warning. The message is only built if it is kept.
@@ -206,6 +219,7 @@ impl Evaluator<'_> {
                 let mut weight = 0;
                 let mut values = Vec::with_capacity(entries.len());
                 for (key, entry) in entries {
+                    self.pay_name(key)?;
                     let value = self.eval(entry)?;
                     self.add_weight(&mut weight, value.weight())?;
                     if let Some(scope) = self.scopes.last_mut() {
@@ -294,7 +308,131 @@ impl Evaluator<'_> {
                     _ => self.eval(&parts.2),
                 }
             }
+            NodeKind::For(over) => self.for_loop(node, over),
+            NodeKind::Quantified { every, over } => self.quantified(node, over, !every),
         }
+    }
+
+    fn for_loop(&mut self, node: &Node, over: &Loop) -> Eval {
+        let mut results = List::new([]);
+        let complete = self.each_round(node, over, |this| {
+            let name = this.partial.clone();
+            if over.shows_partial {
+                this.bind(name.clone(), results.clone().into());
+            }
+            let value = this.eval(&over.body)?;
+            if over.shows_partial {
+                this.unbind(&name);
+            }
+            // The body may have kept the results, as in `return partial`.
+            // Then they are copied, which costs steps.
+            if results.is_shared() {
+                this.pay(results.items().len())?;
+            }
+            results.push(value);
+            // While it grows, not only when it is complete.
+            this.built(results.clone())?;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(match complete {
+            true => results.into(),
+            false => Value::Null,
+        })
+    }
+
+    /// `some` (`decisive` = true) and `every` (`decisive` = false): `or` and
+    /// `and` over all rounds.
+    fn quantified(&mut self, node: &Node, over: &Loop, decisive: bool) -> Eval {
+        let mut result = Some(!decisive);
+        let complete = self.each_round(node, over, |this| {
+            let value = this.eval(&over.body)?;
+            Ok(match this.boolean(&over.body, &value) {
+                Some(b) if b == decisive => {
+                    result = Some(decisive);
+                    ControlFlow::Break(())
+                }
+                Some(_) => ControlFlow::Continue(()),
+                None => {
+                    result = None;
+                    ControlFlow::Continue(())
+                }
+            })
+        })?;
+        Ok(truth(result.filter(|_| complete)))
+    }
+
+    /// Runs `body` with the variables bound to every combination of the values
+    /// of their domains, the last one changing fastest. `false` if a domain
+    /// cannot be iterated. No recursion: an expression may have thousands of
+    /// variables.
+    fn each_round(
+        &mut self,
+        node: &Node,
+        over: &Loop,
+        mut body: impl FnMut(&mut Self) -> Eval<ControlFlow<()>>,
+    ) -> Eval<bool> {
+        self.scopes.push(HashMap::new());
+        let mut cursors = Vec::new();
+        let mut complete = true;
+        let mut next_domain = over.iterations.first();
+        loop {
+            if let Some(iteration) = next_domain.take() {
+                let Some(cursor) = self.cursor(node, &iteration.domain)? else {
+                    complete = false;
+                    break;
+                };
+                cursors.push(cursor);
+            }
+            let Some(level) = cursors.len().checked_sub(1) else {
+                break;
+            };
+            let name = &over.iterations[level].name;
+            let Some(value) = cursors[level].next() else {
+                // Its domain must not see this variable when it starts again.
+                self.unbind(name);
+                cursors.pop();
+                continue;
+            };
+            self.pay(1)?;
+            self.pay_name(name)?;
+            self.bind(name.clone(), value);
+            next_domain = over.iterations.get(level + 1);
+            if next_domain.is_none() && body(self)?.is_break() {
+                break;
+            }
+        }
+        self.scopes.pop();
+        Ok(complete)
+    }
+
+    fn bind(&mut self, name: Arc<str>, value: Value) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, value);
+        }
+    }
+
+    fn unbind(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.remove(name);
+        }
+    }
+
+    /// The values of a domain, or `None` with a warning.
+    fn cursor(&mut self, node: &Node, domain: &Domain) -> Eval<Option<Cursor>> {
+        let cursor = match domain {
+            Domain::Of(list) => Cursor::over(&self.eval(list)?),
+            Domain::Between(ends) => {
+                let start = self.eval(&ends.0)?;
+                let end = self.eval(&ends.1)?;
+                Cursor::between(&start, &end, false, false)
+            }
+        };
+        if cursor.is_none() {
+            self.warn(node, WarningKind::TypeMismatch, || {
+                "a loop needs a list, or a range of whole numbers or of dates".to_owned()
+            });
+        }
+        Ok(cursor)
     }
 
     fn call(&mut self, node: &Node, function: &Function, arguments: &[Value]) -> Eval {
@@ -316,6 +454,7 @@ impl Evaluator<'_> {
     }
 
     fn variable(&mut self, node: &Node, name: &str) -> Eval {
+        self.pay_name(name)?;
         if let Some(value) = self.scopes.iter().rev().find_map(|s| s.get(name)) {
             return Ok(value.clone());
         }
@@ -348,6 +487,7 @@ impl Evaluator<'_> {
 
     fn path(&mut self, node: &Node, value: &Value, key: &str) -> Eval {
         self.pay(1)?;
+        self.pay_name(key)?;
         match value {
             Value::Context(context) => Ok(match context.get(key) {
                 Some(value) => value.clone(),
@@ -418,6 +558,10 @@ impl Evaluator<'_> {
 
     fn arithmetic(&mut self, node: &Node, op: ArithmeticOp, a: &Value, b: &Value) -> Eval {
         use ArithmeticOp::{Add, Div, Mul, Pow, Sub};
+        // Paid whatever the types: durations divide too.
+        if op == Div {
+            self.pay(DIVISION_STEPS)?;
+        }
         match (a, b) {
             (Value::Number(a), Value::Number(b)) => {
                 if op == Pow {
