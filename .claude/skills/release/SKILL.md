@@ -20,6 +20,6 @@ Read `.claude/pipeline/stages.md` first and follow its ground rules. You are the
 | 3 | QA | `scope = release`, max 2 rounds. Build the Docker image and run E2E against it (`docker compose -f deploy/docker-compose.yml --profile full up -d --build`). |
 | 4 | DOCS | plus `CHANGELOG.md` (Keep a Changelog format, grouped by Added/Changed/Fixed/Security, with requirement IDs). Check that the README quickstart works on the released image. |
 | 5 | Bump | Set the version in `Cargo.toml` (workspace) and `web/package.json`, update `Cargo.lock`, run VERIFY, commit `release: v<version>`. |
-| 6 | FINAL | The report lists the security and QA verdicts and the release notes draft. Ask the user to approve each step: the pull request into `dev` and its merge, then the pull request from `dev` into `main` and its merge (never delete `dev`), each once CI is green, and then the tag `v<version>` on the merge commit in `main`. Do none of them without an explicit yes. |
+| 6 | FINAL | The report lists the security and QA verdicts and the release notes draft. Ask the user to approve each step: the pull request into `dev` and its merge, then the release pull request into `main` (built from `main` with the content of `dev`, see `CONTRIBUTING.md`) and its merge, each once CI is green, and then the tag `v<version>` on the new commit in `main`. Do none of them without an explicit yes. |
 
 The release is blocked while any must-fix finding is open.

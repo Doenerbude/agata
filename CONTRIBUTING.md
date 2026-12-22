@@ -4,7 +4,7 @@
 
 | Branch | Purpose | Changes through |
 |---|---|---|
-| `main` | released state, protected | pull requests from `dev` only |
+| `main` | released state, protected | release pull requests with the content of `dev` only |
 | `dev` | integration, default branch, protected | pull requests from short-lived branches |
 | `feat/…`, `fix/…`, … | one change each, deleted after the merge | direct commits |
 
@@ -32,16 +32,27 @@
    ```
 
 4. **Open a pull request**: `git push -u origin HEAD && gh pr create --base dev`.
-5. **Merge** when CI is green: `gh pr merge --merge --delete-branch`. Only merge commits are allowed, so the individual steps stay in the history.
+5. **Merge** when CI is green: `gh pr merge --squash --delete-branch`. Only squash merges are allowed: one pull request becomes one commit, so its title must describe the whole change.
 
 If `dev` moved in the meantime, run `git fetch && git merge origin/dev` on your branch and push again.
 
 ### A release: `dev` → `main`
 
 1. Prepare it on `release/<version>` and merge that into `dev` like any other change.
-2. Open the pull request: `gh pr create --base main --head dev --title "release: v<version>"`.
-3. Merge when CI is green: `gh pr merge --merge`, **without** `--delete-branch`, because `dev` is permanent.
-4. Tag `v<version>` on the merge commit in `main`.
+2. Create a branch from `main` that has exactly the content of `dev`, and open the pull request:
+
+   ```sh
+   git fetch && git switch -c release/<version>-main --no-track origin/main
+   git read-tree -u --reset origin/dev
+   git commit -m "release: v<version>"
+   git diff --exit-code origin/dev HEAD   # must print nothing
+   git push -u origin HEAD && gh pr create --base main --title "release: v<version>"
+   ```
+
+3. Merge when CI is green: `gh pr merge --squash --delete-branch`.
+4. Tag `v<version>` on the new commit in `main`.
+
+Do not open a pull request from `dev` itself. A squash leaves no shared history between `dev` and `main`, so later releases would run into conflicts.
 
 Urgent fixes take the same path: `fix/…` → `dev` → `main`. Nothing else is merged into `main`, so `main` never has to be merged back into `dev`.
 
@@ -50,9 +61,10 @@ Urgent fixes take the same path: `fix/…` → `dev` → `main`. Nothing else is
 ## Branch rules for `main` and `dev`
 
 - Changes only through pull requests, for administrators too. No approval is required, but review threads must be resolved.
-- These checks must pass: `Rust (ubuntu-latest)`, `Rust (windows-latest)`, `Supply chain`, `Web`. For `dev`, the branch must also be up to date with `dev`.
+- These checks must pass: `Rust (ubuntu-latest)`, `Rust (windows-latest)`, `Supply chain`, `Web`. The branch must be up to date with its target.
+- Squash merges only.
 - No force pushes and no deletion.
-- GitHub cannot restrict the source branch of a pull request. That only `dev` goes into `main` is a convention.
+- GitHub cannot restrict the source branch of a pull request. That `main` only receives the content of `dev` is a convention.
 
 The rules are defined in `.github/rulesets/main.json` and `.github/rulesets/dev.json`. GitHub does not read these files by itself. After changing one, an administrator applies it:
 
