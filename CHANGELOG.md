@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- `LICENSE.md` with the Apache 2.0 text, a security policy in `SECURITY.md`, and a section for new contributors in `CONTRIBUTING.md` (#33).
 - FEEL expressions support dates, times and durations: `@"…"` literals, `date`, `time`, `date and time`, `duration`, `years and months duration`, `now` and `today`, with comparison, arithmetic and properties such as `.year` (#9).
 
 ### Changed
