@@ -78,7 +78,7 @@ fn matches(
     let (Value::String(input), Value::String(pattern)) = (input, pattern) else {
         return Err(Failure::TYPE);
     };
-    let flags = Flags::read(flags)?;
+    let flags = Flags::read(flags, call)?;
     let pattern = Pattern::new(pattern, flags, &[], input, call)?;
     let found = pattern.regex.find(input);
     if let Some(found) = found {
@@ -106,7 +106,7 @@ fn replace(
     else {
         return Err(Failure::TYPE);
     };
-    let flags = Flags::read(flags)?;
+    let flags = Flags::read(flags, call)?;
     call.pay(replacement.len())?;
     // The groups decide how `$12` is read, and those referred to are the
     // only ones that have to be captured.
@@ -248,12 +248,13 @@ struct Flags {
 
 impl Flags {
     /// `null` is the same as no flags.
-    fn read(value: &Value) -> Result<Self, Failure> {
+    fn read(value: &Value, call: &mut Call<'_>) -> Result<Self, Failure> {
         let text = match value {
             Value::Null => "",
             Value::String(text) => text,
             _ => return Err(Failure::TYPE),
         };
+        call.pay(text.len())?;
         let mut flags = Self::default();
         for c in text.chars() {
             match c {
