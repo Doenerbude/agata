@@ -118,6 +118,16 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 - `log` and `exp` cost 100 steps, `**` 4 steps for each bit of a whole exponent (30 more if it is negative) and 200 for an exponent that is no `i64` integer, `sqrt` and `modulo` 10.
 - They are computed with integers to 120 decimal places, without `f64`.
 
+List functions (#39), where DMN 1.3 leaves a choice:
+- A single value counts as a list of one; `null` does not (`null` with a warning). `min`, `max`, `sum`, `mean`, `median`, `mode`, `stddev`, `product`, `all`, `any`, `concatenate` and `union` also take several arguments, but by name only `list`.
+- An empty list gives `null` with a warning for `min`, `max`, `sum`, `mean`, `median`, `stddev` (also one number) and `product`, `[]` for `mode`, `true` for `all` and `false` for `any`. A null entry makes the number functions, `min` and `max` `null` with a warning; `all` and `any` follow the ternary logic.
+- `sum`, `mean`, `median` and `stddev` (of a sample) are exact and rounded once, so the order of the entries does not matter. `product` keeps 100 digits on the way. Only the result must be in range.
+- Values of different types are different. A comparison that cannot be decided, such as a time with and one without an offset, gives `null` with a warning; in `list contains` a match still decides.
+- `insert before`, `remove` and `list replace` need a position that exists, also counted from the end (-1), else `null`. `sublist` treats positions as `substring` does.
+- `distinct values` and `union` keep the first of equal values. They compare every pair, so about 1,400 different values reach the default step limit.
+- `list replace` with a function argument is not supported, like every `function(…)`.
+- Steps: one per element read or copied, and those of each comparison. Sorting costs the number of elements times the bits of that number, `product` 4 more per number, and a sum 1 per 16 digits between its largest and smallest scale and at least 1 per different scale (`stddev` three times that).
+
 Pattern functions (#37), with the `regex` crate (linear-time search; only `std`, `perf`, `unicode-case` and `unicode-gencat`):
 - Patterns are translated from XPath syntax. Back-references, Unicode blocks (`\p{Is…}`), unknown flags (also `q`) and syntax XPath does not have give `null` with a warning, as does a `replace` or `split` pattern that matches `""`.
 - `.` leaves out `\n` and `\r` without the flag `s`. `\p`, `\i` and `\c` ignore the flag `i`, and in brackets cannot be combined with it.

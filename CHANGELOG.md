@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- FEEL supports the list functions `list contains`, `count`, `min`, `max`, `sum`, `mean`, `median`, `mode`, `stddev`, `product`, `all`, `any`, `sublist`, `append`, `concatenate`, `insert before`, `remove`, `list replace`, `reverse`, `index of`, `union`, `distinct values` and `flatten`. Sums and averages are exact and rounded once, and every function counts towards the step and size limits. `list replace` with a function argument is not supported (#39).
 - The README says why Agata exists, what it will not do, and when another engine fits better (#45).
 - FEEL supports `for` (also with `partial`), `some` and `every` over lists and over ranges of whole numbers and dates (#38).
 - FEEL supports `matches`, `replace` and `split` with the regular expression syntax of XPath and the flags `s`, `m`, `i` and `x`. Back-references and Unicode blocks such as `\p{IsBasicLatin}` are not supported and give `null` with a warning, as does other syntax that XPath does not have. A pattern that is too large or nested too deeply is an error, and compiling, searching and the size of results count towards the limits (#37).
