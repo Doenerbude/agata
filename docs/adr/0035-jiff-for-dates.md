@@ -1,6 +1,6 @@
 # ADR-0035: jiff replaces chrono for dates and times
 
-- **Status:** Accepted (confirmed by project owner 2026-12-22). Note: ADR-0042 (Proposed) narrows the consequence on years beyond 9999 for `@"…"` literals
+- **Status:** Accepted (confirmed by project owner 2026-12-22). Note: ADR-0042 narrows the consequence on years beyond 9999 for `@"…"` literals
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-12, ENG-20, NFR-10; ADR-0012, ADR-0028; RUSTSEC-2026-0543
 

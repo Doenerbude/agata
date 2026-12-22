@@ -2,7 +2,7 @@
 
 - Request: M2 feature 2 from docs/plans/m2-feel.md
 - Issue: #9
-- Branch: feat/m2-feel-dates (base: origin/dev @ 2e42fc7)
+- Branch: feat/m2-feel-dates (base: origin/dev @ d3ecd53, merged in)
 - Pipeline: /feature
 - Flags: none
 
