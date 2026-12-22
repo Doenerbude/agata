@@ -1,6 +1,6 @@
 # ADR-0043: Small work runs in one session, and reading has a budget
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Project owner's request to cut the tokens spent on research, issue #12. Partly supersedes ADR-0029 (point 2: one agent per step) and ADR-0026 (every stage runs in an agent).
 
