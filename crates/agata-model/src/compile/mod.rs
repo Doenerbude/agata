@@ -280,7 +280,11 @@ pub(crate) fn compile(
             Slot::Process(pi) => processes[pi].process.line = at.line,
             Slot::Element(pi, ei) => processes[pi].process.elements[ei].line = at.line,
             Slot::Flow(pi, fi) => processes[pi].process.flows[fi].line = at.line,
-            Slot::Expression(pi, xi) => processes[pi].process.expressions[xi].line = at.line,
+            Slot::Expression(pi, xi) => {
+                let x = &mut processes[pi].process.expressions[xi];
+                x.line = at.line;
+                x.column = at.column;
+            }
         }
     }
     for (p, related) in items.into_iter().zip(related_lines) {

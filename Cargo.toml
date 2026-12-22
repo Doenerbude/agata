@@ -12,6 +12,8 @@ publish = false
 [workspace.dependencies]
 agata-store-pg = { path = "crates/agata-store-pg" }
 agata-engine = { path = "crates/agata-engine" }
+agata-model = { path = "crates/agata-model" }
+agata-feel = { path = "crates/agata-feel" }
 
 anyhow = "1"
 thiserror = "2"
