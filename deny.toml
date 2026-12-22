@@ -6,11 +6,6 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = [
-    # chrono is unmaintained (not a vulnerability). Used by sqlx and agata-engine.
-    # Replacement (time/jiff) is a design decision: tracked as an open item for /design.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; replacement pending /design" },
-]
 
 [licenses]
 version = 2
