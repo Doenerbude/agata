@@ -12,7 +12,7 @@
 | Plan | done | revised after round 1: 9 steps, 40 tests; ADR-0042 |
 | Challenge | done | 2 rounds; round 1: 6 major, 17 minor; round 2: PROCEED, 6 minor; all resolved |
 | Approve | done | 2026-12-22: plan approved, ADR-0042 Accepted; Q1 fractions count, Q2 `null` with a warning |
-| Implement | open | steps 1–2 done (1 attempt each); next: step 3 of 9 |
+| Implement | open | steps 1–3 done (1 attempt each); next: step 4 of 9 |
 | Review | open | security-scanner required (parsing, dependencies) |
 | QA | open | |
 | Docs | open | |

@@ -41,5 +41,7 @@ pub use limits::{LimitExceeded, Limits};
 pub use names::Names;
 pub use number::Number;
 pub use parser::{CompileError, CompileErrorKind, compile};
-pub use temporal::{Date, DateTime, DefaultZone, Now, TemporalError, Time};
+pub use temporal::{
+    Date, DateTime, DaysTimeDuration, DefaultZone, Now, TemporalError, Time, YearsMonthsDuration,
+};
 pub use value::{Bound, Context, List, Range, Value};

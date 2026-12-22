@@ -213,6 +213,130 @@ impl fmt::Display for Now {
     }
 }
 
+/// A duration of days, hours, minutes and seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaysTimeDuration(SignedDuration);
+
+impl FromStr for DaysTimeDuration {
+    type Err = TemporalError;
+
+    fn from_str(text: &str) -> Result<Self, TemporalError> {
+        let mut scanner = Scanner::new(text);
+        let sign = scanner.duration_start()?;
+        let mut seconds = 0;
+        let mut nanoseconds = 0;
+        let mut parts = 0;
+        if let Some(days) = scanner.part('D')? {
+            seconds = scanner.add(seconds, days, 86_400);
+            parts += 1;
+        }
+        if scanner.eat('T') {
+            let before = parts;
+            for (unit, length) in [('H', 3600), ('M', 60)] {
+                if let Some(count) = scanner.part(unit)? {
+                    seconds = scanner.add(seconds, count, length);
+                    parts += 1;
+                }
+            }
+            if let Some((count, fraction)) = scanner.seconds()? {
+                seconds = scanner.add(seconds, count, 1);
+                nanoseconds = fraction;
+                parts += 1;
+            }
+            if parts == before {
+                return Err(TemporalError::Invalid);
+            }
+        }
+        if parts == 0 {
+            return Err(TemporalError::Invalid);
+        }
+        scanner.end()?;
+        let seconds = i64::try_from(sign * seconds).map_err(|_| TemporalError::OutOfRange)?;
+        let nanoseconds = if sign < 0 { -nanoseconds } else { nanoseconds };
+        // Less than a second of nanoseconds, so nothing is carried over.
+        Ok(Self(SignedDuration::new(seconds, nanoseconds)))
+    }
+}
+
+impl fmt::Display for DaysTimeDuration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total = self.0.as_secs().unsigned_abs();
+        let nanoseconds = self.0.subsec_nanos().unsigned_abs();
+        if self.0.is_zero() {
+            return f.write_str("PT0S");
+        }
+        if self.0.is_negative() {
+            f.write_str("-")?;
+        }
+        f.write_str("P")?;
+        let days = total / 86_400;
+        if days != 0 {
+            write!(f, "{days}D")?;
+        }
+        if total % 86_400 == 0 && nanoseconds == 0 {
+            return Ok(());
+        }
+        f.write_str("T")?;
+        let (hours, minutes, seconds) = (total / 3600 % 24, total / 60 % 60, total % 60);
+        if hours != 0 {
+            write!(f, "{hours}H")?;
+        }
+        if minutes != 0 {
+            write!(f, "{minutes}M")?;
+        }
+        if seconds != 0 || nanoseconds != 0 {
+            write!(f, "{seconds}")?;
+            write_fraction(f, nanoseconds)?;
+            f.write_str("S")?;
+        }
+        Ok(())
+    }
+}
+
+/// A duration of years and months, held as a number of months.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YearsMonthsDuration(i64);
+
+impl FromStr for YearsMonthsDuration {
+    type Err = TemporalError;
+
+    fn from_str(text: &str) -> Result<Self, TemporalError> {
+        let mut scanner = Scanner::new(text);
+        let sign = scanner.duration_start()?;
+        let years = scanner.part('Y')?;
+        let months = scanner.part('M')?;
+        if years.is_none() && months.is_none() {
+            return Err(TemporalError::Invalid);
+        }
+        let total = scanner.add(months.unwrap_or(0), years.unwrap_or(0), 12);
+        scanner.end()?;
+        i64::try_from(sign * total)
+            .map(Self)
+            .map_err(|_| TemporalError::OutOfRange)
+    }
+}
+
+impl fmt::Display for YearsMonthsDuration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total = self.0.unsigned_abs();
+        if total == 0 {
+            return f.write_str("P0M");
+        }
+        if self.0 < 0 {
+            f.write_str("-")?;
+        }
+        f.write_str("P")?;
+        let (years, months) = (total / 12, total % 12);
+        if years != 0 {
+            write!(f, "{years}Y")?;
+        }
+        if months != 0 {
+            write!(f, "{months}M")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Zone {
     Local,
@@ -238,7 +362,12 @@ impl Eq for Zone {}
 fn write_time(f: &mut fmt::Formatter<'_>, time: civil::Time) -> fmt::Result {
     let (hour, minute, second) = (time.hour(), time.minute(), time.second());
     write!(f, "{hour:02}:{minute:02}:{second:02}")?;
-    let mut fraction = time.subsec_nanosecond();
+    write_fraction(f, time.subsec_nanosecond().unsigned_abs())
+}
+
+/// The decimal point and the nanoseconds without trailing zeros, or nothing.
+fn write_fraction(f: &mut fmt::Formatter<'_>, nanoseconds: u32) -> fmt::Result {
+    let mut fraction = nanoseconds;
     if fraction == 0 {
         return Ok(());
     }
@@ -403,6 +532,62 @@ impl<'a> Scanner<'a> {
         format!("{digits:0<9}")
             .parse()
             .map_err(|_| TemporalError::Invalid)
+    }
+
+    /// The `P` that starts a duration, and the sign before it.
+    fn duration_start(&mut self) -> Result<i128, TemporalError> {
+        let sign = if self.eat('-') { -1 } else { 1 };
+        self.expect('P')?;
+        Ok(sign)
+    }
+
+    /// The next part of a duration, a count followed by `unit`. `None`, with
+    /// nothing read, if the text does not continue so.
+    fn part(&mut self, unit: char) -> Result<Option<i128>, TemporalError> {
+        let start = self.rest;
+        let digits = self.digits();
+        if digits.is_empty() || !self.eat(unit) {
+            self.rest = start;
+            return Ok(None);
+        }
+        Ok(Some(self.count(digits)))
+    }
+
+    /// The last part of a duration, seconds with an optional fraction, as
+    /// whole seconds and nanoseconds. `None` if no digit follows.
+    fn seconds(&mut self) -> Result<Option<(i128, i32)>, TemporalError> {
+        let digits = self.digits();
+        if digits.is_empty() {
+            return Ok(None);
+        }
+        // Unlike a time, a duration may have a point without digits.
+        let fraction = if self.eat('.') && self.rest.starts_with(|c: char| c.is_ascii_digit()) {
+            self.fraction()?
+        } else {
+            0
+        };
+        self.expect('S')?;
+        Ok(Some((self.count(digits), fraction)))
+    }
+
+    /// The value of a count, which is a non-empty run of ASCII digits.
+    fn count(&mut self, digits: &str) -> i128 {
+        // Parsing such a run fails only if the number is too large.
+        digits.parse().unwrap_or_else(|_| {
+            self.out_of_range = true;
+            0
+        })
+    }
+
+    /// `total` and `count` units of `length` each.
+    fn add(&mut self, total: i128, count: i128, length: i128) -> i128 {
+        let sum = count
+            .checked_mul(length)
+            .and_then(|product| total.checked_add(product));
+        sum.unwrap_or_else(|| {
+            self.out_of_range = true;
+            total
+        })
     }
 
     /// `Z`, an offset, `@` and a zone name, or nothing.
@@ -781,5 +966,153 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn days_time_durations_parse_and_normalize() {
+        for text in [
+            "P1D",
+            "PT2H",
+            "PT3M",
+            "PT4S",
+            "P1DT2H3M4S",
+            "P1DT4S",
+            "PT0S",
+            "PT0.000000001S",
+            "-P1DT2H3M4.5S",
+            "-PT0.5S",
+        ] {
+            prints::<DaysTimeDuration>(text, text);
+        }
+        for (input, expected) in [
+            ("PT24H", "P1D"),
+            ("PT36H", "P1DT12H"),
+            ("PT90M", "PT1H30M"),
+            ("PT3661S", "PT1H1M1S"),
+            ("-PT90000S", "-P1DT1H"),
+            ("P0D", "PT0S"),
+            ("-P0D", "PT0S"),
+            ("PT0H0M0S", "PT0S"),
+            ("PT0.S", "PT0S"),
+            ("PT1.S", "PT1S"),
+            ("PT0.100S", "PT0.1S"),
+            ("P001D", "P1D"),
+        ] {
+            prints::<DaysTimeDuration>(input, expected);
+        }
+        rejects::<DaysTimeDuration>(
+            TemporalError::Invalid,
+            &[
+                "", "-", "P", "-P", "P0", "PT", "P1DT", "P1H", "1D", "PT1D", "P1Y", "P1M", "P1W",
+                "+P1D", "--P1D", "P-1D", "PT-1H", "p1d", "PT1M1H", "P1D1D", "PT.5S", "PT1.5M",
+                "PT1", "PT1.5", "PT1..S", " P1D", "P1D ", "P１D",
+            ],
+        );
+        rejects::<DaysTimeDuration>(
+            TemporalError::OutOfRange,
+            &["PT0.0000000001S", "PT1.1234567890S"],
+        );
+        assert_eq!("PT24H".parse::<DaysTimeDuration>(), "P1D".parse());
+    }
+
+    #[test]
+    fn years_months_durations_parse_and_normalize() {
+        for text in ["P1Y", "P1M", "P2Y6M", "P0M", "-P1Y2M"] {
+            prints::<YearsMonthsDuration>(text, text);
+        }
+        for (input, expected) in [
+            ("P26M", "P2Y2M"),
+            ("-P12M", "-P1Y"),
+            ("P1Y0M", "P1Y"),
+            ("P0Y", "P0M"),
+            ("-P0M", "P0M"),
+            ("P0Y0M", "P0M"),
+        ] {
+            prints::<YearsMonthsDuration>(input, expected);
+        }
+        rejects::<YearsMonthsDuration>(
+            TemporalError::Invalid,
+            &[
+                "", "P", "-P", "P1", "1Y", "P1W", "P1D", "P1Y1D", "PT1M", "P1YT", "P1M1Y", "P1.5Y",
+                "P-1Y", "+P1Y", "p1y", "P1Y ",
+            ],
+        );
+        assert_eq!("P12M".parse::<YearsMonthsDuration>(), "P1Y".parse());
+    }
+
+    #[test]
+    fn duration_overflow_is_out_of_range() {
+        let huge = "9".repeat(30);
+        // Too long even for the type that a count is read into.
+        let longer = "9".repeat(60);
+        for count in [&huge, &longer] {
+            for text in [
+                format!("P{count}D"),
+                format!("PT{count}H"),
+                format!("PT{count}M"),
+                format!("PT{count}S"),
+                format!("-P1DT1H1M{count}.5S"),
+            ] {
+                rejects::<DaysTimeDuration>(TemporalError::OutOfRange, &[&text]);
+            }
+            for text in [
+                format!("P{count}Y"),
+                format!("P{count}M"),
+                format!("-P1Y{count}M"),
+            ] {
+                rejects::<YearsMonthsDuration>(TemporalError::OutOfRange, &[&text]);
+            }
+        }
+        // Counts that fit and whose products or sums do not.
+        let most = i128::MAX;
+        rejects::<DaysTimeDuration>(
+            TemporalError::OutOfRange,
+            &[
+                &format!("P{most}D"),
+                &format!("PT{most}H1S"),
+                &format!("PT1H{most}S"),
+                "P106751991167301D",
+                "P106751991167300DT15H30M8S",
+                "-P106751991167300DT15H30M9S",
+            ],
+        );
+        rejects::<YearsMonthsDuration>(
+            TemporalError::OutOfRange,
+            &[
+                &format!("P{most}Y"),
+                &format!("P1Y{most}M"),
+                "P768614336404564650Y8M",
+                "-P768614336404564650Y9M",
+            ],
+        );
+
+        // The extremes, one of which has no positive counterpart.
+        for text in [
+            "P106751991167300DT15H30M7.999999999S",
+            "-P106751991167300DT15H30M8.999999999S",
+        ] {
+            prints::<DaysTimeDuration>(text, text);
+        }
+        prints::<DaysTimeDuration>("-PT9223372036854775808S", "-P106751991167300DT15H30M8S");
+        for text in ["P768614336404564650Y7M", "-P768614336404564650Y8M"] {
+            prints::<YearsMonthsDuration>(text, text);
+        }
+
+        // A malformed text is invalid even if a part of it also overflows.
+        rejects::<DaysTimeDuration>(
+            TemporalError::Invalid,
+            &[
+                &format!("P{huge}Dx"),
+                &format!("PT{longer}H1"),
+                &format!("PT{huge}S "),
+                &format!("P{huge}DT"),
+                &format!("P{huge}"),
+                "PT0.0000000001Sx",
+            ],
+        );
+        rejects::<YearsMonthsDuration>(
+            TemporalError::Invalid,
+            &[&format!("P{huge}Y1D"), &format!("P{longer}Mx")],
+        );
     }
 }
