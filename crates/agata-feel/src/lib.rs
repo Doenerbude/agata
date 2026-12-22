@@ -33,6 +33,7 @@ mod limits;
 mod names;
 mod number;
 mod parser;
+mod temporal;
 mod value;
 
 pub use eval::{EvalContext, Evaluated, Expr, Variables, Warning, WarningKind};
@@ -40,4 +41,5 @@ pub use limits::{LimitExceeded, Limits};
 pub use names::Names;
 pub use number::Number;
 pub use parser::{CompileError, CompileErrorKind, compile};
+pub use temporal::{Date, DateTime, DefaultZone, Now, TemporalError, Time};
 pub use value::{Bound, Context, List, Range, Value};

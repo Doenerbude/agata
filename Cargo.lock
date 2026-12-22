@@ -19,6 +19,7 @@ name = "agata-feel"
 version = "0.1.0"
 dependencies = [
  "bigdecimal",
+ "jiff",
  "proptest",
  "roxmltree",
  "thiserror",
