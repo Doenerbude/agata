@@ -153,6 +153,15 @@ fn context_put_a_path_of_keys() {
             r#"context put({a: {b: {c: 1, d: 2}}, e: 3}, ["a", "b", "c"], 9)"#,
             "{a: {b: {c: 9, d: 2}}, e: 3}",
         ),
+        // `=` ignores the order of the entries, the text does not.
+        (
+            r#"string(context put({a: {b: 1, c: 2}, d: 3}, ["a", "b"], 9))"#,
+            "string({a: {b: 9, c: 2}, d: 3})",
+        ),
+        (
+            r#"string(context put({a: {b: 1}, d: 3}, ["a", "c"], 9))"#,
+            "string({a: {b: 1, c: 9}, d: 3})",
+        ),
         (r#"context put({a: {}}, ["a", "b"], 1)"#, "{a: {b: 1}}"),
         (
             r#"context put(context: {a: {}}, keys: ["a", "b"], value: 1)"#,
@@ -179,7 +188,10 @@ fn context_put_a_path_of_keys() {
 fn context_merge() {
     gives(&[
         ("context merge([{a: 1}, {b: 2}])", "{a: 1, b: 2}"),
-        ("context merge([{a: 1, b: 1}, {a: 2}])", "{a: 2, b: 1}"),
+        (
+            "string(context merge([{a: 1, b: 1}, {c: 3, a: 2}]))",
+            "string({a: 2, b: 1, c: 3})",
+        ),
         ("context merge([{a: {b: 1}}, {a: {c: 1}}])", "{a: {c: 1}}"),
         ("context merge({a: 1})", "{a: 1}"),
         ("context merge(contexts: [{a: 1}, {}])", "{a: 1}"),

@@ -240,25 +240,92 @@ fn every_ordered_type_has_ranges() {
     );
 }
 
-/// An end that is missing or cannot be compared leaves the result open,
-/// unless the rest already makes it `false`.
+/// `(< 5)` starts before every value and `(> 5)` ends after every value, as
+/// for `in`.
 #[test]
-fn missing_and_undecided_ends() {
+fn ranges_with_one_end() {
+    decides(
+        true,
+        &[
+            "includes((< 5), 1) = (1 in (< 5))",
+            "includes((< 5), 1)",
+            "during(9, (> 5))",
+            "includes((< 5), (< 4))",
+            "includes((<= 5), (< 5))",
+            "includes((< 5), [1..5))",
+            "before(1, (> 5))",
+            "after(9, (< 5))",
+            "before((< 5), (>= 5))",
+            "coincides((< 5), (< 5))",
+            "coincides((>= 5), (>= 5))",
+            "overlaps([1..2], (> 1))",
+            "overlaps((> 1), (< 5))",
+            "overlaps((< 1), (< 5))",
+            "overlaps before((< 5), (> 1))",
+            "overlaps after((> 1), (< 5))",
+            "meets((<= 5), (>= 5))",
+            "met by((>= 5), (<= 5))",
+            "starts(1, (>= 1))",
+            "starts((< 4), (< 5))",
+            "finishes(5, (<= 5))",
+            "finishes((> 6), (> 5))",
+        ],
+    );
+    decides(
+        false,
+        &[
+            "includes((< 5), 9)",
+            "includes((< 5), (> 1))",
+            "includes([1..5], (< 5))",
+            "before(1, (< 5))",
+            "after(9, (> 5))",
+            "before((> 5), (< 5))",
+            "coincides((< 5), (<= 5))",
+            "coincides((< 5), (> 5))",
+            "coincides((< 5), [1..5])",
+            "overlaps([1..2], (> 3))",
+            "overlaps((< 1), (> 5))",
+            // The far ends lie on opposite sides.
+            "meets((> 5), (< 5))",
+            "met by((< 5), (> 5))",
+            "starts(1, (< 5))",
+            "finishes(9, (> 5))",
+        ],
+    );
+}
+
+/// An end that cannot be compared leaves the result open, unless the rest
+/// already makes it `false`.
+#[test]
+fn undecided_ends() {
     warns(
         WarningKind::TypeMismatch,
         &[
-            "before(1, (< 5))",
-            "includes((< 5), 1)",
-            "coincides((< 5), (< 5))",
-            "overlaps([1..2], (> 1))",
             "before(1, [null..5])",
+            "includes((< null), 1)",
+            "starts(1, (< null))",
+            // A missing end does not hide that the types differ.
+            r#"before("a", (< 5))"#,
+            r#"starts("a", (< 5))"#,
+            r#"coincides((< 5), (< "a"))"#,
+            r#"before(@"10:00:00", (< @"11:00:00Z"))"#,
             r#"before(@"10:00:00", @"11:00:00Z")"#,
             r#"during(@"10:00:00", [@"09:00:00Z"..@"11:00:00Z"])"#,
         ],
     );
-    decides(true, &["before(1, (> 5))", "after(9, (< 5))"]);
-    decides(true, &["starts(1, (>= 1))", "finishes(5, (<= 5))"]);
-    decides(false, &["includes((< 5), 9)", "overlaps([1..2], (> 3))"]);
+    decides(false, &["includes([null..5], 9)"]);
+}
+
+/// The names only choose the order. The form follows from the types.
+#[test]
+fn names_do_not_fix_the_types() {
+    decides(
+        true,
+        &[
+            "before(point: [1..2], range: 5)",
+            "after(range1: 5, range2: [1..2])",
+        ],
+    );
 }
 
 #[test]

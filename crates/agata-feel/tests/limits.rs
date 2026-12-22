@@ -987,6 +987,7 @@ fn context_functions_work_on_the_deepest_value() {
         assert_eq!(put(depth, "1"), Ok(value));
         assert_eq!(put(depth, "[1]"), Err(LimitExceeded::ValueDepth));
         assert_eq!(put(1, "c"), Err(LimitExceeded::ValueDepth));
+        assert_eq!(put(depth - 1, "c"), Err(LimitExceeded::ValueDepth));
         assert_eq!(put(depth + 5, "1"), Ok(Value::Null));
         assert_eq!(evaluate(&build("is(c, c)"), &variables), Ok(true.into()));
         assert_eq!(

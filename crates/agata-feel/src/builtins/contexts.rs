@@ -192,6 +192,9 @@ fn put(
         }
         result.put(key, &value, call)?;
         value = result.into();
+        if value.depth() > call.limits.max_value_depth {
+            return Err(LimitExceeded::ValueDepth.into());
+        }
     }
     Ok(value)
 }
