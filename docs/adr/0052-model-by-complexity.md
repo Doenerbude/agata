@@ -1,6 +1,6 @@
 # ADR-0052: Unattended runs choose the model by complexity
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Project owner, 2026-12-22, issue #62; amends ADR-0027 and ADR-0044 for `/autorun`
 
