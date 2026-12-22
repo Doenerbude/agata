@@ -13,6 +13,7 @@
 pub mod clock;
 pub mod expr;
 pub mod id;
+pub mod variable;
 
 use agata_store_pg::{Pool, StoreConfig, StoreError};
 

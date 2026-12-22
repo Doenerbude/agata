@@ -3,7 +3,7 @@
 - **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirement NFR-15; ADR-0021; `docs/plans/m1-deferred.md` §9a
-- **Extended by:** [ADR-0046](0046-feel-compile-limits.md) (limits for compiling)
+- **Extended by:** [ADR-0046](0046-feel-compile-limits.md) (limits for compiling), [ADR-0048](0048-date-and-time-values-in-variables.md) (size of stored values)
 
 ## Context
 
