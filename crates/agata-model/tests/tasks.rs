@@ -883,3 +883,91 @@ fn unsafe_character_beyond_the_quoted_part_is_named() {
         d.message
     );
 }
+
+/// ENG-12, ADR-0023: a FEEL list is one candidate expression.
+#[test]
+fn feel_candidate_list_is_one_expression() {
+    let (p, _) = ok_task(
+        "userTask",
+        r#"camunda:candidateUsers='=["a","b"]' camunda:candidateGroups='=if x then "a" else f(b, c),g'"#,
+        "",
+    );
+    let Behavior::UserTask(d) = behavior(&p, "T") else {
+        panic!("not a user task");
+    };
+    let sources = |ids: &[ExprId]| -> Vec<(Dialect, String)> {
+        ids.iter()
+            .map(|&id| (expr(&p, id).dialect, expr(&p, id).source.clone()))
+            .collect()
+    };
+    assert_eq!(
+        sources(&d.candidate_users),
+        [(Dialect::Feel, r#"["a","b"]"#.to_owned())]
+    );
+    assert_eq!(
+        sources(&d.candidate_groups),
+        [
+            (Dialect::Feel, r#"if x then "a" else f(b, c)"#.to_owned()),
+            (Dialect::Literal, "g".to_owned())
+        ]
+    );
+}
+
+/// ADR-0023: a FEEL expression in `user(…)` or `group(…)` is one item.
+#[test]
+fn potential_owner_keeps_wrapped_feel_together() {
+    let owners = |text: &str| {
+        let (p, _) = ok_task("userTask", "", &performer("potentialOwner", text));
+        let d = user(&p);
+        (
+            sources(&p, &d.candidate_users),
+            sources(&p, &d.candidate_groups),
+        )
+    };
+    let feel = |s: &str| (Dialect::Feel, s.to_owned());
+    let literal = |s: &str| (Dialect::Literal, s.to_owned());
+    for wrapper in ["user(=", "user( = "] {
+        let (users, groups) = owners(&format!(r#"{wrapper}f("a", admins, "b")), group(y)"#));
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert_eq!(users[0].0, Dialect::Feel);
+        assert_eq!(users[0].1.trim(), r#"f("a", admins, "b")"#);
+        assert_eq!(groups, [literal("y")]);
+    }
+    assert_eq!(
+        owners(r#"group(=["a", "b"]), user(x)"#),
+        (vec![literal("x")], vec![feel(r#"["a", "b"]"#)])
+    );
+    assert_eq!(
+        owners("=f(a, b), user(x)"),
+        (vec![literal("x")], vec![feel("f(a, b)")])
+    );
+    assert_eq!(
+        owners("user(x), group(y)"),
+        (vec![literal("x")], vec![literal("y")])
+    );
+}
+
+/// ADR-0023: an unclosed `user(=…` is an error, not a literal group.
+#[test]
+fn potential_owner_rejects_unclosed_feel_wrapper() {
+    for text in [
+        "user(=f(x in ]1..5], admins, y))",
+        "user(=x in ]1..5], admins)",
+        "user(=x in [1..5[), y",
+        "user(=f(a, b), admins",
+        "user(=f(a, b",
+        "group( = f(a, b",
+    ] {
+        let res = parse_task("userTask", "", &performer("potentialOwner", text));
+        let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+        assert!(d.line.is_some(), "{d:?}");
+        assert!(d.message.contains("potentialOwner item '"), "{d:?}");
+    }
+    let (p, _) = ok_task("userTask", "", &performer("potentialOwner", "user(x"));
+    let d = user(&p);
+    assert!(d.candidate_users.is_empty());
+    assert_eq!(
+        sources(&p, &d.candidate_groups),
+        [(Dialect::Literal, "user(x".to_owned())]
+    );
+}
