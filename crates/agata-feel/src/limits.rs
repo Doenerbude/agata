@@ -31,7 +31,7 @@ impl Default for Limits {
             max_value_depth: 128,
             max_value_weight: 4 * 1024 * 1024,
             max_name_work: 4 * 1024 * 1024,
-            max_regex_size: 1024 * 1024,
+            max_regex_size: 10 * 1024 * 1024,
         }
     }
 }

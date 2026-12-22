@@ -25,7 +25,7 @@ Limits are configurable. Exceeding one is an error, never `null`.
 | `max_steps` | 1,000,000 | evaluation steps; built-in functions pay for each element or character they touch |
 | `max_value_depth` | 128 | nesting of any list or context, including input variables (the same as `serde_json`'s recursion limit) |
 | `max_value_weight` | 4 MiB | logical size of a list, context or string **built by the expression**, counting shared parts every time. A large input variable alone does not count, so `order.id` works on a 10 MiB `order` |
-| `max_regex_size` | 1 MiB | compiled regular expression |
+| `max_regex_size` | 10 MiB (first 1 MiB, see the note of #37) | compiled regular expression |
 
 - Operator and path chains are stored as flat nodes, so `1+1+1+…` does not add height.
 - Lists and contexts are shared (`Arc`) and store their depth and weight when they are built.
@@ -49,3 +49,4 @@ How the pattern functions apply the decision above:
 
 - A pattern is charged by its real cost: its length with repetitions written out times the input length, and also for compiling it (more for Unicode classes and for case-insensitive large sets), for each captured group and for searching again after each match. The numbers are in `docs/plans/m2-feel.md`, "Feature 3".
 - `max_regex_size` limits the compiled pattern and also its source. Groups and subtracted classes nest at most 32 deep, and one class has at most 10,000 items. Exceeding any of these is an error.
+- The project owner raised the default of `max_regex_size` from 1 MiB to 10 MiB on 2026-12-22. With 1 MiB, common patterns such as `^[\w.-]{1,20}$` or a pattern for email addresses are rejected. Measured with 10 MiB in a release build: at most about 1 s within the step limit, and at most 43 MiB of memory while a pattern is evaluated (samples, not a proof). Installations with little memory can lower the limit.
