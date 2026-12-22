@@ -491,6 +491,23 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 }
             }
         }
+        // ADR-0024, NFR-15: the limit applies to each field as a whole, so the
+        // attributes and `potentialOwner` elements are counted together here.
+        let max = self.ctx.limits.max_list_items;
+        for (field, count) in [
+            ("candidate users", def.candidate_users.len()),
+            ("candidate groups", def.candidate_groups.len()),
+        ] {
+            if count > max {
+                self.error_at(
+                    Code::ValueTooLong,
+                    format!(
+                        "{field} have more than {max} entries across candidate attributes and potentialOwner elements"
+                    ),
+                    self.node.range().start,
+                );
+            }
+        }
         def
     }
 

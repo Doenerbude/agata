@@ -27,7 +27,7 @@ DEP-3 requires that unsupported elements are rejected with clear errors. Real Ca
 - The code list must be documented, and its codes stay stable.
 - Control characters and invisible characters (ZWNJ, ZWJ, variation selectors and similar) are deliberately rejected in IDs, derived topics and identifier-like literals: topics, users and groups, decision and form references, variable and property names, map keys and version tags. This is a hardening choice, even where XML allows them. It also rejects, for example, Persian user or group IDs written with ZWNJ. Expressions and free text (names, I/O and property values) are exempt. *(Extended from IDs and derived topics on 2026-12-21, NFR-15.)*
 - Error collection is staged, so fixing one error can surface the next.
-- `max_list_items` applies per attribute. The total is bounded by `max_expressions`.
+- `max_list_items` applies per candidate field. Candidate users and candidate groups are each counted over all their sources: the `candidateUsers` or `candidateGroups` attribute and every `potentialOwner` element of the task together. Each field is counted separately, so a task can have `max_list_items` users and `max_list_items` groups. Going over the limit is a deployment error, `value-too-long`, reported at the task element. The total is bounded by `max_expressions`.
 
 ## Alternatives considered
 

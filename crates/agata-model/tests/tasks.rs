@@ -465,6 +465,65 @@ fn human_performer_and_potential_owner_map_to_assignment() {
     );
 }
 
+/// ADR-0024, NFR-15: `max_list_items` caps each candidate field as a whole.
+/// Attributes and `potentialOwner` elements count together; users and groups
+/// count separately.
+#[test]
+fn candidate_lists_count_across_sources_per_field() {
+    let names = |prefix: &str, n: usize| -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i}")).collect()
+    };
+    let qualified = |kind: &str, prefix: &str, n: usize| -> Vec<String> {
+        names(prefix, n)
+            .into_iter()
+            .map(|i| format!("{kind}({i})"))
+            .collect()
+    };
+    let attr = |name: &str, items: &[String]| format!(r#"camunda:{name}="{}""#, items.join(","));
+    let owner = |parts: &[String]| performer("potentialOwner", &parts.join(", "));
+    // Parses a task and also returns the line of its `userTask` element.
+    let parse_with_line = |attrs: &str, inner: &str| {
+        let xml = task_xml("userTask", attrs, inner);
+        let line = xml[..xml.find("<bpmn:userTask").unwrap()]
+            .matches('\n')
+            .count() as u32
+            + 1;
+        (parse(&xml), line)
+    };
+
+    // The example from the issue: 200 + 100 users is over the limit of 256.
+    let (res, line) = parse_with_line(
+        &attr("candidateUsers", &names("u", 200)),
+        &owner(&qualified("user", "o", 100)),
+    );
+    let d = assert_fatal(&res, Code::ValueTooLong);
+    assert_eq!(d.element_id.as_deref(), Some("T"));
+    assert_eq!(d.line, Some(line));
+
+    // Exactly the limit over an attribute and a `potentialOwner` is accepted.
+    // Users and groups are counted separately: 512 entries in total.
+    let attrs = format!(
+        "{} {}",
+        attr("candidateUsers", &names("u", 156)),
+        attr("candidateGroups", &names("g", 200))
+    );
+    let inner = owner(&[qualified("user", "o", 100), qualified("group", "h", 56)].concat());
+    let (p, w) = ok_task("userTask", &attrs, &inner);
+    assert!(w.is_empty(), "{w:#?}");
+    let d = user(&p);
+    assert_eq!(d.candidate_users.len(), 256);
+    assert_eq!(d.candidate_groups.len(), 256);
+
+    // One group over the limit is rejected, even though users are far below it.
+    let (res, line) = parse_with_line(
+        &attr("candidateGroups", &names("g", 200)),
+        &owner(&qualified("group", "h", 57)),
+    );
+    let d = assert_fatal(&res, Code::ValueTooLong);
+    assert_eq!(d.element_id.as_deref(), Some("T"));
+    assert_eq!(d.line, Some(line));
+}
+
 #[test]
 fn conflicting_assignment() {
     let two = format!(
