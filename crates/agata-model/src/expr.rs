@@ -36,6 +36,9 @@ pub struct Expression {
     /// values with XML escapes).
     pub offset: u32,
     pub line: u32,
+    /// 1-based column of `offset` in UTF-16 code units (approximate like
+    /// `offset`).
+    pub column: u32,
 }
 
 /// A classified value: `source` starts `skip` bytes into the input text.
