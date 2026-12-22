@@ -10,11 +10,11 @@ use bigdecimal::{BigDecimal, RoundingMode, Signed, Zero};
 use super::{Number, exponent, round};
 
 /// Decimal places of the fixed-point integers. A logarithm can be as close to
-/// 0 as 1e-34 and still needs 34 digits.
-const PLACES: i64 = 90;
-/// Digits of a series result before it is rounded to 34. An exact result has
-/// fewer, so a tie is still seen as one.
-const SERIES_PRECISION: u64 = 45;
+/// 0 as 1e-34, and next to a tie its third power, near 1e-100, decides.
+const PLACES: i64 = 120;
+/// Digits of a power before it is rounded to 34: an exact power with a tie in
+/// the 35th digit is seen as one, and what only lies next to a tie is not.
+const EXACT_PRECISION: u64 = 75;
 /// `exp` halves its argument this often and squares the result as often.
 const HALVINGS: usize = 8;
 
@@ -52,12 +52,12 @@ impl Number {
         if self.is_negative() || self.is_zero() {
             return None;
         }
-        from_series(BigDecimal::new(ln_fixed(&self.0), PLACES))
+        Self::new(BigDecimal::new(ln_fixed(&self.0), PLACES))
     }
 
     /// e to the power of `self`. `None` if that is too large.
     pub(crate) fn exp(&self) -> Option<Self> {
-        exp_of(&self.0)
+        Self::new(exp_of(&self.0)?)
     }
 
     /// `self` to a power that is no integer in the range of `i64`.
@@ -77,7 +77,7 @@ impl Number {
             6.. if power.is_negative() == ln.is_negative() => None,
             6.. => Some(Self::zero()),
             ..-50 => Some(Self::from(1)),
-            _ => exp_of(&(&power.0 * ln)),
+            _ => Self::new(round(exp_of(&(&power.0 * ln))?, EXACT_PRECISION)),
         }
     }
 
@@ -115,7 +115,8 @@ impl Number {
     /// Rounded to `scale` digits after the point; before it, if negative.
     /// `None` if the result is too large.
     pub(crate) fn round_to(&self, scale: i64, mode: RoundingMode) -> Option<Self> {
-        if self.0.fractional_digit_count() <= scale {
+        // 0 has no side to round to.
+        if self.is_zero() || self.0.fractional_digit_count() <= scale {
             return Some(self.clone());
         }
         // A value far below the last kept digit only matters for its sign.
@@ -135,10 +136,6 @@ impl Number {
 fn ten_to(power: i64) -> BigInt {
     // All callers pass small, positive powers.
     BigInt::from(10).pow(u32::try_from(power).unwrap_or_default())
-}
-
-fn from_series(value: BigDecimal) -> Option<Number> {
-    Number::new(round(value, SERIES_PRECISION))
 }
 
 /// `2 * atanh(y)`, which is `ln((1 + y) / (1 - y))`, for a small `y`.
@@ -170,13 +167,15 @@ fn ln_fixed(value: &BigDecimal) -> BigInt {
     &*LN_10 * exponent(value) + &*LN_2 * halved + twice_atanh(&y)
 }
 
-fn exp_of(x: &BigDecimal) -> Option<Number> {
+/// e to the power of `x`, to nearly `PLACES` digits. 0 if far below the range
+/// of the numbers, `None` if far above.
+fn exp_of(x: &BigDecimal) -> Option<BigDecimal> {
     let negative = x.sign() == Sign::Minus;
     match exponent(x) {
         // Far beyond the range of the numbers.
-        7.. if !x.is_zero() => return negative.then(Number::zero),
+        7.. if !x.is_zero() => return negative.then(BigDecimal::zero),
         // Rounds to 1, as does 0.
-        ..-50 => return Some(Number::from(1)),
+        ..-50 => return Some(BigDecimal::from(1)),
         _ => {}
     }
     let x = x
@@ -197,7 +196,7 @@ fn exp_of(x: &BigDecimal) -> Option<Number> {
         sum = &sum * &sum / &*ONE;
     }
     let scale = PLACES - i64::try_from(tens).ok()?;
-    from_series(BigDecimal::new(sum, scale))
+    Some(BigDecimal::new(sum, scale))
 }
 
 #[cfg(test)]

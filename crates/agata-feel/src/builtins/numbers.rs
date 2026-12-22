@@ -11,6 +11,9 @@ use crate::value::Value;
 /// longer than other operations.
 pub(crate) const SERIES_STEPS: usize = 100;
 
+/// Steps of one square root or remainder.
+const DIVISION_STEPS: usize = 10;
+
 /// The scales that decimal128 can have.
 const SCALES: std::ops::RangeInclusive<i128> = -6111..=6176;
 
@@ -82,15 +85,22 @@ pub(super) static FUNCTIONS: &[Function] = &[
     Function {
         name: "modulo",
         signatures: &[Signature::required(&["dividend", "divisor"])],
-        run: |arguments, _| match arguments {
-            [Value::Number(dividend), Value::Number(divisor)] => result(dividend.modulo(divisor)),
+        run: |arguments, call| match arguments {
+            [Value::Number(dividend), Value::Number(divisor)] => {
+                call.pay(DIVISION_STEPS)?;
+                result(dividend.modulo(divisor))
+            }
             _ => Err(Failure::TYPE),
         },
     },
     Function {
         name: "sqrt",
         signatures: NUMBER,
-        run: |arguments, _| result(one(arguments)?.sqrt()),
+        run: |arguments, call| {
+            let number = one(arguments)?;
+            call.pay(DIVISION_STEPS)?;
+            result(number.sqrt())
+        },
     },
     Function {
         name: "log",
@@ -175,6 +185,10 @@ fn abs(value: &Value) -> Result<Value, Failure> {
 /// Whether the remainder of a division by 2 is `remainder`. A number with a
 /// fraction is neither odd nor even.
 fn remainder_of_two(number: &Number, remainder: i64) -> Result<Value, Failure> {
+    // The remainder of a fraction is rounded and could look whole.
+    if !number.is_integer() {
+        return Ok(Value::Boolean(false));
+    }
     let actual = number.modulo(&Number::from(2)).ok_or(Failure::NO_VALUE)?;
     Ok(Value::Boolean(actual == Number::from(remainder)))
 }

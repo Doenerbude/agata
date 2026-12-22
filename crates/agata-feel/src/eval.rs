@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
 use crate::builtins::{Call, Failure, Function, SERIES_STEPS};
 use crate::limits::{self, LimitExceeded, Limits};
+use crate::number::Number;
 use crate::quote::quote_name;
 use crate::temporal::{self, Now};
 use crate::value::{BASE_WEIGHT, Bound, Context, List, Range, Value};
@@ -97,6 +98,16 @@ impl Expr {
             value,
             warnings: evaluator.warnings,
         })
+    }
+}
+
+/// Steps of a power, paid before the work. A whole exponent takes one
+/// multiplication or two for each of its bits; any other power costs as much
+/// as `exp` and `log`.
+fn power_steps(exponent: &Number) -> usize {
+    match exponent.to_i64() {
+        Some(n) => 4 * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize,
+        None => SERIES_STEPS,
     }
 }
 
@@ -409,9 +420,8 @@ impl Evaluator<'_> {
         use ArithmeticOp::{Add, Div, Mul, Pow, Sub};
         match (a, b) {
             (Value::Number(a), Value::Number(b)) => {
-                // A fractional power costs as much as `exp` and `log`.
-                if op == Pow && b.to_i64().is_none() {
-                    self.pay(SERIES_STEPS)?;
+                if op == Pow {
+                    self.pay(power_steps(b))?;
                 }
                 let result = match op {
                     Add => a.checked_add(b),

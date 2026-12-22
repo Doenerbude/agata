@@ -19,6 +19,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- Charge powers by their size towards the step limit (#36).
 - Bound the work of parsing numbers: the cost of reading a long number now grows with its length only (#36).
 - The README says what works today and what is planned, and its quick start describes each step and the expected result (#44).
 - Comparing FEEL contexts counts key comparisons exactly towards the step limit (#35).
