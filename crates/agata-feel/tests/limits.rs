@@ -43,6 +43,8 @@ fn deep_nesting_is_a_compile_error() {
             "-",
             "{a:",
             "not(",
+            "not(negand:",
+            "date(from:",
             "if ",
             "]",
             "1 in (",
@@ -66,6 +68,8 @@ fn the_deepest_allowed_nesting_works() {
             ("[", "]"),
             ("{a:", "}"),
             ("not(", ")"),
+            ("not(negand:", ")"),
+            ("date(from:", ")"),
             ("0 + (", ")"),
         ] {
             let deepest = (1..100)
@@ -322,6 +326,31 @@ fn calls_respect_the_limits() {
             evaluate(&build(&deepest), &Context::new([])),
             Ok(Value::Null)
         );
+    });
+}
+
+/// Sources close to the length limit, around the names of arguments.
+#[test]
+fn long_named_calls_and_runs_of_words_are_errors() {
+    use CompileErrorKind::{Syntax, UnknownFunction, WrongArguments};
+    on_small_stack(|| {
+        let words = "a ".repeat(32_000);
+        for (source, kind) in [
+            (
+                format!("date({}a:1)", "a:1,".repeat(16_000)),
+                WrongArguments,
+            ),
+            (format!("date({words}: 1)"), WrongArguments),
+            (format!("date({words})"), Syntax),
+            (words.clone(), Syntax),
+            (format!("{words}(x)"), UnknownFunction),
+        ] {
+            assert!(source.len() > 60_000 && source.len() <= 64 * 1024);
+            let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+            let start: String = source.chars().take(20).collect();
+            assert_eq!(e.kind, kind, "{start}: {e}");
+            assert!(e.message.len() < 200, "{start}");
+        }
     });
 }
 
