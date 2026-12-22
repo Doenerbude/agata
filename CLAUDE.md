@@ -57,6 +57,12 @@ The agents, by stage:
 
 Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavior, conformance fixtures) and **postgres-expert** (migrations, query plans, locking, partitioning).
 
+## Reading and searching (token budget)
+
+- Files over 200 lines: always read with an explicit offset and limit. Find the symbol first (`grep -n`), read about 30 lines around it, and widen only if what you need is not in range.
+- Cap every search: `grep -n PATTERN … | head -50`, or `head_limit: 50` in the Grep tool. Narrow the path or file type before raising the cap.
+- 50 lines back means the result is probably cut off. Never conclude "no other uses" from it: narrow the pattern, or list the files with `grep -l`. When every match matters (callers, renames, security checks), work through the complete file list.
+
 ## Conventions
 
 - Git: `feat/…` and `fix/…` branches start from `dev` and return to `dev` by pull request; `main` only receives releases from `dev`. Green CI, squash merges only; `main` and `dev` are protected (ADR-0040, `CONTRIBUTING.md`).
