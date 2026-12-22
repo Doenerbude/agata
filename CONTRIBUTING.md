@@ -10,6 +10,8 @@
 
 ### A change: `feat/…` or `fix/…` → `dev`
 
+One problem = one issue = one pull request. Create the issue first, unless it exists. Another problem you find on the way gets its own issue. A release is the exception: one issue, two pull requests.
+
 1. **Branch** from an up-to-date `dev`: `git fetch && git switch -c feat/<slug> --no-track origin/dev`.
 
    | Prefix | Use |
@@ -31,7 +33,7 @@
    cd web && npm run lint && npm run build  # if web/ changed
    ```
 
-4. **Open a pull request**: `git push -u origin HEAD && gh pr create --base dev`.
+4. **Open a pull request**: `git push -u origin HEAD && gh pr create --base dev`, with `Closes #<n>` in the body. GitHub then closes the issue on merge.
 5. **Merge** when CI is green: `gh pr merge --squash --delete-branch`. Only squash merges are allowed: one pull request becomes one commit, so its title must describe the whole change.
 
 If `dev` moved in the meantime, run `git fetch && git merge origin/dev` on your branch and push again.
