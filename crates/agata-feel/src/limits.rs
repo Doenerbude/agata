@@ -17,6 +17,9 @@ pub struct Limits {
     /// Work to resolve names with spaces or operator characters while
     /// compiling, in bytes of the known names that are looked at (ADR-0046).
     pub max_name_work: u64,
+    /// Size in bytes of a compiled regular expression, and of its source. Its
+    /// groups and classes may not be nested too deeply either.
+    pub max_regex_size: usize,
 }
 
 impl Default for Limits {
@@ -28,6 +31,7 @@ impl Default for Limits {
             max_value_depth: 128,
             max_value_weight: 4 * 1024 * 1024,
             max_name_work: 4 * 1024 * 1024,
+            max_regex_size: 1024 * 1024,
         }
     }
 }
@@ -42,6 +46,8 @@ pub enum LimitExceeded {
     ValueDepth,
     #[error("the expression builds a value that is too large")]
     ValueWeight,
+    #[error("a regular expression is too large or nested too deeply")]
+    RegexSize,
 }
 
 /// Takes `steps` from those that are left.
