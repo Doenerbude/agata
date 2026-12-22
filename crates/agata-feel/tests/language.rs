@@ -327,8 +327,8 @@ fn date_function() {
 }
 
 #[test]
-fn function_arity_and_named_arguments() {
-    use CompileErrorKind::{Syntax, Unsupported, WrongArguments};
+fn function_arity() {
+    use CompileErrorKind::{Syntax, WrongArguments};
     for (source, kind, span) in [
         ("date()", WrongArguments, 0..6),
         ("date(1, 2)", WrongArguments, 0..10),
@@ -338,9 +338,6 @@ fn function_arity_and_named_arguments() {
         ("time(1, 2, 3, 4, 5)", WrongArguments, 0..19),
         ("duration()", WrongArguments, 0..10),
         ("duration(1, 2)", WrongArguments, 0..14),
-        ("date(from: x)", Unsupported, 9..10),
-        ("date(year: 2017, month: 8, day: 30)", Unsupported, 9..10),
-        ("time(1, minute: 2, 3)", Unsupported, 14..15),
         ("date(1", Syntax, 6..6),
     ] {
         assert_eq!(fail(source), (kind, span), "{source}");
@@ -442,6 +439,130 @@ fn bad_arguments_give_null_and_a_warning() {
         assert!(message.contains(function), "{message}");
         assert!(!message.contains("secret"), "{message}");
     }
+}
+
+#[test]
+fn named_arguments_equal_positional_ones() {
+    for (named, positional) in [
+        (r#"date(from: "2026-01-02")"#, r#"date("2026-01-02")"#),
+        ("date(year: 2026, month: 1, day: 2)", "date(2026, 1, 2)"),
+        ("date(day: 2, year: 2026, month: 1)", "date(2026, 1, 2)"),
+        (r#"time(from: "10:20:30")"#, r#"time("10:20:30")"#),
+        ("time(second: 3, hour: 1, minute: 2)", "time(1, 2, 3)"),
+        (
+            r#"time(hour: 1, minute: 2, second: 3, offset: duration("PT1H"))"#,
+            r#"time(1, 2, 3, duration("PT1H"))"#,
+        ),
+        (
+            r#"date and time(from: "2026-01-02T10:00:00")"#,
+            r#"date and time("2026-01-02T10:00:00")"#,
+        ),
+        (
+            r#"date and time(time: time("10:00:00"), date: date(2026, 1, 2))"#,
+            r#"date and time(date(2026, 1, 2), time("10:00:00"))"#,
+        ),
+        (r#"duration(from: "P1D")"#, r#"duration("P1D")"#),
+        (
+            r#"years and months duration(to: date("2026-03-01"), from: date("2025-01-01"))"#,
+            r#"years and months duration(date("2025-01-01"), date("2026-03-01"))"#,
+        ),
+        ("not(negand: true)", "not(true)"),
+        (
+            "date( /* a */ year /* b */ : 2026,\n month\n: 1, day: 2)",
+            "date(2026, 1, 2)",
+        ),
+        ("[date(year: 2026, month: 1, day: 2)]", "[date(2026, 1, 2)]"),
+    ] {
+        let expected = run(positional);
+        assert_ne!(expected, Value::Null, "{positional}");
+        assert_eq!(run(named), expected, "{named}");
+    }
+}
+
+#[test]
+fn wrong_named_arguments_are_compile_errors() {
+    for (source, expected) in [
+        ("date(form: 1)", "`date` has no parameter `form`"),
+        ("now(from: 1)", "`now` has no parameter `from`"),
+        ("not(value: true)", "`not` has no parameter `value`"),
+        (
+            "date(year: 1, month: 2)",
+            "`date` needs the parameter `day`",
+        ),
+        (
+            "date and time(time: 1)",
+            "`date and time` needs the parameter `date`",
+        ),
+        (
+            "time(hour: 1, offset: null)",
+            "`time` needs the parameter `minute`",
+        ),
+        (
+            "date(year: 1, year: 2)",
+            "the parameter `year` is given twice",
+        ),
+        (
+            "date(from: 1, year: 2)",
+            "`date` does not take these parameters together",
+        ),
+        (
+            "date(year: 1, 2, 3)",
+            "named and positional arguments cannot be mixed",
+        ),
+        (
+            "date(1, month: 2, day: 3)",
+            "named and positional arguments cannot be mixed",
+        ),
+        (
+            "date(start position: 1)",
+            "`date` has no parameter `start position`",
+        ),
+    ] {
+        let e = compile(source, &Names::default(), &Limits::default()).unwrap_err();
+        assert_eq!(e.kind, CompileErrorKind::WrongArguments, "{source}");
+        assert_eq!(e.span, 0..source.len(), "{source}");
+        assert_eq!(e.to_string(), expected, "{source}");
+    }
+    assert_eq!(fail("date(from 1)").0, CompileErrorKind::Syntax);
+    assert_eq!(fail("date(from: )").0, CompileErrorKind::Syntax);
+    assert_eq!(fail("date(from: 1,)").0, CompileErrorKind::Syntax);
+    assert_eq!(fail("date(1 + from: 1)").0, CompileErrorKind::Syntax);
+    assert_eq!(fail("date(\"from\": 1)").0, CompileErrorKind::Syntax);
+    let e = compile("date(a\u{202E}: 1)", &Names::default(), &Limits::default());
+    assert!(!e.unwrap_err().to_string().contains('\u{202E}'));
+}
+
+/// Built-in names have spaces, so a misspelled one is several words.
+#[test]
+fn unknown_names_with_spaces_are_unknown_functions() {
+    for (source, name, span) in [
+        ("string lenght(x)", "string lenght", 0..13),
+        ("1 + upper  /* c */ case (x)", "upper case", 4..23),
+        ("day of week(x)", "day of week", 0..11),
+        ("not found(x)", "not found", 0..9),
+        ("years and months duraton(x, y)", "months duraton", 10..24),
+    ] {
+        let e = compile(source, &Names::default(), &Limits::default()).unwrap_err();
+        assert_eq!(e.kind, CompileErrorKind::UnknownFunction, "{source}");
+        assert_eq!(e.span, span, "{source}");
+        let message = format!("there is no function or operator `{name}`");
+        assert_eq!(e.to_string(), message);
+    }
+    // A mistyped operator looks the same.
+    let e = compile("x nad (y)", &Names::default(), &Limits::default()).unwrap_err();
+    assert_eq!(e.to_string(), "there is no function or operator `x nad`");
+    assert_eq!(fail("string lenght /* (x)").0, CompileErrorKind::Syntax);
+    // Without `(` it is no call.
+    for source in ["string lenght", "a b + (1)", "a instance of(b)"] {
+        assert_ne!(
+            fail(source).0,
+            CompileErrorKind::UnknownFunction,
+            "{source}"
+        );
+    }
+    let long = format!("{}(x)", "word ".repeat(500));
+    let e = compile(&long, &Names::default(), &Limits::default()).unwrap_err();
+    assert!(e.to_string().len() < 100, "{e}");
 }
 
 /// ADR-0038 point 1.
