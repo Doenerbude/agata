@@ -5,76 +5,172 @@ use crate::number::Number;
 use crate::temporal::{self, Date, DateTime, Now, TemporalError, Time, YearsMonthsDuration};
 use crate::value::Value;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Function {
-    Date,
-    Time,
-    DateAndTime,
-    Duration,
-    YearsAndMonthsDuration,
-    Now,
-    Today,
+/// A built-in function: one entry of [`FUNCTIONS`].
+#[derive(Debug)]
+pub(crate) struct Function {
+    pub(crate) name: &'static str,
+    pub(crate) signatures: &'static [Signature],
+    /// The value for positional arguments that one of the signatures accepts.
+    run: fn(&[Value], &Now) -> Result<Value, Failure>,
 }
 
-impl Function {
-    pub(crate) fn find(name: &str) -> Option<Self> {
-        match name {
-            "date" => Some(Self::Date),
-            "time" => Some(Self::Time),
-            "date and time" => Some(Self::DateAndTime),
-            "duration" => Some(Self::Duration),
-            "years and months duration" => Some(Self::YearsAndMonthsDuration),
-            "now" => Some(Self::Now),
-            "today" => Some(Self::Today),
-            _ => None,
-        }
-    }
+/// The parameters of one way to call a function, named as in DMN 1.3.
+#[derive(Debug)]
+pub(crate) struct Signature {
+    parameters: &'static [&'static str],
+    /// How many of the last parameters may be left out.
+    optional: usize,
+    /// The last parameter may be followed by more positional arguments.
+    variadic: bool,
+}
 
-    pub(crate) fn accepts(self, arguments: usize) -> bool {
-        match self {
-            Self::Date => matches!(arguments, 1 | 3),
-            Self::Time => matches!(arguments, 1 | 3 | 4),
-            Self::DateAndTime => matches!(arguments, 1 | 2),
-            Self::Duration => arguments == 1,
-            Self::YearsAndMonthsDuration => arguments == 2,
-            Self::Now | Self::Today => arguments == 0,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Date => "date",
-            Self::Time => "time",
-            Self::DateAndTime => "date and time",
-            Self::Duration => "duration",
-            Self::YearsAndMonthsDuration => "years and months duration",
-            Self::Now => "now",
-            Self::Today => "today",
-        }
-    }
-
-    /// The value of a call whose number of arguments is accepted.
-    pub(crate) fn apply(self, arguments: &[Value], now: &Now) -> Result<Value, Failure> {
-        match (self, arguments) {
-            (Self::Now, []) => Ok(now.date_time().clone().into()),
-            (Self::Today, []) => Ok(now.date_time().date().into()),
-            (Self::Date, [from]) => date(from),
-            (Self::Date, [year, month, day]) => {
-                Date::from_parts(whole(year)?, whole(month)?, whole(day)?)
-                    .map(Value::from)
-                    .ok_or(Failure::NO_VALUE)
-            }
-            (Self::Time, [from]) => time(from),
-            (Self::Time, [hour, minute, second]) => time_of(hour, minute, second, &Value::Null),
-            (Self::Time, [hour, minute, second, offset]) => time_of(hour, minute, second, offset),
-            (Self::DateAndTime, [Value::String(text)]) => Ok(text.parse::<DateTime>()?.into()),
-            (Self::DateAndTime, [date, time]) => date_and_time(date, time),
-            (Self::Duration, [Value::String(text)]) => Ok(temporal::duration(text)?),
-            (Self::YearsAndMonthsDuration, [from, to]) => {
+pub(crate) static FUNCTIONS: &[Function] = &[
+    Function {
+        name: "date",
+        signatures: &[
+            Signature::required(&["from"]),
+            Signature::required(&["year", "month", "day"]),
+        ],
+        run: |arguments, _| match arguments {
+            [from] => date(from),
+            [year, month, day] => Date::from_parts(whole(year)?, whole(month)?, whole(day)?)
+                .map(Value::from)
+                .ok_or(Failure::NO_VALUE),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "time",
+        signatures: &[
+            Signature::required(&["from"]),
+            Signature {
+                parameters: &["hour", "minute", "second", "offset"],
+                optional: 1,
+                variadic: false,
+            },
+        ],
+        run: |arguments, _| match arguments {
+            [from] => time(from),
+            [hour, minute, second] => time_of(hour, minute, second, &Value::Null),
+            [hour, minute, second, offset] => time_of(hour, minute, second, offset),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "date and time",
+        signatures: &[
+            Signature::required(&["from"]),
+            Signature::required(&["date", "time"]),
+        ],
+        run: |arguments, _| match arguments {
+            [Value::String(text)] => Ok(text.parse::<DateTime>()?.into()),
+            [date, time] => date_and_time(date, time),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "duration",
+        signatures: &[Signature::required(&["from"])],
+        run: |arguments, _| match arguments {
+            [Value::String(text)] => Ok(temporal::duration(text)?),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "years and months duration",
+        signatures: &[Signature::required(&["from", "to"])],
+        run: |arguments, _| match arguments {
+            [from, to] => {
                 Ok(YearsMonthsDuration::between(&local_date(from)?, &local_date(to)?).into())
             }
             _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "now",
+        signatures: &[Signature::required(&[])],
+        run: |_, now| Ok(now.date_time().clone().into()),
+    },
+    Function {
+        name: "today",
+        signatures: &[Signature::required(&[])],
+        run: |_, now| Ok(now.date_time().date().into()),
+    },
+];
+
+/// Why named arguments fit no signature.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NameError<'a> {
+    Unknown(&'a str),
+    Repeated(&'a str),
+    Missing(&'static str),
+    /// Each is a parameter, but not of the same signature.
+    Together,
+}
+
+/// For each position of the call, the index of the name in `names` that gives
+/// its argument. A variadic parameter takes one argument here.
+pub(crate) fn order<'a>(
+    signatures: &[Signature],
+    names: &[&'a str],
+) -> Result<Vec<usize>, NameError<'a>> {
+    for (i, &name) in names.iter().enumerate() {
+        if !signatures.iter().any(|s| s.parameters.contains(&name)) {
+            return Err(NameError::Unknown(name));
         }
+        // All names before are different parameters, so there are few.
+        if names[..i].contains(&name) {
+            return Err(NameError::Repeated(name));
+        }
+    }
+    let mut missing = None;
+    for signature in signatures {
+        if !names.iter().all(|n| signature.parameters.contains(n)) {
+            continue;
+        }
+        let order: Vec<_> = signature
+            .parameters
+            .iter()
+            .map_while(|p| names.iter().position(|n| n == p))
+            .collect();
+        // Only trailing parameters can be left out.
+        let needed = signature.parameters.len() - signature.optional;
+        if order.len() == names.len() && order.len() >= needed {
+            return Ok(order);
+        }
+        missing = missing.or(signature.parameters.get(order.len()));
+    }
+    Err(missing.map_or(NameError::Together, |p| NameError::Missing(p)))
+}
+
+impl Signature {
+    /// A signature whose parameters are all required.
+    pub(crate) const fn required(parameters: &'static [&'static str]) -> Self {
+        Self {
+            parameters,
+            optional: 0,
+            variadic: false,
+        }
+    }
+
+    fn accepts(&self, arguments: usize) -> bool {
+        let count = self.parameters.len();
+        arguments >= count - self.optional && (self.variadic || arguments <= count)
+    }
+}
+
+impl Function {
+    pub(crate) fn find(name: &str) -> Option<&'static Self> {
+        FUNCTIONS.iter().find(|f| f.name == name)
+    }
+
+    pub(crate) fn accepts(&self, arguments: usize) -> bool {
+        self.signatures.iter().any(|s| s.accepts(arguments))
+    }
+
+    /// The value of a call whose number of arguments is accepted.
+    pub(crate) fn apply(&self, arguments: &[Value], now: &Now) -> Result<Value, Failure> {
+        (self.run)(arguments, now)
     }
 }
 
@@ -95,8 +191,8 @@ impl Failure {
         reason: "has no value for these arguments",
     };
 
-    pub(crate) fn message(self, function: Function) -> String {
-        format!("`{}` {}", function.name(), self.reason)
+    pub(crate) fn message(self, function: &Function) -> String {
+        format!("`{}` {}", function.name, self.reason)
     }
 }
 
@@ -182,5 +278,52 @@ fn whole(value: &Value) -> Result<i64, Failure> {
     match value {
         Value::Number(n) => n.to_i64().ok_or(Failure::NO_VALUE),
         _ => Err(Failure::TYPE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPTIONAL: &[Signature] = &[Signature {
+        parameters: &["string", "start position", "length"],
+        optional: 1,
+        variadic: false,
+    }];
+
+    #[test]
+    fn optional_parameters_may_be_left_out() {
+        let accepted = [1, 2, 3, 4].map(|n| OPTIONAL[0].accepts(n));
+        assert_eq!(accepted, [false, true, true, false]);
+        let names = ["start position", "string"];
+        assert_eq!(order(OPTIONAL, &names), Ok(vec![1, 0]));
+        assert_eq!(
+            order(OPTIONAL, &["string", "length"]),
+            Err(NameError::Missing("start position"))
+        );
+    }
+
+    #[test]
+    fn variadic_parameters_take_more_positional_arguments() {
+        let signature = Signature {
+            parameters: &["list"],
+            optional: 0,
+            variadic: true,
+        };
+        let accepted = [0, 1, 2, 9].map(|n| signature.accepts(n));
+        assert_eq!(accepted, [false, true, true, true]);
+        assert_eq!(order(&[signature], &["list"]), Ok(vec![0]));
+    }
+
+    /// The order of the parameters is the order of the positional arguments,
+    /// so two signatures of one function never take the same number.
+    #[test]
+    fn signatures_of_a_function_differ_in_length() {
+        for function in FUNCTIONS {
+            for n in 0..10 {
+                let fitting = function.signatures.iter().filter(|s| s.accepts(n));
+                assert!(fitting.count() <= 1, "{} with {n}", function.name);
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::ast::Span;
+use crate::builtins::FUNCTIONS;
 use crate::names::{Names, identifier_len};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,13 +26,15 @@ const SYMBOLS: &[&str] = &[
 ];
 
 /// The built-in names with spaces (ADR-0038 point 1), and whether each is only
-/// a name when `(` follows. Otherwise its words keep their meaning, so that
-/// `date and time` can be a conjunction of two variables.
-const SPACED: &[(&str, bool)] = &[
-    ("date and time", true),
-    ("time offset", false),
-    ("years and months duration", true),
-];
+/// a name when `(` follows. Function names are: otherwise their words keep
+/// their meaning, so that `date and time` can be a conjunction of two
+/// variables.
+fn spaced_names() -> impl Iterator<Item = (&'static str, bool)> {
+    let functions = FUNCTIONS.iter().map(|f| (f.name, true));
+    functions
+        .filter(|(name, _)| name.contains(' '))
+        .chain([("time offset", false)])
+}
 
 #[derive(Debug)]
 pub(crate) struct LexError {
@@ -116,7 +119,7 @@ impl<'s> Lexer<'s> {
     /// A gap between words is read once for each name that reaches it, so the
     /// time stays linear in the length of the source.
     fn built_in(&self, first: &str) -> Option<(&'static str, usize)> {
-        SPACED.iter().find_map(|&(name, only_call)| {
+        spaced_names().find_map(|(name, only_call)| {
             let mut words = name.split(' ');
             if words.next() != Some(first) {
                 return None;
@@ -285,6 +288,44 @@ impl<'s> Lexer<'s> {
         }
         self.pos += len;
         u32::from_str_radix(digits, 16).ok()
+    }
+
+    /// The words from `from` on, joined by one space, and the offset after the
+    /// last one, if `symbol` follows them. A word that `ends` accepts ends them.
+    pub(crate) fn words_before(
+        &self,
+        from: usize,
+        symbol: char,
+        ends: fn(&str) -> bool,
+    ) -> Option<(String, usize)> {
+        let mut ahead = Lexer {
+            source: self.source,
+            pos: from,
+            name_work: 0,
+        };
+        let mut words = Vec::new();
+        let mut end = from;
+        loop {
+            // An unclosed comment is reported when the lexer gets there.
+            ahead.skip_blank().ok()?;
+            let rest = ahead.rest();
+            let word = &rest[..identifier_len(rest)];
+            if word.is_empty() || ends(word) {
+                break;
+            }
+            words.push(word);
+            ahead.pos += word.len();
+            end = ahead.pos;
+        }
+        (!words.is_empty() && ahead.rest().starts_with(symbol)).then(|| (words.join(" "), end))
+    }
+
+    /// Reads the name of a named argument, up to its `:`. It may have several
+    /// words, such as `start position`. Reads nothing if there is none.
+    pub(crate) fn parameter_name(&mut self) -> Option<String> {
+        let (name, end) = self.words_before(self.pos, ':', |_| false)?;
+        self.pos = end;
+        Some(name)
     }
 
     /// Reads a context key that is not a string: everything up to the `:`.

@@ -20,7 +20,7 @@ pub(crate) struct Node {
 pub(crate) enum NodeKind {
     Literal(Value),
     Variable(Arc<str>),
-    Call(Function, Vec<Node>),
+    Call(&'static Function, Vec<Node>),
     /// `a.b.c`: a base and at least one key.
     Path(Box<Node>, Vec<Arc<str>>),
     List(Vec<Node>),

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, RangeNode, Span, Test};
-use crate::builtins::Function;
+use crate::builtins::{Function, NameError, Signature, order};
 use crate::eval::Expr;
 use crate::lexer::{LexError, Lexer, Token};
 use crate::limits::Limits;
@@ -87,6 +87,22 @@ const RESERVED: &[&str] = &[
     "external",
 ];
 
+/// `not` has a node of its own, so it is no entry of the table of functions.
+const NOT: &[Signature] = &[Signature::required(&["negand"])];
+
+/// The arguments of a call as written.
+enum Arguments {
+    Positional(Vec<Node>),
+    /// Each with the name of its parameter.
+    Named(Vec<(String, Node)>),
+    Mixed,
+}
+
+/// Whether `word` cannot be part of a function name that the user meant.
+fn ends_function_name(word: &str) -> bool {
+    word == "instance" || RESERVED.contains(&word)
+}
+
 struct Parser<'s> {
     lexer: Lexer<'s>,
     names: Names,
@@ -126,6 +142,11 @@ fn error(kind: CompileErrorKind, span: &Span, message: impl Into<String>) -> Com
         span: span.start as usize..span.end as usize,
         message: message.into(),
     }
+}
+
+fn unknown_function(name: &str, span: &Span) -> CompileError {
+    let message = format!("there is no function `{}`", quote_name(name));
+    error(CompileErrorKind::UnknownFunction, span, message)
 }
 
 impl From<LexError> for CompileError {
@@ -525,6 +546,7 @@ impl Parser<'_> {
             return Err(self.unexpected("a value"));
         }
         self.advance()?;
+        self.spaced_call(span.start)?;
         if let Some(value) = literal {
             return Ok(self.node(span.start, NodeKind::Literal(value)));
         }
@@ -532,7 +554,7 @@ impl Parser<'_> {
             return Ok(self.node(span.start, NodeKind::Variable(name.clone())));
         }
         if **name == *"not" {
-            let mut arguments = self.arguments()?;
+            let mut arguments = self.call_arguments(span.start, name, NOT)?;
             return match (arguments.pop(), arguments.is_empty()) {
                 (Some(argument), true) => {
                     Ok(self.node(span.start, NodeKind::Not(Box::new(argument))))
@@ -541,10 +563,9 @@ impl Parser<'_> {
             };
         }
         let Some(function) = Function::find(name) else {
-            let message = format!("there is no function `{}`", quote_name(name));
-            return Err(error(CompileErrorKind::UnknownFunction, &span, message));
+            return Err(unknown_function(name, &span));
         };
-        let arguments = self.arguments()?;
+        let arguments = self.call_arguments(span.start, name, function.signatures)?;
         if !function.accepts(arguments.len()) {
             let count = arguments.len();
             let plural = if count == 1 { "" } else { "s" };
@@ -554,25 +575,85 @@ impl Parser<'_> {
         Ok(self.node(span.start, NodeKind::Call(function, arguments)))
     }
 
-    /// The arguments of a call, from `(` to `)`.
-    fn arguments(&mut self) -> Result<Vec<Node>, CompileError> {
-        self.expect("(")?;
-        self.bracketed(|p| {
-            let mut arguments = Vec::new();
-            if p.eat(")")? {
-                return Ok(arguments);
+    /// Two names in a row are an error. If `(` follows the words, they are
+    /// meant as a function name with spaces: says that it does not exist.
+    fn spaced_call(&self, start: u32) -> Result<(), CompileError> {
+        if !matches!(&self.token, Token::Name(next) if !ends_function_name(next)) {
+            return Ok(());
+        }
+        let words = self
+            .lexer
+            .words_before(start as usize, '(', ends_function_name);
+        match words {
+            // The end is inside the source, whose length fits in `u32`.
+            Some((name, end)) => Err(unknown_function(&name, &(start..end as u32))),
+            None => Ok(()),
+        }
+    }
+
+    /// The arguments of the call of `name` that starts at `start`, in the
+    /// order of its parameters.
+    fn call_arguments(
+        &mut self,
+        start: u32,
+        name: &str,
+        signatures: &[Signature],
+    ) -> Result<Vec<Node>, CompileError> {
+        let named = match self.arguments()? {
+            Arguments::Positional(arguments) => return Ok(arguments),
+            Arguments::Named(named) => named,
+            Arguments::Mixed => {
+                let message = "named and positional arguments cannot be mixed";
+                return Err(self.wrong_arguments(start, message));
             }
-            loop {
-                arguments.push(p.expression()?);
-                if p.at(":") {
-                    return Err(p.unsupported("named arguments"));
+        };
+        let (names, nodes): (Vec<_>, Vec<_>) = named.into_iter().unzip();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let order = order(signatures, &names).map_err(|e| {
+            let message = match e {
+                NameError::Unknown(p) => {
+                    format!("`{name}` has no parameter `{}`", quote_name(p))
                 }
-                if !p.eat(",")? {
+                NameError::Repeated(p) => {
+                    format!("the parameter `{}` is given twice", quote_name(p))
+                }
+                NameError::Missing(p) => format!("`{name}` needs the parameter `{p}`"),
+                NameError::Together => format!("`{name}` does not take these parameters together"),
+            };
+            self.wrong_arguments(start, message)
+        })?;
+        // `order` names each argument once.
+        let mut nodes: Vec<_> = nodes.into_iter().map(Some).collect();
+        Ok(order.into_iter().filter_map(|i| nodes[i].take()).collect())
+    }
+
+    /// The arguments of a call, from `(` to `)`.
+    fn arguments(&mut self) -> Result<Arguments, CompileError> {
+        self.bracketed(|p| {
+            let mut positional = Vec::new();
+            let mut named = Vec::new();
+            // The current token is `(` or `,`.
+            loop {
+                let name = p.lexer.parameter_name();
+                p.advance()?;
+                if let Some(name) = name {
+                    p.expect(":")?;
+                    named.push((name, p.expression()?));
+                } else if positional.is_empty() && named.is_empty() && p.at(")") {
+                    break;
+                } else {
+                    positional.push(p.expression()?);
+                }
+                if !p.at(",") {
                     break;
                 }
             }
             p.expect(")")?;
-            Ok(arguments)
+            Ok(match (positional.is_empty(), named.is_empty()) {
+                (_, true) => Arguments::Positional(positional),
+                (true, false) => Arguments::Named(named),
+                (false, false) => Arguments::Mixed,
+            })
         })
     }
 

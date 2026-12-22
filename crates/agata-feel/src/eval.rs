@@ -175,7 +175,7 @@ impl Evaluator<'_> {
                     .iter()
                     .map(|argument| self.eval(argument))
                     .collect::<Eval<Vec<_>>>()?;
-                self.call(node, *function, &arguments)
+                self.call(node, function, &arguments)
             }
             NodeKind::Path(base, keys) => {
                 let mut value = self.eval(base)?;
@@ -290,7 +290,7 @@ impl Evaluator<'_> {
         }
     }
 
-    fn call(&mut self, node: &Node, function: Function, arguments: &[Value]) -> Eval {
+    fn call(&mut self, node: &Node, function: &Function, arguments: &[Value]) -> Eval {
         // Every function with a single string parses it, byte by byte.
         if let [Value::String(text)] = arguments {
             self.pay(text.len())?;
