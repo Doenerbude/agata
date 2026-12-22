@@ -420,6 +420,7 @@ mod tests {
     #[test]
     fn quotients_are_rounded_once() {
         let texts = [
+            "0",
             "1",
             "-3",
             "7",
@@ -437,6 +438,10 @@ mod tests {
         for a in texts {
             for b in texts {
                 let (a, b) = (n(a), n(b));
+                if b.is_zero() {
+                    assert_eq!(a.checked_div(&b), None);
+                    continue;
+                }
                 assert_eq!(a.checked_div(&b), Number::new(&a.0 / &b.0), "{a:?} / {b:?}");
             }
         }
@@ -520,6 +525,11 @@ mod tests {
         assert_eq!(pow("2", "10"), Some(n("1024")));
         assert_eq!(pow("2", "-2"), Some(n("0.25")));
         assert_eq!(pow("-3", "3"), Some(n("-27")));
+        assert_eq!(pow("-3", "-3"), n("-1").checked_div(&n("27")));
+        assert_eq!(
+            pow("1.234567890123456789012345678901234", "-3"),
+            Some(n("0.5314410143489072597152206260044985"))
+        );
         assert_eq!(pow("0", "0"), Some(n("1")));
         assert_eq!(pow("0", "-1"), None);
         assert_eq!(pow("4", "0.5"), Some(n("2")));
