@@ -482,8 +482,12 @@ impl Evaluator<'_> {
             now: self.cx.now,
             limits: self.cx.limits,
             steps: &mut self.steps,
+            selects: false,
         };
-        match function.apply(arguments, &mut call) {
+        let result = function.apply(arguments, &mut call);
+        let selects = call.selects;
+        match result {
+            Ok(value) if selects => Ok(value),
             // `string` of a string is that string: nothing is built, and
             // a large input alone does not count (ADR-0037).
             Ok(Value::String(value)) if matches!(arguments, [Value::String(a)] if Arc::ptr_eq(a, &value)) => {
