@@ -12,6 +12,10 @@ use crate::value::{Bound, Value};
 /// repeat this work without limit, so long names are not free.
 const NAME_BYTES_PER_STEP: usize = 64;
 
+/// Keys that one step pays for in the search of a context. In a large one, each
+/// of them has to be fetched from memory.
+const COMPARISONS_PER_STEP: usize = 4;
+
 type Other = fn(&Value, &Value) -> Answer;
 
 /// The steps that are left.
@@ -36,10 +40,12 @@ impl Steps {
     }
 
     /// Pays for finding `key` among the sorted keys of a context with this many
-    /// entries: up to this many of them are compared with it.
+    /// entries: for the search in a large one, and for a long key in each
+    /// comparison. The step of the operation covers a small one.
     pub(crate) fn pay_lookup(&mut self, key: &str, entries: usize) -> Result<(), LimitExceeded> {
         let comparisons = entries.next_power_of_two().ilog2() as usize + 1;
-        self.pay(key.len().saturating_mul(comparisons))
+        let bytes = (key.len() / NAME_BYTES_PER_STEP).saturating_mul(comparisons);
+        self.pay(bytes.saturating_add(comparisons / COMPARISONS_PER_STEP))
     }
 
     /// Equality (DMN 1.3 table 42): `null` equals only `null`; other values
