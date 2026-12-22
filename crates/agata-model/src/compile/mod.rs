@@ -230,6 +230,48 @@ enum Slot {
     Expression(usize, usize),
 }
 
+/// The merged text of `node`, and the offset to which a position inside that
+/// text is added, so that its first non-blank character is where the document
+/// has it. `None` if the node has no text.
+fn text_of(node: roxmltree::Node<'_, '_>) -> (String, Option<usize>) {
+    let mut text = String::new();
+    let mut start = None;
+    for t in node.children().filter(|n| n.is_text()) {
+        start.get_or_insert(t.range().start);
+        text.push_str(t.text().unwrap_or_default());
+    }
+    let blank = text.len() - text.trim_start().len();
+    let start =
+        start.map(|start| content_start(node.document().input_text(), start).saturating_sub(blank));
+    (text, start)
+}
+
+/// The offset of the first non-blank character of the text at or after `at`
+/// in the raw document, past CDATA markers, comments and instructions.
+fn content_start(input: &str, mut at: usize) -> usize {
+    loop {
+        let rest = input.get(at..).unwrap_or_default();
+        let trimmed = rest.trim_start();
+        at += rest.len() - trimmed.len();
+        let skip = |end: &str| trimmed.find(end).map(|i| i + end.len());
+        let length = if trimmed.starts_with("<![CDATA[") {
+            Some("<![CDATA[".len())
+        } else if trimmed.starts_with("]]>") {
+            Some("]]>".len())
+        } else if trimmed.starts_with("<!--") {
+            skip("-->")
+        } else if trimmed.starts_with("<?") {
+            skip("?>")
+        } else {
+            None
+        };
+        match length {
+            Some(length) => at += length,
+            None => return at,
+        }
+    }
+}
+
 /// Compiles every executable process of `doc`.
 pub(crate) fn compile(
     doc: &roxmltree::Document<'_>,

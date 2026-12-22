@@ -10,7 +10,7 @@ FEEL is the only executed language (ADR-0011). Camunda 7 models use JUEL (`${…
 
 ## Decision
 
-Every expression-capable value becomes an `Expression { dialect: Literal | Feel | Juel, source, owner, offset, line }` in the expression table (ADR-0022). `offset` is the byte offset in the document where `source` starts, after any `=`. For values that contain XML entity escapes, this offset is approximate. M1 neither evaluates nor translates expressions.
+Every expression-capable value becomes an `Expression { dialect: Literal | Feel | Juel, source, owner, offset, line, column }` in the expression table (ADR-0022). `offset` is the byte offset in the document where `source` starts, after any `=`. For values that contain XML entity escapes, this offset is approximate. M1 neither evaluates nor translates expressions.
 
 **Value fields.** These may be literal or expression: assignee, each candidate user and group item, due and follow-up date, priority, `formKey`, `formRef`, `formRefVersion`, `camunda:topic`, `taskPriority`, `decisionRef` with its version and tenant, `failedJobRetryTimeCycle`. M1b adds timers, `calledElement` with its version, versionTag and tenant, `in businessKey`, `sourceExpression`, message `name`, `errorMessage` and `camunda:collection`. The rules are checked in this order:
 

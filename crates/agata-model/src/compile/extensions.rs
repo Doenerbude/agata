@@ -3,9 +3,9 @@
 
 use roxmltree::{Children, Node};
 
-use super::Sink;
 use super::process::Context;
 use super::tasks::{Content, Tc};
+use super::{Sink, text_of};
 use crate::diagnostics::{Code, quote};
 use crate::expr::ExprId;
 use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
@@ -75,6 +75,7 @@ pub(super) fn compile(
             "properties" => tc.properties(child, &mut out.properties),
             "failedJobRetryTimeCycle" => {
                 let (text, base) = text_of(child);
+                let base = base.unwrap_or_else(|| child.range().start);
                 let vendor = vendor_of(child);
                 out.retry_time_cycle = tc.classify(
                     Content::FreeText,
@@ -130,17 +131,6 @@ fn io_allowed(behavior: &Behavior) -> (bool, bool) {
 
 fn vendor_of(node: Node<'_, '_>) -> Option<VendorNs> {
     node.tag_name().namespace().and_then(VendorNs::from_uri)
-}
-
-/// The text of `node` (merged) and the offset where it starts.
-fn text_of(node: Node<'_, '_>) -> (String, usize) {
-    let mut text = String::new();
-    let mut start = None;
-    for t in node.children().filter(|n| n.is_text()) {
-        start.get_or_insert(t.range().start);
-        text.push_str(t.text().unwrap_or_default());
-    }
-    (text, start.unwrap_or_else(|| node.range().start))
 }
 
 /// An open `list` or `map` while its items are read.
@@ -420,6 +410,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             .filter(|n| n.is_element() && vendor_of(*n).is_some());
         let Some(first) = nested.next() else {
             let (text, base) = text_of(node);
+            let base = base.unwrap_or_else(|| node.range().start);
             let value = self
                 .classify(
                     Content::FreeText,

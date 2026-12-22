@@ -51,7 +51,7 @@ pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, Com
         });
     }
     let mut parser = Parser {
-        lexer: Lexer::new(source),
+        lexer: Lexer::new(source, limits.max_name_work),
         names: names.clone(),
         token: Token::End,
         span: 0..0,
@@ -129,7 +129,12 @@ fn error(kind: CompileErrorKind, span: &Span, message: impl Into<String>) -> Com
 
 impl From<LexError> for CompileError {
     fn from(e: LexError) -> Self {
-        error(CompileErrorKind::Syntax, &e.span, e.message)
+        let kind = if e.limit {
+            CompileErrorKind::Limit
+        } else {
+            CompileErrorKind::Syntax
+        };
+        error(kind, &e.span, e.message)
     }
 }
 
@@ -198,8 +203,10 @@ impl Parser<'_> {
     }
 
     fn node(&self, start: u32, kind: impl Into<NodeKind>) -> Node {
+        let mut kind = kind.into();
+        kind.shrink();
         Node {
-            kind: kind.into(),
+            kind,
             span: start..self.previous_end,
         }
     }
@@ -661,7 +668,8 @@ impl Parser<'_> {
                 Some((text, span)) => {
                     let key = normalize(text);
                     // Later entries and paths can refer to this name.
-                    self.names.insert(&key);
+                    let work = self.names.add(&key);
+                    self.lexer.charge(work)?;
                     self.advance()?;
                     (key.into(), span)
                 }

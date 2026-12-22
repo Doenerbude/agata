@@ -38,6 +38,22 @@ pub(crate) enum NodeKind {
     If(Box<(Node, Node, Node)>),
 }
 
+impl NodeKind {
+    /// Gives back unused capacity: a compiled expression is kept.
+    pub(crate) fn shrink(&mut self) {
+        match self {
+            Self::Call(_, nodes) | Self::List(nodes) | Self::And(nodes) | Self::Or(nodes) => {
+                nodes.shrink_to_fit();
+            }
+            Self::Path(_, keys) => keys.shrink_to_fit(),
+            Self::Context(entries) => entries.shrink_to_fit(),
+            Self::Arithmetic(_, rest) => rest.shrink_to_fit(),
+            Self::In(_, tests) => tests.shrink_to_fit(),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RangeNode {
     pub(crate) start: BoundNode,

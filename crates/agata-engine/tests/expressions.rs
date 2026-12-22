@@ -97,9 +97,7 @@ fn columns_count_utf16_units() {
 }
 
 #[test]
-fn all_errors_are_reported_together_in_document_order() {
-    // The flow condition is compiled by the parser before or after the
-    // tasks; the report follows the document.
+fn all_errors_are_reported_together() {
     let found = errors(&[task("A", "=1 +"), task("B", "=ok"), task("C", "=nope()")].join("\n"));
     let ids: Vec<_> = found.iter().map(|d| d.element_id.as_deref()).collect();
     assert_eq!(ids, [Some("A"), Some("C")]);
@@ -124,6 +122,63 @@ fn number_of_diagnostics_is_limited() {
             Code::TooManyDiagnostics
         ]
     );
+}
+
+/// The parser lists the expressions of elements before those of flows, so
+/// the report has to sort them.
+#[test]
+fn errors_are_reported_in_document_order() {
+    let tasks = [
+        r#"<bpmn:sequenceFlow id="C" sourceRef="T" targetRef="E">"#,
+        r#"<bpmn:conditionExpression>=(</bpmn:conditionExpression>"#,
+        "</bpmn:sequenceFlow>",
+        &task("T", "=("),
+        r#"<bpmn:endEvent id="E"/>"#,
+        r#"<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#,
+    ]
+    .join("\n");
+    let ids = |max_diagnostics| {
+        let options = ExprOptions {
+            max_diagnostics,
+            ..ExprOptions::default()
+        };
+        compile_expressions(&process(&tasks), &options)
+            .1
+            .into_iter()
+            .map(|d| d.element_id)
+            .collect::<Vec<_>>()
+    };
+    let (flow, task) = (Some("C".to_owned()), Some("T".to_owned()));
+    assert_eq!(ids(200), [flow.clone(), task]);
+    assert_eq!(ids(1), [flow, None]);
+}
+
+/// NFR-15: the FEEL source of one process has a limit.
+#[test]
+fn total_source_of_a_process_is_limited() {
+    let p = process(
+        &[
+            task("A", "=aaaa"),
+            task("B", "=bbbb"),
+            task("C", "=cccc"),
+            task("D", "=("),
+            task("L", "a literal"),
+        ]
+        .join("\n"),
+    );
+    let options = ExprOptions {
+        max_total_source: 8,
+        ..ExprOptions::default()
+    };
+    let (table, found) = compile_expressions(&p, &options);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, Code::FeelLimit);
+    assert_eq!(found[0].element_id.as_deref(), Some("C"));
+    let entry = |i| table.get(agata_model::expr::ExprId(i));
+    assert!(matches!(entry(1), Some(CompiledExpression::Feel(_))));
+    assert!(matches!(entry(2), Some(CompiledExpression::Failed)));
+    assert!(matches!(entry(3), Some(CompiledExpression::Failed)));
+    assert!(matches!(entry(4), Some(CompiledExpression::Literal(_))));
 }
 
 /// NFR-15: input in a message is cut and cannot steer a terminal.

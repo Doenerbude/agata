@@ -6,7 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
-- The FEEL expressions of a process model can be compiled, and all their mistakes are reported together with element ID, line and column (`feel-syntax`, `feel-unknown-function`, `feel-wrong-arguments`, `feel-unsupported`, `feel-limit`). Deployment will use this from M4 on; JUEL is not translated yet (#24).
+- The FEEL expressions of a process model can be compiled, and all their mistakes are reported together with element ID, line and column (`feel-syntax`, `feel-unknown-function`, `feel-wrong-arguments`, `feel-unsupported`, `feel-limit`). Deployment will use this from M4 on; JUEL is not translated yet. The size of the FEEL sources of a process, the work to resolve names and the number of reported errors are limited (ADR-0046). The position of an expression in a CDATA section or after CRLF line breaks is exact (#24).
 - FEEL expressions support dates, times and durations: `@"…"` literals, `date`, `time`, `date and time`, `duration`, `years and months duration`, `now` and `today`, with comparison, arithmetic and properties such as `.year` (#9).
 
 ### Changed

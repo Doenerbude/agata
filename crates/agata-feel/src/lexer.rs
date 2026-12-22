@@ -37,17 +37,38 @@ const SPACED: &[(&str, bool)] = &[
 pub(crate) struct LexError {
     pub(crate) span: Span,
     pub(crate) message: &'static str,
+    /// A limit was exceeded; the source may be well formed.
+    pub(crate) limit: bool,
 }
 
 pub(crate) struct Lexer<'s> {
     source: &'s str,
     pos: usize,
+    /// What is left of `Limits::max_name_work`.
+    name_work: u64,
 }
 
 impl<'s> Lexer<'s> {
     /// `source` must be shorter than 4 GiB.
-    pub(crate) fn new(source: &'s str) -> Self {
-        Self { source, pos: 0 }
+    pub(crate) fn new(source: &'s str, name_work: u64) -> Self {
+        Self {
+            source,
+            pos: 0,
+            name_work,
+        }
+    }
+
+    /// Takes `work` from the budget for resolving names.
+    pub(crate) fn charge(&mut self, work: u64) -> Result<(), LexError> {
+        let Some(left) = self.name_work.checked_sub(work) else {
+            return Err(LexError {
+                span: self.span_from(self.pos),
+                message: "the expression needs too much work to resolve its names",
+                limit: true,
+            });
+        };
+        self.name_work = left;
+        Ok(())
     }
 
     fn rest(&self) -> &'s str {
@@ -62,6 +83,7 @@ impl<'s> Lexer<'s> {
         Err(LexError {
             span: self.span_from(start),
             message,
+            limit: false,
         })
     }
 
@@ -102,6 +124,7 @@ impl<'s> Lexer<'s> {
             let mut ahead = Lexer {
                 source: self.source,
                 pos: self.pos + first.len(),
+                name_work: 0,
             };
             for word in words {
                 // An unclosed comment is reported when the lexer gets there.
@@ -152,6 +175,7 @@ impl<'s> Lexer<'s> {
             }
         } else if let len @ 1.. = identifier_len(rest) {
             let identifier = &rest[..len];
+            self.charge(names.match_work(identifier))?;
             let (name, len) = names
                 .longest_match(identifier, rest)
                 .into_iter()

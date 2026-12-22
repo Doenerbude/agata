@@ -4,16 +4,24 @@
 //! [`CompiledProcess`] into a parallel table and reports every mistake in it
 //! (DEP-3, ADR-0036). Nothing is evaluated here.
 
+use std::collections::BTreeMap;
+
 use agata_feel::{CompileError, CompileErrorKind, Expr, Limits, Names};
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 
 /// How to compile the expressions of a process.
+///
+/// The caps apply to one process. A caller that compiles several processes,
+/// such as those of one deployment, must share them out.
 #[derive(Debug, Clone)]
 pub struct ExprOptions {
     /// Limits for each FEEL expression (ADR-0037).
     pub limits: Limits,
+    /// Total length in bytes of the FEEL sources of the process. When it is
+    /// reached, `feel-limit` is reported and no further FEEL is compiled.
+    pub max_total_source: usize,
     /// Errors reported before `too-many-diagnostics`.
     pub max_diagnostics: usize,
 }
@@ -22,6 +30,7 @@ impl Default for ExprOptions {
     fn default() -> Self {
         Self {
             limits: Limits::default(),
+            max_total_source: 1024 * 1024,
             max_diagnostics: 200,
         }
     }
@@ -70,7 +79,9 @@ pub fn compile_expressions(
 ) -> (CompiledExpressions, Vec<Diagnostic>) {
     // A name in a process model is one identifier (ADR-0038 point 1).
     let names = Names::default();
-    let mut diagnostics = Vec::new();
+    let mut report = Report::new(options.max_diagnostics);
+    // `None` once the total source limit is reached.
+    let mut source_left = Some(options.max_total_source);
     let entries = process
         .expressions
         .iter()
@@ -78,62 +89,128 @@ pub fn compile_expressions(
             Dialect::Literal => CompiledExpression::Literal(expression.source.clone()),
             Dialect::Juel => CompiledExpression::NotTranslated,
             Dialect::Feel => {
+                let Some(left) = source_left else {
+                    return CompiledExpression::Failed;
+                };
+                source_left = left.checked_sub(expression.source.len());
+                if source_left.is_none() {
+                    let message = format!(
+                        "the FEEL expressions of the process are longer than {} bytes",
+                        options.max_total_source
+                    );
+                    report.add(process, expression, Code::FeelLimit, &message, 0);
+                    return CompiledExpression::Failed;
+                }
                 match agata_feel::compile(&expression.source, &names, &options.limits) {
                     Ok(compiled) => CompiledExpression::Feel(compiled),
                     Err(error) => {
-                        diagnostics.push(diagnostic(process, expression, &error));
+                        report.compile_error(process, expression, &error);
                         CompiledExpression::Failed
                     }
                 }
             }
         })
         .collect();
-    diagnostics.sort_by_key(|d| (d.line, d.column));
-    if diagnostics.len() > options.max_diagnostics {
-        diagnostics.truncate(options.max_diagnostics);
-        diagnostics.push(Diagnostic {
-            severity: Severity::Error,
-            code: Code::TooManyDiagnostics,
-            message: "there are more errors; only the first ones are listed".to_owned(),
-            element_id: None,
-            line: None,
-            column: None,
-        });
-    }
-    (CompiledExpressions { entries }, diagnostics)
+    (CompiledExpressions { entries }, report.finish())
 }
 
-fn diagnostic(
-    process: &CompiledProcess,
-    expression: &Expression,
-    error: &CompileError,
-) -> Diagnostic {
-    let code = match error.kind {
-        CompileErrorKind::UnknownFunction => Code::FeelUnknownFunction,
-        CompileErrorKind::WrongArguments => Code::FeelWrongArguments,
-        CompileErrorKind::Unsupported => Code::FeelUnsupported,
-        CompileErrorKind::Limit => Code::FeelLimit,
-        // `CompileErrorKind` may grow.
-        _ => Code::FeelSyntax,
-    };
-    let element_id = match expression.owner {
-        Owner::Process => Some(process.key.clone()),
-        Owner::Element(idx) => process.get_element(idx).map(|e| e.id.clone()),
-        Owner::Flow(idx) => process.get_flow(idx).map(|f| f.id.clone()),
-    };
-    let (line, column) = position(expression, error.span.start);
-    Diagnostic {
-        severity: Severity::Error,
-        code,
-        message: quote(&error.message),
-        element_id,
-        line: Some(line),
-        column: Some(column),
+/// The first errors in document order, at most `max` of them.
+struct Report {
+    max: usize,
+    /// Keyed by line, column and order of arrival.
+    first: BTreeMap<(u32, u32, usize), Diagnostic>,
+    count: usize,
+}
+
+impl Report {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            first: BTreeMap::new(),
+            count: 0,
+        }
+    }
+
+    fn compile_error(
+        &mut self,
+        process: &CompiledProcess,
+        expression: &Expression,
+        error: &CompileError,
+    ) {
+        let code = match error.kind {
+            CompileErrorKind::UnknownFunction => Code::FeelUnknownFunction,
+            CompileErrorKind::WrongArguments => Code::FeelWrongArguments,
+            CompileErrorKind::Unsupported => Code::FeelUnsupported,
+            CompileErrorKind::Limit => Code::FeelLimit,
+            // `CompileErrorKind` may grow.
+            _ => Code::FeelSyntax,
+        };
+        self.add(process, expression, code, &error.message, error.span.start);
+    }
+
+    /// Adds an error at byte `at` of the source of `expression`.
+    fn add(
+        &mut self,
+        process: &CompiledProcess,
+        expression: &Expression,
+        code: Code,
+        message: &str,
+        at: usize,
+    ) {
+        let (line, column) = position(expression, at);
+        let key = (line, column, self.count);
+        self.count += 1;
+        let full = self.first.len() >= self.max;
+        if full
+            && self
+                .first
+                .last_key_value()
+                .is_none_or(|(last, _)| key > *last)
+        {
+            return;
+        }
+        let element_id = match expression.owner {
+            Owner::Process => Some(process.key.clone()),
+            Owner::Element(idx) => process.get_element(idx).map(|e| e.id.clone()),
+            Owner::Flow(idx) => process.get_flow(idx).map(|f| f.id.clone()),
+        };
+        self.first.insert(
+            key,
+            Diagnostic {
+                severity: Severity::Error,
+                code,
+                message: quote(message),
+                element_id,
+                line: Some(line),
+                column: Some(column),
+            },
+        );
+        if full {
+            self.first.pop_last();
+        }
+    }
+
+    fn finish(self) -> Vec<Diagnostic> {
+        let dropped = self.count > self.first.len();
+        let mut diagnostics: Vec<_> = self.first.into_values().collect();
+        if dropped {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: Code::TooManyDiagnostics,
+                message: "there are more errors; only the first ones are listed".to_owned(),
+                element_id: None,
+                line: None,
+                column: None,
+            });
+        }
+        diagnostics
     }
 }
 
-/// Line and UTF-16 column of byte `at` of the source. Approximate if the
-/// document writes the source with XML escapes (ADR-0023).
+/// Line and UTF-16 column of byte `at` of the source. Approximate
+/// (ADR-0023) if the document writes the source with XML escapes, splits it
+/// with CDATA sections or comments, or has it in an attribute with line
+/// breaks or `&#10;`.
 fn position(expression: &Expression, at: usize) -> (u32, u32) {
     let mut at = at.min(expression.source.len());
     while !expression.source.is_char_boundary(at) {
