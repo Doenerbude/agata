@@ -15,7 +15,7 @@ use crate::value::{BASE_WEIGHT, Bound, Context, List, Range, Value};
 
 /// Warnings kept per evaluation. Further ones are dropped, and one of the kind
 /// [`WarningKind::Truncated`] follows the kept ones.
-const MAX_WARNINGS: usize = 32;
+pub const MAX_WARNINGS: usize = 32;
 
 /// Gives an expression its variables.
 pub trait Variables {

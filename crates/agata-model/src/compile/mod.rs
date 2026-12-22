@@ -14,9 +14,8 @@ use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use crate::ParsedBpmn;
-use crate::diagnostics::{
-    Code, Collector, Diagnostic, ParseError, Severity, is_unsafe_char, quote,
-};
+use crate::diagnostics::{Code, Collector, Diagnostic, ParseError, Severity, quote};
+use crate::identifier;
 use crate::model::CompiledProcess;
 use crate::options::ParseOptions;
 use crate::xml::positions;
@@ -194,7 +193,7 @@ impl Sink {
 }
 
 /// Reports `invalid-attribute` if `value` has a character that
-/// [`is_unsafe_char`] rejects. Returns whether it is safe.
+/// [`identifier::unsafe_char`] rejects. Returns whether it is safe.
 fn check_identifier(
     sink: &mut Sink,
     element_id: Option<&str>,
@@ -202,7 +201,7 @@ fn check_identifier(
     value: &str,
     at: usize,
 ) -> bool {
-    let Some(bad) = value.chars().find(|c| is_unsafe_char(*c)) else {
+    let Some(bad) = identifier::unsafe_char(value) else {
         return true;
     };
     // Do not format a message that the full sink would drop.

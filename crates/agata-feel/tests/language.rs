@@ -1353,3 +1353,31 @@ fn time_of_now_against_a_literal() {
     );
     assert_eq!(result.value, Value::from(true));
 }
+
+/// Temporal values as instants, for typed targets (ADR-0036 point 5).
+#[test]
+fn a_date_and_time_has_an_instant_in_a_zone() {
+    let berlin: DefaultZone = "Europe/Berlin".parse().unwrap();
+    let instant = |text: &str| {
+        text.parse::<DateTime>()
+            .unwrap()
+            .unix_time(&berlin)
+            .unwrap()
+    };
+    assert_eq!(instant("1970-01-01T00:00:00Z"), (0, 0));
+    assert_eq!(instant("1970-01-01T01:00:00+01:00"), (0, 0));
+    // Local: the given zone.
+    assert_eq!(instant("1970-01-01T01:00:00"), (0, 0));
+    assert_eq!(instant("1969-12-31T23:59:59.5Z"), (0, -500_000_000));
+    // A local time that the zone skips moves forward (ADR-0035).
+    assert_eq!(
+        instant("2026-03-29T02:30:00"),
+        instant("2026-03-29T03:30:00+02:00")
+    );
+}
+
+#[test]
+fn a_date_starts_at_a_local_midnight() {
+    let date: Date = "2026-01-02".parse().unwrap();
+    assert_eq!(date.midnight().to_string(), "2026-01-02T00:00:00");
+}

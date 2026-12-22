@@ -353,6 +353,15 @@ impl Date {
         let midnight = self.0.to_datetime(civil::Time::midnight());
         shift_local(midnight, duration, subtract).map(|local| Self(local.date()))
     }
+
+    /// The local date and time that starts this day.
+    pub fn midnight(&self) -> DateTime {
+        DateTime {
+            local: self.0.to_datetime(civil::Time::midnight()),
+            zone: Zone::Local,
+            offset: None,
+        }
+    }
 }
 
 impl FromStr for Date {
@@ -602,6 +611,18 @@ impl DateTime {
     /// beyond the calendar.
     pub(crate) fn on(date: &Date, time: &Time) -> Option<Self> {
         Self::resolve(date.0.to_datetime(time.time), time.zone.clone(), None)
+    }
+
+    /// The instant, as seconds and nanoseconds after the start of 1970 UTC;
+    /// both have the same sign. A value without an offset or zone is taken to
+    /// be in `zone`, where a skipped or repeated time is resolved as ADR-0035
+    /// says. `None` if the local time is beyond the calendar.
+    pub fn unix_time(&self, zone: &DefaultZone) -> Option<(i64, i32)> {
+        let instant = match self.instant() {
+            Some(instant) => instant,
+            None => Self::resolve(self.local, zone.0.clone(), None)?.instant()?,
+        };
+        Some((instant.as_secs(), instant.subsec_nanos()))
     }
 
     /// The local date, whatever the zone.
