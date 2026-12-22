@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 agata-store-pg.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

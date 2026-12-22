@@ -5,10 +5,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, RangeNode, Span, Test};
+use crate::builtins::Function;
 use crate::eval::Expr;
 use crate::lexer::{LexError, Lexer, Token};
 use crate::limits::Limits;
 use crate::names::{Names, normalize};
+use crate::temporal::{self, Date, DateTime, TemporalError, Time};
 use crate::value::Value;
 
 /// Why an expression was rejected, and where.
@@ -99,6 +101,23 @@ struct Parser<'s> {
 }
 
 type Parsed = Result<Node, CompileError>;
+
+/// The value of an `@"…"` literal. The form of the text alone decides the
+/// type, so that the error is the one of that type.
+fn temporal_value(text: &str) -> Result<Value, TemporalError> {
+    // A zone name may contain any letter.
+    let head = text.split_once('@').map_or(text, |(head, _)| head);
+    if head.starts_with('P') || head.starts_with("-P") {
+        return temporal::duration(text);
+    }
+    Ok(if head.contains('T') {
+        text.parse::<DateTime>()?.into()
+    } else if head.contains(':') {
+        text.parse::<Time>()?.into()
+    } else {
+        text.parse::<Date>()?.into()
+    })
+}
 
 fn error(kind: CompileErrorKind, span: &Span, message: impl Into<String>) -> CompileError {
     CompileError {
@@ -464,9 +483,27 @@ impl Parser<'_> {
                 })
             }
             Token::Symbol("{") => self.bracketed(|p| p.context(start)),
-            Token::Symbol("@") => Err(self.unsupported("a date or duration literal")),
+            Token::Symbol("@") => self.at_literal(start),
             _ => Err(self.unexpected("a value")),
         }
+    }
+
+    /// `@"…"`, at the `@`. It is checked here (ADR-0042 point 1).
+    fn at_literal(&mut self, start: u32) -> Parsed {
+        self.advance()?;
+        let Token::String(text) = &self.token else {
+            return Err(self.unexpected("a string"));
+        };
+        let value = temporal_value(text);
+        self.advance()?;
+        let value = value.map_err(|e| {
+            let kind = match e {
+                TemporalError::Invalid => CompileErrorKind::Syntax,
+                TemporalError::OutOfRange => CompileErrorKind::Unsupported,
+            };
+            error(kind, &(start..self.previous_end), e.to_string())
+        })?;
+        Ok(self.node(start, NodeKind::Literal(value)))
     }
 
     fn name(&mut self, name: &Arc<str>, span: Span) -> Parsed {
@@ -486,27 +523,55 @@ impl Parser<'_> {
         if !self.at("(") {
             return Ok(self.node(span.start, NodeKind::Variable(name.clone())));
         }
-        if **name != *"not" {
+        if **name == *"not" {
+            let mut arguments = self.arguments()?;
+            return match (arguments.pop(), arguments.is_empty()) {
+                (Some(argument), true) => {
+                    Ok(self.node(span.start, NodeKind::Not(Box::new(argument))))
+                }
+                _ => Err(self.wrong_arguments(span.start, "`not` takes exactly one argument")),
+            };
+        }
+        let Some(function) = Function::find(name) else {
             let message = format!("there is no function `{name}`");
             return Err(error(CompileErrorKind::UnknownFunction, &span, message));
+        };
+        let arguments = self.arguments()?;
+        if !function.accepts(arguments.len()) {
+            let count = arguments.len();
+            let plural = if count == 1 { "" } else { "s" };
+            let message = format!("`{name}` does not take {count} argument{plural}");
+            return Err(self.wrong_arguments(span.start, message));
         }
-        self.advance()?;
-        let mut arguments = self.bracketed(|p| {
+        Ok(self.node(span.start, NodeKind::Call(function, arguments)))
+    }
+
+    /// The arguments of a call, from `(` to `)`.
+    fn arguments(&mut self) -> Result<Vec<Node>, CompileError> {
+        self.expect("(")?;
+        self.bracketed(|p| {
+            let mut arguments = Vec::new();
             if p.eat(")")? {
-                return Ok(Vec::new());
+                return Ok(arguments);
             }
-            let arguments = p.comma_list(None)?;
+            loop {
+                arguments.push(p.expression()?);
+                if p.at(":") {
+                    return Err(p.unsupported("named arguments"));
+                }
+                if !p.eat(",")? {
+                    break;
+                }
+            }
             p.expect(")")?;
             Ok(arguments)
-        })?;
-        match (arguments.pop(), arguments.is_empty()) {
-            (Some(argument), true) => Ok(self.node(span.start, NodeKind::Not(Box::new(argument)))),
-            _ => {
-                let span = span.start..self.previous_end;
-                let message = "`not` takes exactly one argument";
-                Err(error(CompileErrorKind::WrongArguments, &span, message))
-            }
-        }
+        })
+    }
+
+    /// A call, from `start` to here, with arguments it does not take.
+    fn wrong_arguments(&self, start: u32, message: impl Into<String>) -> CompileError {
+        let span = start..self.previous_end;
+        error(CompileErrorKind::WrongArguments, &span, message)
     }
 
     fn comma_list(&mut self, first: Option<Node>) -> Result<Vec<Node>, CompileError> {

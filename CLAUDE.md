@@ -8,7 +8,7 @@ Agata is a BPMN 2.0 / DMN 1.3 workflow engine written in Rust, with PostgreSQL a
 
 `docs/02-requirements.md` (requirement IDs) and `docs/03-architecture.md` are the source of truth for scope, data model and roadmap (§12). If an implementation deviates on purpose, change the document in the same pull request.
 
-**Status:** M0 (skeleton), M1a (BPMN parser) and the FEEL core of M2 are done. The rest of M2 (FEEL expressions) is in progress. Nothing executes processes yet.
+**Status:** M0 (skeleton), M1a (BPMN parser) and M2 features 1–2 (FEEL core, dates and durations) are done. The rest of M2 (FEEL expressions) is in progress. Nothing executes processes yet.
 
 ## Language
 
@@ -22,7 +22,7 @@ Code, identifiers, docs, issues and commit messages are in English. Cite require
 | Server | Tokio, axum |
 | Data | PostgreSQL only, `sqlx` with embedded migrations (ADR-0003, ADR-0017) |
 | Expressions | FEEL, own implementation in `agata-feel` (ADR-0033); JUEL is translated to FEEL (ADR-0039) |
-| Dates | `jiff` replaces `chrono` (ADR-0035) |
+| Dates | `jiff`, never `chrono` (ADR-0035); semantics in ADR-0042 |
 | TLS | `rustls`, never OpenSSL (ADR-0018) |
 | UI | React, TypeScript, Vite, Tailwind, TanStack Router and Query, bpmn-js |
 

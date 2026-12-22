@@ -119,6 +119,50 @@ impl Number {
         Self::new(result)
     }
 
+    /// Rounded to 34 digits, like every number.
+    pub(crate) fn from_i128(value: i128) -> Option<Self> {
+        Self::new(BigDecimal::from(value))
+    }
+
+    /// `factor` times `self` without its fraction, computed exactly. `None` if
+    /// that is out of range.
+    pub(crate) fn mul_trunc(&self, factor: i128) -> Option<i128> {
+        // At most 34 digits times 39 digits.
+        trunc(&(&self.0 * BigDecimal::from(factor)))
+    }
+
+    /// `dividend` divided by `self` without the fraction, computed exactly.
+    /// `None` for a division by zero and if the result is out of range.
+    pub(crate) fn div_into_trunc(&self, dividend: i128) -> Option<i128> {
+        if self.is_zero() {
+            return None;
+        }
+        if dividend == 0 {
+            return Some(0);
+        }
+        // The exponents first: the powers of ten below must stay small.
+        let gap = exponent(&BigDecimal::from(dividend)) - exponent(&self.0);
+        match gap {
+            ..-1 => return Some(0),
+            40.. => return None,
+            _ => {}
+        }
+        let (digits, scale) = self.0.as_bigint_and_exponent();
+        let power = BigInt::from(10).pow(u32::try_from(scale.unsigned_abs()).ok()?);
+        let dividend = BigInt::from(dividend);
+        let quotient = if scale < 0 {
+            dividend / (digits * power)
+        } else {
+            dividend * power / digits
+        };
+        i128::try_from(quotient).ok()
+    }
+
+    /// The value without its fraction, if that is in range.
+    pub(crate) fn trunc_to_i128(&self) -> Option<i128> {
+        trunc(&self.0)
+    }
+
     /// The value as `i64`, if it is an integer in range.
     pub fn to_i64(&self) -> Option<i64> {
         if exponent(&self.0) > 18 {
@@ -139,6 +183,22 @@ fn round(value: BigDecimal, precision: u64) -> BigDecimal {
             value.with_precision_round(p, RoundingMode::HalfEven)
         }
         _ => value,
+    }
+}
+
+fn trunc(value: &BigDecimal) -> Option<i128> {
+    // The scale of a zero says nothing about its size.
+    if value.is_zero() {
+        return Some(0);
+    }
+    // The exponent first: a huge or tiny number must not be written out.
+    match exponent(value) {
+        ..0 => Some(0),
+        0..=38 => {
+            let whole = value.with_scale_round(0, RoundingMode::Down);
+            i128::try_from(whole.as_bigint_and_exponent().0).ok()
+        }
+        _ => None,
     }
 }
 
@@ -379,6 +439,24 @@ mod tests {
         }
         for text in ["0.5", "9223372036854775808", "1e6144", "1e-6143"] {
             assert_eq!(n(text).to_i64(), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn truncation_toward_zero() {
+        for (text, expected) in [
+            ("0", Some(0)),
+            ("59.9999", Some(59)),
+            ("-1.9", Some(-1)),
+            ("1e30", Some(10_i128.pow(30))),
+            ("1e-6000", Some(0)),
+            ("-1e-6000", Some(0)),
+            ("1e39", None),
+            ("2e38", None),
+            ("1e6000", None),
+        ] {
+            let number: Number = text.parse().unwrap();
+            assert_eq!(number.trunc_to_i128(), expected, "{text}");
         }
     }
 }

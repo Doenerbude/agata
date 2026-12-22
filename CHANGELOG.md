@@ -4,6 +4,11 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ## [Unreleased]
 
+### Added
+
+- FEEL expressions support dates, times and durations: `@"…"` literals, `date`, `time`, `date and time`, `duration`, `years and months duration`, `now` and `today`, with comparison, arithmetic and properties such as `.year` (#9).
+
 ### Changed
 
+- `jiff` replaces the unmaintained `chrono`; the exception in `deny.toml` is gone (#9).
 - Development: `/pipeline <issue>` runs every issue through five fixed stages and replaces `/design`, `/feature`, `/fix`, `/review` and `/release`; `CLAUDE.md` is restructured (#21).

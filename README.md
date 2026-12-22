@@ -2,7 +2,7 @@
 
 An open-source BPMN 2.0 / DMN 1.3 workflow engine written in Rust, with PostgreSQL as its only dependency and a modern React UI. It is an alternative to Camunda 7 and Operaton, and existing Camunda 7 models and external-task workers keep working.
 
-> Status: **M0 (skeleton) and M1a (BPMN parser in `agata-model`) are done.** Nothing executes processes yet. See `docs/03-architecture.md` §12 for the milestones.
+> Status: **M0 (skeleton) and M1a (BPMN parser in `agata-model`) are done; M2 (FEEL expressions in `agata-feel`) is in progress.** Nothing executes processes yet. See `docs/03-architecture.md` §12 for the milestones.
 
 ## Docs
 
@@ -16,6 +16,7 @@ An open-source BPMN 2.0 / DMN 1.3 workflow engine written in Rust, with PostgreS
 
 ```
 crates/agata-model     BPMN/DMN model (pure, no I/O)
+crates/agata-feel      FEEL expressions (pure, no I/O)
 crates/agata-store-pg  PostgreSQL connection + embedded migrations
 crates/agata-engine    engine library (embeddable)
 crates/agata-server    `agata` binary: REST API, UI hosting

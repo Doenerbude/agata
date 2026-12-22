@@ -2,9 +2,14 @@
 //! stack, the size of a Tokio worker thread.
 
 use agata_feel::{
-    CompileErrorKind, Context, EvalContext, Expr, LimitExceeded, Limits, List, Names, Value,
-    compile,
+    CompileErrorKind, Context, DefaultZone, EvalContext, Expr, LimitExceeded, Limits, List, Names,
+    Now, Time, Value, compile,
 };
+
+/// A fixed time: the start of 1970 UTC.
+fn epoch() -> Now {
+    Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap()
+}
 
 fn on_small_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -24,6 +29,7 @@ fn evaluate(expr: &Expr, variables: &Context) -> Result<Value, LimitExceeded> {
     expr.evaluate(&EvalContext {
         variables,
         limits: &limits,
+        now: &epoch(),
     })
     .map(|e| e.value)
 }
@@ -163,6 +169,34 @@ fn comparing_shared_values_pays_for_every_part() {
     );
 }
 
+/// The weight limit applies while a list is collected, not only afterwards.
+#[test]
+fn collecting_a_list_stops_at_the_weight_limit() {
+    let mut shared = Value::from("10:00:00Z".parse::<Time>().unwrap());
+    let mut contexts = Value::from(Context::new([("k".into(), Value::from(1))]));
+    for _ in 0..21 {
+        shared = List::new([shared.clone(), shared]).into();
+        contexts = List::new([contexts.clone(), contexts]).into();
+    }
+    let row = Value::from(List::new(vec![Value::from(1); 200_000]));
+    let variables = Context::new([
+        ("times".into(), shared),
+        ("contexts".into(), contexts),
+        ("row".into(), row),
+    ]);
+    // Without the early stop, all of these run out of steps first.
+    let many = format!("[{}]", vec!["row.k"; 20].join(","));
+    let entries: Vec<_> = (0..20).map(|i| format!("k{i}: row.k")).collect();
+    let context = format!("{{{}}}", entries.join(","));
+    for source in ["times.timezone", "contexts.k", &many, &context] {
+        assert_eq!(
+            evaluate(&build(source), &variables),
+            Err(LimitExceeded::ValueWeight),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn warnings_are_bounded() {
     let source = format!("[{}]", vec!["x"; 1_000].join(","));
@@ -171,6 +205,33 @@ fn warnings_are_bounded() {
     let cx = EvalContext {
         variables: &variables,
         limits: &limits,
+        now: &epoch(),
     };
     assert_eq!(build(&source).evaluate(&cx).unwrap().warnings.len(), 32);
+}
+
+#[test]
+fn calls_respect_the_limits() {
+    // A string is paid for, byte by byte, before it is read.
+    let text = Value::from("1".repeat(2 * 1024 * 1024).as_str());
+    let variables = Context::new([("text".into(), text)]);
+    for source in ["date(text)", "time(text)", "duration(text)"] {
+        assert_eq!(
+            evaluate(&build(source), &variables),
+            Err(LimitExceeded::Steps),
+            "{source}"
+        );
+    }
+    on_small_stack(|| {
+        for unit in ["date(", "time(", "duration(", "time(1,2,"] {
+            let source = unit.repeat(60_000 / unit.len());
+            let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+            assert_eq!(e.kind, CompileErrorKind::Limit, "{unit}: {e}");
+        }
+        let deepest = format!("{}1{}", "date(".repeat(30), ")".repeat(30));
+        assert_eq!(
+            evaluate(&build(&deepest), &Context::new([])),
+            Ok(Value::Null)
+        );
+    });
 }

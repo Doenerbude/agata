@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 bigdecimal = "0.4"
+jiff.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
