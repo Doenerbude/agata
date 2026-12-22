@@ -40,3 +40,16 @@ Sources: TCK at the pinned commit; feel-scala `main` (excerpts); DMN text only a
 | E10 | minor | `years and months duration` at month ends is undefined | Compare day numbers without clamping: January 31 to February 28 is `P0M` (as Camunda); state in §2.4, test 15 | Accepted (§2.4; test 23) |
 
 Confirmed: `P1D` = 24 hours (0068 `dt_duration_002`, 1120 `020`); DST gap and overlap; date-times compare by instant (0068 `datetime_008`–`013`); a date is UTC midnight "where necessary" (§10.3.2.3.5 as quoted, supports M5). No further TCK contradictions, by reading, not by a run.
+
+## Round 2: devils-advocate (PROCEED; only the revision `59a98a8` was checked)
+
+All other round 1 resolutions hold. The orchestrator adopted these items directly in the plan and the ADR.
+
+| # | Sev. | Finding | Resolution |
+|---|---|---|---|
+| R1 | minor | `[local] in [zoned]` is still `false` without a warning: the comparison with the whole list drops "undecided" (M3) | §2.5, test 29 |
+| R2 | minor | The `undecided` flag leaks into later messages, and clearing it in `compare` breaks `zoned in [[local..null]]` | returned instead of stored: §2.5, test 29 |
+| R3 | minor | "Same zone name" is undefined for aliases | same zone for FEEL, different for Rust `==`: §2.1, §2.5, tests 8 and 26, ADR point 4 |
+| R4 | minor | `9999-12-31T24:00:00` and ten fraction digits: the plan says invalid, the ADR unsupported | both `OutOfRange`: §2.3, tests 5 and 10, ADR point 1 |
+| R5 | minor | Step 5 needs `trunc_to_i128`, planned for step 8 | moved to step 5 |
+| R6 | minor | `Now` triggers `dead_code` in step 2; `Now::new` can panic at extreme values | `Display` and `PartialEq` stated; test 9 |

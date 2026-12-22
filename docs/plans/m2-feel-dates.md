@@ -31,7 +31,8 @@ No DB changes or migrations. No change to `docs/03-architecture.md`.
 Traps:
 - `Span::new().months(n)` and the other unit setters **panic** outside their range (months: ±239,976). Use `try_months`.
 - `SignedDuration::new` (nanosecond carry), `from_nanos_i128`, `from_hours`, `from_mins`, `abs` and the operators panic on overflow. Use `checked_*` and `unsigned_abs`.
-- The database accepts `Etc/Unknown` (no `iana_name`); Agata rejects it. Lookup ignores case and returns the canonical spelling.
+- The database accepts `Etc/Unknown` (no `iana_name`); Agata rejects it. Lookup ignores case and corrects it, but `iana_name()` keeps an alias as written.
+- `TimeZone ==` treats aliases as equal (`Asia/Calcutta` and `Asia/Kolkata`). FEEL comparison uses it; the structural Rust `==` compares `iana_name()`, so do not derive `PartialEq` on `Zone`.
 - jiff prints negative years with six digits (`-002017`), so Agata has its own formatter.
 
 ### 2.2 Types: new module `crates/agata-feel/src/temporal.rs`
@@ -45,11 +46,11 @@ pub struct DateTime { local: civil::DateTime, zone: Zone, offset: Option<Offset>
 pub struct DaysTimeDuration(SignedDuration);
 pub struct YearsMonthsDuration(i64);                      // months
 #[non_exhaustive] pub enum TemporalError { Invalid, OutOfRange }
-// each type: FromStr<Err = TemporalError>, Display, Clone, Debug, PartialEq, Eq
+// each type above: FromStr<Err = TemporalError>, Display, Clone, Debug, PartialEq, Eq
 /// `Z`, `+02:00` or `Europe/Berlin`; never local. An unknown zone fails here, once at startup.
 pub struct DefaultZone(Zone);                             // FromStr<Err = TemporalError>
 /// The instant and zone of one evaluation.
-pub struct Now(DateTime);
+pub struct Now(DateTime);                                 // Display, Clone, Debug, PartialEq, Eq; no FromStr
 impl Now { pub fn new(seconds: i64, nanoseconds: i32, zone: &DefaultZone) -> Result<Self, TemporalError>; }
 impl DateTime {
     fn instant(&self) -> Option<SignedDuration>;          // since 1970 UTC: local − EPOCH − offset; None if local
@@ -77,7 +78,7 @@ Own strict parser and formatter, following the XML Schema lexical forms plus `@z
 | Days/time duration | `-?P(nD)?(T(nH)?(nM)?(n(.f*)?S)?)?`, at least one part; `PT0.S` is valid | `P`, `P0`, `P1H`, `1D` |
 | Years/months duration | `-?P(nY)?(nM)?` | mixed forms such as `P1Y1D` |
 
-- Years of 5 to 9 digits and overflowing durations are `OutOfRange`, everything else is `Invalid`. The parser stays strict: `+0100` without a colon, as Camunda 7 writes it, is `Invalid` (§6, risk 3).
+- `OutOfRange`: years of 5 to 9 digits, `9999-12-31T24:00:00`, more than nine fraction digits, and overflowing durations. Everything else is `Invalid`. The parser stays strict: `+0100` without a colon, as Camunda 7 writes it, is `Invalid` (§6, risk 3).
 - `date and time("2012-12-24")` is midnight, but `@"2012-12-24"` is a date.
 - Output is normalized: `P1D` for `PT24H`, `P2Y2M` for `P26M`, `PT0S`, `P0M`, fraction without trailing zeros, `Z` for offset 0, seconds always written.
 
@@ -113,14 +114,14 @@ impl Function { pub(crate) fn find(name: &str) -> Option<Self>; pub(crate) fn ac
 
 **Times with an offset or zone.** A time *has an offset* if it was written with one or if its zone never had a transition (`UTC`, `Etc/GMT+5`).
 1. Both have an offset: clock time minus offset, **not wrapped** at midnight. `23:30:00-01:00` is 24:30 UTC, so it is later than `00:45:00Z` and not equal to `00:30:00Z`.
-2. Same zone name: clock time.
+2. Same zone, aliases included (jiff `==`): clock time.
 3. Otherwise (local against zoned, or a zone with transitions against anything else): `null`.
 
 - The rule also holds for `time(now())`, `time − time` and range bounds. `a < b` exactly if `a − b` is negative.
 - All with nanosecond precision. **Deviation:** the TCK ignores fractions of a second in `=` (0068 `time_005`, `datetime_003_a`). Both stay on the list.
 - `null` comes with a warning. For two values of the same type it says what to do: "add an offset or zone", or "use a time with the same zone name".
-- `equal` and `order` set a flag `undecided` in the evaluator when two temporal values **of the same type** cannot be compared; `compare` picks its message by it.
-- **Lists in `in`:** the list branch of `matches` clears the flag before each element. If an element gives `None` with the flag set and no other element matches, the result is `null` with a warning. Elements of another type stay "no match" (TCK 0072).
+- `equal` and `order` **return** why there is no answer: type mismatch, or undecided with the advice text, if two temporal values **of the same type** cannot be compared. This also holds from inside nested lists. Do not keep it as a flag in the evaluator: it would leak into later comparisons.
+- **Lists in `in`:** if a comparison is undecided and nothing else matches, the result is `null` with a warning. This includes the comparison with the whole list and both bounds of a range. Elements of another type stay "no match" (TCK 0072).
 - **Ranges, `in`, `between`** accept all five types. `range()` also rejects two bounds that cannot be compared with each other (`[local..zoned]`).
 
 ### 2.6 Arithmetic and properties (TCK 0100, 0099, 0074)
@@ -170,12 +171,12 @@ Unit tests go next to the code, language tests into `tests/language.rs`, hostile
 | 2 | `dates_parse_and_print` | round trip incl. `-2017-12-31`, `0000-01-01`, leap day; rejects §2.3 and `2023-02-29` |
 | 3 | `times_parse_and_print` | fractions, offsets with seconds, `-00:00` → `Z`, zone names, `24:00:00`; rejects §2.3 and `+0100` |
 | 4 | `date_times_parse_and_print` | all zone forms; `T24:00:00` on December 31; `Etc/Unknown` rejected |
-| 5 | `years_out_of_range` | `99999-12-31` is `OutOfRange`, ten digits `Invalid` |
+| 5 | `years_out_of_range` | `99999-12-31` and `9999-12-31T24:00:00` are `OutOfRange`, a year of ten digits is `Invalid` |
 | 6 | `first_and_last_day_work_in_every_zone` | `9999-12-31T23:59:59` with `Z`, `-14:00`, `@Europe/Berlin` and `-9999-01-01T00:00:00+14:00` parse and print unchanged |
 | 7 | `berlin_gap_and_overlap` | 02:30 → 03:30+02:00; the ambiguous 02:30 has the earlier offset |
-| 8 | `rust_equality_is_structural` | the same instant with another offset, and `Z` against `@UTC`, are not `==` |
-| 9 | `now_from_instant_and_zone` | `Z`, `UTC`, `+02:00`, Berlin and their text; 2026-10-25T01:30Z in Berlin is the second 02:30 (+01:00); unknown or empty zone is an error of `DefaultZone` |
-| 10 | `days_time_durations_parse_and_normalize` | TCK 1120 forms, negative, `PT0.S`, ten fraction digits rejected |
+| 8 | `rust_equality_is_structural` | the same instant with another offset, `Z` against `@UTC`, and `@Asia/Calcutta` against `@Asia/Kolkata`, are not `==` |
+| 9 | `now_from_instant_and_zone` | `Z`, `UTC`, `+02:00`, Berlin and their text; 2026-10-25T01:30Z in Berlin is the second 02:30 (+01:00); unknown or empty zone is an error of `DefaultZone`; `i64::MIN`/`MAX` seconds with `i32::MIN`/`MAX` nanoseconds are `OutOfRange`, no panic |
+| 10 | `days_time_durations_parse_and_normalize` | TCK 1120 forms, negative, `PT0.S`; ten fraction digits are `OutOfRange` |
 | 11 | `years_months_durations_parse_and_normalize` | `P26M` → `P2Y2M`, `P0Y` → `P0M`; `P1W`, `P1Y1D` rejected |
 | 12 | `duration_overflow_is_out_of_range` | 30-digit counts in every position |
 | 13 | `at_literals` | each type; `@"2012-12-24"` is a date; `@"9999-12-31T23:59:59Z"` compiles |
@@ -191,10 +192,10 @@ Unit tests go next to the code, language tests into `tests/language.rs`, hostile
 | 23 | `years_and_months_duration_function` | January 31 to February 28 is `P0M`, to March 30 `P1M`; swapped arguments negate; times and zones ignored |
 | 24 | `temporal_equality` | §2.5 table; `+01:00` equals `@Europe/Paris` in winter for date and time; two values on 9999-12-31 |
 | 25 | `times_with_an_offset_are_not_wrapped` | `23:30:00-01:00 < 00:45:00Z` and `= 00:30:00Z` are `false`; `00:01:00Z = 00:01:00@Etc/UTC` is `true` |
-| 26 | `times_in_zones_with_transitions` | Berlin against Berlin: clock time; against `Z`, `+01:00`, `@Europe/Paris`: `null` with a warning |
+| 26 | `times_in_zones_with_transitions` | Berlin against Berlin, and `@Asia/Calcutta` against `@Asia/Kolkata`: clock time; Berlin against `Z`, `+01:00`, `@Europe/Paris`: `null` with a warning |
 | 27 | `temporal_order_ranges_and_in` | `<`, `between`, `in` for each type |
 | 28 | `fractions_of_a_second_count` | in `=` and `<`; documents the deviation |
-| 29 | `mixed_local_and_zoned_is_null_with_a_warning` | `=`, `<`, `between`, `in` a range, `in` a list, in a nested list; `true` if another element matches; elements of another type give `false` without a warning; `[local..zoned]` is `null` |
+| 29 | `mixed_local_and_zoned_is_null_with_a_warning` | `=`, `<`, `between`, `in` a range, `in` a list, in a nested list; `[local] in [zoned]` and `zoned in [[local..null]]` are `null`; after an undecided comparison, `1 = "x"` in the same expression has its normal message; `true` if another element matches; elements of another type give `false` without a warning; `[local..zoned]` is `null` |
 | 30 | `adding_durations_to_dates_and_times` | §2.6; `23:59:00Z + PT2M` = `00:01:00Z`; negative years |
 | 31 | `adding_a_day_across_dst_is_24_hours` | Berlin 2026-03-28T12:00 + `P1D` = 13:00; `9999-12-31T00:00:00@Europe/Berlin + PT1H` works |
 | 32 | `adding_months_limits_the_day` | January 31 + `P1M`, leap year, February 29 + `P1Y`, result in a DST gap |
@@ -219,10 +220,10 @@ The numbers of new passes are estimates from the text of the cases, not from a r
 | 2 | Date, time, date and time values, `Now` | 2.1–2.3 | 2–9 | feel `Cargo.toml`, new `temporal.rs`, `lib.rs` (exports) | – |
 | 3 | Duration values | 2.2, 2.3 | 10–12 | `temporal.rs`, `lib.rs` | – |
 | 4 | Values and `@"…"` literals | 2.2, 2.4 | 13, 14 | `value.rs`, `parser.rs` `primary`, `tests/tck.rs` `value()` (reads `date`, `time`, `dateTime`, `duration`) | 0093: 7; the `error_when_*` cases of 0100 without functions; 0099: 3 |
-| 5 | Calls; `date`, `time`, `duration` | 2.4, 2.7 | 15–20 | new `builtins.rs`, `ast.rs`, `names.rs`, `parser.rs` `name`, `eval.rs`, `temporal.rs` | 1115, 1116, 1120, 0075: up to 168, less those that call `date and time` |
+| 5 | Calls; `date`, `time`, `duration` | 2.4, 2.7 | 15–20 | new `builtins.rs`, `ast.rs`, `names.rs`, `parser.rs` `name`, `eval.rs`, `temporal.rs`, `number.rs` (`trunc_to_i128`) | 1115, 1116, 1120, 0075: up to 168, less those that call `date and time` |
 | 6 | Names with spaces; `date and time`, `years and months duration` | 2.4 | 21–23 | `lexer.rs` `next`, `builtins.rs`, `temporal.rs` | the rest of step 5; 1117: 69, 1121: 32 |
 | 7 | Equality, order, ranges | 2.5 | 24–29 | `temporal.rs`, `eval.rs` `equal`, `order`, `range`, `compare`, `matches` | 0068: 43, 0071: 25, 0072: 209 |
-| 8 | Arithmetic | 2.6 | 30–37 | `temporal.rs`, `number.rs`, `eval.rs` `arithmetic`, `Negate` | the rest of 0100 (632 with step 4); 0099: 4 |
+| 8 | Arithmetic | 2.6 | 30–37 | `temporal.rs`, `number.rs` (`from_i128`), `eval.rs` `arithmetic`, `Negate` | the rest of 0100 (632 with step 4); 0099: 4 |
 | 9 | Properties, `now` and `today` | 2.4, 2.6 | 38–40 | `eval.rs` `EvalContext`, `path`; `builtins.rs`; all callers in tests and the crate example | 1148, 1149: `now(123)`, `today(123)` |
 
 Notes for the developer:
@@ -241,7 +242,7 @@ Notes for the developer:
 
 **For the owner**
 - **Q1.** Fractions of a second count in `=` (ADR-0042 point 2). Recommended, as in Camunda. The alternative, whole seconds, follows the TCK and DMN 1.3 as quoted and passes two more cases, but values up to a second apart would be equal.
-- **Q2.** With a default zone such as `Europe/Berlin`, `time(now()) >= @"08:00:00Z"` is `null` with a warning (ADR-0042 point 4). Recommended; Camunda calculates with the zone's standard offset, which is an hour off in summer. With a fixed offset such as `+02:00` there is an answer, but shortly after midnight not the one that `Z` gives (test 40).
+- **Q2.** With a default zone such as `Europe/Berlin`, `time(now()) >= @"08:00:00Z"` is `null` with a warning (ADR-0042 point 4). Recommended; Camunda calculates with the zone's standard offset, which is an hour off in summer. With a fixed offset such as `+02:00` there is an answer, but around midnight not the one that `Z` gives (test 40).
 
 **Risks**
 1. The DMN document was not read (omg.org blocks the download). Semantics rest on the pinned TCK cases, on passages quoted in TCK issues, and on Camunda. To check once it is available: §10.3.2.3.4–.6, tables 52–54, and the arithmetic table (57 in DMN 1.5).

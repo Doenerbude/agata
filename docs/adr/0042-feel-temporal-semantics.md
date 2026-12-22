@@ -23,13 +23,13 @@ Not every rule below fills a gap. Some deviate on purpose, because the rule of t
 
 ## Decision
 
-1. **Literals are checked at deployment.** An invalid `@"…"` is `feel-syntax`. A valid one that Agata cannot represent is `feel-unsupported`: years beyond 9999, and durations that overflow 64-bit seconds or months. This narrows ADR-0035, which gives `null` with a warning; that still applies to the conversion functions, whose text is only known at run time. Every date and time up to `9999-12-31T23:59:59` is valid in every zone.
+1. **Literals are checked at deployment.** An invalid `@"…"` is `feel-syntax`. A valid one that Agata cannot represent is `feel-unsupported`: years beyond 9999 (also `9999-12-31T24:00:00`), more than nine fraction digits of a second, and durations that overflow 64-bit seconds or months. This narrows ADR-0035, which gives `null` with a warning; that still applies to the conversion functions, whose text is only known at run time. Every date and time up to `9999-12-31T23:59:59` is valid in every zone.
 2. **Fractions of a second count** in `=` and in ordering, to the nanosecond.
 3. **Values with and without an offset or zone are not comparable.** `=`, `<`, `in` and `-` between them give `null` with a warning, and they cannot be the two bounds of a range. Neither the configured zone nor the offset of the other value is filled in.
    - **Exception:** in `date − date and time` (and the reverse) the date counts as midnight **UTC** if the other value has an offset or zone. The TCK requires this (0100). So `now() - today()` at 10:00 in Berlin in winter is `PT9H`. For the time since local midnight, write `now() - date and time(today(), @"00:00:00@Europe/Berlin")`.
 4. **Dates and times with an offset or zone compare by instant. Times compare by offset, or by clock within one zone:**
    - A time has an offset if it is written with one, or if its zone never had a transition, such as `UTC`. Two such times compare by clock time minus offset, without wrapping at midnight. `time − time` follows the same rule.
-   - Two times with the same zone name compare by clock time.
+   - Two times in the same zone compare by clock time. Aliases such as `Asia/Calcutta` and `Asia/Kolkata` are the same zone.
    - Everything else gives `null` with a warning, because the offset of the zone depends on the date.
    - `time(date and time)` keeps the zone name, not the offset of that day.
 5. **A days and time duration is elapsed time.** `P1D` is 24 hours, also across a DST change.

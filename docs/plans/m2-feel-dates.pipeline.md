@@ -10,8 +10,8 @@
 |---|---|---|
 | Prep | done | |
 | Plan | done | revised after round 1: 9 steps, 40 tests; ADR-0042 (Proposed) |
-| Challenge | in progress | round 1: PROCEED WITH CHANGES, 6 major, 17 minor, all resolved; round 2 running |
-| Approve | open | |
+| Challenge | done | 2 rounds; round 1: 6 major, 17 minor; round 2: PROCEED, 6 minor; all resolved |
+| Approve | waiting for the owner | Q1 fractions of a second, Q2 `time(now())` in named zones |
 | Implement | open | |
 | Review | open | security-scanner required (parsing, dependencies) |
 | QA | open | |
