@@ -26,7 +26,10 @@ Every expression-capable value becomes an `Expression { dialect: Literal | Feel 
 
 **Literal-only fields** are never classified: `errorCode`, `escalationCode`, `elementVariable`, `resultVariable`, all `*Variable` attributes, `in`/`out` `source` and `target`, `class`, `versionTag`, and every enum attribute (bindings, `mapDecisionResult`).
 
-**Lists.** `candidateUsers` and `candidateGroups` are split on commas outside `${…}`/`#{…}` (at most `max_list_items` = 256). Each item is classified on its own.
+**Lists.** `candidateUsers` and `candidateGroups` are split on commas (at most `max_list_items` = 256). Each item is classified on its own. Where an item ends depends on how it starts (#29):
+
+- With `=` (after whitespace), it is FEEL: commas inside parentheses, brackets, braces, strings, backquoted names and comments do not split, and ranges such as `[1..5[` count as closed. Unclosed input takes the rest of the value into the item, which FEEL then rejects at deployment.
+- Otherwise, commas inside `${…}`/`#{…}` do not split.
 
 The `expressionLanguage` attribute on `<definitions>` is ignored, as in Camunda.
 
