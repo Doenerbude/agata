@@ -119,7 +119,7 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 - They are computed with integers to 120 decimal places, without `f64`.
 
 List functions (#39), where DMN 1.3 leaves a choice:
-- A single value counts as a list of one; `null` does not (`null` with a warning). `min`, `max`, `sum`, `mean`, `median`, `mode`, `stddev`, `product`, `all`, `any`, `concatenate` and `union` also take several arguments, but by name only `list`.
+- A single value counts as a list of one; `null` does not (`null` with a warning). For `all` and `any`, `null` is an unknown condition and gives `null` without a warning. `min`, `max`, `sum`, `mean`, `median`, `mode`, `stddev`, `product`, `all`, `any`, `concatenate` and `union` also take several arguments, but by name only `list`.
 - An empty list gives `null` with a warning for `min`, `max`, `sum`, `mean`, `median`, `stddev` (also one number) and `product`, `[]` for `mode`, `true` for `all` and `false` for `any`. A null entry makes the number functions, `min` and `max` `null` with a warning; `all` and `any` follow the ternary logic.
 - `sum`, `mean`, `median` and `stddev` (of a sample) are exact and rounded once, so the order of the entries does not matter. `product` keeps 100 digits on the way. Only the result must be in range.
 - Values of different types are different. A comparison that cannot be decided, such as a time with and one without an offset, gives `null` with a warning; in `list contains` a match still decides.
