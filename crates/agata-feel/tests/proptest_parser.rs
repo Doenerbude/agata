@@ -128,6 +128,8 @@ proptest! {
         ":", ".", "..", "in", "between", "and", "or", "not(", "if", "then", "else", "null",
         "true", "k:", "//", "/*", "*/", "\n", "@", "é", "\\",
         "for", "some", "every", "return", "satisfies", "partial", "3", "9223372036854775807",
+        "item", "instance", "of", "instance of", "list<", "context<a:", "range", "function<", "->",
+        "date and time", "Any",
     ]), 0..40)) {
         check(&tokens.join(" "));
         check(&tokens.concat());

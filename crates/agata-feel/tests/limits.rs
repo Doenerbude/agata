@@ -52,10 +52,17 @@ fn deep_nesting_is_a_compile_error() {
             "(<",
             "1+(",
             "if a then b else ",
+            "a[",
+            "a[1][",
         ] {
             let source = unit.repeat(60_000 / unit.len());
             let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
             assert_eq!(e.kind, CompileErrorKind::Limit, "{unit}: {e}");
+        }
+        for part in ["list<", "range<", "context<a:", "function<"] {
+            let source = format!("1 instance of {}", part.repeat(5_000));
+            let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+            assert_eq!(e.kind, CompileErrorKind::Limit, "{part}: {e}");
         }
     });
 }
@@ -75,6 +82,9 @@ fn the_deepest_allowed_nesting_works() {
             ("for x in ", " return 1"),
             ("some x in [1] satisfies ", ""),
             ("every x in [true] satisfies ", ""),
+            ("[1][", "]"),
+            ("[1][1 = ", "]"),
+            ("[{a: 1}][a = 1][", "].a"),
         ] {
             let deepest = (1..100)
                 .take_while(|n| {
@@ -98,6 +108,9 @@ fn long_chains_are_flat() {
         assert_eq!(evaluate(&sum, &Context::new([])), Ok(Value::from(n as i64)));
         for source in [
             format!("a{}", ".b".repeat(n)),
+            format!("1{}", "[1]".repeat(20_000)),
+            format!("1{}", "[true]".repeat(10_000)),
+            format!("{{a: 1}}{}", "[1].a".repeat(12_000)),
             vec!["true"; 6_000].join(" and "),
             vec!["2"; n].join("*"),
         ] {
@@ -535,12 +548,13 @@ fn nested_loops_stop_at_the_step_limit() {
     }
 }
 
-/// ADR-0037: the doubling attack. `partial[-1]` needs filters, so the round
-/// before is taken with a loop.
+/// ADR-0037: the doubling attack.
 #[test]
 fn doubling_through_partial_stops() {
     for source in [
+        "for i in 1..60 return if i = 1 then [1] else [partial[-1], partial[-1]]",
         "for i in 1..60 return [partial, partial]",
+        "for i in 1..60 return [partial[true], partial[true]]",
         "for i in 1..60 return if i = 1 then [1] else {a: partial, b: partial}",
         "for i in 1..1000000 return partial",
     ] {
@@ -559,8 +573,12 @@ fn doubling_through_partial_stops() {
 /// stay far within the limits.
 #[test]
 fn reading_partial_does_not_copy_it() {
-    let source = "for i in 1..100000 return partial = null";
-    assert!(evaluate(&build(source), &Context::new([])).is_ok());
+    for source in [
+        "for i in 1..100000 return partial = null",
+        "for i in 1..10000 return if i = 1 then 1 else partial[-1]",
+    ] {
+        assert!(evaluate(&build(source), &Context::new([])).is_ok());
+    }
 }
 
 #[test]
@@ -755,4 +773,90 @@ fn wide_sums_cost_more_steps() {
         let far = (1..).find(|n| with_steps(&source("10 ** -6000"), *n).is_ok());
         assert!(far.unwrap() > near.unwrap() + 100, "{function}");
     }
+}
+
+/// A filter is evaluated for every element, and so are the names in it.
+#[test]
+fn filters_pay_for_every_element() {
+    let numbers = || (0..600_000).map(Value::from);
+    for source in [
+        "l[false]",
+        "l[item > 1]",
+        "[1, 2, 3][count(l[false]) = 0]",
+        "l instance of list<number> and l instance of list<number>",
+    ] {
+        assert_eq!(
+            with_list(source, numbers()),
+            Err(LimitExceeded::Steps),
+            "{source}"
+        );
+    }
+    // A position looks at one element only.
+    let source = "for i in 1..1000 return l[i] + l[-i]";
+    assert!(with_list(source, numbers()).is_ok());
+    // The names are searched in every scope, and long ones cost more.
+    let name = "n".repeat(20_000);
+    let source = format!("{{{name}: 1, r: l[{name} = 2]}}");
+    assert_eq!(
+        with_list(&source, (0..10_000).map(Value::from)),
+        Err(LimitExceeded::Steps)
+    );
+    let key = format!("{{a: 1}} instance of context<{name}: number>");
+    assert!(with_steps(&key, 300).is_err());
+    assert!(with_steps(&key, 400).is_ok());
+}
+
+#[test]
+fn nested_filters_stop_at_the_step_limit() {
+    let source = format!("{}true{}", "l[count(".repeat(4), ") = 0]".repeat(4));
+    let result = with_list(&source, (0..1_000).map(Value::from));
+    assert_eq!(result, Err(LimitExceeded::Steps));
+}
+
+#[test]
+fn filtered_lists_stop_at_the_weight_limit() {
+    let text = "x".repeat(1024 * 1024);
+    let items = || (0..5).map(|_| Value::from(text.as_str()));
+    assert_eq!(
+        with_list("l[true]", items()),
+        Err(LimitExceeded::ValueWeight)
+    );
+    // One element of a large list is not built by the expression.
+    assert!(with_list("l[5]", items()).is_ok());
+}
+
+/// The element of the deepest list becomes part of a new one, not deeper.
+#[test]
+fn filters_work_on_the_deepest_value() {
+    on_small_stack(|| {
+        let mut value = Value::from(1);
+        for _ in 0..Limits::default().max_value_depth {
+            value = List::new([value]).into();
+        }
+        let variables = Context::new([("l".into(), value.clone())]);
+        assert_eq!(evaluate(&build("l[true]"), &variables), Ok(value));
+        assert!(evaluate(&build("l[1][1][1]"), &variables).is_ok());
+        assert_eq!(
+            evaluate(&build("(l[1][1])[true] = [l[true]]"), &variables),
+            Err(LimitExceeded::ValueDepth)
+        );
+    });
+}
+
+/// Every selector costs a step, whatever it is applied to.
+#[test]
+fn every_filter_of_a_chain_costs_steps() {
+    for base in ["null", "[]", "1", "[1]", "{a: 1}"] {
+        for selector in ["[1]", "[true]", "[null]", ".a"] {
+            let source = format!("{base}{}", selector.repeat(1_000));
+            assert_eq!(
+                with_steps(&source, 1_000),
+                Err(LimitExceeded::Steps),
+                "{base}{selector}"
+            );
+        }
+    }
+    let source = format!("for i in 1..1000 return null{}", "[1]".repeat(2_000));
+    let result = evaluate(&build(&source), &Context::new([]));
+    assert_eq!(result, Err(LimitExceeded::Steps));
 }

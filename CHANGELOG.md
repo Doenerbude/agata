@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- FEEL supports filters by position (`orders[1]`, `orders[-1]`) and by condition (`orders[total > 100].id`, `numbers[item > 2]`), also on a single value, and `instance of` for the built-in types, including `list<…>`, `context<…>`, `range<…>` and `function<…>`. Every element counts towards the step limit. Types defined by a DMN model are not supported yet and are rejected at deployment (#40).
 - FEEL supports the list functions `list contains`, `count`, `min`, `max`, `sum`, `mean`, `median`, `mode`, `stddev`, `product`, `all`, `any`, `sublist`, `append`, `concatenate`, `insert before`, `remove`, `list replace`, `reverse`, `index of`, `union`, `distinct values` and `flatten`. Sums and averages are exact and rounded once, and every function counts towards the step and size limits. `list replace` with a function argument is not supported (#39).
 - The README says why Agata exists, what it will not do, and when another engine fits better (#45).
 - FEEL supports `for` (also with `partial`), `some` and `every` over lists and over ranges of whole numbers and dates (#38).

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::builtins::Function;
 use crate::number::Number;
+use crate::types::Type;
 use crate::value::Value;
 
 /// Byte range in the source.
@@ -21,8 +22,9 @@ pub(crate) enum NodeKind {
     Literal(Value),
     Variable(Arc<str>),
     Call(&'static Function, Vec<Node>),
-    /// `a.b.c`: a base and at least one key.
-    Path(Box<Node>, Vec<Arc<str>>),
+    /// `a.b[1].c`: a base and at least one selector, left to right.
+    Path(Box<Node>, Vec<Selector>),
+    InstanceOf(Box<Node>, Type),
     List(Vec<Node>),
     Context(Vec<(Arc<str>, Node)>),
     Range(Box<RangeNode>),
@@ -51,7 +53,7 @@ impl NodeKind {
             Self::Call(_, nodes) | Self::List(nodes) | Self::And(nodes) | Self::Or(nodes) => {
                 nodes.shrink_to_fit();
             }
-            Self::Path(_, keys) => keys.shrink_to_fit(),
+            Self::Path(_, selectors) => selectors.shrink_to_fit(),
             Self::Context(entries) => entries.shrink_to_fit(),
             Self::Arithmetic(_, rest) => rest.shrink_to_fit(),
             Self::In(_, tests) => tests.shrink_to_fit(),
@@ -59,6 +61,14 @@ impl NodeKind {
             _ => {}
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Selector {
+    /// `.key`
+    Key(Arc<str>),
+    /// `[position]` or `[condition]`
+    Filter(Box<Node>),
 }
 
 /// The iterations of a loop, outermost first, and what is evaluated in each

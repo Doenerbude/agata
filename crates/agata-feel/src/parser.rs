@@ -6,8 +6,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{
-    ArithmeticOp, BoundNode, CompareOp, Domain, Iteration, Loop, Node, NodeKind, RangeNode, Span,
-    Test,
+    ArithmeticOp, BoundNode, CompareOp, Domain, Iteration, Loop, Node, NodeKind, RangeNode,
+    Selector, Span, Test,
 };
 use crate::builtins::{Function, NameError, Signature, order};
 use crate::eval::Expr;
@@ -16,6 +16,7 @@ use crate::limits::Limits;
 use crate::names::{Names, normalize};
 use crate::quote::quote_name;
 use crate::temporal::{self, Date, DateTime, TemporalError, Time};
+use crate::types::{self, Entries, Type};
 use crate::value::Value;
 
 /// Why an expression was rejected, and where.
@@ -533,26 +534,135 @@ impl Parser<'_> {
     fn postfix(&mut self) -> Parsed {
         let start = self.span.start;
         let mut node = self.primary()?;
-        if self.at(".") {
-            let mut keys = Vec::new();
-            while self.eat(".")? {
+        let mut selectors = Vec::new();
+        loop {
+            if self.eat(".")? {
                 match self.advance_name()? {
-                    Some(key) => keys.push(key),
+                    Some(key) => selectors.push(Selector::Key(key)),
                     None => return Err(self.unexpected("a name")),
                 }
+            } else if !self.in_range_end && self.eat("[")? {
+                let filter = self.bracketed(Self::expression)?;
+                self.expect("]")?;
+                selectors.push(Selector::Filter(Box::new(filter)));
+            } else {
+                break;
             }
-            node = self.node(start, NodeKind::Path(Box::new(node), keys));
         }
-        if self.at("[") && !self.in_range_end {
-            return Err(self.unsupported("a filter"));
-        }
-        if self.at_word("instance") {
-            return Err(self.unsupported("`instance of`"));
+        if !selectors.is_empty() {
+            node = self.node(start, NodeKind::Path(Box::new(node), selectors));
         }
         if self.at("(") {
             return Err(self.unsupported("calling a value as a function"));
         }
+        if self.at_word("instance") {
+            return self.instance_of(start, node);
+        }
         Ok(node)
+    }
+
+    /// From `instance` to the end of the type.
+    fn instance_of(&mut self, start: u32, value: Node) -> Parsed {
+        self.advance()?;
+        if !self.at_word("of") {
+            return Err(self.unexpected("`of`"));
+        }
+        // The type is read without tokens: `of` stays the current one.
+        let wanted = self.type_()?;
+        self.span.end = self.lexer.position();
+        self.advance()?;
+        Ok(self.node(start, NodeKind::InstanceOf(Box::new(value), wanted)))
+    }
+
+    fn type_(&mut self) -> Result<Type, CompileError> {
+        self.nested(|p| {
+            let (name, span) = p.lexer.type_name()?;
+            if let Some(name) = types::SIMPLE.iter().find(|simple| **simple == name) {
+                return Ok(Type::Simple(name));
+            }
+            match name {
+                "Any" => Ok(Type::Any),
+                "Null" => Ok(Type::Null),
+                "list" => Ok(Type::List(p.type_part()?)),
+                "range" => Ok(Type::Range(p.type_part()?)),
+                "context" => Ok(Type::Context(p.context_type()?)),
+                "function" => p.function_type(),
+                "" => Err(p.expected_in_type("the name of a type")),
+                _ => {
+                    let message = format!("there is no built-in type `{}`", quote_name(name));
+                    Err(error(CompileErrorKind::Unsupported, &span, message))
+                }
+            }
+        })
+    }
+
+    /// `<type>`, if it is there.
+    fn type_part(&mut self) -> Result<Option<Box<Type>>, CompileError> {
+        if !self.lexer.eat("<")? {
+            return Ok(None);
+        }
+        let part = self.type_()?;
+        self.expect_in_type(">")?;
+        Ok(Some(Box::new(part)))
+    }
+
+    /// `<key: type, …>`, if it is there.
+    fn context_type(&mut self) -> Result<Option<Entries>, CompileError> {
+        if !self.lexer.eat("<")? {
+            return Ok(None);
+        }
+        let mut entries = Vec::new();
+        let mut keys = HashSet::new();
+        loop {
+            let (key, span): (Arc<str>, Span) = match self.lexer.context_key()? {
+                Some((key, span)) => (normalize(key).into(), span),
+                None => match self.lexer.next(&self.names)? {
+                    (Token::String(key) | Token::QuotedName(key), span) => (key, span),
+                    _ => return Err(self.expected_in_type("a key")),
+                },
+            };
+            if !keys.insert(key.clone()) {
+                let message = format!("the key `{}` appears twice", quote_name(&key));
+                return Err(error(CompileErrorKind::Syntax, &span, message));
+            }
+            self.expect_in_type(":")?;
+            entries.push((key, self.type_()?));
+            if !self.lexer.eat(",")? {
+                break;
+            }
+        }
+        self.expect_in_type(">")?;
+        entries.shrink_to_fit();
+        Ok(Some(entries))
+    }
+
+    /// `<type, …> -> type`, if it is there. The parts are only checked.
+    fn function_type(&mut self) -> Result<Type, CompileError> {
+        if self.lexer.eat("<")? {
+            if !self.lexer.eat(">")? {
+                self.type_()?;
+                while self.lexer.eat(",")? {
+                    self.type_()?;
+                }
+                self.expect_in_type(">")?;
+            }
+            self.expect_in_type("->")?;
+            self.type_()?;
+        }
+        Ok(Type::Function)
+    }
+
+    fn expect_in_type(&mut self, symbol: &str) -> Result<(), CompileError> {
+        if self.lexer.eat(symbol)? {
+            return Ok(());
+        }
+        Err(self.expected_in_type(&format!("`{symbol}`")))
+    }
+
+    fn expected_in_type(&self, expected: &str) -> CompileError {
+        let at = self.lexer.position();
+        let message = format!("expected {expected} in the type after `instance of`");
+        error(CompileErrorKind::Syntax, &(at..at), message)
     }
 
     /// Consumes a name of any kind, including reserved words.
@@ -821,7 +931,20 @@ impl Parser<'_> {
         self.in_range_end = false;
         let end = if self.eat("]")? {
             BoundNode::Included(last)
-        } else if self.eat(")")? || self.eat("[")? {
+        } else if self.eat(")")? {
+            BoundNode::Excluded(last)
+        } else if self.eat("[")? {
+            // No range is followed by a value.
+            let filter = match &self.token {
+                Token::Number(_) | Token::String(_) | Token::QuotedName(_) => true,
+                Token::Symbol(symbol) => matches!(*symbol, "{" | "@"),
+                Token::Name(name) => !ends_function_name(name),
+                Token::End => false,
+            };
+            if filter {
+                let message = "`[` ends the range here; a filter at its end needs parentheses, as in `[1..(a[1])]`";
+                return Err(error(CompileErrorKind::Syntax, &self.span, message));
+            }
             BoundNode::Excluded(last)
         } else {
             return Err(self.unexpected("`]` or `)`"));
