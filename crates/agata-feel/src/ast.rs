@@ -36,6 +36,12 @@ pub(crate) enum NodeKind {
     Or(Vec<Node>),
     Not(Box<Node>),
     If(Box<(Node, Node, Node)>),
+    For(Box<Loop>),
+    /// `some` or, with `every`, `every`; the body is the condition.
+    Quantified {
+        every: bool,
+        over: Box<Loop>,
+    },
 }
 
 impl NodeKind {
@@ -49,9 +55,36 @@ impl NodeKind {
             Self::Context(entries) => entries.shrink_to_fit(),
             Self::Arithmetic(_, rest) => rest.shrink_to_fit(),
             Self::In(_, tests) => tests.shrink_to_fit(),
+            Self::For(over) | Self::Quantified { over, .. } => over.iterations.shrink_to_fit(),
             _ => {}
         }
     }
+}
+
+/// The iterations of a loop, outermost first, and what is evaluated in each
+/// round. The names differ from each other.
+#[derive(Debug, Clone)]
+pub(crate) struct Loop {
+    pub(crate) iterations: Vec<Iteration>,
+    pub(crate) body: Node,
+    /// Whether the body of a `for` sees the results as `partial`: not if a
+    /// variable has this name.
+    pub(crate) shows_partial: bool,
+}
+
+/// `name in domain`.
+#[derive(Debug, Clone)]
+pub(crate) struct Iteration {
+    pub(crate) name: Arc<str>,
+    pub(crate) domain: Domain,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Domain {
+    /// A list or a range.
+    Of(Node),
+    /// `a..b` without brackets.
+    Between(Box<(Node, Node)>),
 }
 
 #[derive(Debug, Clone)]

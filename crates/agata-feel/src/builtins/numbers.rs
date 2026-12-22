@@ -12,7 +12,7 @@ use crate::value::Value;
 pub(crate) const SERIES_STEPS: usize = 100;
 
 /// Steps of one square root or remainder.
-const DIVISION_STEPS: usize = 10;
+pub(crate) const DIVISION_STEPS: usize = 10;
 
 /// The scales that decimal128 can have.
 const SCALES: std::ops::RangeInclusive<i128> = -6111..=6176;

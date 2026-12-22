@@ -160,7 +160,7 @@ impl From<Context> for Value {
 #[derive(Clone, PartialEq)]
 pub struct List(Arc<ListInner>);
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ListInner {
     items: Vec<Value>,
     size: Size,
@@ -175,6 +175,19 @@ impl List {
 
     pub fn items(&self) -> &[Value] {
         &self.0.items
+    }
+
+    /// Appends in place if nothing else holds the list, and copies it first
+    /// otherwise; [`Self::is_shared`] tells which.
+    pub(crate) fn push(&mut self, item: Value) {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.size.depth = inner.size.depth.max(item.depth().saturating_add(1));
+        inner.size.weight = inner.size.weight.saturating_add(item.weight());
+        inner.items.push(item);
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
     }
 }
 

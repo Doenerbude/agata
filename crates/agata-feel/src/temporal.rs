@@ -354,6 +354,20 @@ impl Date {
         shift_local(midnight, duration, subtract).map(|local| Self(local.date()))
     }
 
+    /// The day after this one, or before it; `None` beyond the calendar.
+    pub(crate) fn neighbor(&self, after: bool) -> Option<Self> {
+        let day = if after {
+            self.0.tomorrow()
+        } else {
+            self.0.yesterday()
+        };
+        day.ok().map(Self)
+    }
+
+    pub(crate) fn is_after(&self, other: &Self) -> bool {
+        self.0 > other.0
+    }
+
     /// The local date and time that starts this day.
     pub fn midnight(&self) -> DateTime {
         DateTime {

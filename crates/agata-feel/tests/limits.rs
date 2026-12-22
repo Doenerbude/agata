@@ -458,7 +458,7 @@ fn expensive_operations_cost_more_steps() {
             "{source}"
         );
     }
-    for source in ["sqrt(2)", "modulo(7, 3)"] {
+    for source in ["sqrt(2)", "modulo(7, 3)", "1 / 7"] {
         assert_eq!(with_steps(source, 8), Err(LimitExceeded::Steps), "{source}");
     }
 }
@@ -495,4 +495,117 @@ fn reading_a_long_number_pays_for_its_length() {
     let variables = Context::new([("text".into(), Value::String(digits.into()))]);
     let expr = build(r#"number(text, null, ".")"#);
     assert_eq!(evaluate(&expr, &variables), Err(LimitExceeded::Steps));
+}
+
+/// ADR-0037: the loop attack.
+#[test]
+fn nested_loops_stop_at_the_step_limit() {
+    let huge = "1..1000000000";
+    for source in [
+        "for i in 1..1000000, j in 1..1000000 return 1".to_owned(),
+        format!("for i in {huge} return 1"),
+        format!("for i in {huge}, j in [] return 1"),
+        "for i in 1..1000000, j in 1..0, k in [] return 1".to_owned(),
+        format!("some i in {huge} satisfies false"),
+        format!("every i in {huge}, j in {huge} satisfies true"),
+        format!("for i in {huge} return for j in [] return 1"),
+    ] {
+        let result = evaluate(&build(&source), &Context::new([]));
+        assert!(
+            matches!(
+                result,
+                Err(LimitExceeded::Steps | LimitExceeded::ValueWeight)
+            ),
+            "{source}: {result:?}"
+        );
+    }
+}
+
+/// ADR-0037: the doubling attack. `partial[-1]` needs filters, so the round
+/// before is taken with a loop.
+#[test]
+fn doubling_through_partial_stops() {
+    for source in [
+        "for i in 1..60 return [partial, partial]",
+        "for i in 1..60 return if i = 1 then [1] else {a: partial, b: partial}",
+        "for i in 1..1000000 return partial",
+    ] {
+        let result = evaluate(&build(source), &Context::new([]));
+        assert!(
+            matches!(
+                result,
+                Err(LimitExceeded::ValueWeight | LimitExceeded::ValueDepth)
+            ),
+            "{source}: {result:?}"
+        );
+    }
+}
+
+/// `partial` is not copied for every round: 100,000 rounds that look at it
+/// stay far within the limits.
+#[test]
+fn reading_partial_does_not_copy_it() {
+    let source = "for i in 1..100000 return partial = null";
+    assert!(evaluate(&build(source), &Context::new([])).is_ok());
+}
+
+#[test]
+fn a_result_that_grows_too_large_stops_while_it_grows() {
+    let source = "for i in 1..1000000000 return \"xxxxxxxxxxxxxxxx\"";
+    let result = evaluate(&build(source), &Context::new([]));
+    assert_eq!(result, Err(LimitExceeded::ValueWeight));
+}
+
+/// Long names are hashed and compared in every round, so they cost steps.
+#[test]
+fn long_names_in_a_loop_cost_steps() {
+    let name = "n".repeat(20_000);
+    for source in [
+        format!("for {name} in 1..100000 return 1"),
+        format!("{{{name}: 1, a: for i in 1..100000 return {name} = 0}}"),
+        format!("for i in 1..100000 return {{{name}: 1}} = 0"),
+        format!("{{c: {{{name}: 1}}, a: for i in 1..100000 return c.{name} = 0}}"),
+    ] {
+        let result = evaluate(&build(&source), &Context::new([]));
+        assert_eq!(result, Err(LimitExceeded::Steps));
+    }
+}
+
+#[test]
+fn many_variables_do_not_overflow_the_stack() {
+    on_small_stack(|| {
+        let mut source = "for v0 in [1]".to_owned();
+        for i in 1..3000 {
+            source += &format!(", v{i} in [v{}]", i - 1);
+        }
+        source += " return v2999";
+        let result = evaluate(&build(&source), &Context::new([]));
+        assert_eq!(result, Ok(List::new([Value::from(1)]).into()));
+    });
+}
+
+#[test]
+fn the_deepest_value_from_a_loop_can_be_dropped() {
+    on_small_stack(|| {
+        // Result `n` is nested `n` levels deep.
+        let deepest = |n: u32| {
+            evaluate(
+                &build(&format!("for i in 1..{n} return partial")),
+                &Context::new([]),
+            )
+        };
+        let max = Limits::default().max_value_depth;
+        let value = deepest(10).unwrap();
+        drop(value);
+        assert!(matches!(
+            deepest(max + 1),
+            Err(LimitExceeded::ValueDepth | LimitExceeded::ValueWeight)
+        ));
+        let mut source = "{v0: for i in [1] return 1".to_owned();
+        for i in 1..max - 1 {
+            source += &format!(", v{i}: for i in [1] return v{}", i - 1);
+        }
+        let value = evaluate(&build(&(source.clone() + "}")), &Context::new([])).unwrap();
+        drop(value);
+    });
 }
