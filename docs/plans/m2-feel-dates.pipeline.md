@@ -13,7 +13,7 @@
 | Challenge | done | 2 rounds; round 1: 6 major, 17 minor; round 2: PROCEED, 6 minor; all resolved |
 | Approve | done | 2026-12-22: plan approved, ADR-0042 Accepted; Q1 fractions count, Q2 `null` with a warning |
 | Implement | done | 9 of 9 steps, 1 attempt each |
-| Review | open | next; round 1 on `git diff origin/dev...HEAD`; code: b1d4f05 to the step 9 commit; security-scanner required (parsing, dependencies) |
+| Review | in progress | round 1 done: no must-fix; code review 3 minor + 6 nits, security 2 low; next: fix the cheap items of `m2-feel-dates.review-r1.md`, then QA |
 | QA | open | |
 | Docs | open | |
 | Final | open | |
