@@ -528,3 +528,22 @@ fn only_a_leading_caret_is_certain_about_the_last_line() {
         ],
     );
 }
+
+#[test]
+fn common_patterns_fit_the_default_limits() {
+    gives(&[
+        (r#"matches("grace.hopper-1", "^[\w.-]{1,20}$")"#, "true"),
+        // `_` is punctuation, which XPath leaves out of `\w`.
+        (r#"matches("grace_hopper", "^[\w.-]{1,20}$")"#, "false"),
+        (r#"matches("abcdefghijklmnopqrst", "^\w{20}$")"#, "true"),
+        (
+            r#"matches("grace.hopper+navy@example.org", "^[\w.+-]{1,64}@[\w-]{1,63}\.\w{2,10}$")"#,
+            "true",
+        ),
+        (
+            r#"matches("grace.hopper@example", "^[\w.+-]{1,64}@[\w-]{1,63}\.\w{2,10}$")"#,
+            "false",
+        ),
+        (r#"matches("Größe", "^\p{L}{1,30}$")"#, "true"),
+    ]);
+}
