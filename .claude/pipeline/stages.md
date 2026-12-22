@@ -4,12 +4,17 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
 
 ## Ground rules (all pipelines)
 
-- **Orchestrator.** The main session runs every stage with the Agent tool (`subagent_type` = agent name). Subagents cannot start other subagents. The orchestrator does not write production code; problems go back to the responsible agent.
+- **Mode** (ADR-0043). Decide it in PREP, or right after PLAN once the steps are known, and write it to the state file.
+  - **`solo`** (default): at most 3 plan steps, or a `/fix`. The main session does PLAN, IMPLEMENT, QA and DOCS itself, following the rules in the matching `.claude/agents/<name>.md` (open only the ones you need, once). Only REVIEW uses fresh agents, because the author should not review their own work. Where a stage below says "run" or "send to" an agent, do that work yourself.
+  - **`agents`**: more than 3 steps, or work on concurrency, migrations or the public API. The main session orchestrates with the Agent tool (`subagent_type` = agent name), writes no production code and sends problems back to the responsible agent. Subagents cannot start other subagents.
 - **Verify, don't trust** (the `VERIFY` step). The orchestrator runs these itself after every stage that changes code: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; plus `cd web && npm run build && npm run lint` if `web/` changed. In Git Bash on Windows, run `export PATH="$HOME/.cargo/bin:$PATH"` first. A failing check sends the work back and never moves forward.
 - **State file.** Keep `docs/plans/<slug>.pipeline.md` up to date: pipeline, stage, loop counters, verdicts, commits, open items. `--from <stage>` resumes from it. (`/review` keeps no state file.)
 - **Loop limits.** Every loop has a maximum. When it is reached, stop and ask the user, showing the unresolved findings. Never loop forever and never quietly accept.
 - **Concise output.** Agents follow their "Output budget" section: as much as needed, as little as possible. Brief them with paths and the facts they need, not a re-telling. Progress notes to the user are 1–2 lines per stage.
 - **Token economy.**
+  - **Reading budget** (all agents and the main session). The limits of `CLAUDE.md` ("Reading and searching") also apply to `cat`, `sed -n` and `git diff` in Bash. Locate first, then read the range. Read a diff per file, not in one piece. Never read the same range twice.
+  - **Check `docs/learnings.md` before researching** a tool, library or test-runner problem (`grep -n -i <keyword>`). Add an entry when something non-obvious cost time.
+  - **Research needs a question.** Start an expert, a web search or a broad code search only for a question written down first, whose answer changes the plan or the code. Stop when it is answered.
   - Brief agents with exact references (plan step, section numbers, test numbers, file paths), never with "read the docs".
   - **Only necessary inputs.** A brief separates "read first" (the few sections and files the task cannot be done without) from "look up on demand" (pointers for a concrete question). Do not list a file just because it is related. This applies to every agent, including the planner.
   - **Resume or start fresh** (ADR-0029). Resume an agent with SendMessage only if it finished less than 5 minutes ago (its prompt cache is still warm), its context is below about 60k tokens, and the task is the same. Otherwise start a fresh agent and brief it with the findings file, how each finding was resolved, and the commit range of the fixes. If you cannot tell the context size, start fresh.
@@ -43,10 +48,12 @@ With `--from`: read the state file, check out its branch, and go straight to the
 Run **planner** with the request and the context (milestone row, related requirement IDs). Output: `docs/plans/<slug>.md` with a TDD test list, steps and ADR drafts. Parameter `split`: for work too big for one feature run, the plan instead splits it into features, each with its own scope, requirement IDs and order (the input for later `/feature` runs).
 
 ### CHALLENGE (loop, max 3 rounds)
-Run these in parallel:
+In `solo` mode, argue against the plan yourself in 3–5 lines (is it needed, is there a simpler way, what breaks) and skip the agents, unless the plan contains an ADR draft.
+
+Otherwise run these in parallel:
 - **devils-advocate** on the plan and its ADR drafts. Always.
-- **bpmn-expert**, if the plan touches execution semantics, BPMN/DMN/FEEL or Camunda compatibility.
-- **postgres-expert**, if it adds migrations, hot queries or locking.
+- **bpmn-expert**, if the plan leaves a concrete question open about execution semantics, BPMN/DMN/FEEL or Camunda compatibility. Put the questions in the brief.
+- **postgres-expert**, if it adds migrations, hot queries or locking. Name the statements to check.
 
 If there is any must-fix finding, or the verdict is `REWORK`, send **all** the findings to **planner**, resumed or fresh according to the resume rule. The planner revises the plan and ADRs and notes how it resolved each finding. Then repeat. When only minor findings remain, they go into the plan's "Risks" section.
 
@@ -61,8 +68,10 @@ Show:
 Then ask with AskUserQuestion: **Approve** (optionally also accept the ADRs) / **Change** (the notes go to the planner, then back to CHALLENGE) / **Stop**.
 
 ### IMPLEMENT (one loop per plan step, max 3 attempts per step)
-For each step in the plan:
-1. Run a **fresh tdd-developer** with the plan path, the step number, that step's tests, and the files and functions it builds on. Never carry an agent over to the next step.
+While working on a step, test only what it touches: `cargo test -p <crate> <filter>`. The whole workspace is tested in VERIFY.
+
+For each step in the plan (in `solo` mode, do step 1 yourself):
+1. Run a **fresh tdd-developer** with the plan path, the step number, that step's tests, and the files and functions it builds on. Give one agent 2–3 consecutive steps if they are small and change the same files; it reports after each step and waits for VERIFY and the commit. This hand-over counts as the same task for the resume rule.
 2. Run VERIFY. If it is red, send the filtered output back, resumed or fresh according to the resume rule. If it is green, commit `<slug>: step N – <title>`.
 3. If an agent stops at its context cap with the step unfinished, start a fresh one with its hand-over note. This does not count as a failed attempt.
 
@@ -82,6 +91,8 @@ Parameter `fix`:
 - **no**: report only.
 
 ### QA (loop, max 2 rounds)
+In `solo` mode, do this yourself with the rules of `qa-engineer.md`: try to break the feature, do not trust your own green tests.
+
 Run **qa-engineer** with the plan path (if there is one), the requirement IDs and the diff. Parameters:
 - `scope = full`: the whole feature, the coverage table and integration tests.
 - `scope = targeted`: only the changed behavior and its neighbors.
@@ -90,12 +101,13 @@ Run **qa-engineer** with the plan path (if there is one), the requirement IDs an
 `NOT READY`: send the bugs to **tdd-developer**, run VERIFY, commit, and repeat. `READY`: commit the tests QA added.
 
 ### DOCS
-Run **docs-writer** with the plan, the diff and the ADR list. It updates:
+Run **docs-writer** with the plan, the list of changed files and the ADR list. Update only what the change made wrong or incomplete:
 - the requirement status
 - the ADR index
 - the README and guide
 - the architecture doc, where it deviates from the code
 - rustdoc (`cargo doc --no-deps` must not warn)
+- `docs/learnings.md`, if something non-obvious cost time
 
 Run VERIFY and commit `<slug>: docs`.
 
