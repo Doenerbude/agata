@@ -164,16 +164,16 @@ Measured limits (#42), with `cargo run --release -p agata-feel --example bench -
 
 | Slowest cases at `max_steps` | Time |
 |---|---|
-| `log` | 0.58 s |
-| `log` with `sum` of one number | 0.57 s |
-| `sqrt` with `modulo` | 0.56 s |
-| `modulo` with `sum` of one number | 0.56 s |
-| `modulo`, operands far apart | 0.55 s |
-| `modulo` with a small context literal | 0.55 s |
-| `modulo` with `log` | 0.54 s |
-| `+` with `log` | 0.52 s |
-| `modulo` with another `modulo` | 0.52 s |
-| variables among 500,000 others | 0.52 s |
+| `-` with `log` | 0.64 s |
+| entries of an element with 500,000 keys | 0.59 s |
+| `log` | 0.59 s |
+| `modulo`, operands far apart, with `sum` of one number | 0.55 s |
+| `instance of` with 4,000 keys of a context with 500,000 | 0.55 s |
+| `log` with a small context literal | 0.54 s |
+| `log` with `sum` of one number | 0.54 s |
+| `modulo`, operands far apart | 0.54 s |
+| `**` with a large exponent and a variable | 0.53 s |
+| `modulo` of other operands with `sum` | 0.53 s |
 
 - Times vary between runs: the highest for any measured case with the current prices was 0.75 s. So a step of these cases costs at most about 0.75 µs, and `max_steps` stays at 1,000,000. These are samples, not a proof: another expression may cost more.
 - Patterns take up to about 0.45 s, mostly for compiling them again and again.
