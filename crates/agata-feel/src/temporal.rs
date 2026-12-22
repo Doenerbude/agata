@@ -657,6 +657,13 @@ impl fmt::Display for DateTime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultZone(Zone);
 
+/// UTC (ADR-0035).
+impl Default for DefaultZone {
+    fn default() -> Self {
+        Self(Zone::Offset(Offset::UTC))
+    }
+}
+
 impl FromStr for DefaultZone {
     type Err = TemporalError;
 
@@ -1489,6 +1496,11 @@ mod tests {
             "12:00:00@asia/kolkata".parse::<Time>(),
             "12:00:00@Asia/Kolkata".parse::<Time>()
         );
+    }
+
+    #[test]
+    fn the_default_zone_is_utc() {
+        assert_eq!(DefaultZone::default(), "Z".parse().unwrap());
     }
 
     fn now(seconds: i64, nanoseconds: i32, zone: &str) -> Result<Now, TemporalError> {
