@@ -883,3 +883,32 @@ fn unsafe_character_beyond_the_quoted_part_is_named() {
         d.message
     );
 }
+
+/// ENG-12, ADR-0023: a FEEL list is one candidate expression.
+#[test]
+fn feel_candidate_list_is_one_expression() {
+    let (p, _) = ok_task(
+        "userTask",
+        r#"camunda:candidateUsers='=["a","b"]' camunda:candidateGroups='=if x then "a" else f(b, c),g'"#,
+        "",
+    );
+    let Behavior::UserTask(d) = behavior(&p, "T") else {
+        panic!("not a user task");
+    };
+    let sources = |ids: &[ExprId]| -> Vec<(Dialect, String)> {
+        ids.iter()
+            .map(|&id| (expr(&p, id).dialect, expr(&p, id).source.clone()))
+            .collect()
+    };
+    assert_eq!(
+        sources(&d.candidate_users),
+        [(Dialect::Feel, r#"["a","b"]"#.to_owned())]
+    );
+    assert_eq!(
+        sources(&d.candidate_groups),
+        [
+            (Dialect::Feel, r#"if x then "a" else f(b, c)"#.to_owned()),
+            (Dialect::Literal, "g".to_owned())
+        ]
+    );
+}
