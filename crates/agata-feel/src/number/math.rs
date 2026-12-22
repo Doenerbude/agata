@@ -133,8 +133,8 @@ impl Number {
     }
 }
 
-fn ten_to(power: i64) -> BigInt {
-    // All callers pass small, positive powers.
+/// For a power that is positive and below about 25,000.
+pub(super) fn ten_to(power: i64) -> BigInt {
     BigInt::from(10).pow(u32::try_from(power).unwrap_or_default())
 }
 

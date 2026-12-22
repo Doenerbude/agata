@@ -38,8 +38,8 @@ pub(super) fn substring(
 }
 
 /// The integer part. A number outside `i128` is its bound of the same sign,
-/// which is beyond every string like the number itself.
-fn whole(number: &Number) -> i128 {
+/// which is beyond every string or list like the number itself.
+pub(super) fn whole(number: &Number) -> i128 {
     let bound = if *number < Number::zero() {
         i128::MIN
     } else {
@@ -62,8 +62,8 @@ fn copied(part: &str, call: &mut Call<'_>) -> Result<Value, Failure> {
     Ok(part.into())
 }
 
-/// A count of characters: 0 if negative, at most `usize::MAX`.
-fn saturated(n: i128) -> usize {
+/// A count of characters or elements: 0 if negative, at most `usize::MAX`.
+pub(super) fn saturated(n: i128) -> usize {
     usize::try_from(n.max(0)).unwrap_or(usize::MAX)
 }
 

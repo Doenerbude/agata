@@ -373,5 +373,6 @@ fn no_value(reason: &'static str) -> Failure {
     Failure::Null(Reason {
         kind: WarningKind::NoResult,
         reason,
+        advice: None,
     })
 }

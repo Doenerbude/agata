@@ -10,6 +10,7 @@ use bigdecimal::num_bigint::{BigInt, BigUint, Sign};
 use bigdecimal::{BigDecimal, One, RoundingMode, Zero};
 
 mod math;
+pub(crate) mod sum;
 
 const PRECISION: u64 = 34;
 /// Precision of intermediate results in [`Number::pow`].
