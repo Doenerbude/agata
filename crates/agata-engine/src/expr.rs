@@ -76,7 +76,8 @@ pub struct Condition {
 
 /// Why an expression has no usable result.
 ///
-/// The messages contain neither variable values nor expression text.
+/// The `Display` messages contain neither variable values nor expression text.
+/// The warnings contain names from the expression.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExprError {
@@ -98,7 +99,8 @@ pub enum ExprError {
     /// One of the [`Limits`] was exceeded (ADR-0037).
     #[error(transparent)]
     Limit(#[from] LimitExceeded),
-    /// The time of the clock cannot be expressed in the default zone.
+    /// The time of the clock cannot be expressed in the default zone. This is
+    /// defensive: no `Timestamp` of a [`Clock`] is known to cause it.
     #[error("the current time is out of range")]
     Clock(#[source] TemporalError),
     /// The ID belongs to another process.

@@ -7,6 +7,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 ### Added
 
 - The engine can evaluate gateway conditions. They are strict: only `true` and `false` are accepted, anything else is an error that carries the FEEL warnings. `now()` and `today()` follow the engine's clock and a configurable time zone, UTC by default (#25).
+- Names in FEEL messages are escaped and shortened, comparing contexts counts towards the step limit, `if` with a `null` condition adds a warning, and dropped warnings are marked by a final one (#25).
 - The FEEL expressions of a process model can be compiled, and all their mistakes are reported together with element ID, line and column (`feel-syntax`, `feel-unknown-function`, `feel-wrong-arguments`, `feel-unsupported`, `feel-limit`). Deployment will use this from M4 on; JUEL is not translated yet. The size of the FEEL sources of a process, the work to resolve names and the number of reported errors are limited (ADR-0046). The position where an expression starts is found behind CDATA markers, comments and CRLF line breaks; list items on later lines of a `potentialOwner` can still be off with CRLF (#24).
 - `LICENSE.md` with the Apache 2.0 text, a security policy in `SECURITY.md`, and a section for new contributors in `CONTRIBUTING.md` (#33).
 - FEEL expressions support dates, times and durations: `@"…"` literals, `date`, `time`, `date and time`, `duration`, `years and months duration`, `now` and `today`, with comparison, arithmetic and properties such as `.year` (#9).

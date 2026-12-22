@@ -9,7 +9,10 @@ use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
     CompiledExpression, CompiledExpressions, Condition, ExprError, ExprOptions, compile_expressions,
 };
-use agata_feel::{Context, LimitExceeded, Value, WarningKind};
+use agata_feel::{
+    Context, DefaultZone, EvalContext, LimitExceeded, Limits, Names, Now, Value, WarningKind,
+};
+use agata_model::diagnostics::quote;
 use agata_model::expr::ExprId;
 use agata_model::model::CompiledProcess;
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
@@ -416,5 +419,61 @@ fn the_extremes_of_the_clock_work_in_every_zone() {
             let result = table.condition(ExprId(0), &Context::new([]), &ManualClock::new(instant));
             assert!(result.unwrap().holds, "{zone} {instant}");
         }
+    }
+}
+
+/// `if` with `null` takes the `else` branch; the warning says so.
+#[test]
+fn if_with_a_null_condition_warns() {
+    let result = evaluate("=if null then false else true", &Context::new([])).unwrap();
+    assert!(result.holds);
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(result.warnings[0].kind, WarningKind::TypeMismatch);
+}
+
+/// ADR-0036, consequences.
+#[test]
+fn a_true_condition_can_rest_on_an_unknown_variable() {
+    let result = evaluate("=typo != \"x\"", &Context::new([])).unwrap();
+    assert!(result.holds);
+    assert_eq!(result.warnings[0].kind, WarningKind::UnknownVariable);
+}
+
+#[test]
+fn now_keeps_the_fraction_of_a_second_before_1970() {
+    let table = condition_table(
+        "=now() = date and time(\"1969-12-31T23:59:59.5Z\")",
+        &ExprOptions::default(),
+    );
+    let clock = clock_at("1969-12-31T23:59:59.5Z");
+    let result = table.condition(ExprId(0), &Context::new([]), &clock);
+    assert!(result.unwrap().holds);
+}
+
+/// `agata-feel` cannot depend on `agata-model`, so it has its own copy of the
+/// rule for the characters that messages escape. Every character is checked.
+#[test]
+fn names_in_feel_messages_are_escaped_like_quoted_input() {
+    let limits = Limits::default();
+    let zone = DefaultZone::default();
+    let now = Now::new(0, 0, &zone).unwrap();
+    let variables = Context::new([]);
+    let cx = EvalContext {
+        variables: &variables,
+        limits: &limits,
+        now: &now,
+    };
+    let all: Vec<char> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter(|c| *c != '`')
+        .collect();
+    for chunk in all.chunks(50) {
+        let name: String = chunk.iter().collect();
+        let expr = agata_feel::compile(&format!("`{name}`"), &Names::default(), &limits).unwrap();
+        let warnings = expr.evaluate(&cx).unwrap().warnings;
+        assert_eq!(
+            warnings[0].message,
+            format!("there is no variable `{}`", quote(&name))
+        );
     }
 }

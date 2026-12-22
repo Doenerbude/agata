@@ -10,6 +10,7 @@ use crate::eval::Expr;
 use crate::lexer::{LexError, Lexer, Token};
 use crate::limits::Limits;
 use crate::names::{Names, normalize};
+use crate::quote::quote_name;
 use crate::temporal::{self, Date, DateTime, TemporalError, Time};
 use crate::value::Value;
 
@@ -540,7 +541,7 @@ impl Parser<'_> {
             };
         }
         let Some(function) = Function::find(name) else {
-            let message = format!("there is no function `{name}`");
+            let message = format!("there is no function `{}`", quote_name(name));
             return Err(error(CompileErrorKind::UnknownFunction, &span, message));
         };
         let arguments = self.arguments()?;
@@ -690,7 +691,7 @@ impl Parser<'_> {
                 }
             };
             if !keys.insert(key.clone()) {
-                let message = format!("the key `{key}` appears twice");
+                let message = format!("the key `{}` appears twice", quote_name(&key));
                 return Err(error(CompileErrorKind::Syntax, &span, message));
             }
             self.expect(":")?;

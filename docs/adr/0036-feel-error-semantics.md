@@ -25,6 +25,7 @@ FEEL evaluates most mistakes to `null` (`1 + "a"`, `1/0`, a missing variable). T
 ## Consequences
 
 - A typo in a variable name used with `>` leads to an incident, not to a wrong path. With `=` it does not: `typo = "x"` is `false`. The warning is then the only sign, so the UI must show warnings.
+- The same holds for `!=`, `not(…)` and `if`: with an unknown variable, `typo != "x"` is `true`, and a condition built with `not(…)` or `if` can be `true` too, with only a warning.
 - DMN uses the same evaluator without the strict rule.
 
 ## Alternatives considered
