@@ -522,6 +522,13 @@ fn cases(group: &str) -> Vec<Case> {
                 ),
                 looped("paths of a wide context", &format!("[{paths}]")),
                 looped("get value of a wide context", &format!("[{values}]")),
+                looped("= of wide contexts", "prefixed = prefixed2"),
+                looped("is of wide contexts", "is(prefixed, prefixed2)"),
+                looped(
+                    "merge of wide contexts",
+                    "context merge([prefixed, prefixed2])",
+                ),
+                looped("put into a wide context", "context put(prefixed, \"x\", 1)"),
                 looped("path of 20,000 contexts", "own records.k7"),
                 looped("filter 20,000 contexts", "own records[k7 = 0]"),
                 looped(
@@ -827,6 +834,14 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now, wide: bool) -> Conte
             list((0..20_000).map(|i| record(i, 100))),
         ));
         all.push(("widest".into(), record(0, WIDEST)));
+        // The longest keys that pay no step for their bytes, in opposite order.
+        let entry = |i: usize| (format!("{i:0>63}").into(), Value::from(1));
+        all.push((
+            "prefixed".into(),
+            Context::new((0..200_000).map(entry)).into(),
+        ));
+        let reversed = Context::new((0..200_000).rev().map(entry));
+        all.push(("prefixed2".into(), reversed.into()));
         all.extend((0..WIDEST).map(|i| (format!("k{i}").into(), Value::from(1))));
     }
     for (name, source) in [
