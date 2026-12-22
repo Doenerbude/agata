@@ -40,7 +40,7 @@ fn iso_8601_date_times_have_an_offset_instead_of_a_zone_name() {
         ("2026-01-01T10:00:00", "2026-01-01T10:00:00"),
     ] {
         let date_time: DateTime = input.parse().unwrap();
-        assert_eq!(date_time.to_iso8601(), expected, "{input}");
+        assert_eq!(date_time.to_iso8601().as_deref(), Some(expected), "{input}");
     }
 }
 
@@ -54,5 +54,61 @@ fn iso_8601_times_need_an_offset_that_never_changes() {
     ] {
         let time: Time = input.parse().unwrap();
         assert_eq!(time.to_iso8601().as_deref(), expected, "{input}");
+    }
+}
+
+/// ADR-0048 point 4: FEEL reads offsets of up to 14 hours. Both zones had a
+/// local mean time further from UTC.
+#[test]
+fn an_offset_that_cannot_be_read_back_has_no_iso_8601_text() {
+    for input in [
+        "1800-01-01T00:00:00@Asia/Manila",
+        "1850-01-01T00:00:00@America/Juneau",
+    ] {
+        let date_time: DateTime = input.parse().unwrap();
+        assert_eq!(date_time.to_iso8601(), None, "{input}");
+    }
+}
+
+#[test]
+fn every_iso_8601_text_reads_back_as_the_same_instant() {
+    let zone = "Z".parse().unwrap();
+    let dates = [
+        "-9999-01-01",
+        "-0044-03-15",
+        "0000-02-29",
+        "1700-06-01",
+        "1800-01-01",
+        "1850-01-01",
+        "1883-11-18",
+        "1900-01-01",
+        "1920-05-01",
+        "1945-09-01",
+        "1972-01-07",
+        "2026-03-29",
+        "2026-10-25",
+        "2100-07-01",
+        "9999-12-31",
+    ];
+    let names: Vec<String> = jiff::tz::TimeZoneDatabase::bundled()
+        .available()
+        .map(|name| name.to_string())
+        .collect();
+    assert!(names.len() > 400);
+    for name in &names {
+        for date in dates {
+            for time in ["00:00:00", "02:30:00", "23:59:59.999999999"] {
+                let input = format!("{date}T{time}@{name}");
+                // `Etc/Unknown` and times beyond the calendar are no values.
+                let Ok(original) = input.parse::<DateTime>() else {
+                    continue;
+                };
+                let Some(text) = original.to_iso8601() else {
+                    continue;
+                };
+                let back: DateTime = text.parse().expect(&input);
+                assert_eq!(back.unix_time(&zone), original.unix_time(&zone), "{input}");
+            }
+        }
     }
 }

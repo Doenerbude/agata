@@ -655,16 +655,23 @@ impl DateTime {
 impl DateTime {
     /// The ISO 8601 text. A zone name, which ISO 8601 cannot express, is
     /// replaced by the offset in force at that time; a local value stays
-    /// local (ADR-0048).
-    pub fn to_iso8601(&self) -> String {
+    /// local. `None` for an offset over 14 hours, which this crate does not
+    /// read (ADR-0048).
+    pub fn to_iso8601(&self) -> Option<String> {
+        if self
+            .offset
+            .is_some_and(|offset| offset.seconds().unsigned_abs() > MAX_OFFSET.unsigned_abs())
+        {
+            return None;
+        }
         let zone = self.offset.map_or(Zone::Local, Zone::Offset);
         let (local, offset) = (self.local, self.offset);
-        Self {
+        let text = Self {
             local,
             zone,
             offset,
-        }
-        .to_string()
+        };
+        Some(text.to_string())
     }
 }
 

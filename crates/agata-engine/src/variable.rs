@@ -2,8 +2,9 @@
 //! ENG-13; ADR-0034 points 5 to 7, ADR-0048, architecture §3.4).
 //!
 //! Nothing is lost silently: what cannot be converted is an error, also deep
-//! inside a list or context. The depth and weight [`Limits`] of ADR-0037 apply
-//! in both directions.
+//! inside a list or context. `max_value_depth` (ADR-0037) applies in both
+//! directions. A stored value may be `max_variable_size` large (ADR-0048);
+//! reading has no size limit, as input variables do not count in ADR-0037.
 
 use std::collections::HashSet;
 
@@ -11,11 +12,16 @@ use agata_feel::{
     Context, Date, DateTime, LimitExceeded, Limits, List, Number, TemporalError, Value,
 };
 
+use crate::expr::ExprOptions;
+
 /// The value of a process variable, with its type.
 ///
 /// Numbers and dates that are held as text are checked by
 /// [`to_value`](Self::to_value), not here. A decoder of untrusted input must
 /// limit the depth of what it builds: dropping and comparing are recursive.
+///
+/// `Debug` prints the contents. Do not log values of this type once variables
+/// can be sensitive (VAR-5).
 #[derive(Debug, Clone, PartialEq)]
 pub enum VariableValue {
     Null,
@@ -56,6 +62,10 @@ pub enum VariableError {
     InvalidDate(TemporalError),
     #[error("an object has the same key twice")]
     DuplicateKey,
+    #[error("the value is larger than {max} bytes")]
+    TooLarge { max: usize },
+    #[error("a date and time with an offset over 14 hours cannot be stored")]
+    OffsetOutOfRange,
     #[error(transparent)]
     Limit(#[from] LimitExceeded),
 }
@@ -64,8 +74,8 @@ pub enum VariableError {
 /// parsed, because that takes quadratic time.
 const MAX_DECIMAL_LEN: usize = 6200;
 
-/// The weight of a value without its contents, as in `agata-feel`.
-const BASE_WEIGHT: u64 = 16;
+/// The size of a value without its contents, as in `agata-feel`.
+const BASE_SIZE: usize = 16;
 
 impl VariableValue {
     /// The type tag of architecture §3.4.
@@ -89,48 +99,47 @@ impl VariableValue {
     /// # Errors
     ///
     /// [`VariableError`] if the value or a part of it cannot be stored, or
-    /// exceeds `max_value_depth` or `max_value_weight`.
-    pub fn from_value(value: &Value, limits: &Limits) -> Result<Self, VariableError> {
-        Budget::new(limits).store(value, limits.max_value_depth)
+    /// exceeds `max_value_depth` or `max_variable_size`.
+    pub fn from_value(value: &Value, options: &ExprOptions) -> Result<Self, VariableError> {
+        let max = options.max_variable_size;
+        Writer { left: max, max }.store(value, options.limits.max_value_depth)
     }
 
-    /// The FEEL value of the variable.
+    /// The FEEL value of the variable. Its size is not limited: the caller
+    /// decides how much it loads.
     ///
     /// # Errors
     ///
     /// [`VariableError`] if the variable or a part of it is no valid value, or
-    /// exceeds `max_value_depth` or `max_value_weight`.
+    /// exceeds `max_value_depth`.
     pub fn to_value(&self, limits: &Limits) -> Result<Value, VariableError> {
-        Budget::new(limits).read(self, limits.max_value_depth)
+        read(self, limits.max_value_depth)
     }
 }
 
-/// The weight that is left for one conversion. It is charged before anything
+/// The room that is left for one stored value. It is charged before anything
 /// is copied, and shared parts count every time.
-struct Budget(u64);
+struct Writer {
+    left: usize,
+    max: usize,
+}
 
-impl Budget {
-    fn new(limits: &Limits) -> Self {
-        Self(limits.max_value_weight)
-    }
-
+impl Writer {
     fn charge(&mut self, bytes: usize) -> Result<(), VariableError> {
-        self.0 = self
-            .0
-            .checked_sub(bytes as u64)
-            .ok_or(LimitExceeded::ValueWeight)?;
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or(VariableError::TooLarge { max: self.max })?;
         Ok(())
     }
 
     fn value(&mut self) -> Result<(), VariableError> {
-        self.charge(BASE_WEIGHT as usize)
+        self.charge(BASE_SIZE)
     }
 
     fn text(&mut self, text: &str) -> Result<String, VariableError> {
         self.charge(text.len())?;
-        if text.contains('\0') {
-            return Err(VariableError::NulCharacter);
-        }
+        check_text(text)?;
         Ok(text.to_owned())
     }
 
@@ -150,7 +159,12 @@ impl Budget {
             Value::String(text) => V::String(self.text(text)?),
             Value::Number(number) => self.number(number)?,
             Value::Date(date) => V::Date(self.text(&date.to_string())?),
-            Value::DateTime(date_time) => V::DateTime(self.text(&date_time.to_iso8601())?),
+            Value::DateTime(date_time) => {
+                let text = date_time
+                    .to_iso8601()
+                    .ok_or(VariableError::OffsetOutOfRange)?;
+                V::DateTime(self.text(&text)?)
+            }
             Value::Time(time) => {
                 let text = time.to_iso8601().ok_or(VariableError::TimeWithZone)?;
                 V::String(self.text(&text)?)
@@ -186,80 +200,86 @@ impl Budget {
         let text = number.to_string();
         self.charge(text.len())?;
         let double = text.parse::<f64>().ok().filter(|double| {
-            double.is_finite() && double.to_string().parse::<Number>().as_ref() == Ok(number)
+            double.is_finite() && format!("{double:e}").parse::<Number>().as_ref() == Ok(number)
         });
         Ok(match double {
             Some(double) => VariableValue::Double(double),
             None => VariableValue::Decimal(text),
         })
     }
+}
 
-    fn read(&mut self, variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
-        use VariableValue as V;
+fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
+    use VariableValue as V;
 
-        self.value()?;
-        Ok(match variable {
-            V::Null => Value::Null,
-            V::Bool(value) => Value::Boolean(*value),
-            V::String(text) => {
-                self.charge(text.len())?;
-                text.as_str().into()
+    Ok(match variable {
+        V::Null => Value::Null,
+        V::Bool(value) => Value::Boolean(*value),
+        V::String(text) => {
+            check_text(text)?;
+            text.as_str().into()
+        }
+        V::Integer(integer) => (*integer).into(),
+        V::Double(double) => {
+            if !double.is_finite() {
+                return Err(VariableError::NotFinite);
             }
-            V::Integer(integer) => (*integer).into(),
-            V::Double(double) => {
-                if !double.is_finite() {
-                    return Err(VariableError::NotFinite);
+            // The shortest text of a finite `f64` is always exact.
+            Number::parse_exact(&format!("{double:e}"))
+                .map_err(|_| VariableError::InvalidDecimal)?
+                .into()
+        }
+        V::Decimal(text) => {
+            if text.len() > MAX_DECIMAL_LEN {
+                return Err(VariableError::InvalidDecimal);
+            }
+            Number::parse_exact(text)
+                .map_err(|_| VariableError::InvalidDecimal)?
+                .into()
+        }
+        V::Date(text) => text
+            .parse::<Date>()
+            .map_err(VariableError::InvalidDate)?
+            .into(),
+        V::DateTime(text) => {
+            // The parser also reads a zone name and a date without a time.
+            if text.contains('@') || !text.contains('T') {
+                return Err(VariableError::InvalidDate(TemporalError::Invalid));
+            }
+            text.parse::<DateTime>()
+                .map_err(VariableError::InvalidDate)?
+                .into()
+        }
+        V::List(items) => {
+            let depth = deeper(depth)?;
+            let mut values = Vec::new();
+            for item in items {
+                values.push(read(item, depth)?);
+            }
+            List::new(values).into()
+        }
+        V::Object(entries) => {
+            let depth = deeper(depth)?;
+            let mut keys = HashSet::new();
+            let mut values = Vec::new();
+            for (key, value) in entries {
+                check_text(key)?;
+                if !keys.insert(key.as_str()) {
+                    return Err(VariableError::DuplicateKey);
                 }
-                // The shortest text of a finite `f64` is always exact.
-                Number::parse_exact(&double.to_string())
-                    .map_err(|_| VariableError::InvalidDecimal)?
-                    .into()
+                values.push((key.as_str().into(), read(value, depth)?));
             }
-            V::Decimal(text) => {
-                self.charge(text.len())?;
-                if text.len() > MAX_DECIMAL_LEN {
-                    return Err(VariableError::InvalidDecimal);
-                }
-                Number::parse_exact(text)
-                    .map_err(|_| VariableError::InvalidDecimal)?
-                    .into()
-            }
-            V::Date(text) => {
-                self.charge(text.len())?;
-                text.parse::<Date>()
-                    .map_err(VariableError::InvalidDate)?
-                    .into()
-            }
-            V::DateTime(text) => {
-                self.charge(text.len())?;
-                text.parse::<DateTime>()
-                    .map_err(VariableError::InvalidDate)?
-                    .into()
-            }
-            V::List(items) => {
-                let depth = deeper(depth)?;
-                let mut values = Vec::new();
-                for item in items {
-                    values.push(self.read(item, depth)?);
-                }
-                List::new(values).into()
-            }
-            V::Object(entries) => {
-                let depth = deeper(depth)?;
-                let mut keys = HashSet::new();
-                let mut values = Vec::new();
-                for (key, value) in entries {
-                    self.value()?;
-                    self.charge(key.len())?;
-                    if !keys.insert(key.as_str()) {
-                        return Err(VariableError::DuplicateKey);
-                    }
-                    values.push((key.as_str().into(), self.read(value, depth)?));
-                }
-                Context::new(values).into()
-            }
-        })
+            Context::new(values).into()
+        }
+    })
+}
+
+/// PostgreSQL stores no U+0000 in `jsonb`.
+fn check_text(text: &str) -> Result<(), VariableError> {
+    if text.contains('\0') {
+        return Err(VariableError::NulCharacter);
     }
+    Ok(())
 }
 
 fn deeper(depth: u32) -> Result<u32, VariableError> {
