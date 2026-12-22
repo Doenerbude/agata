@@ -8,12 +8,29 @@ Agata is an open-source workflow engine in Rust, in early development. The goal 
 
 | | |
 |---|---|
-| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions with numbers, text, lists, dates and durations. Both are Rust libraries for now. The server starts, migrates its database and shows its status in the UI |
-| **In progress** | More of FEEL: loops, filters and built-in functions. Connecting expressions to process models |
+| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, text patterns, and string and number functions. Checking the expressions of a model. All of this is a Rust library for now. The server starts, migrates its database and shows its status in the UI |
+| **In progress** | More of FEEL: filters and functions for lists, contexts and dates. Checking models from the command line ([#54](https://github.com/Doenerbude/agata/issues/54)) |
 | **Planned** | Running processes with gateways, user tasks and external tasks. A REST API to deploy and start them. Timers, messages and subprocesses. A UI for operations and tasks. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 
 Changes are listed in the [changelog](CHANGELOG.md), and the detailed roadmap is in the [architecture](docs/03-architecture.md) (§12).
+
+## Why Agata?
+
+Agata is for teams that move away from Camunda 7, whose Community Edition [reached its end of life in October 2025](https://forum.camunda.io/t/important-update-camunda-7-community-edition-end-of-life-announced/50921), and for new projects that want a small workflow engine. These are the goals behind it:
+
+- **Small and quick to start:** one program without a Java runtime. The target is a start in under a second and less than 100 MB of memory when idle.
+- **PostgreSQL is all it needs:** it stores the data, distributes the work and wakes up the servers. There is no message broker or search cluster to run.
+- **Any language:** the code for a task runs in its own worker and talks to the engine over HTTP, whether it is written in Java, Python, TypeScript or something else.
+
+**What Agata will not do:**
+
+- **Run Java code inside the engine.** Java delegates become external tasks, and a worker runs them ([#60](https://github.com/Doenerbude/agata/issues/60)).
+- **Support other databases.** This keeps it simple and lets it use what PostgreSQL does best.
+- **Invent its own modeler or format.** Models are standard BPMN, for example from Camunda Modeler or bpmn.io.
+- **Support CMMN**, the standard for case management.
+
+**When something else fits better:** [Operaton](https://github.com/operaton/operaton) continues Camunda 7 as open source and works today. Choose it if you need an engine now, if your Java code has to run inside the engine, or if you use another database.
 
 ## Quick start
 

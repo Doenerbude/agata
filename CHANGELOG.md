@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- The README says why Agata exists, what it will not do, and when another engine fits better (#45).
 - FEEL supports `for` (also with `partial`), `some` and `every` over lists and over ranges of whole numbers and dates (#38).
 - FEEL supports `matches`, `replace` and `split` with the regular expression syntax of XPath and the flags `s`, `m`, `i` and `x`. Back-references and Unicode blocks such as `\p{IsBasicLatin}` are not supported and give `null` with a warning, as does other syntax that XPath does not have. A pattern that is too large or nested too deeply is an error, and compiling, searching and the size of results count towards the limits (#37).
 - FEEL supports the number functions `number`, `decimal`, `floor`, `ceiling`, `round up`, `round down`, `round half up`, `round half down`, `abs`, `modulo`, `sqrt`, `log`, `exp`, `odd` and `even`, and `**` accepts fractional exponents. Results have 34 digits; a result that does not exist is `null` with a warning (#36).
