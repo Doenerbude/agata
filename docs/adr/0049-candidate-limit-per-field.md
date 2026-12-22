@@ -10,7 +10,7 @@ The candidate users and the candidate groups of a user task can come from a `cam
 
 ## Decision
 
-`max_list_items` applies per field: the candidate users and the candidate groups of a task, each counted over all sources. Empty items do not count. The parser reports one `value-too-long` per field, at the source that exceeds the limit, and takes no further entries for it.
+`max_list_items` applies per field: the candidate users and the candidate groups of a task, each counted over all sources. Blank items between commas do not count. The parser reports one `value-too-long` per field, at the source that exceeds the limit, and takes no further entries for it.
 
 This replaces the sentence "`max_list_items` applies per attribute. The total is bounded by `max_expressions`." in the Consequences of ADR-0024. Everything else in ADR-0024 stays.
 
