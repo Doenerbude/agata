@@ -49,5 +49,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0043 | [Small work runs in one session, and reading has a budget](0043-solo-mode-and-reading-budget.md) | Accepted |
 | 0044 | [Unattended runs over several issues with one approval](0044-unattended-runs.md) | Accepted |
 | 0045 | [One pipeline with five fixed stages](0045-one-pipeline-command.md) | Accepted |
+| 0046 | [Limits for compiling FEEL](0046-feel-compile-limits.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

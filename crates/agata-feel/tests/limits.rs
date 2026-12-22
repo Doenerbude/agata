@@ -235,3 +235,31 @@ fn calls_respect_the_limits() {
         );
     });
 }
+
+/// A context with `count` keys that start with the same word.
+fn keys_with_one_first_word(count: usize) -> String {
+    let entries: Vec<_> = (0..count).map(|i| format!("a b{i}: 1")).collect();
+    format!("{{{}}}", entries.join(", "))
+}
+
+#[test]
+fn names_sharing_a_first_word_have_a_work_limit() {
+    let limits = Limits::default();
+    let compiled = compile(&keys_with_one_first_word(100), &Names::default(), &limits);
+    assert!(compiled.is_ok(), "{compiled:?}");
+    let error = compile(&keys_with_one_first_word(4000), &Names::default(), &limits).unwrap_err();
+    assert_eq!(error.kind, CompileErrorKind::Limit);
+}
+
+#[test]
+fn work_limit_counts_the_names_of_the_caller() {
+    let names = Names::new((0..100).map(|i| format!("a b{i}")));
+    let limits = Limits {
+        max_name_work: 10_000,
+        ..Limits::default()
+    };
+    assert!(compile("a b7", &names, &limits).is_ok());
+    let source = vec!["a b7"; 100].join(" + ");
+    let error = compile(&source, &names, &limits).unwrap_err();
+    assert_eq!(error.kind, CompileErrorKind::Limit);
+}
