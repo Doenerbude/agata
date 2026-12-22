@@ -131,38 +131,104 @@ pub(crate) fn classify_condition<'a>(
     }
 }
 
-/// Splits a candidate list on commas outside `${…}`/`#{…}`: trimmed non-empty
-/// items with their byte offsets.
+/// Splits a candidate list on commas: trimmed non-empty items with their byte
+/// offsets. An item starting with `=` is split only outside FEEL brackets,
+/// quotes and comments, any other item outside `${…}`/`#{…}` (ADR-0023).
 pub(crate) fn split_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
+    split(text, max_items, &[])
+}
+
+/// [`split_list`] for `potentialOwner`, where the FEEL `=` may also follow
+/// `user(` or `group(`. The wrapper's bracket then counts as open.
+pub(crate) fn split_owner_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
+    split(text, max_items, &["user(", "group("])
+}
+
+fn split<'t>(
+    text: &'t str,
+    max_items: usize,
+    wrappers: &[&str],
+) -> Result<Vec<(&'t str, usize)>, Code> {
     let mut items = Vec::new();
-    let mut depth = 0_usize;
     let mut start = 0;
-    let bytes = text.as_bytes();
-    let mut push = |from: usize, to: usize| -> Result<(), Code> {
-        let raw = &text[from..to];
+    loop {
+        let rest = &text[start..];
+        let head = rest.trim_start();
+        let value = wrappers
+            .iter()
+            .find_map(|w| head.strip_prefix(w))
+            .map_or(head, str::trim_start);
+        let len = if value.starts_with('=') {
+            feel_item_len(rest)
+        } else {
+            item_len(rest)
+        };
+        let raw = &rest[..len];
         let item = raw.trim();
-        if item.is_empty() {
-            return Ok(());
+        if !item.is_empty() {
+            if items.len() >= max_items {
+                return Err(Code::ValueTooLong);
+            }
+            items.push((item, start + (raw.len() - raw.trim_start().len())));
         }
-        if items.len() >= max_items {
-            return Err(Code::ValueTooLong);
+        if len == rest.len() {
+            return Ok(items);
         }
-        items.push((item, from + (raw.len() - raw.trim_start().len())));
-        Ok(())
-    };
+        start += len + 1;
+    }
+}
+
+/// Bytes before the first comma outside `${…}`/`#{…}`.
+fn item_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0_usize;
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'{' if depth > 0 || (i > 0 && matches!(bytes[i - 1], b'$' | b'#')) => depth += 1,
             b'}' if depth > 0 => depth -= 1,
-            b',' if depth == 0 => {
-                push(start, i)?;
-                start = i + 1;
-            }
+            b',' if depth == 0 => return i,
             _ => {}
         }
     }
-    push(start, text.len())?;
-    Ok(items)
+    text.len()
+}
+
+/// Bytes before the first comma that separates FEEL expressions. This only
+/// finds the end of the item; the FEEL compiler reports syntax errors.
+fn feel_item_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0_usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let next = bytes.get(i + 1).copied();
+        match bytes[i] {
+            quote @ (b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if quote == b'"' && bytes[i] == b'\\' {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            b'/' if next == Some(b'/') => {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'/' if next == Some(b'*') => match text[i + 2..].find("*/") {
+                Some(end) => i += end + 3,
+                None => break,
+            },
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
 }
 
 #[cfg(test)]
@@ -312,6 +378,120 @@ mod tests {
         assert_eq!(split_list("", 10).unwrap(), []);
         assert_eq!(split_list("a,b,c", 3).unwrap().len(), 3);
         assert_eq!(split_list("a,b,c,d", 3), Err(Code::ValueTooLong));
+    }
+
+    fn split(text: &str) -> Vec<&str> {
+        let items = split_list(text, 10).unwrap();
+        for &(item, at) in &items {
+            assert_eq!(&text[at..at + item.len()], item);
+        }
+        items.into_iter().map(|(item, _)| item).collect()
+    }
+
+    /// ADR-0023 lists: commas inside FEEL do not split.
+    #[test]
+    fn split_list_keeps_commas_inside_a_feel_item() {
+        for text in [
+            r#"=["a","b"]"#,
+            r#"=if x then "a" else f(b, c)"#,
+            "={a: 1, b: [2, 3]}.b",
+            r#"="a,b""#,
+            r#"="a\",b""#,
+            r#"="[(" + string join(x, ",")"#,
+            "=`a,b`",
+            "=a /* b, c */",
+            "=a // b, c",
+            r#"= ["ü,", "}"]"#,
+        ] {
+            assert_eq!(split(text), [text], "{text}");
+        }
+        assert_eq!(
+            split(r#" =f(a, b) , c,=[1, 2]"#),
+            ["=f(a, b)", "c", "=[1, 2]"]
+        );
+        assert_eq!(split("=a // b, c\n+ d, e"), ["=a // b, c\n+ d", "e"]);
+    }
+
+    /// Only items starting with `=` are read as FEEL.
+    #[test]
+    fn split_list_splits_other_items_as_before() {
+        assert_eq!(split("=a,=b"), ["=a", "=b"]);
+        assert_eq!(split("a,b"), ["a", "b"]);
+        assert_eq!(split("${f(a, b)},c"), ["${f(a, b)}", "c"]);
+        assert_eq!(split("user(x), group(y)"), ["user(x)", "group(y)"]);
+        assert_eq!(split("f(a, b)"), ["f(a", "b)"]);
+        assert_eq!(split(r#""a,b""#), [r#""a"#, r#"b""#]);
+        assert_eq!(split("a=[1,2]"), ["a=[1", "2]"]);
+    }
+
+    /// Ranges whose brackets pair up need no special rule.
+    #[test]
+    fn split_list_reads_feel_ranges() {
+        let mut items: Vec<String> = ["[1..5]", "(1..5)", "[1..5)", "(1..5]"]
+            .iter()
+            .flat_map(|r| [format!("=x in {r}"), format!("=f([{r}, 2], 3)")])
+            .collect();
+        items.extend(
+            [
+                "={r: (1..2], s: 3}",
+                "={a..b: [1, 2]}",
+                "=[for i in 1..3 return [i, 2]]",
+                "=[[], 1]",
+            ]
+            .map(str::to_owned),
+        );
+        for item in items {
+            assert_eq!(split(&format!("{item}, x")), [item.as_str(), "x"]);
+        }
+    }
+
+    /// Reversed brackets are not read as ranges: a wrong cut leaves a FEEL
+    /// item that the compiler rejects.
+    #[test]
+    fn split_list_never_hides_a_cut_at_reversed_brackets() {
+        let unbalanced = |item: &str| {
+            let count = |set: [char; 3]| item.matches(set).count();
+            count(['(', '[', '{']) != count([')', ']', '}'])
+        };
+        for item in [
+            "=x in ]1..5[",
+            "=x in [1..5[",
+            "=f(]1..5], b)",
+            "=f(]1..5[, b)",
+            "={r: ]1..2], s: 3}",
+        ] {
+            let text = format!("{item}, x");
+            let items = split(&text);
+            assert!(
+                items == [item, "x"]
+                    || items == [text.as_str()]
+                    || items.iter().any(|i| i.starts_with('=') && unbalanced(i)),
+                "{items:?}"
+            );
+        }
+    }
+
+    /// NFR-15: unbalanced input gives one item, or items that FEEL rejects.
+    #[test]
+    fn split_list_survives_unbalanced_feel() {
+        for text in [
+            "=[a, b",
+            "=f(a, b",
+            "={a: 1, b",
+            r#"="a, b"#,
+            r#"="a, b\"#,
+            "=`a, b",
+            "=a /* b, c",
+        ] {
+            assert_eq!(split(text), [text], "{text}");
+        }
+        assert_eq!(split("=a), b"), ["=a)", "b"]);
+        let deep = format!("={}", "[,".repeat(100_000));
+        assert_eq!(split_list(&deep, 1).unwrap().len(), 1);
+        assert_eq!(
+            split_list(&"=a,".repeat(100_000), 3),
+            Err(Code::ValueTooLong)
+        );
     }
 
     /// ADR-0023: the second line of defense behind the pre-scan.

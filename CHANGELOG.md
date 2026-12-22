@@ -14,3 +14,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 - `jiff` replaces the unmaintained `chrono`; the exception in `deny.toml` is gone (#9).
 - Development: `/pipeline <issue>` runs every issue through five fixed stages and replaces `/design`, `/feature`, `/fix`, `/review` and `/release`; `CLAUDE.md` is restructured (#21).
+
+### Fixed
+
+- A FEEL expression with commas, such as `=["a","b"]`, is no longer cut apart in `candidateUsers`, `candidateGroups` and `potentialOwner` (#29).
