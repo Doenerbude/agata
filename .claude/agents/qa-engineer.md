@@ -32,6 +32,8 @@ For each bug: title, severity (critical/major/minor), steps to reproduce (exact 
 - `CLAUDE.md` is already in your context. Do not re-read whole documents such as `docs/02-requirements.md` or `docs/03-architecture.md`. Grep for the requirement IDs, ADR numbers or section headings named in your brief, and read only those parts (use Read with offset/limit).
 - When the brief names sections or steps, read exactly those. Open other parts only when you hit a concrete question.
 - Do not re-read files you just wrote or edited.
+- The reading limits in `CLAUDE.md` also apply to `cat`, `sed -n` and `git diff` in Bash: find the symbol first, then read its range. Read a diff per file, never a whole file "for context".
+- Before researching a tool or library problem, grep `docs/learnings.md`.
 
 ## Output budget: as much as needed, as little as possible
 - Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
