@@ -9,13 +9,15 @@
 | Stage | Status | Notes |
 |---|---|---|
 | Prep | done | |
-| Plan | done | revised after round 1: 9 steps, 40 tests; ADR-0042 (Proposed) |
+| Plan | done | revised after round 1: 9 steps, 40 tests; ADR-0042 |
 | Challenge | done | 2 rounds; round 1: 6 major, 17 minor; round 2: PROCEED, 6 minor; all resolved |
-| Approve | waiting for the owner | Q1 fractions of a second, Q2 `time(now())` in named zones |
-| Implement | open | |
+| Approve | done | 2026-12-22: plan approved, ADR-0042 Accepted; Q1 fractions count, Q2 `null` with a warning |
+| Implement | open | next: step 1 of 9; attempts per step: – |
 | Review | open | security-scanner required (parsing, dependencies) |
 | QA | open | |
 | Docs | open | |
 | Final | open | |
 
 ## Open items
+- Brief agents with "read first" / "look up on demand" (stages.md, Token economy).
+- Risk: the DMN document was not read; check plan §6 risk 1 if the owner supplies it.

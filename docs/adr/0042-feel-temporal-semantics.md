@@ -1,6 +1,6 @@
 # ADR-0042: Semantics of FEEL dates, times and durations, and deviations from DMN and the TCK
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-22
 - **Source:** Plan `docs/plans/m2-feel-dates.md`; requirements ENG-12, NFR-10; ADR-0035, ADR-0036, ADR-0038
 

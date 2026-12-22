@@ -235,12 +235,12 @@ Notes for the developer:
 
 ## 5. Decisions → ADRs
 
-- [ADR-0042](../adr/0042-feel-temporal-semantics.md) (Proposed): Agata's rules for temporal values, and where they deviate from the DMN standard, the TCK or Camunda.
+- [ADR-0042](../adr/0042-feel-temporal-semantics.md) (Accepted): Agata's rules for temporal values, and where they deviate from the DMN standard, the TCK or Camunda.
 - Follows ADR-0012, 0034, 0036, 0037 and 0038. ADR-0042 point 1 narrows one sentence of **ADR-0035** for `@` literals; ADR-0035 and the index carry a note.
 
 ## 6. Risks & open questions
 
-**For the owner**
+**Decided by the owner (2026-12-22)**: both as recommended
 - **Q1.** Fractions of a second count in `=` (ADR-0042 point 2). Recommended, as in Camunda. The alternative, whole seconds, follows the TCK and DMN 1.3 as quoted and passes two more cases, but values up to a second apart would be equal.
 - **Q2.** With a default zone such as `Europe/Berlin`, `time(now()) >= @"08:00:00Z"` is `null` with a warning (ADR-0042 point 4). Recommended; Camunda calculates with the zone's standard offset, which is an hour off in summer. With a fixed offset such as `+02:00` there is an answer, but around midnight not the one that `Z` gives (test 40).
 
