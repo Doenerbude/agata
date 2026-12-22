@@ -74,6 +74,11 @@ fn substring_counts_characters_from_one() {
         (r#"substring("abc", 2, 100)"#, r#""bc""#),
         (r#"substring("abc", 2, 0)"#, r#""""#),
         (r#"substring("abc", -10, 2)"#, r#""ab""#),
+        (r#"substring("abc", -1.5)"#, r#""c""#),
+        (r#"substring("abc", 10 ** 30)"#, r#""""#),
+        (r#"substring("abc", 10 ** 100)"#, r#""""#),
+        (r#"substring("abc", -(10 ** 100), 2)"#, r#""ab""#),
+        (r#"substring("abc", 2, 10 ** 100)"#, r#""bc""#),
         (r#"substring("", 1)"#, r#""""#),
         (
             r#"substring(length: 1, start position: 2, string: "abc")"#,
@@ -85,7 +90,9 @@ fn substring_counts_characters_from_one() {
         &[
             r#"substring("abc", 0)"#,
             r#"substring("abc", 1, -1)"#,
-            r#"substring("abc", 10 ** 100)"#,
+            r#"substring("abc", -0.5)"#,
+            r#"substring("abc", 1, -0.5)"#,
+            r#"substring("abc", 1, -(10 ** 100))"#,
         ],
     );
     warns(
@@ -236,6 +243,11 @@ fn string_of_lists_contexts_and_ranges_is_a_feel_literal() {
     text_of(r#"("a".."b"]"#, r#"("a".."b"]"#);
     for source in [
         r#"["q\"uote", "back\\slash", "a\nb\tc\rd", "🐎"]"#,
+        "(< 5)",
+        "(<= 5)",
+        "(> 5)",
+        r#"(>= @"2026-01-02")"#,
+        "[null..5]",
         r#"{"a\"b": -1.5, "": [duration("-P1D"), duration("P1M"), time("10:00:00Z")]}"#,
     ] {
         let value = run_with(source, &Context::new([])).value;
@@ -306,6 +318,7 @@ fn large_results_stop_at_the_weight_limit() {
         ("many".into(), many.into()),
         ("s".into(), text('a', 600)),
         ("sharp".into(), text('ŉ', 400)),
+        ("long".into(), text('a', 1_500)),
     ]);
     let limits = Limits {
         max_value_weight: 1_000,
@@ -317,6 +330,9 @@ fn large_results_stop_at_the_weight_limit() {
         "string join(many)",
         r#"string join(["a", "b", "c"], s)"#,
         r#"string join(["a"], "", s, s)"#,
+        "substring(long, 1)",
+        r#"substring before(long + "b", "b")"#,
+        r#"substring after(long, "a")"#,
         "upper case(sharp)",
     ] {
         assert_eq!(
@@ -350,4 +366,37 @@ fn string_of_the_deepest_value_fits_a_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// The second occurrence of a repeated hour has its offset in the text, as the
+/// zone name alone reads as the first one.
+#[test]
+fn string_of_a_repeated_hour_reads_back_as_the_same_instant() {
+    let first = r#"@"2026-10-25T02:30:00@Europe/Berlin""#;
+    let second = format!(r#"({first} + @"PT1H")"#);
+    text_of(first, "2026-10-25T02:30:00@Europe/Berlin");
+    text_of(&second, "2026-10-25T02:30:00+01:00");
+    gives(&[
+        (
+            &format!("date and time(string({second})) = {second}"),
+            "true",
+        ),
+        (
+            &format!("string([{second}])"),
+            r#""[@\"2026-10-25T02:30:00+01:00\"]""#,
+        ),
+    ]);
+}
+
+/// ADR-0037: a large input alone does not count, and `string` of a string
+/// builds nothing.
+#[test]
+fn string_of_a_large_input_string_is_that_string() {
+    let variables = Context::new([("s".into(), text('a', 2_000))]);
+    let limits = Limits {
+        max_value_weight: 1_000,
+        ..Limits::default()
+    };
+    let result = evaluate("string(s)", &variables, &limits).map(|e| e.value);
+    assert_eq!(result, Ok(text('a', 2_000)));
 }

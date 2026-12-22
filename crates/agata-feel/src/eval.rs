@@ -293,6 +293,11 @@ impl Evaluator<'_> {
             steps_left: &mut self.steps_left,
         };
         match function.apply(arguments, &mut call) {
+            // `string` of a string is that string: nothing is built, and
+            // a large input alone does not count (ADR-0037).
+            Ok(Value::String(value)) if matches!(arguments, [Value::String(a)] if Arc::ptr_eq(a, &value)) => {
+                Ok(Value::String(value))
+            }
             Ok(value) => self.built(value),
             Err(Failure::Null(why)) => Ok(self.null(node, why.kind, || why.message(function))),
             Err(Failure::Limit(limit)) => Err(limit),

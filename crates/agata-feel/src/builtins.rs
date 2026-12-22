@@ -168,8 +168,8 @@ pub(crate) static FUNCTIONS: &[Function] = &[
         name: "substring before",
         signatures: MATCH,
         run: |arguments, call| {
-            strings::with_match(arguments, call, |string, part| {
-                string.find(part).map_or("", |i| &string[..i]).into()
+            strings::cut(arguments, call, |string, part| {
+                string.find(part).map_or("", |i| &string[..i])
             })
         },
     },
@@ -177,11 +177,8 @@ pub(crate) static FUNCTIONS: &[Function] = &[
         name: "substring after",
         signatures: MATCH,
         run: |arguments, call| {
-            strings::with_match(arguments, call, |string, part| {
-                string
-                    .find(part)
-                    .map_or("", |i| &string[i + part.len()..])
-                    .into()
+            strings::cut(arguments, call, |string, part| {
+                string.find(part).map_or("", |i| &string[i + part.len()..])
             })
         },
     },
@@ -204,26 +201,20 @@ pub(crate) static FUNCTIONS: &[Function] = &[
     Function {
         name: "contains",
         signatures: MATCH,
-        run: |arguments, call| {
-            strings::with_match(arguments, call, |string, part| string.contains(part).into())
-        },
+        run: |arguments, call| strings::test(arguments, call, |string, part| string.contains(part)),
     },
     Function {
         name: "starts with",
         signatures: MATCH,
         run: |arguments, call| {
-            strings::with_match(arguments, call, |string, part| {
-                string.starts_with(part).into()
-            })
+            strings::test(arguments, call, |string, part| string.starts_with(part))
         },
     },
     Function {
         name: "ends with",
         signatures: MATCH,
         run: |arguments, call| {
-            strings::with_match(arguments, call, |string, part| {
-                string.ends_with(part).into()
-            })
+            strings::test(arguments, call, |string, part| string.ends_with(part))
         },
     },
     Function {
