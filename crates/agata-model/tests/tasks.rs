@@ -522,6 +522,15 @@ fn exactly_max_list_items_over_several_sources_are_accepted() {
 }
 
 #[test]
+fn one_potential_owner_holds_max_users_and_max_groups() {
+    let text = format!("{},{}", items("user(x)", 256), items("group(y)", 256));
+    let (p, _) = ok_task("userTask", "", &owner(&text));
+    let d = user(&p);
+    assert_eq!(d.candidate_users.len(), 256);
+    assert_eq!(d.candidate_groups.len(), 256);
+}
+
+#[test]
 fn candidate_users_and_groups_are_counted_and_reported_separately() {
     let inner = owner(&items("user(x)", 100)).repeat(10) + &owner(&items("g", 257)).repeat(2);
     let res = parse_task("userTask", "", &inner);
