@@ -7,8 +7,8 @@ use std::ops::Range as Span;
 use std::sync::Arc;
 
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
-use crate::builtins::Function;
-use crate::limits::{LimitExceeded, Limits};
+use crate::builtins::{Call, Failure, Function};
+use crate::limits::{self, LimitExceeded, Limits};
 use crate::quote::quote_name;
 use crate::temporal::{self, Now};
 use crate::value::{BASE_WEIGHT, Bound, Context, List, Range, Value};
@@ -112,11 +112,7 @@ type Eval<T = Value> = Result<T, LimitExceeded>;
 
 impl Evaluator<'_> {
     fn pay(&mut self, steps: usize) -> Eval<()> {
-        self.steps_left = self
-            .steps_left
-            .checked_sub(steps as u64)
-            .ok_or(LimitExceeded::Steps)?;
-        Ok(())
+        limits::pay(&mut self.steps_left, steps)
     }
 
     /// Adds a warning. The message is only built if it is kept.
@@ -291,13 +287,15 @@ impl Evaluator<'_> {
     }
 
     fn call(&mut self, node: &Node, function: &Function, arguments: &[Value]) -> Eval {
-        // Every function with a single string parses it, byte by byte.
-        if let [Value::String(text)] = arguments {
-            self.pay(text.len())?;
-        }
-        match function.apply(arguments, self.cx.now) {
+        let mut call = Call {
+            now: self.cx.now,
+            limits: self.cx.limits,
+            steps_left: &mut self.steps_left,
+        };
+        match function.apply(arguments, &mut call) {
             Ok(value) => self.built(value),
-            Err(failure) => Ok(self.null(node, failure.kind, || failure.message(function))),
+            Err(Failure::Null(why)) => Ok(self.null(node, why.kind, || why.message(function))),
+            Err(Failure::Limit(limit)) => Err(limit),
         }
     }
 

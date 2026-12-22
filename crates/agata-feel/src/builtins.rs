@@ -1,9 +1,13 @@
 //! The built-in functions (DMN 1.3 §10.3.4).
 
+mod strings;
+mod text;
+
 use crate::eval::WarningKind;
+use crate::limits::{self, LimitExceeded, Limits};
 use crate::number::Number;
 use crate::temporal::{self, Date, DateTime, Now, TemporalError, Time, YearsMonthsDuration};
-use crate::value::Value;
+use crate::value::{BASE_WEIGHT, Value};
 
 /// A built-in function: one entry of [`FUNCTIONS`].
 #[derive(Debug)]
@@ -11,7 +15,30 @@ pub(crate) struct Function {
     pub(crate) name: &'static str,
     pub(crate) signatures: &'static [Signature],
     /// The value for positional arguments that one of the signatures accepts.
-    run: fn(&[Value], &Now) -> Result<Value, Failure>,
+    run: fn(&[Value], &mut Call<'_>) -> Result<Value, Failure>,
+}
+
+/// What a function may use while it runs.
+pub(crate) struct Call<'a> {
+    pub(crate) now: &'a Now,
+    pub(crate) limits: &'a Limits,
+    pub(crate) steps_left: &'a mut u64,
+}
+
+impl Call<'_> {
+    /// Pays before the work: one step for each element or byte of a string
+    /// that the function touches.
+    fn pay(&mut self, steps: usize) -> Result<(), LimitExceeded> {
+        limits::pay(self.steps_left, steps)
+    }
+
+    /// Checks the size of a string before it is built.
+    fn check_string(&self, bytes: usize) -> Result<(), LimitExceeded> {
+        if BASE_WEIGHT.saturating_add(bytes as u64) > self.limits.max_value_weight {
+            return Err(LimitExceeded::ValueWeight);
+        }
+        Ok(())
+    }
 }
 
 /// The parameters of one way to call a function, named as in DMN 1.3.
@@ -31,8 +58,8 @@ pub(crate) static FUNCTIONS: &[Function] = &[
             Signature::required(&["from"]),
             Signature::required(&["year", "month", "day"]),
         ],
-        run: |arguments, _| match arguments {
-            [from] => date(from),
+        run: |arguments, call| match arguments {
+            [from] => date(from, call),
             [year, month, day] => Date::from_parts(whole(year)?, whole(month)?, whole(day)?)
                 .map(Value::from)
                 .ok_or(Failure::NO_VALUE),
@@ -49,8 +76,8 @@ pub(crate) static FUNCTIONS: &[Function] = &[
                 variadic: false,
             },
         ],
-        run: |arguments, _| match arguments {
-            [from] => time(from),
+        run: |arguments, call| match arguments {
+            [from] => time(from, call),
             [hour, minute, second] => time_of(hour, minute, second, &Value::Null),
             [hour, minute, second, offset] => time_of(hour, minute, second, offset),
             _ => Err(Failure::TYPE),
@@ -62,8 +89,11 @@ pub(crate) static FUNCTIONS: &[Function] = &[
             Signature::required(&["from"]),
             Signature::required(&["date", "time"]),
         ],
-        run: |arguments, _| match arguments {
-            [Value::String(text)] => Ok(text.parse::<DateTime>()?.into()),
+        run: |arguments, call| match arguments {
+            [Value::String(text)] => {
+                call.pay(text.len())?;
+                Ok(text.parse::<DateTime>()?.into())
+            }
             [date, time] => date_and_time(date, time),
             _ => Err(Failure::TYPE),
         },
@@ -71,8 +101,11 @@ pub(crate) static FUNCTIONS: &[Function] = &[
     Function {
         name: "duration",
         signatures: &[Signature::required(&["from"])],
-        run: |arguments, _| match arguments {
-            [Value::String(text)] => Ok(temporal::duration(text)?),
+        run: |arguments, call| match arguments {
+            [Value::String(text)] => {
+                call.pay(text.len())?;
+                Ok(temporal::duration(text)?)
+            }
             _ => Err(Failure::TYPE),
         },
     },
@@ -89,14 +122,132 @@ pub(crate) static FUNCTIONS: &[Function] = &[
     Function {
         name: "now",
         signatures: &[Signature::required(&[])],
-        run: |_, now| Ok(now.date_time().clone().into()),
+        run: |_, call| Ok(call.now.date_time().clone().into()),
     },
     Function {
         name: "today",
         signatures: &[Signature::required(&[])],
-        run: |_, now| Ok(now.date_time().date().into()),
+        run: |_, call| Ok(call.now.date_time().date().into()),
+    },
+    Function {
+        name: "string",
+        signatures: &[Signature::required(&["from"])],
+        run: |arguments, call| match arguments {
+            [from] => text::string(from, call),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "string length",
+        signatures: &[Signature::required(&["string"])],
+        run: |arguments, call| match arguments {
+            [Value::String(string)] => strings::length(string, call),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "substring",
+        signatures: &[Signature {
+            parameters: &["string", "start position", "length"],
+            optional: 1,
+            variadic: false,
+        }],
+        run: |arguments, call| match arguments {
+            [Value::String(string), Value::Number(start)] => {
+                strings::substring(string, start, None, call)
+            }
+            [
+                Value::String(string),
+                Value::Number(start),
+                Value::Number(length),
+            ] => strings::substring(string, start, Some(length), call),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "substring before",
+        signatures: MATCH,
+        run: |arguments, call| {
+            strings::with_match(arguments, call, |string, part| {
+                string.find(part).map_or("", |i| &string[..i]).into()
+            })
+        },
+    },
+    Function {
+        name: "substring after",
+        signatures: MATCH,
+        run: |arguments, call| {
+            strings::with_match(arguments, call, |string, part| {
+                string
+                    .find(part)
+                    .map_or("", |i| &string[i + part.len()..])
+                    .into()
+            })
+        },
+    },
+    Function {
+        name: "upper case",
+        signatures: &[Signature::required(&["string"])],
+        run: |arguments, call| match arguments {
+            [Value::String(string)] => strings::upper_case(string, call),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "lower case",
+        signatures: &[Signature::required(&["string"])],
+        run: |arguments, call| match arguments {
+            [Value::String(string)] => strings::lower_case(string, call),
+            _ => Err(Failure::TYPE),
+        },
+    },
+    Function {
+        name: "contains",
+        signatures: MATCH,
+        run: |arguments, call| {
+            strings::with_match(arguments, call, |string, part| string.contains(part).into())
+        },
+    },
+    Function {
+        name: "starts with",
+        signatures: MATCH,
+        run: |arguments, call| {
+            strings::with_match(arguments, call, |string, part| {
+                string.starts_with(part).into()
+            })
+        },
+    },
+    Function {
+        name: "ends with",
+        signatures: MATCH,
+        run: |arguments, call| {
+            strings::with_match(arguments, call, |string, part| {
+                string.ends_with(part).into()
+            })
+        },
+    },
+    Function {
+        name: "string join",
+        signatures: &[
+            Signature {
+                parameters: &["list", "delimiter"],
+                optional: 1,
+                variadic: false,
+            },
+            Signature::required(&["list", "delimiter", "prefix", "suffix"]),
+        ],
+        run: |arguments, call| match arguments {
+            [list] => strings::join(list, [&Value::Null; 3], call),
+            [list, delimiter] => strings::join(list, [delimiter, &Value::Null, &Value::Null], call),
+            [list, delimiter, prefix, suffix] => {
+                strings::join(list, [delimiter, prefix, suffix], call)
+            }
+            _ => Err(Failure::TYPE),
+        },
     },
 ];
+
+const MATCH: &[Signature] = &[Signature::required(&["string", "match"])];
 
 /// Why named arguments fit no signature.
 #[derive(Debug, PartialEq, Eq)]
@@ -169,28 +320,39 @@ impl Function {
     }
 
     /// The value of a call whose number of arguments is accepted.
-    pub(crate) fn apply(&self, arguments: &[Value], now: &Now) -> Result<Value, Failure> {
-        (self.run)(arguments, now)
+    pub(crate) fn apply(&self, arguments: &[Value], call: &mut Call<'_>) -> Result<Value, Failure> {
+        (self.run)(arguments, call)
     }
 }
 
-/// Why a call has no value. It never holds the text of an argument.
+/// Why a call has no value.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Failure {
+pub(crate) enum Failure {
+    /// The call is `null` with a warning.
+    Null(Reason),
+    /// The evaluation stops.
+    Limit(LimitExceeded),
+}
+
+/// Why a call is `null`. It never holds the text of an argument.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reason {
     pub(crate) kind: WarningKind,
     reason: &'static str,
 }
 
 impl Failure {
-    const TYPE: Self = Self {
+    const TYPE: Self = Self::Null(Reason {
         kind: WarningKind::TypeMismatch,
         reason: "does not accept arguments of these types",
-    };
-    const NO_VALUE: Self = Self {
+    });
+    const NO_VALUE: Self = Self::Null(Reason {
         kind: WarningKind::NoResult,
         reason: "has no value for these arguments",
-    };
+    });
+}
 
+impl Reason {
     pub(crate) fn message(self, function: &Function) -> String {
         format!("`{}` {}", function.name, self.reason)
     }
@@ -202,25 +364,37 @@ impl From<TemporalError> for Failure {
             TemporalError::Invalid => "cannot read this text",
             TemporalError::OutOfRange => "reads a value that is out of range",
         };
-        Self {
+        Self::Null(Reason {
             kind: WarningKind::NoResult,
             reason,
-        }
+        })
     }
 }
 
-fn date(from: &Value) -> Result<Value, Failure> {
+impl From<LimitExceeded> for Failure {
+    fn from(limit: LimitExceeded) -> Self {
+        Self::Limit(limit)
+    }
+}
+
+fn date(from: &Value, call: &mut Call<'_>) -> Result<Value, Failure> {
     Ok(match from {
-        Value::String(text) => text.parse::<Date>()?.into(),
+        Value::String(text) => {
+            call.pay(text.len())?;
+            text.parse::<Date>()?.into()
+        }
         Value::Date(date) => date.clone().into(),
         Value::DateTime(value) => value.date().into(),
         _ => return Err(Failure::TYPE),
     })
 }
 
-fn time(from: &Value) -> Result<Value, Failure> {
+fn time(from: &Value, call: &mut Call<'_>) -> Result<Value, Failure> {
     Ok(match from {
-        Value::String(text) => text.parse::<Time>()?.into(),
+        Value::String(text) => {
+            call.pay(text.len())?;
+            text.parse::<Time>()?.into()
+        }
         Value::Time(time) => time.clone().into(),
         Value::Date(_) => Time::midnight_utc().into(),
         Value::DateTime(value) => value.time().into(),
