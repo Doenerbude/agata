@@ -15,4 +15,4 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Fixed
 
-- A FEEL expression with commas, such as `=["a","b"]`, is no longer cut apart in `candidateUsers` and `candidateGroups` (#29).
+- A FEEL expression with commas, such as `=["a","b"]`, is no longer cut apart in `candidateUsers`, `candidateGroups` and `potentialOwner` (#29).
