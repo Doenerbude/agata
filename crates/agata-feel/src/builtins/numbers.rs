@@ -12,7 +12,7 @@ use crate::value::Value;
 pub(crate) const SERIES_STEPS: usize = 100;
 
 /// Steps of one square root or remainder.
-pub(crate) const DIVISION_STEPS: usize = 10;
+const DIVISION_STEPS: usize = 10;
 
 /// The scales that decimal128 can have.
 const SCALES: std::ops::RangeInclusive<i128> = -6111..=6176;
@@ -123,12 +123,20 @@ pub(super) static FUNCTIONS: &[Function] = &[
     Function {
         name: "odd",
         signatures: NUMBER,
-        run: |arguments, _| remainder_of_two(one(arguments)?, 1),
+        run: |arguments, call| {
+            let number = one(arguments)?;
+            call.pay(DIVISION_STEPS)?;
+            remainder_of_two(number, 1)
+        },
     },
     Function {
         name: "even",
         signatures: NUMBER,
-        run: |arguments, _| remainder_of_two(one(arguments)?, 0),
+        run: |arguments, call| {
+            let number = one(arguments)?;
+            call.pay(DIVISION_STEPS)?;
+            remainder_of_two(number, 0)
+        },
     },
 ];
 

@@ -7,7 +7,7 @@ use std::ops::{ControlFlow, Range as Span};
 use std::sync::Arc;
 
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Domain, Loop, Node, NodeKind, Test};
-use crate::builtins::{Call, DIVISION_STEPS, Failure, Function, SERIES_STEPS};
+use crate::builtins::{Call, Failure, Function, SERIES_STEPS};
 use crate::limits::{self, LimitExceeded, Limits};
 use crate::loops::Cursor;
 use crate::number::Number;
@@ -106,6 +106,10 @@ impl Expr {
 /// Bytes of a name or key that one step pays for hashing and comparing. Loops
 /// repeat this work without limit, so long names are not free.
 const NAME_BYTES_PER_STEP: usize = 64;
+
+/// Steps of `/`, which costs far more than the other operators: the quotient
+/// is computed to 100 digits.
+const QUOTIENT_STEPS: usize = 30;
 
 /// Steps of a power, paid before the work. A whole exponent takes one
 /// multiplication or two for each of its bits; any other power costs as much
@@ -389,6 +393,7 @@ impl Evaluator<'_> {
             let name = &over.iterations[level].name;
             let Some(value) = cursors[level].next() else {
                 // Its domain must not see this variable when it starts again.
+                self.pay_name(name)?;
                 self.unbind(name);
                 cursors.pop();
                 continue;
@@ -429,7 +434,8 @@ impl Evaluator<'_> {
         };
         if cursor.is_none() {
             self.warn(node, WarningKind::TypeMismatch, || {
-                "a loop needs a list, or a range of whole numbers or of dates".to_owned()
+                "a loop needs a list, or a range of whole numbers or of dates; a range value must not run downwards"
+                    .to_owned()
             });
         }
         Ok(cursor)
@@ -453,10 +459,27 @@ impl Evaluator<'_> {
         }
     }
 
-    fn variable(&mut self, node: &Node, name: &str) -> Eval {
+    /// Looks `name` up in the scopes, innermost first. Each scope that is
+    /// searched hashes the name again; the first one is part of the step of
+    /// the reference.
+    fn local(&mut self, name: &str) -> Eval<Option<Value>> {
         self.pay_name(name)?;
-        if let Some(value) = self.scopes.iter().rev().find_map(|s| s.get(name)) {
-            return Ok(value.clone());
+        for searched in 0..self.scopes.len() {
+            if searched > 0 {
+                self.pay(1)?;
+                self.pay_name(name)?;
+            }
+            let scope = &self.scopes[self.scopes.len() - 1 - searched];
+            if let Some(value) = scope.get(name) {
+                return Ok(Some(value.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn variable(&mut self, node: &Node, name: &str) -> Eval {
+        if let Some(value) = self.local(name)? {
+            return Ok(value);
         }
         let Some(value) = self.cx.variables.get(name) else {
             return Ok(self.null(node, WarningKind::UnknownVariable, || {
@@ -560,7 +583,7 @@ impl Evaluator<'_> {
         use ArithmeticOp::{Add, Div, Mul, Pow, Sub};
         // Paid whatever the types: durations divide too.
         if op == Div {
-            self.pay(DIVISION_STEPS)?;
+            self.pay(QUOTIENT_STEPS)?;
         }
         match (a, b) {
             (Value::Number(a), Value::Number(b)) => {

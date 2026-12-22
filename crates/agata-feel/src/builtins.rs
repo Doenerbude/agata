@@ -11,7 +11,7 @@ use crate::number::Number;
 use crate::temporal::{self, Date, DateTime, Now, TemporalError, Time, YearsMonthsDuration};
 use crate::value::{BASE_WEIGHT, Value};
 
-pub(crate) use numbers::{DIVISION_STEPS, SERIES_STEPS};
+pub(crate) use numbers::SERIES_STEPS;
 
 /// A built-in function: one entry of the tables that [`functions`] lists.
 #[derive(Debug)]

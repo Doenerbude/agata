@@ -22,7 +22,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
-- Charge `/` 10 more steps, and long names and context keys by their length, towards the step limit, because loops repeat them (#38).
+- Charge `/` 30 more steps, `odd` and `even` 10, long names and context keys by their length, and name lookups by the scopes they search, towards the step limit, because loops repeat them (#38).
 - Charge powers by their size towards the step limit (#36).
 - Bound the work of parsing numbers: the cost of reading a long number now grows with its length only (#36).
 - The README says what works today and what is planned, and its quick start describes each step and the expected result (#44).

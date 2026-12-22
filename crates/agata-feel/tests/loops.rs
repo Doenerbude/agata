@@ -66,7 +66,6 @@ fn for_over_ranges_of_whole_numbers() {
     same("for i in [1..3] return i", "[1, 2, 3]");
     same("for i in (1..3) return i", "[2]");
     same("for i in [1..3) return i", "[1, 2]");
-    same("for i in (3..1] return i", "[2, 1]");
     same("for i in (1..1) return i", "[]");
     same("for i in [1..1) return i", "[]");
     same("for i in (1..2) return i", "[]");
@@ -79,6 +78,28 @@ fn for_over_ranges_of_whole_numbers() {
         "for i in -9223372036854775807..-9223372036854775808 return i",
         "[-9223372036854775807, -9223372036854775808]",
     );
+    same(
+        "for i in 9223372036854775807..9223372036854775807 return i",
+        "[9223372036854775807]",
+    );
+    same(
+        "for i in -9223372036854775808..-9223372036854775808 return i",
+        "[-9223372036854775808]",
+    );
+}
+
+/// Only `a..b` counts down: a range value that runs downwards is invalid.
+#[test]
+fn a_range_value_that_runs_downwards_cannot_be_iterated() {
+    for domain in [
+        "[2..1]",
+        "(3..1]",
+        "[@\"2021-01-02\"..@\"2021-01-01\"]",
+        "(@\"2021-01-03\"..@\"2021-01-01\")",
+    ] {
+        null_with_warning(&format!("for x in {domain} return x"));
+        null_with_warning(&format!("some x in {domain} satisfies true"));
+    }
 }
 
 #[test]
@@ -95,6 +116,24 @@ fn for_over_ranges_of_dates() {
         "for d in (@\"2021-01-01\"..@\"2021-01-03\") return d",
         "[@\"2021-01-02\"]",
     );
+    same(
+        "for d in @\"9999-12-30\"..@\"9999-12-31\" return d",
+        "[@\"9999-12-30\", @\"9999-12-31\"]",
+    );
+    same(
+        "for d in @\"-9999-01-02\"..@\"-9999-01-01\" return d",
+        "[@\"-9999-01-02\", @\"-9999-01-01\"]",
+    );
+}
+
+#[test]
+fn loop_variables_may_have_several_words() {
+    same("for first item in [1] return first item", "[1]");
+    same(
+        "for first  item in [1, 2], next one in [first item] return next one",
+        "[1, 2]",
+    );
+    same("some first item in [1] satisfies first item = 1", "true");
 }
 
 #[test]
@@ -220,6 +259,9 @@ fn syntax_errors() {
         "for true in [1] return 1",
         "for x in 1.. return 1",
         "for x in [1], x in [2] return 1",
+        "for a b in [1], a  b in [2] return 1",
+        "for a if in [1] return 1",
+        "for a `b` in [1] return 1",
         "some x in [1]",
         "some x in [1] return x",
         "every x satisfies true",
