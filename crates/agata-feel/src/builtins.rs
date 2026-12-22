@@ -1,13 +1,15 @@
 //! The built-in functions (DMN 1.3 §10.3.4).
 
+mod lists;
 mod numbers;
 mod patterns;
 mod strings;
 mod text;
 
 use crate::eval::WarningKind;
-use crate::limits::{self, LimitExceeded, Limits};
+use crate::limits::{LimitExceeded, Limits};
 use crate::number::Number;
+use crate::steps::Steps;
 use crate::temporal::{self, Date, DateTime, Now, TemporalError, Time, YearsMonthsDuration};
 use crate::value::{BASE_WEIGHT, Value};
 
@@ -26,14 +28,14 @@ pub(crate) struct Function {
 pub(crate) struct Call<'a> {
     pub(crate) now: &'a Now,
     pub(crate) limits: &'a Limits,
-    pub(crate) steps_left: &'a mut u64,
+    pub(crate) steps: &'a mut Steps,
 }
 
 impl Call<'_> {
     /// Pays before the work: one step for each element or byte of a string
     /// that the function touches.
     fn pay(&mut self, steps: usize) -> Result<(), LimitExceeded> {
-        limits::pay(self.steps_left, steps)
+        self.steps.pay(steps)
     }
 
     /// Checks the size of a string before it is built.
@@ -61,6 +63,7 @@ pub(crate) fn functions() -> impl Iterator<Item = &'static Function> {
         .iter()
         .chain(numbers::FUNCTIONS)
         .chain(patterns::FUNCTIONS)
+        .chain(lists::FUNCTIONS)
 }
 
 static FUNCTIONS: &[Function] = &[
@@ -342,22 +345,39 @@ pub(crate) enum Failure {
 pub(crate) struct Reason {
     pub(crate) kind: WarningKind,
     reason: &'static str,
+    /// What to do about it.
+    advice: Option<&'static str>,
 }
 
 impl Failure {
     const TYPE: Self = Self::Null(Reason {
         kind: WarningKind::TypeMismatch,
         reason: "does not accept arguments of these types",
+        advice: None,
     });
     const NO_VALUE: Self = Self::Null(Reason {
         kind: WarningKind::NoResult,
         reason: "has no value for these arguments",
+        advice: None,
     });
+
+    /// Two values of one type cannot be compared.
+    fn undecided(advice: &'static str) -> Self {
+        Self::Null(Reason {
+            kind: WarningKind::TypeMismatch,
+            reason: "cannot compare these values",
+            advice: Some(advice),
+        })
+    }
 }
 
 impl Reason {
     pub(crate) fn message(self, function: &Function) -> String {
-        format!("`{}` {}", function.name, self.reason)
+        let message = format!("`{}` {}", function.name, self.reason);
+        match self.advice {
+            Some(advice) => format!("{message}: {advice}"),
+            None => message,
+        }
     }
 }
 
@@ -370,6 +390,7 @@ impl From<TemporalError> for Failure {
         Self::Null(Reason {
             kind: WarningKind::NoResult,
             reason,
+            advice: None,
         })
     }
 }

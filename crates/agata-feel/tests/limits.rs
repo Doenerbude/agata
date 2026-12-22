@@ -655,3 +655,104 @@ fn the_deepest_value_from_a_loop_can_be_dropped() {
         drop(value);
     });
 }
+
+fn with_list(source: &str, items: impl IntoIterator<Item = Value>) -> Result<Value, LimitExceeded> {
+    let list = Value::from(List::new(items));
+    evaluate(&build(source), &Context::new([("l".into(), list)]))
+}
+
+#[test]
+fn list_functions_pay_for_every_element() {
+    // Twenty rounds over a list of 100,000 elements.
+    let numbers = || (0..100_000).map(Value::from);
+    for call in [
+        "list contains(l, null)",
+        "min(l)",
+        "sum(l)",
+        "product(l)",
+        "mean(l)",
+        "median(l)",
+        "mode(l)",
+        "stddev(l)",
+        "all(l)",
+        "sublist(l, 1)",
+        "append(l, 1)",
+        "concatenate(l)",
+        "insert before(l, 1, 1)",
+        "remove(l, 1)",
+        "list replace(l, 1, 1)",
+        "reverse(l)",
+        "index of(l, null)",
+        "flatten(l)",
+    ] {
+        let source = format!("for i in 1..20 return count([{call}])");
+        assert_eq!(
+            with_list(&source, numbers()),
+            Err(LimitExceeded::Steps),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn comparisons_of_all_pairs_are_paid() {
+    for call in ["distinct values(l)", "union(l, [])"] {
+        let numbers = (0..5_000).map(Value::from);
+        assert_eq!(with_list(call, numbers), Err(LimitExceeded::Steps));
+        // Long strings that differ at the end.
+        let long = (0..100).map(|i| Value::from(format!("{}{i}", "x".repeat(1_000)).as_str()));
+        assert_eq!(with_list(call, long), Err(LimitExceeded::Steps));
+    }
+}
+
+#[test]
+fn lists_from_functions_stop_at_the_weight_limit() {
+    let text = || Value::from("x".repeat(1024 * 1024).as_str());
+    let items = || (0..5).map(|_| text());
+    for source in [
+        "reverse(l)",
+        "concatenate(l, l)",
+        "flatten([l, l])",
+        "append(l, 1)",
+        "sublist(l, 1)",
+        "remove(l, 1)",
+    ] {
+        // `remove` leaves 4 MiB and the weight of the entries.
+        assert_eq!(
+            with_list(source, items()),
+            Err(LimitExceeded::ValueWeight),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn flatten_works_on_the_deepest_value() {
+    on_small_stack(|| {
+        let deepest = Limits::default().max_value_depth;
+        let mut value = Value::from(1);
+        for _ in 0..deepest {
+            value = List::new([value]).into();
+        }
+        let variables = Context::new([("l".into(), value.clone())]);
+        assert_eq!(
+            evaluate(&build("flatten(l)"), &variables),
+            Ok(List::new([Value::from(1)]).into())
+        );
+        assert_eq!(
+            evaluate(&build("append([], l)"), &variables),
+            Err(LimitExceeded::ValueDepth)
+        );
+    });
+}
+
+/// Exact sums of numbers that are far apart have thousands of digits.
+#[test]
+fn wide_sums_cost_more_steps() {
+    for function in ["sum", "mean", "stddev"] {
+        let source = |b| format!("{function}([10 ** 6000, {b}])");
+        let near = (1..).find(|n| with_steps(&source("10 ** 5999"), *n).is_ok());
+        let far = (1..).find(|n| with_steps(&source("10 ** -6000"), *n).is_ok());
+        assert!(far.unwrap() > near.unwrap() + 100, "{function}");
+    }
+}
