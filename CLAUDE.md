@@ -35,13 +35,15 @@ On Windows, if `cargo` is not on PATH in Git Bash, use `export PATH="$HOME/.carg
 
 ## Development workflow with subagents (`.claude/agents/`)
 
-Pipelines (shared rules and stages in `.claude/pipeline/stages.md`; the main session orchestrates; subagents cannot call each other):
+Pipelines (shared rules and stages in `.claude/pipeline/stages.md`). Work with up to 3 steps and every `/fix` runs in `solo` mode: the main session does it, and only the review uses fresh agents. Larger or riskier work uses the agents below (ADR-0043). Subagents cannot call each other.
 
 - **`/design <topic|milestone>`**: plan ⇄ challenge → ADRs → approval. No code. Splits milestones into features.
 - **`/feature <feature|plan path>`**: plan ⇄ challenge → approval → TDD → review + security → QA → docs → report.
 - **`/fix <bug>`**: failing test → minimal fix → review incl. test gaps → targeted QA for risky changes.
 - **`/review [target]`**: code-reviewer + security-scanner, findings only.
 - **`/release <version>`**: full security scan → full QA incl. E2E → docs + changelog → version bump.
+
+Also: **`/create-ticket <idea>`** (scope check and devil's advocate before an issue), **`/improve [area]`** (ranked proposals, no code), **`/merge-queue`** (merges ready pull requests into `dev` after your yes).
 
 Which command: new behavior → `/feature`; wrong behavior → `/fix`; an open decision → `/design`; shipping → `/release`.
 
@@ -59,9 +61,16 @@ Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavio
 
 ## Reading and searching (token budget)
 
+- These limits also apply to `cat`, `sed -n` and `git diff` in Bash. Read a diff per file, and never read the same range twice.
 - Files over 200 lines: always read with an explicit offset and limit. Find the symbol first (`grep -n`), read about 30 lines around it, and widen only if what you need is not in range.
 - Cap every search: `grep -n PATTERN … | head -50`, or `head_limit: 50` in the Grep tool. Narrow the path or file type before raising the cap.
 - 50 lines back means the result is probably cut off. Never conclude "no other uses" from it: narrow the pattern, or list the files with `grep -l`. When every match matters (callers, renames, security checks), work through the complete file list.
+
+## Research
+
+- Check `docs/learnings.md` before researching a tool or library problem. Add an entry when something non-obvious cost time.
+- Write down the question before a broad search, a web search or an expert agent. Stop when it is answered.
+- While developing, run only the affected tests (`cargo test -p <crate> <filter>`); run the whole workspace once before a commit.
 
 ## Conventions
 

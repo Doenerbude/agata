@@ -45,5 +45,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0039 | [JUEL is translated to FEEL only where a difference cannot go unnoticed](0039-juel-to-feel-translation.md) | Accepted |
 | 0040 | [Main for releases, dev for integration, feature and fix branches](0040-main-dev-branch-model.md) | Accepted |
 | 0041 | [One problem, one ticket, one pull request](0041-one-ticket-per-change.md) | Accepted |
+| 0043 | [Small work runs in one session, and reading has a budget](0043-solo-mode-and-reading-budget.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

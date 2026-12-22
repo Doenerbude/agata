@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./target/**)",
+      "Read(./web/dist/**)",
+      "Read(./web/package-lock.json)",
+      "Read(./.env)"
+    ]
+  }
+}
