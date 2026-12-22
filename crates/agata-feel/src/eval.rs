@@ -103,11 +103,11 @@ impl Expr {
 
 /// Steps of a power, paid before the work. A whole exponent takes one
 /// multiplication or two for each of its bits; any other power costs as much
-/// as `exp` and `log`.
+/// as `log` and `exp` together.
 fn power_steps(exponent: &Number) -> usize {
     match exponent.to_i64() {
         Some(n) => 4 * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize,
-        None => SERIES_STEPS,
+        None => 2 * SERIES_STEPS,
     }
 }
 

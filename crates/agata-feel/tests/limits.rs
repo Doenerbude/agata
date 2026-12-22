@@ -470,6 +470,9 @@ fn powers_are_charged_by_the_size_of_the_exponent() {
     assert_eq!(with_steps(large, 100), Err(LimitExceeded::Steps));
     assert!(with_steps(large, 1000).is_ok());
     assert_eq!(with_steps("2 ** 10", 30), Ok(Value::from(1024)));
+    // A fractional power is a logarithm and an exponential.
+    assert_eq!(with_steps("2 ** 0.5", 200), Err(LimitExceeded::Steps));
+    assert!(with_steps("2 ** 0.5", 210).is_ok());
 }
 
 #[test]
