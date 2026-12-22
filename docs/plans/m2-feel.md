@@ -95,6 +95,13 @@ Scope:
 
 Out: `function(…)`, `sort` with a function argument, unary tests.
 
+String functions (#35), where DMN 1.3 leaves a choice:
+- A character is a Unicode scalar value.
+- `substring` has no position 0 and no negative length (`null`); a start before the first character is the first one; fractions are cut off.
+- `string join` ignores null entries, takes a single string as a list of one, and reads a null delimiter, prefix or suffix as empty.
+- `string` of a list, context or range is a FEEL literal: quoted strings and keys, `@"…"` for dates, times and durations.
+- `string` of the second occurrence of a repeated hour in a named zone has the offset instead of the zone name (`2026-10-25T02:30:00+01:00`), so that it reads back as the same instant.
+
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
 - the loop and doubling attacks from ADR-0037; dropping the largest allowed value does not overflow the stack

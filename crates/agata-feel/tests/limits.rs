@@ -381,3 +381,25 @@ fn work_limit_counts_the_names_of_the_caller() {
     let error = compile(&source, &names, &limits).unwrap_err();
     assert_eq!(error.kind, CompileErrorKind::Limit);
 }
+
+/// A lookup among 5 keys takes up to 3 halvings and so 4 comparisons.
+#[test]
+fn comparing_contexts_counts_comparisons_exactly() {
+    let entries = (0..5).map(|i| (format!("{i}{}", "k".repeat(999)).into(), Value::from(i)));
+    let large = Value::from(Context::new(entries));
+    let variables = Context::new([("a".into(), large.clone()), ("b".into(), large)]);
+    let run = |max_steps| {
+        let limits = Limits {
+            max_steps,
+            ..Limits::default()
+        };
+        let cx = EvalContext {
+            variables: &variables,
+            limits: &limits,
+            now: &epoch(),
+        };
+        build("a = b").evaluate(&cx).map(|result| result.value)
+    };
+    assert_eq!(run(18_000), Err(LimitExceeded::Steps));
+    assert_eq!(run(21_000), Ok(Value::from(true)));
+}

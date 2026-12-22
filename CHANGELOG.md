@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- FEEL supports the string functions `string`, `string length`, `substring`, `substring before`, `substring after`, `upper case`, `lower case`, `contains`, `starts with`, `ends with` and `string join`. Positions and lengths count characters, not bytes, and every function counts towards the step and size limits. `string` writes lists, contexts and ranges as FEEL literals (#35).
 - FEEL built-in functions accept named arguments, such as `date(year: 2026, month: 1, day: 2)`. Unknown, missing, repeated and mixed arguments are rejected at deployment, and a misspelled or missing function name with spaces, such as `string lenght(x)`, is reported as an unknown function with its position (#34).
 - The engine can convert between expression results and process variables, and evaluate the source of a mapping, which may also be `null`. Numbers keep every digit, lists and contexts keep the type of every entry, and times and durations become ISO 8601 text. A date and time with a zone name is stored with its offset, without the name (ADR-0048). What cannot be stored, such as a range, an offset over 14 hours or a value beyond the depth limit or the size limit of 16 MiB, is an error. Mappings and variable storage will use this from M3 and M4 on (#27).
 - The engine can turn expression results into identifiers (topic, assignee, candidates, references, keys, tenant), priorities and due or follow-up dates. Evaluated identifiers pass the same check as literal ones, a result of the wrong type is an error, the candidates of one field share their limits, and a date without an offset is in the configured default zone. Dates must lie between year 1 and the end of the timestamp range (ADR-0047). Tasks will use this from M3 on (#26).
@@ -18,6 +19,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 ### Changed
 
 - The README says what works today and what is planned, and its quick start describes each step and the expected result (#44).
+- Comparing FEEL contexts counts key comparisons exactly towards the step limit (#35).
 - `jiff` replaces the unmaintained `chrono`; the exception in `deny.toml` is gone (#9).
 - Development: `/pipeline <issue>` runs every issue through five fixed stages and replaces `/design`, `/feature`, `/fix`, `/review` and `/release`; `CLAUDE.md` is restructured (#21).
 
