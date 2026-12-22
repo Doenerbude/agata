@@ -1,6 +1,6 @@
 # ADR-0050: The output of the CLI is a contract
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Issue #54; ADR-0051 point 4; requirements API-9, NFR-15
 
