@@ -403,3 +403,56 @@ fn comparing_contexts_counts_comparisons_exactly() {
     assert_eq!(run(18_000), Err(LimitExceeded::Steps));
     assert_eq!(run(21_000), Ok(Value::from(true)));
 }
+
+/// Extreme arguments end in a value or in `null`, in bounded time.
+#[test]
+fn number_functions_with_extreme_arguments() {
+    on_small_stack(|| {
+        let started = std::time::Instant::now();
+        let huge = "(10 ** 6000)";
+        let tiny = "(10 ** -6000)";
+        let mut sources = Vec::new();
+        for x in [huge, tiny, "-(10 ** 6000)", "-(10 ** -6000)"] {
+            for function in ["sqrt", "log", "exp", "floor", "ceiling", "odd", "abs"] {
+                sources.push(format!("{function}({x})"));
+            }
+            for scale in [huge, "-6111", "6176", "-(10 ** 6000)"] {
+                sources.push(format!("decimal({x}, {scale})"));
+                sources.push(format!("round up({x}, {scale})"));
+            }
+            sources.push(format!("modulo({x}, 3)"));
+            sources.push(format!("modulo(3, {x})"));
+            sources.push(format!("2 ** {x}"));
+            sources.push(format!("{x} ** 0.5"));
+            sources.push(format!("{x} ** {x}"));
+        }
+        for source in sources {
+            evaluate(&build(&source), &Context::new([])).expect(&source);
+        }
+        assert!(started.elapsed().as_secs() < 20);
+    });
+}
+
+#[test]
+fn logarithms_and_powers_cost_more_steps() {
+    for source in ["exp(1.5)", "log(1.5)", "2 ** 0.5"] {
+        let limits = Limits {
+            max_steps: 50,
+            ..Limits::default()
+        };
+        let result = build(source).evaluate(&EvalContext {
+            variables: &Context::new([]),
+            limits: &limits,
+            now: &epoch(),
+        });
+        assert_eq!(result.unwrap_err(), LimitExceeded::Steps, "{source}");
+    }
+}
+
+#[test]
+fn reading_a_long_number_pays_for_its_length() {
+    let digits = "1".repeat(2_000_000);
+    let variables = Context::new([("text".into(), Value::String(digits.into()))]);
+    let expr = build(r#"number(text, null, ".")"#);
+    assert_eq!(evaluate(&expr, &variables), Err(LimitExceeded::Steps));
+}

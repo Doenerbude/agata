@@ -6,8 +6,10 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
-use bigdecimal::num_bigint::{BigInt, Sign};
+use bigdecimal::num_bigint::{BigInt, BigUint, Sign};
 use bigdecimal::{BigDecimal, One, RoundingMode, Zero};
+
+mod math;
 
 const PRECISION: u64 = 34;
 /// Precision of intermediate results in [`Number::pow`].
@@ -104,10 +106,13 @@ impl Number {
         Self::new(&self.0 / &other.0)
     }
 
-    /// `self` to the power of an integer. `None` if the exponent is not an
-    /// integer, or if the result does not exist.
+    /// `self` to the power of `exp`. `None` if the result does not exist: it
+    /// is too large, a negative number has no fractional power, and 0 no
+    /// negative one.
     pub fn checked_pow(&self, exp: &Self) -> Option<Self> {
-        let n = exp.to_i64()?;
+        let Some(n) = exp.to_i64() else {
+            return self.pow_real(exp);
+        };
         if self.is_zero() {
             return match n.cmp(&0) {
                 Ordering::Less => None,
@@ -287,16 +292,34 @@ impl FromStr for Number {
                 })
             }
         };
-        let digits = [int, frac].concat();
-        let digits = digits.trim_start_matches('0');
-        if digits.is_empty() {
+        // The digits from the first to the last one that is not zero. Only
+        // these are copied.
+        let zeros = |b: &u8| *b == b'0';
+        let digits = || int.bytes().chain(frac.bytes());
+        let len = int.len() + frac.len();
+        let leading = digits().take_while(zeros).count();
+        if leading == len {
             return Ok(Self::zero());
         }
-        let scale = i64::try_from(frac.len())
-            .map_err(|_| err)?
+        let trailing = frac
+            .bytes()
+            .rev()
+            .chain(int.bytes().rev())
+            .take_while(zeros)
+            .count();
+        let significant = len - leading - trailing;
+        // Two digits more than the result keeps. A 1 in the last place stands
+        // for all that are cut off, so rounding goes the same way.
+        let kept = significant.min(PRECISION as usize + 2);
+        let mut head: Vec<u8> = digits().skip(leading).take(kept).collect();
+        if kept < significant {
+            head[kept - 1] = b'1';
+        }
+        let signed = |n: usize| i64::try_from(n).map_err(|_| err);
+        let scale = signed(frac.len())?
+            .saturating_sub(signed(trailing + significant - kept)?)
             .saturating_sub(exp);
-        let len = i64::try_from(digits.len()).map_err(|_| err)?;
-        let adjusted = (len - 1).saturating_sub(scale);
+        let adjusted = (signed(kept)? - 1).saturating_sub(scale);
         if adjusted > MAX_EXPONENT {
             return Err(err);
         }
@@ -304,7 +327,7 @@ impl FromStr for Number {
             return Ok(Self::zero());
         }
         let sign = if negative { Sign::Minus } else { Sign::Plus };
-        let magnitude = digits.parse().map_err(|_| err)?;
+        let magnitude = BigUint::parse_bytes(&head, 10).ok_or(err)?;
         Self::new(BigDecimal::new(
             BigInt::from_biguint(sign, magnitude),
             scale,
@@ -424,6 +447,20 @@ mod tests {
     }
 
     #[test]
+    fn long_mantissas_are_rounded_like_short_ones() {
+        let zeros = "0".repeat(100_000);
+        let head = "1234567890123456789012345678901234";
+        assert_eq!(n(&format!("{head}{zeros}e-100000")), n(head));
+        assert_eq!(n(&format!("{head}5{zeros}e-100001")), n(head));
+        let up = "1234567890123456789012345678901235";
+        assert_eq!(n(&format!("{head}5{zeros}1e-100002")), n(up));
+        assert_eq!(
+            n(&format!("0.{zeros}{head}e100000")),
+            n(&format!("0.{head}"))
+        );
+    }
+
+    #[test]
     fn rejects_malformed_text() {
         for text in [
             "", "-", ".", "1e", "1e+", "e1", "1_0", "0x1", " 1", "1.2.3", "+-1", "1e--1",
@@ -448,7 +485,8 @@ mod tests {
         assert_eq!(pow("-3", "3"), Some(n("-27")));
         assert_eq!(pow("0", "0"), Some(n("1")));
         assert_eq!(pow("0", "-1"), None);
-        assert_eq!(pow("2", "0.5"), None);
+        assert_eq!(pow("4", "0.5"), Some(n("2")));
+        assert_eq!(pow("-4", "0.5"), None);
         assert_eq!(pow("10", "999999999999"), None);
         assert_eq!(pow("10", "-999999999999"), Some(Number::zero()));
         assert_eq!(pow("0.1", "999999999999"), Some(Number::zero()));

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::ast::Span;
-use crate::builtins::FUNCTIONS;
+use crate::builtins::functions;
 use crate::names::{Names, identifier_len};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,8 +30,8 @@ const SYMBOLS: &[&str] = &[
 /// their meaning, so that `date and time` can be a conjunction of two
 /// variables.
 fn spaced_names() -> impl Iterator<Item = (&'static str, bool)> {
-    let functions = FUNCTIONS.iter().map(|f| (f.name, true));
-    functions
+    functions()
+        .map(|f| (f.name, true))
         .filter(|(name, _)| name.contains(' '))
         .chain([("time offset", false)])
 }
