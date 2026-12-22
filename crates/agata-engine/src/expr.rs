@@ -504,48 +504,98 @@ pub fn compile_expressions(
     process: &CompiledProcess,
     options: &ExprOptions,
 ) -> (CompiledExpressions, Vec<Diagnostic>) {
-    // A name in a process model is one identifier (ADR-0038 point 1).
-    let names = Names::default();
-    let mut report = Report::new(options.max_diagnostics);
-    // `None` once the total source limit is reached.
-    let mut source_left = Some(options.max_total_source);
-    let entries = process
-        .expressions
-        .iter()
-        .map(|expression| match expression.dialect {
-            Dialect::Literal => CompiledExpression::Literal(expression.source.clone()),
-            Dialect::Juel => CompiledExpression::NotTranslated,
-            Dialect::Feel => {
-                let Some(left) = source_left else {
-                    return CompiledExpression::Failed;
-                };
-                source_left = left.checked_sub(expression.source.len());
-                if source_left.is_none() {
-                    let message = format!(
-                        "the FEEL expressions of the process are longer than {} bytes",
-                        options.max_total_source
-                    );
-                    report.add(process, expression, Code::FeelLimit, &message, 0);
-                    return CompiledExpression::Failed;
-                }
-                match agata_feel::compile(&expression.source, &names, &options.limits) {
-                    Ok(compiled) => CompiledExpression::Feel(compiled),
-                    Err(error) => {
-                        report.compile_error(process, expression, &error);
-                        CompiledExpression::Failed
-                    }
-                }
+    let mut compiler = Compiler::new(options);
+    (compiler.compile(process), compiler.report.finish())
+}
+
+/// Compiles every expression of the processes of one document, which share the
+/// limits of `options` (ADR-0046). There is one table for each process.
+///
+/// The diagnostics are all errors, in document order. With any of them, the
+/// document must not be deployed.
+pub fn compile_processes(
+    processes: &[CompiledProcess],
+    options: &ExprOptions,
+) -> (Vec<CompiledExpressions>, Vec<Diagnostic>) {
+    let mut compiler = Compiler::new(options);
+    let compiled = processes.iter().map(|p| compiler.compile(p)).collect();
+    (compiled, compiler.report.finish())
+}
+
+struct Compiler<'a> {
+    options: &'a ExprOptions,
+    names: Names,
+    report: Report,
+    /// `None` once the total source limit is reached.
+    source_left: Option<usize>,
+}
+
+impl<'a> Compiler<'a> {
+    fn new(options: &'a ExprOptions) -> Self {
+        Self {
+            options,
+            // A name in a process model is one identifier (ADR-0038 point 1).
+            names: Names::default(),
+            report: Report::new(options.max_diagnostics),
+            source_left: Some(options.max_total_source),
+        }
+    }
+
+    fn compile(&mut self, process: &CompiledProcess) -> CompiledExpressions {
+        let entries = process
+            .expressions
+            .iter()
+            .map(|expression| match expression.dialect {
+                Dialect::Literal => CompiledExpression::Literal(expression.source.clone()),
+                Dialect::Juel => CompiledExpression::NotTranslated,
+                Dialect::Feel => self.feel(process, expression),
+            })
+            .collect();
+        CompiledExpressions {
+            entries,
+            limits: self.options.limits.clone(),
+            default_zone: self.options.default_zone.clone(),
+            max_identifier_len: self.options.max_identifier_len,
+            max_list_items: self.options.max_list_items,
+        }
+    }
+
+    fn feel(&mut self, process: &CompiledProcess, expression: &Expression) -> CompiledExpression {
+        let Some(left) = self.source_left else {
+            return CompiledExpression::Failed;
+        };
+        self.source_left = left.checked_sub(expression.source.len());
+        if self.source_left.is_none() {
+            let message = format!(
+                "the FEEL expressions are longer than {} bytes in total",
+                self.options.max_total_source
+            );
+            self.report
+                .add(process, expression, Code::FeelLimit, &message, 0);
+            return CompiledExpression::Failed;
+        }
+        match agata_feel::compile(&expression.source, &self.names, &self.options.limits) {
+            Ok(compiled) => CompiledExpression::Feel(compiled),
+            Err(error) => {
+                let code = compile_error_code(&error);
+                self.report
+                    .add(process, expression, code, &error.message, error.span.start);
+                CompiledExpression::Failed
             }
-        })
-        .collect();
-    let compiled = CompiledExpressions {
-        entries,
-        limits: options.limits.clone(),
-        default_zone: options.default_zone.clone(),
-        max_identifier_len: options.max_identifier_len,
-        max_list_items: options.max_list_items,
-    };
-    (compiled, report.finish())
+        }
+    }
+}
+
+/// The stable code of a mistake that [`agata_feel::compile`] reports.
+pub fn compile_error_code(error: &CompileError) -> Code {
+    match error.kind {
+        CompileErrorKind::UnknownFunction => Code::FeelUnknownFunction,
+        CompileErrorKind::WrongArguments => Code::FeelWrongArguments,
+        CompileErrorKind::Unsupported => Code::FeelUnsupported,
+        CompileErrorKind::Limit => Code::FeelLimit,
+        // `CompileErrorKind` may grow.
+        _ => Code::FeelSyntax,
+    }
 }
 
 /// The first errors in document order, at most `max` of them.
@@ -565,23 +615,6 @@ impl Report {
         }
     }
 
-    fn compile_error(
-        &mut self,
-        process: &CompiledProcess,
-        expression: &Expression,
-        error: &CompileError,
-    ) {
-        let code = match error.kind {
-            CompileErrorKind::UnknownFunction => Code::FeelUnknownFunction,
-            CompileErrorKind::WrongArguments => Code::FeelWrongArguments,
-            CompileErrorKind::Unsupported => Code::FeelUnsupported,
-            CompileErrorKind::Limit => Code::FeelLimit,
-            // `CompileErrorKind` may grow.
-            _ => Code::FeelSyntax,
-        };
-        self.add(process, expression, code, &error.message, error.span.start);
-    }
-
     /// Adds an error at byte `at` of the source of `expression`.
     fn add(
         &mut self,
@@ -591,7 +624,11 @@ impl Report {
         message: &str,
         at: usize,
     ) {
-        let (line, column) = position(expression, at);
+        // Approximate (ADR-0023) if the document writes the source with XML
+        // escapes, splits it with CDATA sections or comments, or has it in an
+        // attribute with line breaks or `&#10;`.
+        let start = (expression.line, expression.column);
+        let (line, column) = position(&expression.source, start, at);
         let key = (line, column, self.count);
         self.count += 1;
         let full = self.first.len() >= self.max;
@@ -641,18 +678,14 @@ impl Report {
     }
 }
 
-/// Line and UTF-16 column of byte `at` of the source. Approximate
-/// (ADR-0023) if the document writes the source with XML escapes, splits it
-/// with CDATA sections or comments, or has it in an attribute with line
-/// breaks or `&#10;`.
-fn position(expression: &Expression, at: usize) -> (u32, u32) {
-    let mut at = at.min(expression.source.len());
-    while !expression.source.is_char_boundary(at) {
+/// Line and UTF-16 column of byte `at` of `source`, which starts at `start`.
+pub fn position(source: &str, start: (u32, u32), at: usize) -> (u32, u32) {
+    let mut at = at.min(source.len());
+    while !source.is_char_boundary(at) {
         at -= 1;
     }
-    let mut line = expression.line;
-    let mut column = expression.column;
-    for c in expression.source[..at].chars() {
+    let (mut line, mut column) = start;
+    for c in source[..at].chars() {
         if c == '\n' {
             line = line.saturating_add(1);
             column = 1;
