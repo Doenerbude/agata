@@ -35,7 +35,7 @@ warning[feel-type-mismatch] at 1:1: `*` does not accept a null and a number
 - **Numbers** keep every digit. A number with more than 34 significant digits is an error, not rounded.
 - **Dates** do not exist in JSON. They arrive as strings, so convert them in the expression: `date(due) < today()`.
 - **Names** with spaces need backquotes, as in a model: `` `first name` ``.
-- A key that appears twice in one object is an error. The variables may have up to 16 MiB in total, counted like a stored variable: each value adds 16 bytes to its text.
+- A key that appears twice in one object is an error. The variables may have up to 16 MiB in total, counted as their JSON text plus 16 bytes for each value.
 - `now()` and `today()` use the system clock and UTC, the default time zone of the engine.
 
 ## Exit codes
@@ -47,7 +47,7 @@ warning[feel-type-mismatch] at 1:1: `*` does not accept a null and a number
 | 2 | Wrong usage, also variables that cannot be used: not a valid JSON object, a number with too many digits, or over a limit |
 | 3 | A file cannot be read, or the result cannot be written |
 
-Codes 2 and 3 print a message to stderr and nothing to stdout.
+Codes 2 and 3 print a message to stderr. Ignore stdout then: it is empty, or incomplete if writing failed halfway, for example because the disk is full.
 
 ## JSON output
 

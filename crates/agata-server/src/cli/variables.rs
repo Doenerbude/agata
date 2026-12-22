@@ -66,8 +66,9 @@ impl From<VariableError> for ReadError {
 
 /// Reads JSON whose syntax is known to be valid.
 ///
-/// The size counts like that of a stored variable (ADR-0048) and is charged
-/// before a value is built, so that many small ones cannot fill the memory.
+/// The size is that of the JSON text plus a fixed part for each value, and is
+/// charged before a value is built, so that many small ones cannot fill the
+/// memory.
 struct Cursor<'a> {
     rest: &'a str,
     limits: &'a Limits,
