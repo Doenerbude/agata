@@ -319,17 +319,7 @@ impl Parser<'_> {
         let mut names = HashSet::new();
         loop {
             let span = self.span.clone();
-            let name = match &self.token {
-                Token::Name(name)
-                    if !RESERVED.contains(&&**name)
-                        && !matches!(&**name, "true" | "false" | "null") =>
-                {
-                    name.clone()
-                }
-                Token::QuotedName(name) => name.clone(),
-                _ => return Err(self.unexpected("a name")),
-            };
-            self.advance()?;
+            let name = self.loop_variable()?;
             if !names.insert(name.clone()) {
                 let message = format!("the name `{}` appears twice", quote_name(&name));
                 return Err(error(CompileErrorKind::Syntax, &span, message));
@@ -353,6 +343,43 @@ impl Parser<'_> {
             body,
             shows_partial: !names.contains("partial"),
         })
+    }
+
+    /// The name before `in`. As a context key, it may have several words.
+    fn loop_variable(&mut self) -> Result<Arc<str>, CompileError> {
+        fn word(token: &Token) -> Option<&Arc<str>> {
+            match token {
+                Token::Name(name)
+                    if !RESERVED.contains(&&**name)
+                        && !matches!(&**name, "true" | "false" | "null") =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            }
+        }
+        if let Token::QuotedName(name) = &self.token {
+            let name = name.clone();
+            self.advance()?;
+            return Ok(name);
+        }
+        let Some(first) = word(&self.token).cloned() else {
+            return Err(self.unexpected("a name"));
+        };
+        self.advance()?;
+        let mut name = String::from(&*first);
+        while let Some(next) = word(&self.token) {
+            name.push(' ');
+            name.push_str(next);
+            self.advance()?;
+        }
+        if name.len() == first.len() {
+            return Ok(first);
+        }
+        // The domains of later variables and the body refer to it.
+        let work = self.names.add(&name);
+        self.lexer.charge(work)?;
+        Ok(name.into())
     }
 
     fn or(&mut self) -> Parsed {

@@ -71,6 +71,10 @@ fn the_deepest_allowed_nesting_works() {
             ("not(negand:", ")"),
             ("date(from:", ")"),
             ("0 + (", ")"),
+            ("for x in [1] return ", ""),
+            ("for x in ", " return 1"),
+            ("some x in [1] satisfies ", ""),
+            ("every x in [true] satisfies ", ""),
         ] {
             let deepest = (1..100)
                 .take_while(|n| {
@@ -458,9 +462,16 @@ fn expensive_operations_cost_more_steps() {
             "{source}"
         );
     }
-    for source in ["sqrt(2)", "modulo(7, 3)", "1 / 7"] {
+    for source in ["sqrt(2)", "modulo(7, 3)", "odd(7)", "even(7)"] {
         assert_eq!(with_steps(source, 8), Err(LimitExceeded::Steps), "{source}");
     }
+}
+
+/// A quotient is computed to 100 digits before it is rounded.
+#[test]
+fn a_division_costs_more_steps_than_other_arithmetic() {
+    assert_eq!(with_steps("1 / 7", 30), Err(LimitExceeded::Steps));
+    assert!(with_steps("1 * 7", 8).is_ok());
 }
 
 /// A whole exponent costs by its size.
@@ -569,6 +580,38 @@ fn long_names_in_a_loop_cost_steps() {
         let result = evaluate(&build(&source), &Context::new([]));
         assert_eq!(result, Err(LimitExceeded::Steps));
     }
+}
+
+/// A variable is also removed by name, here after an empty inner list.
+#[test]
+fn removing_a_long_name_costs_steps() {
+    let name = "n".repeat(20_000);
+    let source = format!("for i in 1..100000, {name} in [] return 1");
+    let result = evaluate(&build(&source), &Context::new([]));
+    assert_eq!(result, Err(LimitExceeded::Steps));
+}
+
+/// A lookup searches the loops from the innermost one out.
+#[test]
+fn every_searched_scope_costs_steps() {
+    let nested = |name: &str, references: usize| {
+        let mut source = format!("for {name} in [1] return ");
+        for i in 1..60 {
+            source += &format!("for v{i} in [1] return ");
+        }
+        source + "[" + &vec![name; references].join(",") + "]"
+    };
+    assert!(with_steps(&nested("x", 1), 1000).is_ok());
+    assert_eq!(
+        with_steps(&nested("x", 100), 2000),
+        Err(LimitExceeded::Steps)
+    );
+    // The name is hashed in every scope.
+    let long = "n".repeat(640);
+    assert_eq!(
+        with_steps(&nested(&long, 1), 500),
+        Err(LimitExceeded::Steps)
+    );
 }
 
 #[test]

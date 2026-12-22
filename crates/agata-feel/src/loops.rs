@@ -21,13 +21,22 @@ pub(crate) enum Cursor {
 }
 
 impl Cursor {
-    /// A list or a range; `None` if `value` cannot be iterated.
+    /// A list or a range; `None` if `value` cannot be iterated. A range that
+    /// runs downwards is invalid: only `a..b` counts down.
     pub(crate) fn over(value: &Value) -> Option<Self> {
         match value {
             Value::List(list) => Some(Self::Items(list.clone(), 0)),
             Value::Range(range) => {
                 let (start, start_open) = closed(range.start())?;
                 let (end, end_open) = closed(range.end())?;
+                let downwards = match (start, end) {
+                    (Value::Number(start), Value::Number(end)) => start > end,
+                    (Value::Date(start), Value::Date(end)) => start.is_after(end),
+                    _ => false,
+                };
+                if downwards {
+                    return None;
+                }
                 Self::between(start, end, start_open, end_open)
             }
             _ => None,
