@@ -7,7 +7,8 @@ use std::time::Instant;
 use agata_engine::Clock;
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
-    CompiledExpression, CompiledExpressions, Condition, ExprError, ExprOptions, compile_expressions,
+    CompiledExpression, CompiledExpressions, Condition, ExprError, ExprOptions,
+    compile_expressions, compile_processes,
 };
 use agata_engine::variable::VariableValue;
 use agata_feel::{
@@ -192,6 +193,45 @@ fn total_source_of_a_process_is_limited() {
     assert!(matches!(entry(2), Some(CompiledExpression::Failed)));
     assert!(matches!(entry(3), Some(CompiledExpression::Failed)));
     assert!(matches!(entry(4), Some(CompiledExpression::Literal(_))));
+}
+
+/// ADR-0046: the processes of one document share the limits.
+#[test]
+fn processes_share_the_limits() {
+    let xml = format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:agata="http://agata.dev/schema/1.0/bpmn">
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"/>{}</bpmn:process>
+<bpmn:process id="Q" isExecutable="true"><bpmn:startEvent id="R"/>{}</bpmn:process>
+</bpmn:definitions>"#,
+        task("A", "=(") + &task("B", "=("),
+        task("C", "=(") + &task("D", "=ok"),
+    );
+    let processes = parse_bpmn(xml.as_bytes(), &ParseOptions::default())
+        .expect("valid BPMN")
+        .processes;
+    let found = |options: &ExprOptions| {
+        let (tables, found) = compile_processes(&processes, options);
+        assert_eq!(tables.len(), 2);
+        assert_eq!((tables[0].len(), tables[1].len()), (2, 2));
+        found
+            .into_iter()
+            .map(|d| (d.code, d.element_id.unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let syntax = |id: &str| (Code::FeelSyntax, id.to_owned());
+    let mut options = ExprOptions::default();
+    assert_eq!(found(&options), [syntax("A"), syntax("B"), syntax("C")]);
+    options.max_total_source = 2;
+    assert_eq!(
+        found(&options),
+        [syntax("A"), syntax("B"), (Code::FeelLimit, "C".to_owned())]
+    );
+    options.max_total_source = 100;
+    options.max_diagnostics = 1;
+    assert_eq!(
+        found(&options),
+        [syntax("A"), (Code::TooManyDiagnostics, String::new())]
+    );
 }
 
 /// NFR-15: input in a message is cut and cannot steer a terminal.

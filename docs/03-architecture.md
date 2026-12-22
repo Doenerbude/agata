@@ -38,9 +38,9 @@ agata/
 │  ├─ agata-script/           sandboxed JavaScript (rquickjs) [ENG-12]
 │  ├─ agata-engine/           execution core, job executor, ext-task broker, services [ENG-*, JOB-*, EXT-*]
 │  ├─ agata-store-pg/         PostgreSQL persistence + embedded migrations [NFR-5]
-│  ├─ agata-server/           binary: config, HTTP/gRPC, auth, UI hosting
+│  ├─ agata-server/           `agata` binary: config, HTTP/gRPC, auth, UI hosting; `check` and `feel` (docs/cli.md) [API-9]
 │  ├─ agata-client/           Rust worker SDK [EXT-5]
-│  └─ agata-cli/              `agata` CLI incl. `check`, `feel` and `migrate check` [API-9, NFR-14]
+│  └─ agata-cli/              CLI commands for a running engine, `migrate check` [API-9, NFR-14]
 ├─ migrations/                SQL migrations (embedded into agata-store-pg)
 ├─ web/                       React + TypeScript + Vite SPA [UI-*]
 ├─ clients/typescript/        TS worker SDK [EXT-5]
