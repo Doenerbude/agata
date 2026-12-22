@@ -37,6 +37,7 @@ mod limits;
 mod names;
 mod number;
 mod parser;
+mod quote;
 mod temporal;
 mod value;
 

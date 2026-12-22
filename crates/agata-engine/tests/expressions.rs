@@ -1,11 +1,22 @@
 //! Compiling the expression table of a parsed process (ENG-12, DEP-3,
 //! NFR-15; ADR-0036).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use agata_engine::expr::{CompiledExpression, ExprOptions, compile_expressions};
+use agata_engine::Clock;
+use agata_engine::clock::ManualClock;
+use agata_engine::expr::{
+    CompiledExpression, CompiledExpressions, Condition, ExprError, ExprOptions, compile_expressions,
+};
+use agata_feel::{
+    Context, DefaultZone, EvalContext, LimitExceeded, Limits, Names, Now, Value, WarningKind,
+};
+use agata_model::diagnostics::quote;
+use agata_model::expr::ExprId;
 use agata_model::model::CompiledProcess;
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
+use jiff::{SignedDuration, Timestamp};
 
 /// A process `P` with `tasks` between a start and an end event, one per line
 /// from line 4 on.
@@ -237,4 +248,232 @@ fn one_thousand_expressions_compile() {
     println!("compiled 1000 expressions in {:?}", start.elapsed());
     assert_eq!(found, []);
     assert_eq!(table.len(), 1000);
+}
+
+/// The compiled table of a process whose only expression is the condition
+/// `text` of a flow.
+fn condition_table(text: &str, options: &ExprOptions) -> CompiledExpressions {
+    let p = process(&format!(
+        r#"<bpmn:task id="T"/>
+<bpmn:endEvent id="E"/>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>
+<bpmn:sequenceFlow id="C" sourceRef="T" targetRef="E">
+<bpmn:conditionExpression>{text}</bpmn:conditionExpression>
+</bpmn:sequenceFlow>"#
+    ));
+    assert_eq!(p.expressions.len(), 1);
+    compile_expressions(&p, options).0
+}
+
+fn clock_at(instant: &str) -> ManualClock {
+    ManualClock::new(instant.parse().expect("a timestamp"))
+}
+
+fn evaluate(text: &str, variables: &Context) -> Result<Condition, ExprError> {
+    condition_table(text, &ExprOptions::default()).condition(
+        ExprId(0),
+        variables,
+        &clock_at("2026-01-15T12:00:00Z"),
+    )
+}
+
+fn variables(name: &str, value: Value) -> Context {
+    Context::new([(name.into(), value)])
+}
+
+#[test]
+fn a_condition_accepts_true_and_false() {
+    for (amount, holds) in [(1500, true), (10, false)] {
+        let result = evaluate("=amount &gt; 1000", &variables("amount", amount.into())).unwrap();
+        assert_eq!(result.holds, holds);
+        assert!(result.warnings.is_empty());
+    }
+}
+
+#[test]
+fn a_condition_that_is_not_boolean_fails() {
+    for (text, found) in [
+        ("=null", "null"),
+        ("=1", "number"),
+        ("=\"true\"", "string"),
+        ("=[true]", "list"),
+    ] {
+        match evaluate(text, &Context::new([])) {
+            Err(ExprError::WrongType {
+                expected, found: f, ..
+            }) => assert_eq!((expected, f), ("boolean", found), "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_failed_condition_carries_the_warnings_but_no_values_in_its_message() {
+    let error = evaluate(
+        "=amount &gt; 1000",
+        &variables("amount", Value::from("secret")),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "expected a boolean, but got null");
+    assert_eq!(error.warnings().len(), 1);
+    assert_eq!(error.warnings()[0].kind, WarningKind::TypeMismatch);
+}
+
+/// `typo = "x"` is `false`; the warning is then the only sign (ADR-0036).
+#[test]
+fn a_false_condition_keeps_its_warnings() {
+    let result = evaluate("=typo = \"x\"", &Context::new([])).unwrap();
+    assert!(!result.holds);
+    assert_eq!(result.warnings[0].kind, WarningKind::UnknownVariable);
+}
+
+#[test]
+fn a_literal_is_not_a_condition() {
+    let p = process(&task("T", "true"));
+    let (table, _) = compile_expressions(&p, &ExprOptions::default());
+    let error = table
+        .condition(
+            ExprId(0),
+            &Context::new([]),
+            &clock_at("2026-01-15T12:00:00Z"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ExprError::WrongType {
+            found: "string",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn an_exceeded_limit_and_untranslated_juel_are_separate_errors() {
+    let mut options = ExprOptions::default();
+    options.limits.max_steps = 1;
+    let clock = clock_at("2026-01-15T12:00:00Z");
+    let run = |text: &str, id: u32| {
+        condition_table(text, &options).condition(ExprId(id), &Context::new([]), &clock)
+    };
+    assert!(matches!(
+        run("=1 = 1", 0),
+        Err(ExprError::Limit(LimitExceeded::Steps))
+    ));
+    assert!(matches!(run("${x}", 0), Err(ExprError::NotTranslated)));
+    assert!(matches!(run("=1 +", 0), Err(ExprError::NotCompiled)));
+    assert!(matches!(
+        run("=true", 7),
+        Err(ExprError::NoSuchExpression(ExprId(7)))
+    ));
+}
+
+#[test]
+fn now_follows_the_clock_and_the_configured_zone() {
+    let text = "=today() = date(\"2026-01-16\")";
+    let berlin = ExprOptions {
+        default_zone: "Europe/Berlin".parse().unwrap(),
+        ..ExprOptions::default()
+    };
+    let clock = clock_at("2026-01-15T22:30:00Z");
+    let holds = |options: &ExprOptions| {
+        condition_table(text, options)
+            .condition(ExprId(0), &Context::new([]), &clock)
+            .unwrap()
+            .holds
+    };
+    assert!(!holds(&berlin));
+    clock.advance(SignedDuration::from_hours(1));
+    assert!(holds(&berlin));
+    // UTC by default, where it is still the 15th.
+    assert!(!holds(&ExprOptions::default()));
+}
+
+/// Moves on by one second at every reading.
+struct TickingClock(AtomicUsize);
+
+impl Clock for TickingClock {
+    fn now(&self) -> Timestamp {
+        let reading = self.0.fetch_add(1, Ordering::SeqCst);
+        Timestamp::UNIX_EPOCH + SignedDuration::from_secs(reading as i64)
+    }
+}
+
+#[test]
+fn one_evaluation_reads_the_clock_once() {
+    let clock = TickingClock(AtomicUsize::new(0));
+    let table = condition_table("=now() = now()", &ExprOptions::default());
+    let result = table.condition(ExprId(0), &Context::new([]), &clock);
+    assert!(result.unwrap().holds);
+    assert_eq!(clock.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_extremes_of_the_clock_work_in_every_zone() {
+    for zone in ["-14:00", "+14:00", "Pacific/Kiritimati"] {
+        let options = ExprOptions {
+            default_zone: zone.parse().unwrap(),
+            ..ExprOptions::default()
+        };
+        let table = condition_table("=now() = now()", &options);
+        for instant in [Timestamp::MIN, Timestamp::MAX] {
+            let result = table.condition(ExprId(0), &Context::new([]), &ManualClock::new(instant));
+            assert!(result.unwrap().holds, "{zone} {instant}");
+        }
+    }
+}
+
+/// `if` with `null` takes the `else` branch; the warning says so.
+#[test]
+fn if_with_a_null_condition_warns() {
+    let result = evaluate("=if null then false else true", &Context::new([])).unwrap();
+    assert!(result.holds);
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(result.warnings[0].kind, WarningKind::TypeMismatch);
+}
+
+/// ADR-0036, consequences.
+#[test]
+fn a_true_condition_can_rest_on_an_unknown_variable() {
+    let result = evaluate("=typo != \"x\"", &Context::new([])).unwrap();
+    assert!(result.holds);
+    assert_eq!(result.warnings[0].kind, WarningKind::UnknownVariable);
+}
+
+#[test]
+fn now_keeps_the_fraction_of_a_second_before_1970() {
+    let table = condition_table(
+        "=now() = date and time(\"1969-12-31T23:59:59.5Z\")",
+        &ExprOptions::default(),
+    );
+    let clock = clock_at("1969-12-31T23:59:59.5Z");
+    let result = table.condition(ExprId(0), &Context::new([]), &clock);
+    assert!(result.unwrap().holds);
+}
+
+/// `agata-feel` cannot depend on `agata-model`, so it has its own copy of the
+/// rule for the characters that messages escape. Every character is checked.
+#[test]
+fn names_in_feel_messages_are_escaped_like_quoted_input() {
+    let limits = Limits::default();
+    let zone = DefaultZone::default();
+    let now = Now::new(0, 0, &zone).unwrap();
+    let variables = Context::new([]);
+    let cx = EvalContext {
+        variables: &variables,
+        limits: &limits,
+        now: &now,
+    };
+    let all: Vec<char> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter(|c| *c != '`')
+        .collect();
+    for chunk in all.chunks(50) {
+        let name: String = chunk.iter().collect();
+        let expr = agata_feel::compile(&format!("`{name}`"), &Names::default(), &limits).unwrap();
+        let warnings = expr.evaluate(&cx).unwrap().warnings;
+        assert_eq!(
+            warnings[0].message,
+            format!("there is no variable `{}`", quote(&name))
+        );
+    }
 }

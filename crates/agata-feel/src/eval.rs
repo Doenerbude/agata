@@ -9,15 +9,20 @@ use std::sync::Arc;
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
 use crate::builtins::Function;
 use crate::limits::{LimitExceeded, Limits};
+use crate::quote::quote_name;
 use crate::temporal::{self, Now};
 use crate::value::{BASE_WEIGHT, Bound, Context, List, Range, Value};
 
-/// Warnings kept per evaluation; further ones are dropped.
+/// Warnings kept per evaluation. Further ones are dropped, and one of the kind
+/// [`WarningKind::Truncated`] follows the kept ones.
 const MAX_WARNINGS: usize = 32;
 
 /// Gives an expression its variables.
 pub trait Variables {
     /// The value of `name`, or `None` if there is no such variable.
+    ///
+    /// This must be cheap: a reference costs one step, whatever the size of
+    /// the value.
     fn get(&self, name: &str) -> Option<Value>;
 }
 
@@ -70,6 +75,8 @@ pub enum WarningKind {
     TypeMismatch,
     /// The result does not exist or is out of range, as in `1 / 0`.
     NoResult,
+    /// Not a mistake of its own: there were more warnings than are kept.
+    Truncated,
 }
 
 impl Expr {
@@ -114,13 +121,16 @@ impl Evaluator<'_> {
 
     /// Adds a warning. The message is only built if it is kept.
     fn warn(&mut self, node: &Node, kind: WarningKind, message: impl FnOnce() -> String) {
-        if self.warnings.len() < MAX_WARNINGS {
-            self.warnings.push(Warning {
-                kind,
-                span: node.span.start as usize..node.span.end as usize,
-                message: message(),
-            });
-        }
+        let (kind, message) = match self.warnings.len().cmp(&MAX_WARNINGS) {
+            Ordering::Less => (kind, message()),
+            Ordering::Equal => (WarningKind::Truncated, "there are more warnings".to_owned()),
+            Ordering::Greater => return,
+        };
+        self.warnings.push(Warning {
+            kind,
+            span: node.span.start as usize..node.span.end as usize,
+            message,
+        });
     }
 
     fn null(&mut self, node: &Node, kind: WarningKind, message: impl FnOnce() -> String) -> Value {
@@ -267,6 +277,11 @@ impl Evaluator<'_> {
             }
             NodeKind::If(parts) => {
                 let condition = self.eval(&parts.0)?;
+                if condition == Value::Null {
+                    self.warn(&parts.0, WarningKind::TypeMismatch, || {
+                        "`if` got null instead of a boolean and takes `else`".to_owned()
+                    });
+                }
                 match self.boolean(&parts.0, &condition) {
                     Some(true) => self.eval(&parts.1),
                     _ => self.eval(&parts.2),
@@ -292,7 +307,7 @@ impl Evaluator<'_> {
         }
         let Some(value) = self.cx.variables.get(name) else {
             return Ok(self.null(node, WarningKind::UnknownVariable, || {
-                format!("there is no variable `{name}`")
+                format!("there is no variable `{}`", quote_name(name))
             }));
         };
         self.check_depth(&value)?;
@@ -323,7 +338,7 @@ impl Evaluator<'_> {
             Value::Context(context) => Ok(match context.get(key) {
                 Some(value) => value.clone(),
                 None => self.null(node, WarningKind::UnknownKey, || {
-                    format!("the context has no key `{key}`")
+                    format!("the context has no key `{}`", quote_name(key))
                 }),
             }),
             Value::List(list) => self.path_of_list(node, list, key, &mut 0),
@@ -331,7 +346,11 @@ impl Evaluator<'_> {
                 Some(Ok(value)) => self.built(value),
                 Some(Err(temporal::NoProperty::Key)) => {
                     Ok(self.null(node, WarningKind::UnknownKey, || {
-                        format!("a {} has no property `{key}`", other.type_name())
+                        format!(
+                            "a {} has no property `{}`",
+                            other.type_name(),
+                            quote_name(key)
+                        )
                     }))
                 }
                 Some(Err(temporal::NoProperty::Offset)) => {
@@ -340,7 +359,7 @@ impl Evaluator<'_> {
                     }))
                 }
                 None => Ok(self.null(node, WarningKind::TypeMismatch, || {
-                    format!("a {} has no key `{key}`", other.type_name())
+                    format!("a {} has no key `{}`", other.type_name(), quote_name(key))
                 })),
             },
         }
@@ -487,7 +506,10 @@ impl Evaluator<'_> {
                     return Ok(Ok(false));
                 }
                 let mut result = Ok(true);
+                // A lookup compares the key with up to this many keys of `b`.
+                let comparisons = b.entries().len().checked_ilog2().unwrap_or(0) as usize + 1;
                 for (key, a) in a.entries() {
+                    self.pay(key.len().saturating_mul(comparisons))?;
                     let equal = match b.get(key) {
                         Some(b) => self.equal(a, b)?,
                         None => Ok(false),
