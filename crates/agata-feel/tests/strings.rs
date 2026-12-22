@@ -400,3 +400,28 @@ fn string_of_a_large_input_string_is_that_string() {
     let result = evaluate("string(s)", &variables, &limits).map(|e| e.value);
     assert_eq!(result, Ok(text('a', 2_000)));
 }
+
+/// `Display` writes FEEL that reads back as the same value.
+#[test]
+fn values_are_displayed_as_feel() {
+    for (source, text) in [
+        ("null", "null"),
+        ("true", "true"),
+        ("-1.50", "-1.5"),
+        (r#""a\"b\\c\nd""#, r#""a\"b\\c\nd""#),
+        (r#"@"2026-01-02""#, r#"@"2026-01-02""#),
+        (
+            r#"@"2026-01-02T03:04:05@Europe/Berlin""#,
+            r#"@"2026-01-02T03:04:05@Europe/Berlin""#,
+        ),
+        (r#"@"P1DT2H""#, r#"@"P1DT2H""#),
+        (r#"[1, "a", null, []]"#, r#"[1, "a", null, []]"#),
+        (r#"{a: 1, "b c": {}}"#, r#"{"a": 1, "b c": {}}"#),
+        ("[1..5)", "[1..5)"),
+        ("(>= 3)", "(>= 3)"),
+    ] {
+        let value = run_with(source, &Context::new([])).value;
+        assert_eq!(value.to_string(), text, "{source}");
+        assert_eq!(run_with(text, &Context::new([])).value, value, "{source}");
+    }
+}
