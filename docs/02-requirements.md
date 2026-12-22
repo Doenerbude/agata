@@ -171,7 +171,8 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | API-6 | gRPC API for high-throughput workers | S |
 | API-7 | **Camunda 7 REST compatibility layer** (`/engine-rest`) for the most important endpoints (process-definition/start, message, task, external-task, deployment), so existing clients and external task workers keep working | M (external-task, start, message), S (rest) |
 | API-8 | Embeddable Rust library crate (`agata-engine`) besides the server: same engine, a public Rust API, in-process Rust handlers for service tasks | S |
-| API-9 | CLI (`agata`) for deploy, start, query and admin | S |
+| API-9 | CLI (`agata`) to check models and expressions, deploy, start, query and admin, with JSON output for programs | S |
+| API-10 | **MCP endpoint** (Model Context Protocol) for AI assistants: read-only tools first, actions only with the rights of the signed-in user | S |
 
 ### 3.15 Web frontend
 | ID | Req | Prio |

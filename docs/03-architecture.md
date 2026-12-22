@@ -40,7 +40,7 @@ agata/
 │  ├─ agata-store-pg/         PostgreSQL persistence + embedded migrations [NFR-5]
 │  ├─ agata-server/           binary: config, HTTP/gRPC, auth, UI hosting
 │  ├─ agata-client/           Rust worker SDK [EXT-5]
-│  └─ agata-cli/              `agata` CLI incl. `migrate check` [API-9, NFR-14]
+│  └─ agata-cli/              `agata` CLI incl. `check`, `feel` and `migrate check` [API-9, NFR-14]
 ├─ migrations/                SQL migrations (embedded into agata-store-pg)
 ├─ web/                       React + TypeScript + Vite SPA [UI-*]
 ├─ clients/typescript/        TS worker SDK [EXT-5]
@@ -183,6 +183,7 @@ RETURNING *;
   - Problem+JSON errors [API-3].
   - An `Idempotency-Key` header is stored in `idempotency_key` with a 24 h TTL [API-4].
 - **Compat `/engine-rest`** [API-7]: thin adapters onto the same services. Camunda's field names and DTOs (`variables: {x: {value, type}}`), its error format and its paging (`firstResult`/`maxResults`) are replicated. It is built by priority: external-task → process-definition start → message → task → deployment → rest.
+- **MCP** [API-10]: an endpoint for AI assistants on the same services and checks as `/api/v1`. Off by default, read-only until M7 (ADR-0051).
 - **Auth** [IAM-*]:
   - OIDC JWT is checked against a cached JWKS. Group and tenant claims are mapped through the configuration.
   - API keys are stored as Argon2 hashes in `api_key` for workers.
@@ -257,3 +258,5 @@ Platform and packaging decisions:
 | M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |
 | M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
 | M7 | OIDC/API keys, authorizations, the `/engine-rest` external-task and start shim |
+
+The CLI and MCP follow the order in ADR-0051: `agata check` and `agata feel` after the FEEL functions of M2, further commands and read-only MCP tools after M4, MCP tools that change something after M7.
