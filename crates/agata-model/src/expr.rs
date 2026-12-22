@@ -39,7 +39,8 @@ pub struct Expression {
     /// 1-based column of `offset` in UTF-16 code units (approximate like
     /// `offset`). Positions inside `source` are also approximate for line
     /// breaks and `&#10;` in attributes: a parser turns the former into
-    /// spaces and the latter into a line break the document does not have.
+    /// spaces and the latter into a line break the document does not have. With CRLF line breaks, list items on later lines
+    /// of a `potentialOwner` are one byte short per preceding line.
     pub column: u32,
 }
 

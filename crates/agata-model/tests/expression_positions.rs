@@ -105,3 +105,33 @@ fn position_is_right_for_performers_and_mappings_too() {
         }
     }
 }
+
+/// Inside CDATA, what looks like a comment or an instruction is text.
+#[test]
+fn position_of_cdata_text_that_looks_like_markup() {
+    for content in ["<?a", "<?a ?> b", "<!--a", "<!--a--> b"] {
+        for wrapped in [
+            format!("<![CDATA[{content}]]>"),
+            format!("\n  <![CDATA[\n  {content}]]>"),
+            format!("<!-- note --><![CDATA[={content}]]>"),
+        ] {
+            for xml in [
+                model(&wrapped, "u", "v"),
+                model(&wrapped, "u", "v").replace('\n', "\r\n"),
+            ] {
+                assert_eq!(
+                    position_of(&xml, content),
+                    found_at(&xml, content),
+                    "{wrapped:?}"
+                );
+                let parsed = parse_bpmn(xml.as_bytes(), &ParseOptions::default()).unwrap();
+                let offset = parsed.processes[0]
+                    .expressions
+                    .iter()
+                    .find(|e| e.source.trim() == content)
+                    .map(|e| e.offset as usize + e.source.len() - e.source.trim_start().len());
+                assert_eq!(offset, xml.find(content), "{wrapped:?}");
+            }
+        }
+    }
+}
