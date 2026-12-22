@@ -55,7 +55,8 @@ pub struct Limits {
     pub max_id_len: usize,
     /// Length of topics, variable names, literal assignees/candidates and keys.
     pub max_name_len: usize,
-    /// Items per candidate list.
+    /// Entries per candidate field: the candidate users and the candidate
+    /// groups of a task, each over all sources (ADR-0049).
     pub max_list_items: usize,
     /// Expressions per document.
     pub max_expressions: u32,
