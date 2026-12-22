@@ -1,6 +1,6 @@
 # ADR-0048: Storing values in variables
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Issue #27; requirements VAR-1, ENG-13, NFR-15; ADR-0034 point 7, ADR-0042
 - **Extends:** ADR-0037 (point 6)
