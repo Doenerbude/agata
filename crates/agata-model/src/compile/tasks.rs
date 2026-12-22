@@ -383,40 +383,34 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         None
     }
 
-    /// Splits `text` into list items and classifies each one.
-    fn list(
-        &mut self,
-        name: &str,
-        text: &str,
-        base: usize,
-        vendor: Option<VendorNs>,
-    ) -> Vec<ExprId> {
-        let items = match split_list(text, self.ctx.limits.max_list_items) {
-            Ok(items) => items,
-            Err(code) => {
-                let max = self.ctx.limits.max_list_items;
-                self.error_at(code, format!("{name} has more than {max} items"), base);
-                return Vec::new();
-            }
-        };
-        items
-            .into_iter()
-            .filter_map(|(item, at)| {
-                self.classify(Content::Identifier, name, item, base + at, vendor)
-            })
-            .collect()
+    /// Counts one more entry of a candidate list and says whether to keep it.
+    /// The entry over `max_list_items` reports the error at `at`, its source.
+    fn admit(&mut self, list: &mut CandidateList, at: usize) -> bool {
+        let max = self.ctx.limits.max_list_items;
+        if list.count > max {
+            return false;
+        }
+        list.count += 1;
+        if list.count > max {
+            let message = format!("the task has more than {max} {}", list.name);
+            self.error_at(Code::ValueTooLong, message, at);
+        }
+        list.count <= max
     }
 
-    fn list_attr(&mut self, name: &str) -> Vec<ExprId> {
+    fn list_attr(&mut self, name: &str, list: &mut CandidateList) {
         let Some((attr, vendor)) = vendor_attribute(self.node, name) else {
-            return Vec::new();
+            return;
         };
-        self.list(
-            &format!("attribute '{name}'"),
-            attr.value(),
-            attr.range_value().start,
-            Some(vendor),
-        )
+        let name = format!("attribute '{name}'");
+        let base = attr.range_value().start;
+        for (item, at) in split_list(attr.value()) {
+            if !self.admit(list, base) {
+                break;
+            }
+            let id = self.classify(Content::Identifier, &name, item, base + at, Some(vendor));
+            list.ids.extend(id);
+        }
     }
 
     /// The text of the first `formalExpression` below a `humanPerformer` or
@@ -430,15 +424,19 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     }
 
     fn user_task(&mut self) -> UserTaskDef {
+        let mut users = CandidateList::new("candidate users");
+        let mut groups = CandidateList::new("candidate groups");
         let mut def = UserTaskDef {
             assignee: self.value("assignee"),
-            candidate_users: self.list_attr("candidateUsers"),
-            candidate_groups: self.list_attr("candidateGroups"),
+            candidate_users: Vec::new(),
+            candidate_groups: Vec::new(),
             due_date: self.value("dueDate"),
             follow_up_date: self.value("followUpDate"),
             priority: self.value("priority"),
             form: self.form(),
         };
+        self.list_attr("candidateUsers", &mut users);
+        self.list_attr("candidateGroups", &mut groups);
         let mut assignee_set = self.present("assignee").is_some();
         let children: Vec<Node<'a, 'i>> = self.node.children().filter(|n| n.is_element()).collect();
         for child in children {
@@ -457,16 +455,22 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 def.assignee =
                     self.classify(Content::Identifier, "humanPerformer", &text, base, None);
             } else if is_bpmn(child, "potentialOwner") {
+                let max = self.ctx.limits.max_list_items;
+                if users.count > max && groups.count > max {
+                    continue;
+                }
                 let (text, base) = Self::performer_text(child);
-                let items = match split_owner_list(&text, self.ctx.limits.max_list_items) {
-                    Ok(items) => items,
-                    Err(code) => {
-                        self.error_at(code, "potentialOwner has too many items".into(), base);
+                for (item, at) in split_owner_list(&text) {
+                    let (is_user, inner) = owner_item(item);
+                    let list = if is_user { &mut users } else { &mut groups };
+                    if !self.admit(list, base) {
+                        // The other list may still have room.
+                        if users.count > max && groups.count > max {
+                            break;
+                        }
                         continue;
                     }
-                };
-                for (item, at) in items {
-                    let Some((users, inner, shift)) = owner_item(item) else {
+                    let Some((inner, shift)) = inner else {
                         self.error_at(
                             Code::InvalidAttribute,
                             format!("potentialOwner item '{}' does not end in ')'", quote(item)),
@@ -481,15 +485,13 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                         base + at + shift,
                         None,
                     ) {
-                        if users {
-                            def.candidate_users.push(id);
-                        } else {
-                            def.candidate_groups.push(id);
-                        }
+                        list.ids.push(id);
                     }
                 }
             }
         }
+        def.candidate_users = users.ids;
+        def.candidate_groups = groups.ids;
         def
     }
 
@@ -544,21 +546,41 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     }
 }
 
-/// One `potentialOwner` item: (is a user, the user or group, its offset in the
-/// item). `user(x)` is a user; `group(x)` and a plain item are groups. `None`
-/// for `user(=…` or `group(=…` without the closing `)`: that FEEL is incomplete.
-fn owner_item(item: &str) -> Option<(bool, &str, usize)> {
+/// The candidate users or groups of one user task, over all sources (ADR-0049).
+struct CandidateList {
+    /// Used in messages.
+    name: &'static str,
+    /// Entries seen; stops one above `max_list_items`.
+    count: usize,
+    ids: Vec<ExprId>,
+}
+
+impl CandidateList {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            count: 0,
+            ids: Vec::new(),
+        }
+    }
+}
+
+/// One `potentialOwner` item: is it a user, and the user or group with its
+/// offset in the item. `user(x)` is a user; `group(x)` and a plain item are
+/// groups. The value is `None` for `user(=…` or `group(=…` without the closing
+/// `)`: that FEEL is incomplete.
+fn owner_item(item: &str) -> (bool, Option<(&str, usize)>) {
     for (prefix, users) in [("user(", true), ("group(", false)] {
         if let Some(rest) = item.strip_prefix(prefix) {
             if let Some(inner) = rest.strip_suffix(')') {
-                return Some((users, inner, prefix.len()));
+                return (users, Some((inner, prefix.len())));
             }
             if rest.trim_start().starts_with('=') {
-                return None;
+                return (users, None);
             }
         }
     }
-    Some((false, item, 0))
+    (false, Some((item, 0)))
 }
 
 /// The topic of a Java delegate (ADR-0025).

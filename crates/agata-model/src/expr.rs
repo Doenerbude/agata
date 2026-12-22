@@ -134,48 +134,44 @@ pub(crate) fn classify_condition<'a>(
 /// Splits a candidate list on commas: trimmed non-empty items with their byte
 /// offsets. An item starting with `=` is split only outside FEEL brackets,
 /// quotes and comments, any other item outside `${…}`/`#{…}` (ADR-0023).
-pub(crate) fn split_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
-    split(text, max_items, &[])
+/// Lazy, so the caller's limit also bounds the work (ADR-0049).
+pub(crate) fn split_list(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    split(text, &[])
 }
 
 /// [`split_list`] for `potentialOwner`, where the FEEL `=` may also follow
 /// `user(` or `group(`. The wrapper's bracket then counts as open.
-pub(crate) fn split_owner_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
-    split(text, max_items, &["user(", "group("])
+pub(crate) fn split_owner_list(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    split(text, &["user(", "group("])
 }
 
 fn split<'t>(
     text: &'t str,
-    max_items: usize,
-    wrappers: &[&str],
-) -> Result<Vec<(&'t str, usize)>, Code> {
-    let mut items = Vec::new();
-    let mut start = 0;
-    loop {
-        let rest = &text[start..];
-        let head = rest.trim_start();
-        let value = wrappers
-            .iter()
-            .find_map(|w| head.strip_prefix(w))
-            .map_or(head, str::trim_start);
-        let len = if value.starts_with('=') {
-            feel_item_len(rest)
-        } else {
-            item_len(rest)
-        };
-        let raw = &rest[..len];
-        let item = raw.trim();
-        if !item.is_empty() {
-            if items.len() >= max_items {
-                return Err(Code::ValueTooLong);
+    wrappers: &'static [&'static str],
+) -> impl Iterator<Item = (&'t str, usize)> {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        loop {
+            let start: usize = next?;
+            let rest = &text[start..];
+            let head = rest.trim_start();
+            let value = wrappers
+                .iter()
+                .find_map(|w| head.strip_prefix(w))
+                .map_or(head, str::trim_start);
+            let len = if value.starts_with('=') {
+                feel_item_len(rest)
+            } else {
+                item_len(rest)
+            };
+            let raw = &rest[..len];
+            next = (len < rest.len()).then(|| start + len + 1);
+            let item = raw.trim();
+            if !item.is_empty() {
+                return Some((item, start + (raw.len() - raw.trim_start().len())));
             }
-            items.push((item, start + (raw.len() - raw.trim_start().len())));
         }
-        if len == rest.len() {
-            return Ok(items);
-        }
-        start += len + 1;
-    }
+    })
 }
 
 /// Bytes before the first comma outside `${…}`/`#{…}`.
@@ -366,22 +362,20 @@ mod tests {
 
     /// ADR-0023 lists.
     #[test]
-    fn split_list_respects_braces_and_caps_items() {
-        let items = split_list("a, ${f(x, y)} ,#{g(1,2)},, b ", 10).unwrap();
+    fn split_list_respects_braces() {
+        let items: Vec<_> = split_list("a, ${f(x, y)} ,#{g(1,2)},, b ").collect();
         assert_eq!(
             items,
             [("a", 0), ("${f(x, y)}", 3), ("#{g(1,2)}", 15), ("b", 27)]
         );
         // Nested braces inside an expression.
-        let items = split_list("${ {a:1}.a }, c", 10).unwrap();
+        let items: Vec<_> = split_list("${ {a:1}.a }, c").collect();
         assert_eq!(items, [("${ {a:1}.a }", 0), ("c", 14)]);
-        assert_eq!(split_list("", 10).unwrap(), []);
-        assert_eq!(split_list("a,b,c", 3).unwrap().len(), 3);
-        assert_eq!(split_list("a,b,c,d", 3), Err(Code::ValueTooLong));
+        assert_eq!(split_list("").next(), None);
     }
 
     fn split(text: &str) -> Vec<&str> {
-        let items = split_list(text, 10).unwrap();
+        let items: Vec<_> = split_list(text).collect();
         for &(item, at) in &items {
             assert_eq!(&text[at..at + item.len()], item);
         }
@@ -487,11 +481,8 @@ mod tests {
         }
         assert_eq!(split("=a), b"), ["=a)", "b"]);
         let deep = format!("={}", "[,".repeat(100_000));
-        assert_eq!(split_list(&deep, 1).unwrap().len(), 1);
-        assert_eq!(
-            split_list(&"=a,".repeat(100_000), 3),
-            Err(Code::ValueTooLong)
-        );
+        assert_eq!(split_list(&deep).count(), 1);
+        assert_eq!(split_list(&"=a,".repeat(100_000)).count(), 100_000);
     }
 
     /// ADR-0023: the second line of defense behind the pre-scan.

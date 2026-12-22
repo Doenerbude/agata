@@ -465,6 +465,93 @@ fn human_performer_and_potential_owner_map_to_assignment() {
     );
 }
 
+/// The candidate errors of a task, each with its line.
+fn too_long(res: &Result<ParsedBpmn, ParseError>) -> Vec<(String, Option<u32>)> {
+    let e = res.as_ref().expect_err("parse must fail");
+    e.diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.code, Code::ValueTooLong, "{d:#?}");
+            assert_eq!(d.element_id.as_deref(), Some("T"));
+            (d.message.clone(), d.line)
+        })
+        .collect()
+}
+
+fn items(item: &str, n: usize) -> String {
+    vec![item; n].join(",")
+}
+
+/// A `potentialOwner` without an ID, so that a task can have several.
+fn owner(text: &str) -> String {
+    performer("potentialOwner", text).replace(r#" id="RpotentialOwner""#, "")
+}
+
+/// DEP-3, NFR-15, ADR-0049: one limit per field over all sources.
+#[test]
+fn candidate_limit_counts_all_sources_of_a_field() {
+    let attrs = format!(r#"camunda:candidateUsers="{}""#, items("u", 200));
+    let inner = format!("\n{}", owner(&items("user(x)", 100)));
+    let res = parse_task("userTask", &attrs, "");
+    assert!(res.is_ok());
+    let res = parse_task("userTask", &attrs, &inner);
+    let errors = too_long(&res);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "the task has more than 256 candidate users");
+    // The source over the limit is the potentialOwner on the next line.
+    assert_eq!(errors[0].1, Some(6));
+}
+
+#[test]
+fn exactly_max_list_items_over_several_sources_are_accepted() {
+    let attrs = format!(
+        r#"camunda:candidateUsers="{},," camunda:candidateGroups="{}""#,
+        items("u", 100),
+        items("g", 100)
+    );
+    let mixed = format!("{},{}", items("user(x)", 100), items("group(y)", 156));
+    let inner = [
+        owner(&format!(" , {mixed},, ")),
+        owner(&items("user(z)", 56)),
+    ]
+    .concat();
+    let (p, _) = ok_task("userTask", &attrs, &inner);
+    let d = user(&p);
+    assert_eq!(d.candidate_users.len(), 256);
+    assert_eq!(d.candidate_groups.len(), 256);
+}
+
+#[test]
+fn one_potential_owner_holds_max_users_and_max_groups() {
+    let text = format!("{},{}", items("user(x)", 256), items("group(y)", 256));
+    let (p, _) = ok_task("userTask", "", &owner(&text));
+    let d = user(&p);
+    assert_eq!(d.candidate_users.len(), 256);
+    assert_eq!(d.candidate_groups.len(), 256);
+}
+
+#[test]
+fn candidate_users_and_groups_are_counted_and_reported_separately() {
+    let inner = owner(&items("user(x)", 100)).repeat(10) + &owner(&items("g", 257)).repeat(2);
+    let res = parse_task("userTask", "", &inner);
+    let messages: Vec<String> = too_long(&res).into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        messages,
+        [
+            "the task has more than 256 candidate users",
+            "the task has more than 256 candidate groups"
+        ]
+    );
+}
+
+/// Items that are not compiled still count, so they cannot pile up errors.
+#[test]
+fn incomplete_potential_owner_items_count_towards_the_limit() {
+    let inner = owner(&items("user(x)", 256)) + &owner(&items("user(=a", 1));
+    let res = parse_task("userTask", "", &inner);
+    assert_eq!(too_long(&res).len(), 1);
+}
+
 #[test]
 fn conflicting_assignment() {
     let two = format!(
