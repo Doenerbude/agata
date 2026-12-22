@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
-    LimitExceeded, Limits, Names, Now, TemporalError, Value, Variables, Warning,
+    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, TemporalError, Value, Variables, Warning,
+    WarningKind,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
@@ -234,6 +235,11 @@ impl CompiledExpressions {
     /// [`ExprOptions::max_list_items`]. An empty list names nobody. The clock
     /// is read once.
     ///
+    /// The limits are per field: at most `max_list_items` expressions, at most
+    /// `max_list_items * (max_identifier_len + 1)` bytes in one string
+    /// (surrounding spaces count), and the warnings of at most one evaluation,
+    /// [`MAX_WARNINGS`] and a [`WarningKind::Truncated`] one.
+    ///
     /// # Errors
     ///
     /// As [`identifier`](Self::identifier), and
@@ -245,19 +251,23 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         clock: &dyn Clock,
     ) -> Result<Typed<Vec<String>>, ExprError> {
+        let max = self.max_list_items;
+        let mut warnings = FieldWarnings::default();
+        if ids.len() > max {
+            return Err(EntryError::TooMany.into_error(max, warnings.finish()));
+        }
         let instant = clock.now();
         let mut entries = Vec::new();
-        let mut warnings = Vec::new();
         for &id in ids {
-            let mut evaluated = self.evaluate_at(id, variables, instant)?;
-            warnings.append(&mut evaluated.warnings);
+            let evaluated = self.evaluate_at(id, variables, instant)?;
+            warnings.extend(evaluated.warnings);
             if let Err(problem) = self.add_entries(&evaluated.value, &mut entries) {
-                return Err(problem.into_error(self.max_list_items, warnings));
+                return Err(problem.into_error(max, warnings.finish()));
             }
         }
         Ok(Typed {
             value: entries,
-            warnings,
+            warnings: warnings.finish(),
         })
     }
 
@@ -275,6 +285,12 @@ impl CompiledExpressions {
         };
         match value {
             Value::String(text) => {
+                let max_bytes = self
+                    .max_list_items
+                    .saturating_mul(self.max_identifier_len.saturating_add(1));
+                if text.len() > max_bytes {
+                    return Err(EntryError::TooMany);
+                }
                 // Lazy: an error from `add` ends the splitting.
                 let mut parts = text
                     .split(',')
@@ -327,8 +343,8 @@ impl CompiledExpressions {
     ///
     /// [`ExprError::WrongType`] for a result of another type,
     /// [`ExprError::InvalidDate`] for a text that is no date, or a date before
-    /// year 1 (UTC) or after [`Timestamp::MAX`]; the other variants if there is no result at
-    /// all.
+    /// year 1 (UTC) or after [`Timestamp::MAX`]; the other variants if there
+    /// is no result at all.
     pub fn timestamp(
         &self,
         id: ExprId,
@@ -398,6 +414,35 @@ impl CompiledExpressions {
 
 /// 0001-01-01T00:00:00Z, the earliest date that is accepted (ADR-0047).
 const YEAR_ONE: Timestamp = Timestamp::constant(-62_135_596_800, 0);
+
+/// The warnings of several evaluations, limited like those of one.
+#[derive(Default)]
+struct FieldWarnings {
+    kept: Vec<Warning>,
+    /// Appended at the end, if any warning was dropped.
+    truncated: Option<Warning>,
+}
+
+impl FieldWarnings {
+    fn extend(&mut self, warnings: Vec<Warning>) {
+        for warning in warnings {
+            if warning.kind != WarningKind::Truncated && self.kept.len() < MAX_WARNINGS {
+                self.kept.push(warning);
+            } else {
+                self.truncated.get_or_insert_with(|| Warning {
+                    kind: WarningKind::Truncated,
+                    span: warning.span,
+                    message: "there are more warnings".to_owned(),
+                });
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<Warning> {
+        self.kept.extend(self.truncated);
+        self.kept
+    }
+}
 
 /// Why a value adds no entries to a list of identifiers.
 enum EntryError {

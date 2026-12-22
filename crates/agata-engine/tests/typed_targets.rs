@@ -1,9 +1,12 @@
 //! Evaluated identifiers, priorities and dates (ENG-12, NFR-15; ADR-0036
 //! point 5, ADR-0042).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agata_engine::Clock;
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{CompiledExpressions, ExprError, ExprOptions, Typed, compile_expressions};
-use agata_feel::{Context, Date, DateTime, List, TemporalError, Value, WarningKind};
+use agata_feel::{Context, Date, DateTime, List, TemporalError, Value, Warning, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::identifier::IdentifierError;
 use agata_model::{ParseOptions, parse_bpmn};
@@ -64,6 +67,14 @@ fn candidates(source: &str, value: impl Into<Value>) -> Result<Vec<String>, Expr
 
 /// The candidate users of one task, which has one expression per entry.
 fn field(users: &str, value: impl Into<Value>) -> Result<Typed<Vec<String>>, ExprError> {
+    field_at(users, value, &clock())
+}
+
+fn field_at(
+    users: &str,
+    value: impl Into<Value>,
+    clock: &dyn Clock,
+) -> Result<Typed<Vec<String>>, ExprError> {
     let model = model("demo").replace("agata:assignee", "agata:candidateUsers");
     let model = model.replace(&xml("demo"), &xml(users));
     let parsed = parse_bpmn(model.as_bytes(), &ParseOptions::default()).expect("valid");
@@ -71,7 +82,7 @@ fn field(users: &str, value: impl Into<Value>) -> Result<Typed<Vec<String>>, Exp
     let ids: Vec<_> = (0..count).map(|i| ExprId(i as u32)).collect();
     let (table, found) = compile_expressions(&parsed.processes[0], &ExprOptions::default());
     assert_eq!(found, []);
-    table.identifier_list(&ids, &with(value), &clock())
+    table.identifier_list(&ids, &with(value), clock)
 }
 
 fn priority(source: &str, value: impl Into<Value>) -> Result<i32, ExprError> {
@@ -481,4 +492,88 @@ fn durations_and_short_forms_are_not_dates() {
             "{text}"
         );
     }
+}
+
+struct CountingClock(AtomicUsize);
+
+impl Clock for CountingClock {
+    fn now(&self) -> Timestamp {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Timestamp::UNIX_EPOCH
+    }
+}
+
+/// `n` candidate expressions that each warn once and name nobody.
+fn empty_entries(n: usize) -> String {
+    vec!["=if typo = 1 then [] else []"; n].join(",")
+}
+
+fn kinds(warnings: &[Warning]) -> (usize, usize) {
+    let truncated = |w: &&Warning| w.kind == WarningKind::Truncated;
+    (warnings.len(), warnings.iter().filter(truncated).count())
+}
+
+/// NFR-15: the warnings of a field have the limit of one evaluation.
+#[test]
+fn the_warnings_of_a_field_are_limited() {
+    let typed = field(&empty_entries(32), 0).unwrap();
+    assert_eq!(kinds(&typed.warnings), (32, 0));
+    let typed = field(&empty_entries(40), 0).unwrap();
+    assert!(typed.value.is_empty());
+    assert_eq!(kinds(&typed.warnings), (33, 1));
+    assert_eq!(typed.warnings[32].kind, WarningKind::Truncated);
+    // A marker of one expression does not stay in the middle.
+    let noisy = format!("=if {} = 1 then [] else []", vec!["typo"; 40].join(" + "));
+    for users in [
+        format!("{noisy},{}", empty_entries(2)),
+        format!("{noisy},{noisy}"),
+    ] {
+        let typed = field(&users, 0).unwrap();
+        assert_eq!(kinds(&typed.warnings), (33, 1));
+        assert_eq!(typed.warnings[32].kind, WarningKind::Truncated);
+    }
+    let error = field(&format!("{},=1", empty_entries(40)), 0).unwrap_err();
+    assert_eq!(kinds(error.warnings()), (33, 1));
+}
+
+/// NFR-15: more expressions than entries may be listed are not evaluated.
+#[test]
+fn the_expressions_of_a_field_are_limited() {
+    let table = table("=if now() = now() then [] else []");
+    let clock = CountingClock(AtomicUsize::new(0));
+    let ids = vec![ExprId(0); 256];
+    assert!(table.identifier_list(&ids, &with(0), &clock).is_ok());
+    assert_eq!(clock.0.load(Ordering::SeqCst), 1);
+    let ids = vec![ExprId(0); 257];
+    let error = table.identifier_list(&ids, &with(0), &clock).unwrap_err();
+    assert!(matches!(error, ExprError::TooManyEntries { max: 256, .. }));
+    assert!(error.warnings().is_empty());
+    assert_eq!(clock.0.load(Ordering::SeqCst), 1);
+}
+
+/// NFR-15: a text is measured before it is split. Spaces count.
+#[test]
+fn the_length_of_a_candidate_text_is_limited() {
+    let max = 256 * 1025;
+    let padded = |len: usize| format!("a{}", " ".repeat(len - 1));
+    assert_eq!(candidates("=x", padded(max).as_str()).unwrap(), ["a"]);
+    assert!(matches!(
+        candidates("=x", padded(max + 1).as_str()),
+        Err(ExprError::TooManyEntries { max: 256, .. })
+    ));
+    let options = ExprOptions {
+        max_identifier_len: usize::MAX,
+        ..ExprOptions::default()
+    };
+    let result = table_with("a", &options).identifier_list(&[ExprId(0)], &with(0), &clock());
+    assert_eq!(result.unwrap().value, ["a"]);
+}
+
+#[test]
+fn the_clock_is_read_once_per_field() {
+    let clock = CountingClock(AtomicUsize::new(0));
+    let entry = "=if now() = now() then \"a\" else \"b\"";
+    let typed = field_at(&format!("{entry},{entry}"), 0, &clock).unwrap();
+    assert_eq!(typed.value, ["a", "a"]);
+    assert_eq!(clock.0.load(Ordering::SeqCst), 1);
 }

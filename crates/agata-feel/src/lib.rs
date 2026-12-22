@@ -41,7 +41,7 @@ mod quote;
 mod temporal;
 mod value;
 
-pub use eval::{EvalContext, Evaluated, Expr, Variables, Warning, WarningKind};
+pub use eval::{EvalContext, Evaluated, Expr, MAX_WARNINGS, Variables, Warning, WarningKind};
 pub use limits::{LimitExceeded, Limits};
 pub use names::Names;
 pub use number::Number;
