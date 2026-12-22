@@ -8,6 +8,10 @@ use crate::limits::LimitExceeded;
 use crate::temporal;
 use crate::value::{Bound, Value};
 
+/// Bytes of a name or key that one step pays for hashing and comparing. Loops
+/// repeat this work without limit, so long names are not free.
+const NAME_BYTES_PER_STEP: usize = 64;
+
 /// The steps that are left.
 pub(crate) struct Steps(u64);
 
@@ -23,6 +27,10 @@ impl Steps {
             .checked_sub(steps as u64)
             .ok_or(LimitExceeded::Steps)?;
         Ok(())
+    }
+
+    pub(crate) fn pay_name(&mut self, name: &str) -> Result<(), LimitExceeded> {
+        self.pay(name.len() / NAME_BYTES_PER_STEP)
     }
 
     /// Equality (DMN 1.3 table 42): `null` equals only `null`; other values

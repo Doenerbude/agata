@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::ops::{ControlFlow, Range as Span};
 use std::sync::Arc;
 
-use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Domain, Loop, Node, NodeKind, Test};
+use crate::ast::{
+    ArithmeticOp, BoundNode, CompareOp, Domain, Loop, Node, NodeKind, Selector, Test,
+};
 use crate::builtins::{Call, Failure, Function, SERIES_STEPS};
 use crate::limits::{LimitExceeded, Limits};
 use crate::loops::Cursor;
@@ -104,10 +106,6 @@ impl Expr {
     }
 }
 
-/// Bytes of a name or key that one step pays for hashing and comparing. Loops
-/// repeat this work without limit, so long names are not free.
-const NAME_BYTES_PER_STEP: usize = 64;
-
 /// Steps of `/`, which costs far more than the other operators: the quotient
 /// is computed to 100 digits.
 const QUOTIENT_STEPS: usize = 30;
@@ -128,12 +126,35 @@ fn power_steps(exponent: &Number) -> usize {
 struct Evaluator<'a> {
     cx: EvalContext<'a>,
     steps: Steps,
-    /// Entries of the contexts being built and variables of the loops being
-    /// run, innermost last.
-    scopes: Vec<HashMap<Arc<str>, Value>>,
+    /// Innermost last.
+    scopes: Vec<Scope>,
     /// The name under which a `for` body sees the results so far.
     partial: Arc<str>,
     warnings: Vec<Warning>,
+}
+
+/// Names that hide those of the scopes around them.
+enum Scope {
+    /// The entries of a context being built or the variables of a loop.
+    Names(HashMap<Arc<str>, Value>),
+    /// The element that a filter looks at: `item`, and the entries of a
+    /// context, which also hide `item` (TCK 0069).
+    Element(Value),
+}
+
+impl Scope {
+    fn get(&self, name: &str) -> Option<&Value> {
+        match self {
+            Self::Names(names) => names.get(name),
+            Self::Element(element) => {
+                let entry = match element {
+                    Value::Context(context) => context.get(name),
+                    _ => None,
+                };
+                entry.or_else(|| (name == "item").then_some(element))
+            }
+        }
+    }
 }
 
 type Eval<T = Value> = Result<T, LimitExceeded>;
@@ -144,7 +165,7 @@ impl Evaluator<'_> {
     }
 
     fn pay_name(&mut self, name: &str) -> Eval<()> {
-        self.pay(name.len() / NAME_BYTES_PER_STEP)
+        self.steps.pay_name(name)
     }
 
     /// Adds a warning. The message is only built if it is kept.
@@ -205,12 +226,19 @@ impl Evaluator<'_> {
                     .collect::<Eval<Vec<_>>>()?;
                 self.call(node, function, &arguments)
             }
-            NodeKind::Path(base, keys) => {
+            NodeKind::Path(base, selectors) => {
                 let mut value = self.eval(base)?;
-                for key in keys {
-                    value = self.path(node, &value, key)?;
+                for selector in selectors {
+                    value = match selector {
+                        Selector::Key(key) => self.path(node, &value, key)?,
+                        Selector::Filter(filter) => self.filter(filter, &value)?,
+                    };
                 }
                 Ok(value)
+            }
+            NodeKind::InstanceOf(value, wanted) => {
+                let value = self.eval(value)?;
+                Ok(wanted.holds(&value, &mut self.steps)?.into())
             }
             NodeKind::List(items) => {
                 let mut weight = 0;
@@ -223,16 +251,14 @@ impl Evaluator<'_> {
                 self.built(List::new(values))
             }
             NodeKind::Context(entries) => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(Scope::Names(HashMap::new()));
                 let mut weight = 0;
                 let mut values = Vec::with_capacity(entries.len());
                 for (key, entry) in entries {
                     self.pay_name(key)?;
                     let value = self.eval(entry)?;
                     self.add_weight(&mut weight, value.weight())?;
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(key.clone(), value.clone());
-                    }
+                    self.bind(key.clone(), value.clone());
                     values.push((key.clone(), value));
                 }
                 self.scopes.pop();
@@ -379,7 +405,7 @@ impl Evaluator<'_> {
         over: &Loop,
         mut body: impl FnMut(&mut Self) -> Eval<ControlFlow<()>>,
     ) -> Eval<bool> {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(Scope::Names(HashMap::new()));
         let mut cursors = Vec::new();
         let mut complete = true;
         let mut next_domain = over.iterations.first();
@@ -415,13 +441,13 @@ impl Evaluator<'_> {
     }
 
     fn bind(&mut self, name: Arc<str>, value: Value) {
-        if let Some(scope) = self.scopes.last_mut() {
+        if let Some(Scope::Names(scope)) = self.scopes.last_mut() {
             scope.insert(name, value);
         }
     }
 
     fn unbind(&mut self, name: &str) {
-        if let Some(scope) = self.scopes.last_mut() {
+        if let Some(Scope::Names(scope)) = self.scopes.last_mut() {
             scope.remove(name);
         }
     }
@@ -543,6 +569,77 @@ impl Evaluator<'_> {
                     format!("a {} has no key `{}`", other.type_name(), quote_name(key))
                 })),
             },
+        }
+    }
+
+    /// `value[filter]`. The result for the first element tells whether the
+    /// filter is a position or a condition.
+    fn filter(&mut self, filter: &Node, value: &Value) -> Eval {
+        let list = match value {
+            Value::List(list) => list.clone(),
+            Value::Null => {
+                return Ok(self.null(filter, WarningKind::TypeMismatch, || {
+                    "a filter needs a list, found null".to_owned()
+                }));
+            }
+            single => List::new([single.clone()]),
+        };
+        if list.items().is_empty() {
+            // Only a position has a meaning here. A condition would warn
+            // about the names of the elements.
+            let warned = self.warnings.len();
+            let result = self.eval(filter)?;
+            self.warnings.truncate(warned);
+            return Ok(match result {
+                Value::Number(position) => self.at_position(filter, &list, &position),
+                _ => list.into(),
+            });
+        }
+        let mut weight = 0;
+        let mut kept = Vec::new();
+        for (i, item) in list.items().iter().enumerate() {
+            self.pay(1)?;
+            self.scopes.push(Scope::Element(item.clone()));
+            let result = self.eval(filter)?;
+            self.scopes.pop();
+            match result {
+                Value::Boolean(true) => {
+                    self.add_weight(&mut weight, item.weight())?;
+                    kept.push(item.clone());
+                }
+                Value::Boolean(false) | Value::Null => {}
+                Value::Number(position) if i == 0 => {
+                    return Ok(self.at_position(filter, &list, &position));
+                }
+                other => {
+                    return Ok(self.null(filter, WarningKind::TypeMismatch, || {
+                        format!(
+                            "a filter needs a position or a condition for every element, found a {}",
+                            other.type_name()
+                        )
+                    }));
+                }
+            }
+        }
+        self.built(List::new(kept))
+    }
+
+    /// The element at `position`, from 1 or, if negative, from the end.
+    fn at_position(&mut self, filter: &Node, list: &List, position: &Number) -> Value {
+        let items = list.items();
+        let index = position.to_i64().and_then(|position| {
+            let distance = usize::try_from(position.unsigned_abs()).ok()?;
+            if position < 0 {
+                items.len().checked_sub(distance)
+            } else {
+                distance.checked_sub(1)
+            }
+        });
+        match index.and_then(|index| items.get(index)) {
+            Some(item) => item.clone(),
+            None => self.null(filter, WarningKind::NoResult, || {
+                "the list has no element at this position".to_owned()
+            }),
         }
     }
 

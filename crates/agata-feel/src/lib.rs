@@ -41,6 +41,7 @@ mod parser;
 mod quote;
 mod steps;
 mod temporal;
+mod types;
 mod value;
 
 pub use eval::{EvalContext, Evaluated, Expr, MAX_WARNINGS, Variables, Warning, WarningKind};
