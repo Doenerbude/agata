@@ -11,6 +11,7 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
 - **Concise output.** Agents follow their "Output budget" section: as much as needed, as little as possible. Brief them with paths and the facts they need, not a re-telling. Progress notes to the user are 1–2 lines per stage.
 - **Token economy.**
   - Brief agents with exact references (plan step, section numbers, test numbers, file paths), never with "read the docs".
+  - **Only necessary inputs.** A brief separates "read first" (the few sections and files the task cannot be done without) from "look up on demand" (pointers for a concrete question). Do not list a file just because it is related. This applies to every agent, including the planner.
   - **Resume or start fresh** (ADR-0029). Resume an agent with SendMessage only if it finished less than 5 minutes ago (its prompt cache is still warm), its context is below about 60k tokens, and the task is the same. Otherwise start a fresh agent and brief it with the findings file, how each finding was resolved, and the commit range of the fixes. If you cannot tell the context size, start fresh.
   - Brief reviewers and QA with the commit range and the list of changed functions (`file: function`), so they do not search for them.
   - Call experts only with concrete questions. Do not ask them to re-check corrections that were already adopted.
