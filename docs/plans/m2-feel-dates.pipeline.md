@@ -10,7 +10,7 @@
 |---|---|---|
 | Prep | done | |
 | Plan | done | 8 steps, 31 tests; ADR-0042 (Proposed) |
-| Challenge | in progress | round 1: devils-advocate, bpmn-expert |
+| Challenge | in progress | round 1: PROCEED WITH CHANGES, 6 major, 17 minor; planner revising |
 | Approve | open | |
 | Implement | open | |
 | Review | open | security-scanner required (parsing, dependencies) |
