@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- FEEL supports the number functions `number`, `decimal`, `floor`, `ceiling`, `round up`, `round down`, `round half up`, `round half down`, `abs`, `modulo`, `sqrt`, `log`, `exp`, `odd` and `even`, and `**` accepts fractional exponents. Results have 34 digits; a result that does not exist is `null` with a warning (#36).
 - FEEL supports the string functions `string`, `string length`, `substring`, `substring before`, `substring after`, `upper case`, `lower case`, `contains`, `starts with`, `ends with` and `string join`. Positions and lengths count characters, not bytes, and every function counts towards the step and size limits. `string` writes lists, contexts and ranges as FEEL literals (#35).
 - FEEL built-in functions accept named arguments, such as `date(year: 2026, month: 1, day: 2)`. Unknown, missing, repeated and mixed arguments are rejected at deployment, and a misspelled or missing function name with spaces, such as `string lenght(x)`, is reported as an unknown function with its position (#34).
 - The engine can convert between expression results and process variables, and evaluate the source of a mapping, which may also be `null`. Numbers keep every digit, lists and contexts keep the type of every entry, and times and durations become ISO 8601 text. A date and time with a zone name is stored with its offset, without the name (ADR-0048). What cannot be stored, such as a range, an offset over 14 hours or a value beyond the depth limit or the size limit of 16 MiB, is an error. Mappings and variable storage will use this from M3 and M4 on (#27).
@@ -18,6 +19,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- Bound the work of parsing numbers: the cost of reading a long number now grows with its length only (#36).
 - The README says what works today and what is planned, and its quick start describes each step and the expected result (#44).
 - Comparing FEEL contexts counts key comparisons exactly towards the step limit (#35).
 - `jiff` replaces the unmaintained `chrono`; the exception in `deny.toml` is gone (#9).

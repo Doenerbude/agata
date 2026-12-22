@@ -102,6 +102,15 @@ String functions (#35), where DMN 1.3 leaves a choice:
 - `string` of a list, context or range is a FEEL literal: quoted strings and keys, `@"…"` for dates, times and durations.
 - `string` of the second occurrence of a repeated hour in a named zone has the offset instead of the zone name (`2026-10-25T02:30:00+01:00`), so that it reads back as the same instant.
 
+Number functions (#36), where DMN 1.3 leaves a choice:
+- A scale is from -6111 to 6176, else `null`; a fraction of it is cut off.
+- `log` is the natural logarithm. A negative number has no fractional power (`null`).
+- `modulo` has the sign of the divisor and is exact before it is rounded to 34 digits.
+- `abs` also takes durations. A number with a fraction is neither `odd` nor `even`.
+- `number` takes `null` for a separator it does not have; without a decimal separator a point is one.
+- `log`, `exp` and `**` with an exponent that is no `i64` integer cost 100 steps (20–50 µs in a release build).
+- They are computed with integers to 90 decimal places, without `f64`.
+
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
 - the loop and doubling attacks from ADR-0037; dropping the largest allowed value does not overflow the stack
