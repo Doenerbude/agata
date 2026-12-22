@@ -119,6 +119,19 @@ impl Number {
         Self::new(result)
     }
 
+    /// The value without its fraction, if that is in range.
+    pub(crate) fn trunc_to_i128(&self) -> Option<i128> {
+        // The exponent first: a huge or tiny number must not be written out.
+        match exponent(&self.0) {
+            ..0 => Some(0),
+            0..=38 => {
+                let whole = self.0.with_scale_round(0, RoundingMode::Down);
+                i128::try_from(whole.as_bigint_and_exponent().0).ok()
+            }
+            _ => None,
+        }
+    }
+
     /// The value as `i64`, if it is an integer in range.
     pub fn to_i64(&self) -> Option<i64> {
         if exponent(&self.0) > 18 {
@@ -379,6 +392,24 @@ mod tests {
         }
         for text in ["0.5", "9223372036854775808", "1e6144", "1e-6143"] {
             assert_eq!(n(text).to_i64(), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn truncation_toward_zero() {
+        for (text, expected) in [
+            ("0", Some(0)),
+            ("59.9999", Some(59)),
+            ("-1.9", Some(-1)),
+            ("1e30", Some(10_i128.pow(30))),
+            ("1e-6000", Some(0)),
+            ("-1e-6000", Some(0)),
+            ("1e39", None),
+            ("2e38", None),
+            ("1e6000", None),
+        ] {
+            let number: Number = text.parse().unwrap();
+            assert_eq!(number.trunc_to_i128(), expected, "{text}");
         }
     }
 }

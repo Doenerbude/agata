@@ -174,3 +174,29 @@ fn warnings_are_bounded() {
     };
     assert_eq!(build(&source).evaluate(&cx).unwrap().warnings.len(), 32);
 }
+
+#[test]
+fn calls_respect_the_limits() {
+    // A string is paid for, byte by byte, before it is read.
+    let text = Value::from("1".repeat(2 * 1024 * 1024).as_str());
+    let variables = Context::new([("text".into(), text)]);
+    for source in ["date(text)", "time(text)", "duration(text)"] {
+        assert_eq!(
+            evaluate(&build(source), &variables),
+            Err(LimitExceeded::Steps),
+            "{source}"
+        );
+    }
+    on_small_stack(|| {
+        for unit in ["date(", "time(", "duration(", "time(1,2,"] {
+            let source = unit.repeat(60_000 / unit.len());
+            let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+            assert_eq!(e.kind, CompileErrorKind::Limit, "{unit}: {e}");
+        }
+        let deepest = format!("{}1{}", "date(".repeat(30), ")".repeat(30));
+        assert_eq!(
+            evaluate(&build(&deepest), &Context::new([])),
+            Ok(Value::Null)
+        );
+    });
+}

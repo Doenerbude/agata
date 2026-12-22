@@ -273,3 +273,149 @@ fn at_literals() {
     same(r#"@"P\u0031D""#, r#"@"P1D""#);
     same(r#"[@ "P1D"]"#, r#"[@"P1D"]"#);
 }
+
+/// `source` gives the value that `text` is read as.
+#[track_caller]
+fn gives<T>(source: &str, text: &str)
+where
+    T: std::str::FromStr<Err: std::fmt::Debug> + Into<Value>,
+{
+    let result = run_with(source, &Context::new([]));
+    assert_eq!(result.value, text.parse::<T>().unwrap().into(), "{source}");
+    assert!(
+        result.warnings.is_empty(),
+        "{source}: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+fn date_function() {
+    gives::<Date>(r#"date("2017-12-31")"#, "2017-12-31");
+    gives::<Date>(r#"date("-2017-01-01")"#, "-2017-01-01");
+    gives::<Date>("date(2017, 12, 31)", "2017-12-31");
+    gives::<Date>("date(-2017, 1, 1)", "-2017-01-01");
+    gives::<Date>("date(2024.0, 2, 29)", "2024-02-29");
+    gives::<Date>(r#"date(@"2017-10-11")"#, "2017-10-11");
+    // The local date, not the date in UTC.
+    gives::<Date>(r#"date(@"2017-08-14T23:25:00-05:00")"#, "2017-08-14");
+    gives::<Date>(r#"date(@"2017-09-06T00:45:30@Asia/Dhaka")"#, "2017-09-06");
+}
+
+#[test]
+fn function_arity_and_named_arguments() {
+    use CompileErrorKind::{Syntax, Unsupported, WrongArguments};
+    for (source, kind, span) in [
+        ("date()", WrongArguments, 0..6),
+        ("date(1, 2)", WrongArguments, 0..10),
+        ("date(1, 2, 3, 4)", WrongArguments, 0..16),
+        ("time()", WrongArguments, 0..6),
+        ("time(1, 2)", WrongArguments, 0..10),
+        ("time(1, 2, 3, 4, 5)", WrongArguments, 0..19),
+        ("duration()", WrongArguments, 0..10),
+        ("duration(1, 2)", WrongArguments, 0..14),
+        ("date(from: x)", Unsupported, 9..10),
+        ("date(year: 2017, month: 8, day: 30)", Unsupported, 9..10),
+        ("time(1, minute: 2, 3)", Unsupported, 14..15),
+        ("date(1", Syntax, 6..6),
+    ] {
+        assert_eq!(fail(source), (kind, span), "{source}");
+    }
+}
+
+#[test]
+fn time_function() {
+    gives::<Time>(r#"time("11:22:33.444")"#, "11:22:33.444");
+    gives::<Time>(r#"time("13:20:00-05:00")"#, "13:20:00-05:00");
+    gives::<Time>(r#"time("00:01:00@Europe/Paris")"#, "00:01:00@Europe/Paris");
+    gives::<Time>(r#"time(@"10:00:00+02:00")"#, "10:00:00+02:00");
+    // A date is its midnight in UTC.
+    gives::<Time>(r#"time(@"2017-08-10")"#, "00:00:00Z");
+    gives::<Time>(r#"time(@"2017-08-10T10:20:00")"#, "10:20:00");
+    gives::<Time>(r#"time(@"2017-08-10T10:20:00-01:00")"#, "10:20:00-01:00");
+    gives::<Time>(
+        r#"time(@"2017-09-04T11:20:00@Asia/Dhaka")"#,
+        "11:20:00@Asia/Dhaka",
+    );
+    gives::<Time>("time(11, 59, 45)", "11:59:45");
+    gives::<Time>("time(11, 59, 45, null)", "11:59:45");
+    gives::<Time>(r#"time(11, 59, 0, @"-PT2H1M")"#, "11:59:00-02:01");
+    gives::<Time>(r#"time(11, 59, 45, @"PT2H45M55S")"#, "11:59:45+02:45:55");
+    gives::<Time>(r#"time(11, 59, 45, @"-PT0H")"#, "11:59:45Z");
+    gives::<Time>(r#"time(23, 59, 59, @"PT14H")"#, "23:59:59+14:00");
+    gives::<Time>(r#"time(12, 59, 1.3, @"-PT1H")"#, "12:59:01.3-01:00");
+    // Cut to whole nanoseconds, not rounded.
+    gives::<Time>("time(0, 0, 1.1234567899)", "00:00:01.123456789");
+    gives::<Time>("time(0, 0, 59.9999999999)", "00:00:59.999999999");
+    gives::<Time>("time(0, 0, 1e-6000)", "00:00:00");
+}
+
+#[test]
+fn duration_function() {
+    gives::<DaysTimeDuration>(r#"duration("P2DT274M")"#, "P2DT4H34M");
+    gives::<DaysTimeDuration>(r#"duration("-PT1H2M")"#, "-PT1H2M");
+    gives::<DaysTimeDuration>(r#"duration("PT0.S")"#, "PT0S");
+    gives::<YearsMonthsDuration>(r#"duration("P1Y27M")"#, "P3Y3M");
+    gives::<YearsMonthsDuration>(r#"duration("-P100M")"#, "-P8Y4M");
+}
+
+#[test]
+fn bad_arguments_give_null_and_a_warning() {
+    use WarningKind::{NoResult, TypeMismatch};
+    for (source, kind) in [
+        ("date(null)", TypeMismatch),
+        ("date(1)", TypeMismatch),
+        ("date([])", TypeMismatch),
+        (r#"date(@"10:00:00")"#, TypeMismatch),
+        (r#"date("2012/12/25")"#, NoResult),
+        (r#"date("999999999-12-31")"#, NoResult),
+        (r#"date(2017, "1", 1)"#, TypeMismatch),
+        ("date(2017, null, 1)", TypeMismatch),
+        ("date(2017, 13, 1)", NoResult),
+        ("date(2017, 8, -2)", NoResult),
+        ("date(2017, 8, 1.5)", NoResult),
+        ("date(2017, 8, 257)", NoResult),
+        ("date(1000999999, 12, 1)", NoResult),
+        ("date(1e6000, 1, 1)", NoResult),
+        ("time(null)", TypeMismatch),
+        ("time(2017)", TypeMismatch),
+        (r#"time("23:59:60")"#, NoResult),
+        ("time(null, 0, 0)", TypeMismatch),
+        ("time(12, 0, null)", TypeMismatch),
+        ("time(24, 0, 0)", NoResult),
+        ("time(12, 1.5, 0)", NoResult),
+        ("time(12, -1, 0)", NoResult),
+        ("time(12, 0, 60)", NoResult),
+        ("time(12, 0, -1)", NoResult),
+        ("time(12, 0, -0.0000000001)", NoResult),
+        ("time(12, 0, 1e6000)", NoResult),
+        ("time(12, 0, -1e6000)", NoResult),
+        ("time(12, 0, 0, 1)", TypeMismatch),
+        (r#"time(12, 0, 0, @"P1Y")"#, TypeMismatch),
+        (r#"time(12, 0, 0, @"PT0.5S")"#, NoResult),
+        (r#"time(12, 0, 0, @"PT14H1S")"#, NoResult),
+        (r#"time(12, 0, 0, @"-P1D")"#, NoResult),
+        ("duration(null)", TypeMismatch),
+        ("duration(2017)", TypeMismatch),
+        (r#"duration(@"P1D")"#, TypeMismatch),
+        (r#"duration("")"#, NoResult),
+        (r#"duration("P1H")"#, NoResult),
+        (r#"duration("P999999999999999999999D")"#, NoResult),
+    ] {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        let warning = &result.warnings[0];
+        assert_eq!(
+            (warning.kind, &warning.span),
+            (kind, &(0..source.len())),
+            "{source}"
+        );
+    }
+    for function in ["date", "time", "duration"] {
+        let result = run_with(&format!(r#"{function}("secret")"#), &Context::new([]));
+        let message = &result.warnings[0].message;
+        assert!(message.contains(function), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+}

@@ -7,6 +7,7 @@ use std::ops::Range as Span;
 use std::sync::Arc;
 
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
+use crate::builtins::Function;
 use crate::limits::{LimitExceeded, Limits};
 use crate::value::{Bound, Context, List, Range, Value};
 
@@ -145,6 +146,13 @@ impl Evaluator<'_> {
         match &node.kind {
             NodeKind::Literal(value) => Ok(value.clone()),
             NodeKind::Variable(name) => self.variable(node, name),
+            NodeKind::Call(function, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.eval(argument))
+                    .collect::<Eval<Vec<_>>>()?;
+                self.call(node, *function, &arguments)
+            }
             NodeKind::Path(base, keys) => {
                 let mut value = self.eval(base)?;
                 for key in keys {
@@ -239,6 +247,17 @@ impl Evaluator<'_> {
                     _ => self.eval(&parts.2),
                 }
             }
+        }
+    }
+
+    fn call(&mut self, node: &Node, function: Function, arguments: &[Value]) -> Eval {
+        // Every function with a single string parses it, byte by byte.
+        if let [Value::String(text)] = arguments {
+            self.pay(text.len())?;
+        }
+        match function.apply(arguments) {
+            Ok(value) => self.built(value),
+            Err(failure) => Ok(self.null(node, failure.kind, || failure.message(function))),
         }
     }
 

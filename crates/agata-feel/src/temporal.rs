@@ -8,6 +8,8 @@ use jiff::civil;
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone, TimeZoneDatabase};
 use jiff::{SignedDuration, Timestamp};
 
+use crate::value::Value;
+
 /// The bundled database, so that the host's zone files do not matter.
 static ZONES: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
 
@@ -29,9 +31,28 @@ pub enum TemporalError {
     OutOfRange,
 }
 
+/// A duration of either kind: days and time if the text has a `D` or a `T`.
+pub(crate) fn duration(text: &str) -> Result<Value, TemporalError> {
+    Ok(if text.contains(['D', 'T']) {
+        text.parse::<DaysTimeDuration>()?.into()
+    } else {
+        text.parse::<YearsMonthsDuration>()?.into()
+    })
+}
+
 /// A calendar date, without a time zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Date(civil::Date);
+
+impl Date {
+    /// `None` if there is no such day, or if it is beyond the calendar.
+    pub(crate) fn from_parts(year: i64, month: i64, day: i64) -> Option<Self> {
+        let year = i16::try_from(year).ok()?;
+        let month = i8::try_from(month).ok()?;
+        let day = i8::try_from(day).ok()?;
+        civil::Date::new(year, month, day).ok().map(Self)
+    }
+}
 
 impl FromStr for Date {
     type Err = TemporalError;
@@ -55,6 +76,38 @@ impl fmt::Display for Date {
 pub struct Time {
     time: civil::Time,
     zone: Zone,
+}
+
+impl Time {
+    /// The midnight that starts a day in UTC.
+    pub(crate) fn midnight_utc() -> Self {
+        Self {
+            time: civil::Time::midnight(),
+            zone: Zone::Offset(Offset::UTC),
+        }
+    }
+
+    /// `second` counts in nanoseconds. `None` if there is no such time, or if
+    /// the offset has a fraction of a second or is beyond ±14 hours.
+    pub(crate) fn from_parts(
+        hour: i64,
+        minute: i64,
+        second: i128,
+        offset: Option<&DaysTimeDuration>,
+    ) -> Option<Self> {
+        let zone = match offset {
+            None => Zone::Local,
+            Some(offset) => Zone::Offset(offset.as_offset()?),
+        };
+        let time = civil::Time::new(
+            i8::try_from(hour).ok()?,
+            i8::try_from(minute).ok()?,
+            i8::try_from(second.div_euclid(1_000_000_000)).ok()?,
+            i32::try_from(second.rem_euclid(1_000_000_000)).ok()?,
+        )
+        .ok()?;
+        Some(Self { time, zone })
+    }
 }
 
 impl FromStr for Time {
@@ -132,6 +185,21 @@ impl DateTime {
             zone,
             offset,
         })
+    }
+}
+
+impl DateTime {
+    /// The local date, whatever the zone.
+    pub(crate) fn date(&self) -> Date {
+        Date(self.local.date())
+    }
+
+    /// The local time of day, with the same offset or zone.
+    pub(crate) fn time(&self) -> Time {
+        Time {
+            time: self.local.time(),
+            zone: self.zone.clone(),
+        }
     }
 }
 
@@ -216,6 +284,20 @@ impl fmt::Display for Now {
 /// A duration of days, hours, minutes and seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaysTimeDuration(SignedDuration);
+
+impl DaysTimeDuration {
+    /// This duration as an offset from UTC.
+    fn as_offset(&self) -> Option<Offset> {
+        if self.0.subsec_nanos() != 0 {
+            return None;
+        }
+        let seconds = i32::try_from(self.0.as_secs()).ok()?;
+        if seconds.unsigned_abs() > MAX_OFFSET.unsigned_abs() {
+            return None;
+        }
+        Offset::from_seconds(seconds).ok()
+    }
+}
 
 impl FromStr for DaysTimeDuration {
     type Err = TemporalError;
