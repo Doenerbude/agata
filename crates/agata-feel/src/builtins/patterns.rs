@@ -18,6 +18,12 @@ const COMPILE_STEPS: usize = 100;
 const ATOM_STEPS: usize = 10;
 const CLASS_STEPS: usize = 1000;
 
+/// The memory for the states that a search has built, and how deeply the
+/// translated pattern may be nested. Both are the defaults of `regex`, set so
+/// that they stay.
+const DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const NEST_LIMIT: u32 = 250;
+
 /// How many bytes of input one step pays for when a search after a match may
 /// read all of them again.
 const BYTES_PER_RESCAN_STEP: usize = 64;
@@ -75,14 +81,8 @@ fn matches(
     let flags = Flags::read(flags)?;
     let pattern = Pattern::new(pattern, flags, &[], input, call)?;
     let found = pattern.regex.find(input);
-    // In XPath no line starts after a final line break. A match there may
-    // owe itself to `^`, and then nothing matches before it either.
-    let after_last_line = flags.multi_line
-        && pattern.translated.line_start
-        && input.ends_with('\n')
-        && found.is_some_and(|m| m.start() == input.len());
-    if after_last_line {
-        return Err(no_value("cannot decide `^` after a final line break"));
+    if let Some(found) = found {
+        pattern.check_end(flags, input, found.end())?;
     }
     Ok(found.is_some().into())
 }
@@ -121,6 +121,7 @@ fn replace(
         let Some(whole) = found.get(0) else {
             break;
         };
+        pattern.check_end(flags, input, whole.end())?;
         call.pay(parts.len())?;
         pattern.pay_rescan(input.len() - whole.end(), call)?;
         append(&mut out, &input[end..whole.start()], call)?;
@@ -278,7 +279,7 @@ fn translate(
         return Err(LimitExceeded::RegexSize.into());
     }
     call.pay(source.len())?;
-    syntax::translate(source, flags, captured)
+    syntax::translate(source, flags, captured, call)
 }
 
 /// A compiled pattern, with the steps to search an input already paid.
@@ -317,6 +318,8 @@ impl Pattern {
             .multi_line(flags.multi_line)
             .dot_matches_new_line(flags.dot_all)
             .size_limit(call.limits.max_regex_size)
+            .dfa_size_limit(DFA_SIZE_LIMIT)
+            .nest_limit(NEST_LIMIT)
             .build()
             .map_err(|e| match e {
                 regex::Error::CompiledTooBig(_) => LimitExceeded::RegexSize.into(),
@@ -327,6 +330,22 @@ impl Pattern {
             translated,
             cost,
         })
+    }
+
+    /// With the flag `m`, XPath has neither a line start nor a line end after
+    /// a final line break, and `regex` has both. Only a match that reaches
+    /// that place can depend on it.
+    fn check_end(&self, flags: Flags, input: &str, match_end: usize) -> Result<(), Failure> {
+        if flags.multi_line
+            && self.translated.anchored
+            && input.ends_with('\n')
+            && match_end == input.len()
+        {
+            return Err(no_value(
+                "cannot decide `^` or `$` after a final line break",
+            ));
+        }
+        Ok(())
     }
 
     /// XPath has no replacement or split at empty matches. Only anchors match

@@ -11,7 +11,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 
 - **jiff: many constructors and operators panic outside their range**, for example `Span::months`, `SignedDuration::from_hours` and `+`. For input from outside, use the `try_*` and `checked_*` variants.
 - **jiff: two `TimeZone` operations are slow in a loop.** Looking for transitions (`preceding`) and `==` between different zones read the zone data. Compute the first once, and compare the names before using `==`.
-- **regex: finding all matches can take quadratic time** (`a.*z|a`), although one search is linear. **Compiling** a repeated Unicode class or a wide case-insensitive range takes milliseconds. Limits on untrusted patterns must count both.
+- **regex: finding all matches can take quadratic time**, although one search is linear. **Compiling** a repeated Unicode class or a wide case-insensitive range takes milliseconds. Limits on untrusted patterns must count both.
 
 ## Claude Code
 
