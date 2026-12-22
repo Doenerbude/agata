@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # /review
 
-Read `.claude/pipeline/stages.md` first (ground rules: concise output, severity mapping). This pipeline does not branch, commit or keep a state file.
+Read `.claude/pipeline/stages.md` first (ground rules: concise output, severity mapping). This pipeline does not branch, commit, keep a state file or create issues. The agents comment only if the target belongs to an issue.
 
 **Target:** $ARGUMENTS
 
@@ -18,4 +18,4 @@ Read `.claude/pipeline/stages.md` first (ground rules: concise output, severity 
 
    If the diff is empty, say so and stop.
 2. Run REVIEW with `fix = no`. code-reviewer always; security-scanner unless `--no-security` is given or the diff is docs-only.
-3. Give the user one merged list, ranked must-fix first. Each finding has `file:line`, the problem and the fix. End with both verdicts. Then offer `/fix` for the must-fix items.
+3. Give the user one merged list, ranked must-fix first. Each finding has `file:line`, the problem and the fix. End with both verdicts. Then offer to create one issue per must-fix item and to run `/fix` on them.

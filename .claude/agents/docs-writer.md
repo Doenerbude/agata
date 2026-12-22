@@ -33,3 +33,7 @@ The files changed, the claims you verified by running commands, and any doc/code
 - Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
 - Leave out empty sections. "No findings" is a complete answer.
 - Never cut required content (blockers, failing output, open questions) to stay short.
+
+## Ticket comment
+
+If the brief names an issue, finish with one comment on it saying what you did, in 1–2 sentences: `gh issue comment <n> --body "**docs-writer:** …"`. The repository is public: no vulnerability details, secrets or personal data. If the command fails, say so in your report and carry on.
