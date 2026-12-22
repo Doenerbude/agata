@@ -105,7 +105,7 @@ String functions (#35), where DMN 1.3 leaves a choice:
 Loops (#38), where DMN 1.3 leaves a choice:
 - A domain is a list, or a range of whole numbers (within `i64`) or of dates, written `a..b` or as a range value; open ends are left out. `a..b` counts down if `a` is after `b`; a range value that runs downwards, such as `[2..1]`, is invalid (TCK 0084). Anything else, also a single value, makes the whole expression `null` with a warning.
 - `some` and `every` also take `a..b`. A condition that is no boolean counts as `null`, with a warning. They stop at the first round that decides.
-- The variables of one loop must have different names. A name may have several words without backquotes, as a context key; a reserved word, `true`, `false` or `null` ends it.
+- The variables of one loop must have different names. A name may have several words without backquotes, as a context key, but no numbers; a reserved word, `true`, `false` or `null` ends it.
 - `partial` is the list of all results so far, over all variables. A variable of this name hides it, and outside a `for` body it is a plain name. It is copied only if the body keeps it, at one step per element.
 - Each value of each variable costs a step. Names and keys cost a step per 64 bytes where they are bound, removed or looked up, a lookup costs that and a step for each further scope it searches, `odd` and `even` cost 10 more steps, and `/` costs 30 more.
 
@@ -115,7 +115,7 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 - `modulo` has the sign of the divisor and is exact before it is rounded to 34 digits.
 - `abs` also takes durations. A number with a fraction is neither `odd` nor `even`.
 - `number` takes `null` for a separator it does not have; without a decimal separator a point is one.
-- `log` and `exp` cost 100 steps, `**` 4 steps for each bit of a whole exponent and 200 for an exponent that is no `i64` integer, `sqrt` and `modulo` 10.
+- `log` and `exp` cost 100 steps, `**` 4 steps for each bit of a whole exponent (30 more if it is negative) and 200 for an exponent that is no `i64` integer, `sqrt` and `modulo` 10.
 - They are computed with integers to 120 decimal places, without `f64`.
 
 Pattern functions (#37), with the `regex` crate (linear-time search; only `std`, `perf`, `unicode-case` and `unicode-gencat`):

@@ -112,11 +112,14 @@ const NAME_BYTES_PER_STEP: usize = 64;
 const QUOTIENT_STEPS: usize = 30;
 
 /// Steps of a power, paid before the work. A whole exponent takes one
-/// multiplication or two for each of its bits; any other power costs as much
-/// as `log` and `exp` together.
+/// multiplication or two for each of its bits, and a negative one also a
+/// division; any other power costs as much as `log` and `exp` together.
 fn power_steps(exponent: &Number) -> usize {
     match exponent.to_i64() {
-        Some(n) => 4 * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize,
+        Some(n) => {
+            let quotient = if n < 0 { QUOTIENT_STEPS } else { 0 };
+            quotient + 4 * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize
+        }
         None => 2 * SERIES_STEPS,
     }
 }
