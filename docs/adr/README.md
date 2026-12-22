@@ -29,7 +29,7 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0023 | [Expressions are stored as source text tagged with a dialect; FEEL uses an `=` prefix in value fields](0023-expression-dialect-tagging.md) | Accepted |
 | 0024 | [Deployment policy for unsupported elements and vendor extensions, with stable diagnostic codes](0024-unsupported-elements-and-extensions.md) | Accepted |
 | 0025 | [Deriving the external-task topic for migrated Java delegates](0025-java-delegate-topic-derivation.md) | Accepted |
-| 0026 | [Split the development pipeline into five commands with shared stages](0026-split-development-pipelines.md) | Accepted |
+| 0026 | [Split the development pipeline into five commands with shared stages](0026-split-development-pipelines.md) | Superseded by 0045 |
 | 0027 | [Model, effort and token budgets per agent](0027-agent-models-and-token-budgets.md) | Accepted |
 | 0028 | [Supply-chain checks with cargo-audit and cargo-deny](0028-supply-chain-checks.md) | Accepted |
 | 0029 | [Short-lived agent contexts and session breaks](0029-short-lived-agent-contexts.md) | Accepted |
@@ -48,5 +48,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0042 | [Semantics of FEEL dates, times and durations, and deviations from DMN and the TCK](0042-feel-temporal-semantics.md) | Accepted |
 | 0043 | [Small work runs in one session, and reading has a budget](0043-solo-mode-and-reading-budget.md) | Accepted |
 | 0044 | [Unattended runs over several issues with one approval](0044-unattended-runs.md) | Accepted |
+| 0045 | [One pipeline with five fixed stages](0045-one-pipeline-command.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
