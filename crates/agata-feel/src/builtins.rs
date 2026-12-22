@@ -2,14 +2,16 @@
 
 use crate::eval::WarningKind;
 use crate::number::Number;
-use crate::temporal::{self, Date, TemporalError, Time};
+use crate::temporal::{self, Date, DateTime, TemporalError, Time, YearsMonthsDuration};
 use crate::value::Value;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Function {
     Date,
     Time,
+    DateAndTime,
     Duration,
+    YearsAndMonthsDuration,
 }
 
 impl Function {
@@ -17,7 +19,9 @@ impl Function {
         match name {
             "date" => Some(Self::Date),
             "time" => Some(Self::Time),
+            "date and time" => Some(Self::DateAndTime),
             "duration" => Some(Self::Duration),
+            "years and months duration" => Some(Self::YearsAndMonthsDuration),
             _ => None,
         }
     }
@@ -26,7 +30,9 @@ impl Function {
         match self {
             Self::Date => matches!(arguments, 1 | 3),
             Self::Time => matches!(arguments, 1 | 3 | 4),
+            Self::DateAndTime => matches!(arguments, 1 | 2),
             Self::Duration => arguments == 1,
+            Self::YearsAndMonthsDuration => arguments == 2,
         }
     }
 
@@ -34,7 +40,9 @@ impl Function {
         match self {
             Self::Date => "date",
             Self::Time => "time",
+            Self::DateAndTime => "date and time",
             Self::Duration => "duration",
+            Self::YearsAndMonthsDuration => "years and months duration",
         }
     }
 
@@ -50,7 +58,12 @@ impl Function {
             (Self::Time, [from]) => time(from),
             (Self::Time, [hour, minute, second]) => time_of(hour, minute, second, &Value::Null),
             (Self::Time, [hour, minute, second, offset]) => time_of(hour, minute, second, offset),
+            (Self::DateAndTime, [Value::String(text)]) => Ok(text.parse::<DateTime>()?.into()),
+            (Self::DateAndTime, [date, time]) => date_and_time(date, time),
             (Self::Duration, [Value::String(text)]) => Ok(temporal::duration(text)?),
+            (Self::YearsAndMonthsDuration, [from, to]) => {
+                Ok(YearsMonthsDuration::between(&local_date(from)?, &local_date(to)?).into())
+            }
             _ => Err(Failure::TYPE),
         }
     }
@@ -108,6 +121,25 @@ fn time(from: &Value) -> Result<Value, Failure> {
         Value::DateTime(value) => value.time().into(),
         _ => return Err(Failure::TYPE),
     })
+}
+
+/// The date of `date` at the time, and in the zone, of `time`.
+fn date_and_time(date: &Value, time: &Value) -> Result<Value, Failure> {
+    let Value::Time(time) = time else {
+        return Err(Failure::TYPE);
+    };
+    DateTime::on(&local_date(date)?, time)
+        .map(Value::from)
+        .ok_or(Failure::NO_VALUE)
+}
+
+/// The date of a date or of a date and time, whatever its zone.
+fn local_date(value: &Value) -> Result<Date, Failure> {
+    match value {
+        Value::Date(date) => Ok(date.clone()),
+        Value::DateTime(value) => Ok(value.date()),
+        _ => Err(Failure::TYPE),
+    }
 }
 
 fn time_of(hour: &Value, minute: &Value, second: &Value, offset: &Value) -> Result<Value, Failure> {

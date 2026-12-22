@@ -189,6 +189,12 @@ impl DateTime {
 }
 
 impl DateTime {
+    /// `date` at the time, and in the zone, of `time`. `None` if that is
+    /// beyond the calendar.
+    pub(crate) fn on(date: &Date, time: &Time) -> Option<Self> {
+        Self::resolve(date.0.to_datetime(time.time), time.zone.clone())
+    }
+
     /// The local date, whatever the zone.
     pub(crate) fn date(&self) -> Date {
         Date(self.local.date())
@@ -378,6 +384,27 @@ impl fmt::Display for DaysTimeDuration {
 /// A duration of years and months, held as a number of months.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YearsMonthsDuration(i64);
+
+impl YearsMonthsDuration {
+    /// The whole months from `from` to `to`, negative if `to` is earlier. A
+    /// month is complete when the day number is reached again, so January 31
+    /// to February 28 is none.
+    pub(crate) fn between(from: &Date, to: &Date) -> Self {
+        let (from, to) = (from.0, to.0);
+        let years = i64::from(to.year()) - i64::from(from.year());
+        let months = years * 12 + i64::from(to.month()) - i64::from(from.month());
+        let incomplete = match months.signum() {
+            1 => to.day() < from.day(),
+            -1 => to.day() > from.day(),
+            _ => false,
+        };
+        Self(if incomplete {
+            months - months.signum()
+        } else {
+            months
+        })
+    }
+}
 
 impl FromStr for YearsMonthsDuration {
     type Err = TemporalError;

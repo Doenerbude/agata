@@ -419,3 +419,133 @@ fn bad_arguments_give_null_and_a_warning() {
         assert!(!message.contains("secret"), "{message}");
     }
 }
+
+/// ADR-0038 point 1.
+#[test]
+fn spaced_names_only_match_calls() {
+    let variables = Context::new([
+        ("date".into(), Value::Boolean(true)),
+        ("time".into(), Value::Boolean(false)),
+    ]);
+    for source in ["date and time", "date and time = false", "date and\ntime"] {
+        let result = run_with(source, &variables);
+        assert!(result.warnings.is_empty(), "{source}");
+        assert_ne!(result.value, Value::Null, "{source}");
+    }
+    for source in [
+        r#"date and time("2017-12-31T10:00:00")"#,
+        "date  and\n\ttime (\"2017-12-31T10:00:00\")",
+        "date/* a */and // b\n time/* c */(\"2017-12-31T10:00:00\")",
+    ] {
+        gives::<DateTime>(source, "2017-12-31T10:00:00");
+    }
+    // Other words are not the name.
+    assert_eq!(
+        fail("date and times(1)").0,
+        CompileErrorKind::UnknownFunction
+    );
+    same("date and timer", "null");
+    assert_eq!(fail("foo(1)"), (CompileErrorKind::UnknownFunction, 0..3));
+    // `time offset` is a name with and without `(`.
+    same("{time offset: 1}.time  offset", "1");
+    same("{time offset: 2}.time/* */offset + 1", "3");
+}
+
+#[test]
+fn date_and_time_function() {
+    gives::<DateTime>(r#"date and time("2017-12-31")"#, "2017-12-31T00:00:00");
+    gives::<DateTime>(
+        r#"date and time("2017-12-31T11:22:33@Europe/Paris")"#,
+        "2017-12-31T11:22:33@Europe/Paris",
+    );
+    gives::<DateTime>(
+        r#"date and time(@"2017-12-31", @"11:22:33")"#,
+        "2017-12-31T11:22:33",
+    );
+    // The time and the zone of the second argument, not those of the first.
+    gives::<DateTime>(
+        r#"date and time(@"2017-08-10T10:20:00+02:00", @"23:59:01-01:00")"#,
+        "2017-08-10T23:59:01-01:00",
+    );
+    gives::<DateTime>(
+        r#"date and time(@"2017-08-10T10:20:00@Europe/Paris", @"23:59:01")"#,
+        "2017-08-10T23:59:01",
+    );
+    // A time that the zone skips moves forward (ADR-0035).
+    gives::<DateTime>(
+        r#"date and time(@"2017-03-26", @"02:30:00@Europe/Paris")"#,
+        "2017-03-26T03:30:00@Europe/Paris",
+    );
+
+    use WarningKind::{NoResult, TypeMismatch};
+    for (source, kind) in [
+        ("date and time(null)", TypeMismatch),
+        ("date and time(2017)", TypeMismatch),
+        (r#"date and time("secret")"#, NoResult),
+        (r#"date and time(null, @"10:00:00")"#, TypeMismatch),
+        (r#"date and time(@"2017-01-01", null)"#, TypeMismatch),
+        (r#"date and time("2017-01-01", "10:00:00")"#, TypeMismatch),
+        (r#"date and time(@"10:00:00", @"10:00:00")"#, TypeMismatch),
+    ] {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        assert_eq!(result.warnings[0].kind, kind, "{source}");
+        assert!(!result.warnings[0].message.contains("secret"), "{source}");
+    }
+    for source in ["date and time()", "date and time(1, 2, 3)"] {
+        assert_eq!(fail(source).0, CompileErrorKind::WrongArguments, "{source}");
+    }
+}
+
+#[test]
+fn years_and_months_duration_function() {
+    let between =
+        |from: &str, to: &str| format!(r#"years and months duration(@"{from}", @"{to}")"#);
+    for (from, to, expected) in [
+        ("2011-12-22", "2013-08-24", "P1Y8M"),
+        // No month-end rule: the day numbers are compared as they are.
+        ("2023-01-31", "2023-02-28", "P0M"),
+        ("2023-01-31", "2023-03-30", "P1M"),
+        ("2023-01-31", "2023-03-31", "P2M"),
+        ("2023-03-15", "2023-03-01", "P0M"),
+        ("-2017-01-01", "2017-01-01", "P4034Y"),
+        // Only the local dates count.
+        (
+            "2017-01-01T23:00:00-10:00",
+            "2017-02-01T01:00:00+10:00",
+            "P1M",
+        ),
+        ("2017-01-01", "2017-02-01T00:00:00@Europe/Paris", "P1M"),
+    ] {
+        gives::<YearsMonthsDuration>(&between(from, to), expected);
+        let negated = match expected {
+            "P0M" => expected.to_owned(),
+            _ => format!("-{expected}"),
+        };
+        gives::<YearsMonthsDuration>(&between(to, from), &negated);
+    }
+
+    for source in [
+        r#"years and months duration(null, @"2017-01-01")"#,
+        r#"years and months duration(@"2017-01-01", null)"#,
+        r#"years and months duration("2017-01-01", "2018-01-01")"#,
+        r#"years and months duration(@"10:00:00", @"2018-01-01")"#,
+    ] {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        assert_eq!(result.warnings[0].kind, WarningKind::TypeMismatch);
+    }
+    assert_eq!(
+        fail("years and months duration(1)").0,
+        CompileErrorKind::WrongArguments
+    );
+    // Without `(` the words are a conjunction of names.
+    let variables = Context::new([
+        ("years".into(), Value::Boolean(true)),
+        ("months duration".into(), Value::Boolean(true)),
+    ]);
+    let result = run_with("years and `months duration`", &variables);
+    assert_eq!(result.value, Value::Boolean(true));
+}
