@@ -119,7 +119,7 @@ pub enum ExprError {
         problem: IdentifierError,
         warnings: Vec<Warning>,
     },
-    /// The result is a list, or a text of entries, that is too long.
+    /// The entries of a field are more than the limit.
     #[error("the list has more than {max} entries")]
     TooManyEntries { max: usize, warnings: Vec<Warning> },
     /// A number or text that is not a priority.
@@ -200,6 +200,9 @@ impl CompiledExpressions {
     /// It passes the same rule as a literal one ([`identifier::check`]).
     /// Literals go through here too.
     ///
+    /// An evaluated value is untrusted data: the rule says nothing about what
+    /// it may name. The caller must authorize a tenant before any lookup.
+    ///
     /// # Errors
     ///
     /// [`ExprError::WrongType`] for any result but a string,
@@ -224,60 +227,69 @@ impl CompiledExpressions {
         }
     }
 
-    /// Evaluates one entry of a list of candidates, which may name several:
-    /// a list of strings, or a string that is split at commas, as Camunda 7
-    /// does. Every entry passes the rule of [`identifier`](Self::identifier).
-    /// An empty list names nobody.
+    /// Evaluates the candidates of one field, which has one expression per
+    /// entry of the model. Each may name several: a list of strings, or a
+    /// string that is split at commas, as Camunda 7 does. Every entry passes
+    /// the rule of [`identifier`](Self::identifier), and all of them share
+    /// [`ExprOptions::max_list_items`]. An empty list names nobody. The clock
+    /// is read once.
     ///
     /// # Errors
     ///
     /// As [`identifier`](Self::identifier), and
-    /// [`ExprError::TooManyEntries`].
+    /// [`ExprError::TooManyEntries`]. The error carries the warnings of the
+    /// expressions up to the failing one.
     pub fn identifier_list(
         &self,
-        id: ExprId,
+        ids: &[ExprId],
         variables: &dyn Variables,
         clock: &dyn Clock,
     ) -> Result<Typed<Vec<String>>, ExprError> {
-        const EXPECTED: &str = "string or a list of strings";
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
-        let max = self.max_list_items;
-        // One more than allowed shows that there are too many.
-        let entries: Vec<&str> = match &value {
+        let instant = clock.now();
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        for &id in ids {
+            let mut evaluated = self.evaluate_at(id, variables, instant)?;
+            warnings.append(&mut evaluated.warnings);
+            if let Err(problem) = self.add_entries(&evaluated.value, &mut entries) {
+                return Err(problem.into_error(self.max_list_items, warnings));
+            }
+        }
+        Ok(Typed {
+            value: entries,
+            warnings,
+        })
+    }
+
+    /// Appends the identifiers that `value` names to `entries`, which never
+    /// gets longer than `max_list_items`.
+    fn add_entries(&self, value: &Value, entries: &mut Vec<String>) -> Result<(), EntryError> {
+        let mut add = |text: &str| {
+            if entries.len() >= self.max_list_items {
+                return Err(EntryError::TooMany);
+            }
+            let checked =
+                identifier::check(text, self.max_identifier_len).map_err(EntryError::Identifier)?;
+            entries.push(checked.to_owned());
+            Ok(())
+        };
+        match value {
             Value::String(text) => {
-                let parts: Vec<_> = text
+                // Lazy: an error from `add` ends the splitting.
+                let mut parts = text
                     .split(',')
                     .filter(|part| !part.trim().is_empty())
-                    .take(max.saturating_add(1))
-                    .collect();
-                if parts.is_empty() {
-                    let problem = IdentifierError::Empty;
-                    return Err(ExprError::Identifier { problem, warnings });
+                    .peekable();
+                if parts.peek().is_none() {
+                    return Err(EntryError::Identifier(IdentifierError::Empty));
                 }
-                parts
+                parts.try_for_each(add)
             }
-            Value::List(list) => {
-                let mut entries = Vec::new();
-                for item in list.items().iter().take(max.saturating_add(1)) {
-                    match item {
-                        Value::String(text) => entries.push(text.as_ref()),
-                        other => return Err(wrong_type(EXPECTED, other, warnings)),
-                    }
-                }
-                entries
-            }
-            other => return Err(wrong_type(EXPECTED, other, warnings)),
-        };
-        if entries.len() > max {
-            return Err(ExprError::TooManyEntries { max, warnings });
-        }
-        let checked: Result<Vec<_>, _> = entries
-            .into_iter()
-            .map(|entry| identifier::check(entry, self.max_identifier_len).map(str::to_owned))
-            .collect();
-        match checked {
-            Ok(value) => Ok(Typed { value, warnings }),
-            Err(problem) => Err(ExprError::Identifier { problem, warnings }),
+            Value::List(list) => list.items().iter().try_for_each(|item| match item {
+                Value::String(text) => add(text),
+                other => Err(EntryError::WrongType(other.type_name())),
+            }),
+            other => Err(EntryError::WrongType(other.type_name())),
         }
     }
 
@@ -314,8 +326,8 @@ impl CompiledExpressions {
     /// # Errors
     ///
     /// [`ExprError::WrongType`] for a result of another type,
-    /// [`ExprError::InvalidDate`] for a text that is no date, or a date that
-    /// is beyond [`Timestamp`]; the other variants if there is no result at
+    /// [`ExprError::InvalidDate`] for a text that is no date, or a date before
+    /// year 1 (UTC) or after [`Timestamp::MAX`]; the other variants if there is no result at
     /// all.
     pub fn timestamp(
         &self,
@@ -334,6 +346,7 @@ impl CompiledExpressions {
             date_time
                 .unix_time(&self.default_zone)
                 .and_then(|(seconds, nanos)| Timestamp::new(seconds, nanos).ok())
+                .filter(|timestamp| *timestamp >= YEAR_ONE)
                 .ok_or(TemporalError::OutOfRange)
         });
         match timestamp {
@@ -350,13 +363,21 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         clock: &dyn Clock,
     ) -> Result<Evaluated, ExprError> {
+        self.evaluate_at(id, variables, clock.now())
+    }
+
+    fn evaluate_at(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        instant: Timestamp,
+    ) -> Result<Evaluated, ExprError> {
         match self.get(id).ok_or(ExprError::NoSuchExpression(id))? {
             CompiledExpression::Literal(text) => Ok(Evaluated {
                 value: Value::from(text.as_str()),
                 warnings: Vec::new(),
             }),
             CompiledExpression::Feel(expr) => {
-                let instant = clock.now();
                 let now = Now::new(
                     instant.as_second(),
                     instant.subsec_nanosecond(),
@@ -371,6 +392,30 @@ impl CompiledExpressions {
             }
             CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
             CompiledExpression::Failed => Err(ExprError::NotCompiled),
+        }
+    }
+}
+
+/// 0001-01-01T00:00:00Z, the earliest date that is accepted (ADR-0047).
+const YEAR_ONE: Timestamp = Timestamp::constant(-62_135_596_800, 0);
+
+/// Why a value adds no entries to a list of identifiers.
+enum EntryError {
+    TooMany,
+    WrongType(&'static str),
+    Identifier(IdentifierError),
+}
+
+impl EntryError {
+    fn into_error(self, max: usize, warnings: Vec<Warning>) -> ExprError {
+        match self {
+            Self::TooMany => ExprError::TooManyEntries { max, warnings },
+            Self::WrongType(found) => ExprError::WrongType {
+                expected: "string or a list of strings",
+                found,
+                warnings,
+            },
+            Self::Identifier(problem) => ExprError::Identifier { problem, warnings },
         }
     }
 }
