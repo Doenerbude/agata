@@ -1,7 +1,9 @@
 mod api;
+mod cli;
 mod config;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -34,29 +36,46 @@ enum Command {
     Serve,
     /// Apply database migrations and exit
     Migrate,
+    /// Check a BPMN model and its FEEL expressions
+    Check(cli::CheckArgs),
+    /// Evaluate a FEEL expression
+    Feel(cli::FeelArgs),
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
-    let cfg = Config::load(&cli.config).context("loading configuration")?;
-    init_tracing(&cfg.log_format);
-
     match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => serve(cfg).await,
-        Command::Migrate => {
-            let mut engine_cfg = cfg.engine();
-            engine_cfg.auto_migrate = false;
-            let pool = agata_store_pg::connect(&agata_store_pg::StoreConfig {
-                database_url: engine_cfg.database_url,
-                schema: engine_cfg.schema.clone(),
-                max_connections: 2,
-            })
-            .await?;
-            agata_store_pg::migrate(&pool, &engine_cfg.schema).await?;
-            Ok(())
-        }
+        // These need neither a configuration nor a database.
+        Command::Check(args) => Ok(cli::check(&args)),
+        Command::Feel(args) => Ok(cli::feel(&args)),
+        Command::Serve => run_server(&cli.config, true),
+        Command::Migrate => run_server(&cli.config, false),
     }
+}
+
+/// Serves, or only migrates the database.
+#[tokio::main]
+async fn run_server(config: &Path, serving: bool) -> anyhow::Result<ExitCode> {
+    let cfg = Config::load(config).context("loading configuration")?;
+    init_tracing(&cfg.log_format);
+    if serving {
+        serve(cfg).await?;
+    } else {
+        migrate(&cfg).await?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn migrate(cfg: &Config) -> anyhow::Result<()> {
+    let engine_cfg = cfg.engine();
+    let pool = agata_store_pg::connect(&agata_store_pg::StoreConfig {
+        database_url: engine_cfg.database_url,
+        schema: engine_cfg.schema.clone(),
+        max_connections: 2,
+    })
+    .await?;
+    agata_store_pg::migrate(&pool, &engine_cfg.schema).await?;
+    Ok(())
 }
 
 async fn serve(cfg: Config) -> anyhow::Result<()> {

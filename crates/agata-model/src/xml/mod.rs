@@ -16,11 +16,7 @@ pub(crate) fn load<'a>(
     if input.len() > limits.max_bytes {
         return Err(fatal(
             Code::LimitSize,
-            format!(
-                "the document has {} bytes; the limit is {}",
-                input.len(),
-                limits.max_bytes
-            ),
+            format!("the document is larger than {} bytes", limits.max_bytes),
             None,
         ));
     }

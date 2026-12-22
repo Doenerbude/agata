@@ -8,8 +8,8 @@ Agata is an open-source workflow engine in Rust, in early development. The goal 
 
 | | |
 |---|---|
-| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Checking the expressions of a model. All of this is a Rust library for now. The server starts, migrates its database and shows its status in the UI |
-| **In progress** | Checking models from the command line ([#54](https://github.com/Doenerbude/agata/issues/54)) |
+| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Checking models and expressions from the [command line](docs/cli.md). The server starts, migrates its database and shows its status in the UI |
+| **In progress** | The rest of the FEEL expressions |
 | **Planned** | Running processes with gateways, user tasks and external tasks. A REST API to deploy and start them. Timers, messages and subprocesses. A UI for operations and tasks. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 
@@ -57,6 +57,8 @@ You need Rust 1.85 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
 
 The engine itself has no start page. It answers at `/health/live`, `/health/ready` and `/api/v1/info`, for example <http://localhost:8080/api/v1/info>.
 
+**Check a model** without PostgreSQL: `cargo run --bin agata -- check model.bpmn`, or an expression with `cargo run --bin agata -- feel '1 + 2'`. Options, exit codes and the JSON output are in [docs/cli.md](docs/cli.md).
+
 **Engine in Docker:** `docker compose -f deploy/docker-compose.yml --profile full up --build` builds and starts the engine and PostgreSQL. The engine does not serve the UI yet, so start the UI as in step 2.
 
 **Configuration:** copy `agata.example.toml` to `agata.toml`, or set environment variables such as `AGATA_DATABASE_URL`.
@@ -70,7 +72,7 @@ crates/agata-model     BPMN model and parser (pure, no I/O)
 crates/agata-feel      FEEL expressions (pure, no I/O)
 crates/agata-store-pg  PostgreSQL connection + embedded migrations
 crates/agata-engine    engine library (embeddable)
-crates/agata-server    `agata` binary: HTTP server (REST API and UI hosting planned)
+crates/agata-server    `agata` binary: HTTP server (REST API and UI hosting planned), `check` and `feel`
 migrations/            SQL schema
 web/                   React + TypeScript + Vite UI
 deploy/                Dockerfile, docker-compose
@@ -82,6 +84,7 @@ deploy/                Dockerfile, docker-compose
 - [02 – Requirements](docs/02-requirements.md)
 - [03 – Architecture](docs/03-architecture.md)
 - [04 – Design system](docs/04-design-system.md)
+- [Command line](docs/cli.md)
 - [Architecture Decision Records](docs/adr/README.md)
 
 ## Contributing
