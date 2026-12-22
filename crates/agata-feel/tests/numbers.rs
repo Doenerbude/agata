@@ -136,6 +136,8 @@ fn modulo_has_the_sign_of_the_divisor() {
         ("modulo(12, -5)", "-3"),
         ("modulo(-12, -5)", "-2"),
         ("modulo(10.1, 4.5)", "1.1"),
+        ("modulo(-10.1, 4.5)", "3.4"),
+        ("modulo(10.1, -4.5)", "-3.4"),
         ("modulo(10, 2)", "0"),
         ("modulo(3, 10)", "3"),
         ("modulo(dividend: -3, divisor: 10)", "7"),
@@ -242,4 +244,78 @@ fn number_reads_text_with_separators() {
         WarningKind::TypeMismatch,
         &[r#"number(1, null, ".")"#, r#"number("1", 1, ".")"#],
     );
+}
+
+#[test]
+fn zero_stays_zero_at_every_scale() {
+    let functions = [
+        "decimal",
+        "floor",
+        "ceiling",
+        "round up",
+        "round down",
+        "round half up",
+        "round half down",
+    ];
+    for function in functions {
+        for scale in [-1, -2, -6111] {
+            for zero in ["0", "1 - 1"] {
+                gives(&[(&format!("{function}({zero}, {scale})"), "0")]);
+            }
+        }
+    }
+}
+
+#[test]
+fn negative_scales_round_before_the_point() {
+    gives(&[
+        ("floor(1234.5, -2)", "1200"),
+        ("floor(-1234.5, -2)", "-1300"),
+        ("ceiling(1234.5, -2)", "1300"),
+        ("ceiling(-1234.5, -2)", "-1200"),
+        ("round up(1201, -2)", "1300"),
+        ("round up(-1201, -2)", "-1300"),
+        ("round down(1299, -2)", "1200"),
+        ("round down(-1299, -2)", "-1200"),
+        ("round half up(1250, -2)", "1300"),
+        ("round half up(-1250, -2)", "-1300"),
+        ("round half down(1250, -2)", "1200"),
+        ("round half down(-1250, -2)", "-1200"),
+        ("ceiling(1, -2)", "100"),
+        ("floor(-1, -2)", "-100"),
+    ]);
+}
+
+/// Results that lie next to the middle between two numbers of 34 digits.
+#[test]
+fn series_and_powers_next_to_a_tie() {
+    gives(&[
+        ("exp(5 * 10 ** -34)", "1.000000000000000000000000000000001"),
+        (
+            "exp(-1.5 * 10 ** -34)",
+            "0.9999999999999999999999999999999999",
+        ),
+        (
+            "(1 + 3 * 10 ** -33) ** 0.5",
+            "1.000000000000000000000000000000001",
+        ),
+        (
+            "log(1 - 10 ** -33)",
+            "-1.000000000000000000000000000000001 * 10 ** -33",
+        ),
+        ("4 ** 0.5", "2"),
+        // 1 / 3 has 34 digits, so the root is a little below 10.
+        ("1000 ** (1 / 3)", "9.999999999999999999999999999999998"),
+    ]);
+}
+
+#[test]
+fn a_number_with_a_fraction_is_neither_odd_nor_even() {
+    gives(&[
+        ("odd(-0.9999999999999999999999999999999999)", "false"),
+        ("even(-0.9999999999999999999999999999999999)", "false"),
+        ("even(-1.999999999999999999999999999999999)", "false"),
+        ("odd(-1.5)", "false"),
+        ("even(-2.5)", "false"),
+    ]);
 }

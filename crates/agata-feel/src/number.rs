@@ -71,6 +71,12 @@ impl Number {
         self.0.is_zero()
     }
 
+    /// Whether the number has no fraction.
+    pub(crate) fn is_integer(&self) -> bool {
+        // Without trailing zeros, a fraction shows in the scale.
+        self.is_zero() || self.0.fractional_digit_count() <= 0
+    }
+
     pub fn checked_add(&self, other: &Self) -> Option<Self> {
         if self.is_zero() {
             return Some(other.clone());

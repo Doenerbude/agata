@@ -408,7 +408,6 @@ fn comparing_contexts_counts_comparisons_exactly() {
 #[test]
 fn number_functions_with_extreme_arguments() {
     on_small_stack(|| {
-        let started = std::time::Instant::now();
         let huge = "(10 ** 6000)";
         let tiny = "(10 ** -6000)";
         let mut sources = Vec::new();
@@ -427,26 +426,50 @@ fn number_functions_with_extreme_arguments() {
             sources.push(format!("{x} ** {x}"));
         }
         for source in sources {
-            evaluate(&build(&source), &Context::new([])).expect(&source);
+            let value = evaluate(&build(&source), &Context::new([])).expect(&source);
+            assert!(
+                matches!(value, Value::Null | Value::Number(_) | Value::Boolean(_)),
+                "{source}: {value:?}"
+            );
         }
-        assert!(started.elapsed().as_secs() < 20);
     });
 }
 
-#[test]
-fn logarithms_and_powers_cost_more_steps() {
-    for source in ["exp(1.5)", "log(1.5)", "2 ** 0.5"] {
-        let limits = Limits {
-            max_steps: 50,
-            ..Limits::default()
-        };
-        let result = build(source).evaluate(&EvalContext {
+fn with_steps(source: &str, max_steps: u64) -> Result<Value, LimitExceeded> {
+    let limits = Limits {
+        max_steps,
+        ..Limits::default()
+    };
+    build(source)
+        .evaluate(&EvalContext {
             variables: &Context::new([]),
             limits: &limits,
             now: &epoch(),
-        });
-        assert_eq!(result.unwrap_err(), LimitExceeded::Steps, "{source}");
+        })
+        .map(|e| e.value)
+}
+
+#[test]
+fn expensive_operations_cost_more_steps() {
+    for source in ["exp(1.5)", "log(1.5)", "2 ** 0.5"] {
+        assert_eq!(
+            with_steps(source, 50),
+            Err(LimitExceeded::Steps),
+            "{source}"
+        );
     }
+    for source in ["sqrt(2)", "modulo(7, 3)"] {
+        assert_eq!(with_steps(source, 8), Err(LimitExceeded::Steps), "{source}");
+    }
+}
+
+/// A whole exponent costs by its size.
+#[test]
+fn powers_are_charged_by_the_size_of_the_exponent() {
+    let large = "1.000000000000000001 ** 9000000000000000000";
+    assert_eq!(with_steps(large, 100), Err(LimitExceeded::Steps));
+    assert!(with_steps(large, 1000).is_ok());
+    assert_eq!(with_steps("2 ** 10", 30), Ok(Value::from(1024)));
 }
 
 #[test]

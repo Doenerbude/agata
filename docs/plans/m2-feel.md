@@ -108,8 +108,8 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 - `modulo` has the sign of the divisor and is exact before it is rounded to 34 digits.
 - `abs` also takes durations. A number with a fraction is neither `odd` nor `even`.
 - `number` takes `null` for a separator it does not have; without a decimal separator a point is one.
-- `log`, `exp` and `**` with an exponent that is no `i64` integer cost 100 steps (20–50 µs in a release build).
-- They are computed with integers to 90 decimal places, without `f64`.
+- `log`, `exp` and `**` with an exponent that is no `i64` integer cost 100 steps, a whole exponent 4 steps for each of its bits, `sqrt` and `modulo` 10.
+- They are computed with integers to 120 decimal places, without `f64`.
 
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
