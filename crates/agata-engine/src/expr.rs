@@ -3,17 +3,21 @@
 //! [`compile_expressions`] turns the expression table of a
 //! [`CompiledProcess`] into a parallel table and reports every mistake in it
 //! (DEP-3, ADR-0036). The result evaluates gateway conditions, which are
-//! strict: nothing but `true` and `false` is accepted.
+//! strict: nothing but `true` and `false` is accepted, and typed targets
+//! (identifiers, priority, dates), which convert the result or fail.
 
 use std::collections::BTreeMap;
 
 use agata_feel::{
-    CompileError, CompileErrorKind, DefaultZone, EvalContext, Evaluated, Expr, LimitExceeded,
-    Limits, Names, Now, TemporalError, Value, Variables, Warning,
+    CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
+    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, TemporalError, Value, Variables, Warning,
+    WarningKind,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
+use agata_model::identifier::{self, IdentifierError};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
+use jiff::Timestamp;
 
 use crate::Clock;
 
@@ -30,17 +34,27 @@ pub struct ExprOptions {
     pub max_total_source: usize,
     /// Errors reported before `too-many-diagnostics`.
     pub max_diagnostics: usize,
-    /// The zone of `now()` and `today()`; UTC by default (ADR-0042).
+    /// The zone of `now()` and `today()`, and of dates without an offset or
+    /// zone; UTC by default (ADR-0042).
     pub default_zone: DefaultZone,
+    /// Longest identifier in bytes; by default as long as the parser allows
+    /// for a literal.
+    pub max_identifier_len: usize,
+    /// Most entries of an identifier list; by default as many as the parser
+    /// allows for a literal one.
+    pub max_list_items: usize,
 }
 
 impl Default for ExprOptions {
     fn default() -> Self {
+        let model = agata_model::Limits::default();
         Self {
             limits: Limits::default(),
             max_total_source: 1024 * 1024,
             max_diagnostics: 200,
             default_zone: DefaultZone::default(),
+            max_identifier_len: model.max_name_len,
+            max_list_items: model.max_list_items,
         }
     }
 }
@@ -63,6 +77,16 @@ pub struct CompiledExpressions {
     entries: Vec<CompiledExpression>,
     limits: Limits,
     default_zone: DefaultZone,
+    max_identifier_len: usize,
+    max_list_items: usize,
+}
+
+/// The result of a typed target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Typed<T> {
+    pub value: T,
+    /// Kept also on success, as for a [`Condition`].
+    pub warnings: Vec<Warning>,
 }
 
 /// The result of a gateway condition.
@@ -76,7 +100,7 @@ pub struct Condition {
 
 /// Why an expression has no usable result.
 ///
-/// The `Display` messages contain neither variable values nor expression text.
+/// The `Display` messages contain neither values nor expression text.
 /// The warnings contain names from the expression.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -88,6 +112,24 @@ pub enum ExprError {
         expected: &'static str,
         found: &'static str,
         /// Why parts of the expression became `null`.
+        warnings: Vec<Warning>,
+    },
+    /// The result, or an entry of it, is not an identifier.
+    #[error("{problem}")]
+    Identifier {
+        problem: IdentifierError,
+        warnings: Vec<Warning>,
+    },
+    /// The entries of a field are more than the limit.
+    #[error("the list has more than {max} entries")]
+    TooManyEntries { max: usize, warnings: Vec<Warning> },
+    /// A number or text that is not a priority.
+    #[error("the priority is not a whole number from {} to {}", i32::MIN, i32::MAX)]
+    InvalidPriority { warnings: Vec<Warning> },
+    /// A text or date that names no instant Agata can store.
+    #[error("{problem}")]
+    InvalidDate {
+        problem: TemporalError,
         warnings: Vec<Warning>,
     },
     /// JUEL, which is not translated to FEEL yet (ADR-0039).
@@ -112,7 +154,11 @@ impl ExprError {
     /// The warnings of the evaluation; empty if it did not get that far.
     pub fn warnings(&self) -> &[Warning] {
         match self {
-            Self::WrongType { warnings, .. } => warnings,
+            Self::WrongType { warnings, .. }
+            | Self::Identifier { warnings, .. }
+            | Self::TooManyEntries { warnings, .. }
+            | Self::InvalidPriority { warnings }
+            | Self::InvalidDate { warnings, .. } => warnings,
             _ => &[],
         }
     }
@@ -147,11 +193,181 @@ impl CompiledExpressions {
         let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
         match value {
             Value::Boolean(holds) => Ok(Condition { holds, warnings }),
-            other => Err(ExprError::WrongType {
-                expected: "boolean",
-                found: other.type_name(),
-                warnings,
+            other => Err(wrong_type("boolean", &other, warnings)),
+        }
+    }
+
+    /// Evaluates an identifier: a topic, assignee, key, reference or tenant.
+    /// It passes the same rule as a literal one ([`identifier::check`]).
+    /// Literals go through here too.
+    ///
+    /// An evaluated value is untrusted data: the rule says nothing about what
+    /// it may name. The caller must authorize a tenant before any lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`ExprError::WrongType`] for any result but a string,
+    /// [`ExprError::Identifier`] for a string that breaks the rule; the other
+    /// variants if there is no result at all.
+    pub fn identifier(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Typed<String>, ExprError> {
+        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        match value {
+            Value::String(text) => match identifier::check(&text, self.max_identifier_len) {
+                Ok(checked) => Ok(Typed {
+                    value: checked.to_owned(),
+                    warnings,
+                }),
+                Err(problem) => Err(ExprError::Identifier { problem, warnings }),
+            },
+            other => Err(wrong_type("string", &other, warnings)),
+        }
+    }
+
+    /// Evaluates the candidates of one field, which has one expression per
+    /// entry of the model. Each may name several: a list of strings, or a
+    /// string that is split at commas, as Camunda 7 does. Every entry passes
+    /// the rule of [`identifier`](Self::identifier), and all of them share
+    /// [`ExprOptions::max_list_items`]. An empty list names nobody. The clock
+    /// is read once.
+    ///
+    /// The limits are per field: at most `max_list_items` expressions, at most
+    /// `max_list_items * (max_identifier_len + 1)` bytes in one string
+    /// (surrounding spaces count), and the warnings of at most one evaluation,
+    /// [`MAX_WARNINGS`] and a [`WarningKind::Truncated`] one.
+    ///
+    /// # Errors
+    ///
+    /// As [`identifier`](Self::identifier), and
+    /// [`ExprError::TooManyEntries`]. The error carries the warnings of the
+    /// expressions up to the failing one.
+    pub fn identifier_list(
+        &self,
+        ids: &[ExprId],
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Typed<Vec<String>>, ExprError> {
+        let max = self.max_list_items;
+        let mut warnings = FieldWarnings::default();
+        if ids.len() > max {
+            return Err(EntryError::TooMany.into_error(max, warnings.finish()));
+        }
+        let instant = clock.now();
+        let mut entries = Vec::new();
+        for &id in ids {
+            let evaluated = self.evaluate_at(id, variables, instant)?;
+            warnings.extend(evaluated.warnings);
+            if let Err(problem) = self.add_entries(&evaluated.value, &mut entries) {
+                return Err(problem.into_error(max, warnings.finish()));
+            }
+        }
+        Ok(Typed {
+            value: entries,
+            warnings: warnings.finish(),
+        })
+    }
+
+    /// Appends the identifiers that `value` names to `entries`, which never
+    /// gets longer than `max_list_items`.
+    fn add_entries(&self, value: &Value, entries: &mut Vec<String>) -> Result<(), EntryError> {
+        let mut add = |text: &str| {
+            if entries.len() >= self.max_list_items {
+                return Err(EntryError::TooMany);
+            }
+            let checked =
+                identifier::check(text, self.max_identifier_len).map_err(EntryError::Identifier)?;
+            entries.push(checked.to_owned());
+            Ok(())
+        };
+        match value {
+            Value::String(text) => {
+                let max_bytes = self
+                    .max_list_items
+                    .saturating_mul(self.max_identifier_len.saturating_add(1));
+                if text.len() > max_bytes {
+                    return Err(EntryError::TooMany);
+                }
+                // Lazy: an error from `add` ends the splitting.
+                let mut parts = text
+                    .split(',')
+                    .filter(|part| !part.trim().is_empty())
+                    .peekable();
+                if parts.peek().is_none() {
+                    return Err(EntryError::Identifier(IdentifierError::Empty));
+                }
+                parts.try_for_each(add)
+            }
+            Value::List(list) => list.items().iter().try_for_each(|item| match item {
+                Value::String(text) => add(text),
+                other => Err(EntryError::WrongType(other.type_name())),
             }),
+            other => Err(EntryError::WrongType(other.type_name())),
+        }
+    }
+
+    /// Evaluates a priority: a whole number, or a text of one, that fits the
+    /// `integer` columns of the database.
+    ///
+    /// # Errors
+    ///
+    /// [`ExprError::WrongType`] for any result but a number and a string,
+    /// [`ExprError::InvalidPriority`] for one that is no such number; the
+    /// other variants if there is no result at all.
+    pub fn priority(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Typed<i32>, ExprError> {
+        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let priority = match &value {
+            Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
+            Value::String(text) => text.trim().parse().ok(),
+            other => return Err(wrong_type("number", other, warnings)),
+        };
+        match priority {
+            Some(value) => Ok(Typed { value, warnings }),
+            None => Err(ExprError::InvalidPriority { warnings }),
+        }
+    }
+
+    /// Evaluates a due or follow-up date: a date and time, a date, or their
+    /// ISO 8601 text. A date is its midnight, and a value without an offset
+    /// or zone is in the default zone (ADR-0042).
+    ///
+    /// # Errors
+    ///
+    /// [`ExprError::WrongType`] for a result of another type,
+    /// [`ExprError::InvalidDate`] for a text that is no date, or a date before
+    /// year 1 (UTC) or after [`Timestamp::MAX`]; the other variants if there
+    /// is no result at all.
+    pub fn timestamp(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Typed<Timestamp>, ExprError> {
+        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let date_time = match &value {
+            Value::DateTime(date_time) => Ok(date_time.clone()),
+            Value::Date(date) => Ok(date.midnight()),
+            Value::String(text) => text.trim().parse::<DateTime>(),
+            other => return Err(wrong_type("date and time", other, warnings)),
+        };
+        let timestamp = date_time.and_then(|date_time| {
+            date_time
+                .unix_time(&self.default_zone)
+                .and_then(|(seconds, nanos)| Timestamp::new(seconds, nanos).ok())
+                .filter(|timestamp| *timestamp >= YEAR_ONE)
+                .ok_or(TemporalError::OutOfRange)
+        });
+        match timestamp {
+            Ok(value) => Ok(Typed { value, warnings }),
+            Err(problem) => Err(ExprError::InvalidDate { problem, warnings }),
         }
     }
 
@@ -163,13 +379,21 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         clock: &dyn Clock,
     ) -> Result<Evaluated, ExprError> {
+        self.evaluate_at(id, variables, clock.now())
+    }
+
+    fn evaluate_at(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        instant: Timestamp,
+    ) -> Result<Evaluated, ExprError> {
         match self.get(id).ok_or(ExprError::NoSuchExpression(id))? {
             CompiledExpression::Literal(text) => Ok(Evaluated {
                 value: Value::from(text.as_str()),
                 warnings: Vec::new(),
             }),
             CompiledExpression::Feel(expr) => {
-                let instant = clock.now();
                 let now = Now::new(
                     instant.as_second(),
                     instant.subsec_nanosecond(),
@@ -185,6 +409,67 @@ impl CompiledExpressions {
             CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
             CompiledExpression::Failed => Err(ExprError::NotCompiled),
         }
+    }
+}
+
+/// 0001-01-01T00:00:00Z, the earliest date that is accepted (ADR-0047).
+const YEAR_ONE: Timestamp = Timestamp::constant(-62_135_596_800, 0);
+
+/// The warnings of several evaluations, limited like those of one.
+#[derive(Default)]
+struct FieldWarnings {
+    kept: Vec<Warning>,
+    /// Appended at the end, if any warning was dropped.
+    truncated: Option<Warning>,
+}
+
+impl FieldWarnings {
+    fn extend(&mut self, warnings: Vec<Warning>) {
+        for warning in warnings {
+            if warning.kind != WarningKind::Truncated && self.kept.len() < MAX_WARNINGS {
+                self.kept.push(warning);
+            } else {
+                self.truncated.get_or_insert_with(|| Warning {
+                    kind: WarningKind::Truncated,
+                    span: warning.span,
+                    message: "there are more warnings".to_owned(),
+                });
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<Warning> {
+        self.kept.extend(self.truncated);
+        self.kept
+    }
+}
+
+/// Why a value adds no entries to a list of identifiers.
+enum EntryError {
+    TooMany,
+    WrongType(&'static str),
+    Identifier(IdentifierError),
+}
+
+impl EntryError {
+    fn into_error(self, max: usize, warnings: Vec<Warning>) -> ExprError {
+        match self {
+            Self::TooMany => ExprError::TooManyEntries { max, warnings },
+            Self::WrongType(found) => ExprError::WrongType {
+                expected: "string or a list of strings",
+                found,
+                warnings,
+            },
+            Self::Identifier(problem) => ExprError::Identifier { problem, warnings },
+        }
+    }
+}
+
+fn wrong_type(expected: &'static str, found: &Value, warnings: Vec<Warning>) -> ExprError {
+    ExprError::WrongType {
+        expected,
+        found: found.type_name(),
+        warnings,
     }
 }
 
@@ -234,6 +519,8 @@ pub fn compile_expressions(
         entries,
         limits: options.limits.clone(),
         default_zone: options.default_zone.clone(),
+        max_identifier_len: options.max_identifier_len,
+        max_list_items: options.max_list_items,
     };
     (compiled, report.finish())
 }
