@@ -1,0 +1,350 @@
+//! Evaluated identifiers, priorities and dates (ENG-12, NFR-15; ADR-0036
+//! point 5, ADR-0042).
+
+use agata_engine::clock::ManualClock;
+use agata_engine::expr::{CompiledExpressions, ExprError, ExprOptions, Typed, compile_expressions};
+use agata_feel::{Context, List, Value, WarningKind};
+use agata_model::expr::{Dialect, ExprId};
+use agata_model::identifier::IdentifierError;
+use agata_model::{ParseOptions, parse_bpmn};
+use jiff::Timestamp;
+
+fn xml(text: &str) -> String {
+    text.chars()
+        .map(|c| format!("&#{};", u32::from(c)))
+        .collect()
+}
+
+fn model(assignee: &str) -> String {
+    format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:agata="http://agata.dev/schema/1.0/bpmn">
+<bpmn:process id="P" isExecutable="true">
+<bpmn:startEvent id="S"/>
+<bpmn:userTask id="T" agata:assignee="{}"/>
+</bpmn:process>
+</bpmn:definitions>"#,
+        xml(assignee)
+    )
+}
+
+/// The table of a process whose only expression is the value field `source`.
+fn table_with(source: &str, options: &ExprOptions) -> CompiledExpressions {
+    let parsed = parse_bpmn(model(source).as_bytes(), &ParseOptions::default()).expect("valid");
+    assert_eq!(parsed.processes[0].expressions.len(), 1);
+    compile_expressions(&parsed.processes[0], options).0
+}
+
+fn table(source: &str) -> CompiledExpressions {
+    table_with(source, &ExprOptions::default())
+}
+
+fn clock() -> ManualClock {
+    ManualClock::new("2026-01-15T12:00:00Z".parse().expect("a timestamp"))
+}
+
+fn with(value: impl Into<Value>) -> Context {
+    Context::new([("x".into(), value.into())])
+}
+
+fn list(items: &[&str]) -> Value {
+    Value::List(List::new(items.iter().map(|s| Value::from(*s))))
+}
+
+fn identifier(source: &str, value: impl Into<Value>) -> Result<String, ExprError> {
+    table(source)
+        .identifier(ExprId(0), &with(value), &clock())
+        .map(|typed| typed.value)
+}
+
+fn candidates(source: &str, value: impl Into<Value>) -> Result<Vec<String>, ExprError> {
+    table(source)
+        .identifier_list(ExprId(0), &with(value), &clock())
+        .map(|typed| typed.value)
+}
+
+fn priority(source: &str, value: impl Into<Value>) -> Result<i32, ExprError> {
+    table(source)
+        .priority(ExprId(0), &with(value), &clock())
+        .map(|typed| typed.value)
+}
+
+fn instant(source: &str, value: impl Into<Value>) -> Result<Timestamp, ExprError> {
+    table(source)
+        .timestamp(ExprId(0), &with(value), &clock())
+        .map(|typed| typed.value)
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().expect("a timestamp")
+}
+
+fn problem(result: Result<impl std::fmt::Debug, ExprError>) -> IdentifierError {
+    match result {
+        Err(ExprError::Identifier { problem, .. }) => problem,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn found(result: Result<impl std::fmt::Debug, ExprError>) -> &'static str {
+    match result {
+        Err(ExprError::WrongType { found, .. }) => found,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_evaluated_identifier_is_returned_like_a_literal() {
+    assert_eq!(identifier("=x", " demo ").unwrap(), "demo");
+    assert_eq!(identifier("demo", 0).unwrap(), "demo");
+}
+
+/// NFR-15: a literal and an evaluated value are accepted or rejected by the
+/// same rule.
+#[test]
+fn literals_and_values_follow_one_rule() {
+    let long = "a".repeat(1025);
+    let longest = "a".repeat(1024);
+    for text in [
+        "demo",
+        "a b",
+        "Ärger",
+        "a\u{202E}b",
+        "a\u{200B}",
+        "a\u{AD}b",
+        "a\u{2028}b",
+        "a\u{85}b",
+        &long,
+        &longest,
+    ] {
+        let literal = parse_bpmn(model(text).as_bytes(), &ParseOptions::default()).is_ok();
+        let evaluated = identifier("=x", text).is_ok();
+        assert_eq!(literal, evaluated, "{}", text.escape_unicode());
+    }
+}
+
+#[test]
+fn a_bad_identifier_is_an_error_without_the_value() {
+    let result = identifier("=x", "sec\u{202E}ret");
+    let message = result.as_ref().unwrap_err().to_string();
+    assert_eq!(
+        message,
+        "the identifier has control or invisible characters"
+    );
+    assert_eq!(problem(result), IdentifierError::UnsafeCharacter);
+    assert_eq!(problem(identifier("=x", " ")), IdentifierError::Empty);
+    assert_eq!(
+        problem(identifier("=x", "a".repeat(1025).as_str())),
+        IdentifierError::TooLong { max: 1024 }
+    );
+}
+
+#[test]
+fn the_identifier_limit_is_an_option() {
+    let options = ExprOptions {
+        max_identifier_len: 3,
+        ..ExprOptions::default()
+    };
+    for source in ["=\"abcd\"", "abcd"] {
+        let result = table_with(source, &options).identifier(ExprId(0), &with(0), &clock());
+        assert_eq!(problem(result), IdentifierError::TooLong { max: 3 });
+    }
+}
+
+#[test]
+fn an_identifier_must_be_a_string() {
+    assert_eq!(found(identifier("=x", Value::Null)), "null");
+    assert_eq!(found(identifier("=x", 1)), "number");
+    assert_eq!(found(identifier("=x", true)), "boolean");
+    assert_eq!(found(identifier("=x", list(&["a"]))), "list");
+    let error = identifier("=typo", 0).unwrap_err();
+    assert_eq!(error.warnings()[0].kind, WarningKind::UnknownVariable);
+}
+
+#[test]
+fn warnings_are_kept_on_success() {
+    let Typed { value, warnings } = table("=if typo = 1 then \"a\" else \"b\"")
+        .identifier(ExprId(0), &with(0), &clock())
+        .unwrap();
+    assert_eq!(value, "b");
+    assert_eq!(warnings[0].kind, WarningKind::UnknownVariable);
+}
+
+/// ADR-0036 point 5: the source is never used as the value.
+#[test]
+fn an_expression_without_a_result_never_yields_its_source() {
+    let juel = table("${demo}");
+    let error = juel.identifier(ExprId(0), &with(0), &clock()).unwrap_err();
+    assert!(matches!(error, ExprError::NotTranslated), "{error:?}");
+    assert!(matches!(
+        juel.identifier_list(ExprId(0), &with(0), &clock()),
+        Err(ExprError::NotTranslated)
+    ));
+    assert!(matches!(
+        table("=demo +").identifier(ExprId(0), &with(0), &clock()),
+        Err(ExprError::NotCompiled)
+    ));
+    assert!(matches!(
+        table("=demo +").priority(ExprId(0), &with(0), &clock()),
+        Err(ExprError::NotCompiled)
+    ));
+    let parsed = parse_bpmn(model("${demo}").as_bytes(), &ParseOptions::default()).unwrap();
+    assert_eq!(parsed.processes[0].expressions[0].dialect, Dialect::Juel);
+}
+
+/// As in Camunda 7: a list, or a string that is split at commas.
+#[test]
+fn candidates_are_a_list_or_a_comma_separated_string() {
+    assert_eq!(candidates("=x", list(&["a", " b "])).unwrap(), ["a", "b"]);
+    assert_eq!(candidates("=x", "a, b,,").unwrap(), ["a", "b"]);
+    assert_eq!(candidates("=x", list(&["a,b"])).unwrap(), ["a,b"]);
+    assert_eq!(candidates("sales", 0).unwrap(), ["sales"]);
+    assert!(candidates("=x", list(&[])).unwrap().is_empty());
+}
+
+#[test]
+fn every_candidate_is_checked() {
+    for value in [list(&["a", "b\u{202E}"]), Value::from("a,b\u{202E}")] {
+        assert_eq!(
+            problem(candidates("=x", value)),
+            IdentifierError::UnsafeCharacter
+        );
+    }
+    for value in [list(&["a", " "]), Value::from(" , "), Value::from("")] {
+        assert_eq!(problem(candidates("=x", value)), IdentifierError::Empty);
+    }
+    assert_eq!(found(candidates("=x", Value::Null)), "null");
+    assert_eq!(found(candidates("=x", 1)), "number");
+    assert_eq!(found(candidates("=[\"a\", 1]", 0)), "number");
+    assert_eq!(found(candidates("=[\"a\", null]", 0)), "null");
+}
+
+/// NFR-15: as many entries as a literal list may have.
+#[test]
+fn the_number_of_candidates_is_limited() {
+    let text = |n| vec!["a"; n].join(",");
+    assert_eq!(candidates("=x", text(256).as_str()).unwrap().len(), 256);
+    for value in [Value::from(text(257).as_str()), list(&vec!["a"; 257])] {
+        assert!(matches!(
+            candidates("=x", value),
+            Err(ExprError::TooManyEntries { max: 256, .. })
+        ));
+    }
+}
+
+#[test]
+fn a_priority_is_a_whole_number() {
+    assert_eq!(priority("=x", 7).unwrap(), 7);
+    assert_eq!(priority("=x", " -7 ").unwrap(), -7);
+    assert_eq!(priority("50", 0).unwrap(), 50);
+    assert_eq!(priority("=2.5 * 2", 0).unwrap(), 5);
+    assert_eq!(priority("=10.0", 0).unwrap(), 10);
+    assert_eq!(priority("=x", i64::from(i32::MIN)).unwrap(), i32::MIN);
+    assert_eq!(priority("=x", i64::from(i32::MAX)).unwrap(), i32::MAX);
+}
+
+#[test]
+fn a_priority_of_the_wrong_type_is_an_error() {
+    assert_eq!(found(priority("=x", Value::Null)), "null");
+    assert_eq!(found(priority("=x", true)), "boolean");
+    assert_eq!(found(priority("=x", list(&["1"]))), "list");
+    for result in [
+        priority("=1.5", 0),
+        priority("=x", i64::from(i32::MAX) + 1),
+        priority("=x", "high"),
+        priority("=x", "1.0"),
+        priority("=x", ""),
+        priority("high", 0),
+    ] {
+        match result {
+            Err(error @ ExprError::InvalidPriority { .. }) => assert_eq!(
+                error.to_string(),
+                "the priority is not a whole number from -2147483648 to 2147483647"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_date_is_a_date_time_or_iso_8601_text() {
+    let expected = at("2026-02-01T09:00:00Z");
+    for source in [
+        "2026-02-01T10:00:00+01:00",
+        "=\"2026-02-01T09:00:00Z\"",
+        "=date and time(\"2026-02-01T09:00:00Z\")",
+        "=date and time(\"2026-02-01T10:00:00@Europe/Berlin\")",
+    ] {
+        assert_eq!(instant(source, 0).unwrap(), expected, "{source}");
+    }
+    assert_eq!(
+        instant("=now() + duration(\"P1D\")", 0).unwrap(),
+        at("2026-01-16T12:00:00Z")
+    );
+}
+
+/// ADR-0042: a value without an offset or zone is in the default zone.
+#[test]
+fn a_local_date_is_in_the_default_zone() {
+    let berlin = ExprOptions {
+        default_zone: "Europe/Berlin".parse().unwrap(),
+        ..ExprOptions::default()
+    };
+    for (source, expected) in [
+        ("2026-02-01T10:00:00", "2026-02-01T09:00:00Z"),
+        ("2026-02-01", "2026-01-31T23:00:00Z"),
+        ("=date(\"2026-07-01\")", "2026-06-30T22:00:00Z"),
+        (
+            "=date and time(\"2026-02-01T10:00:00\")",
+            "2026-02-01T09:00:00Z",
+        ),
+        // A skipped time moves forward (ADR-0035).
+        ("2026-03-29T02:30:00", "2026-03-29T01:30:00Z"),
+    ] {
+        let result = table_with(source, &berlin).timestamp(ExprId(0), &with(0), &clock());
+        assert_eq!(result.unwrap().value, at(expected), "{source}");
+    }
+    assert_eq!(
+        instant("2026-02-01T10:00:00", 0).unwrap(),
+        at("2026-02-01T10:00:00Z")
+    );
+}
+
+#[test]
+fn a_date_of_the_wrong_type_is_an_error() {
+    assert_eq!(found(instant("=x", Value::Null)), "null");
+    assert_eq!(found(instant("=x", 1_700_000_000)), "number");
+    assert_eq!(found(instant("=time(\"10:00:00Z\")", 0)), "time");
+    assert_eq!(
+        found(instant("=duration(\"P1D\")", 0)),
+        "days and time duration"
+    );
+}
+
+/// The calendar of FEEL ends later than that of a timestamp.
+#[test]
+fn an_unusable_date_is_an_error_without_the_value() {
+    for (source, message) in [
+        ("tomorrow", "not a valid date, time or duration"),
+        ("2026-02-30", "not a valid date, time or duration"),
+        ("10000-01-01", "the date, time or duration is out of range"),
+        (
+            "9999-12-31T23:59:59Z",
+            "the date, time or duration is out of range",
+        ),
+        (
+            "=date(\"9999-12-31\")",
+            "the date, time or duration is out of range",
+        ),
+    ] {
+        match instant(source, 0) {
+            Err(error @ ExprError::InvalidDate { .. }) => {
+                assert_eq!(error.to_string(), message, "{source}");
+            }
+            other => panic!("{source}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        instant("9999-12-30T00:00:00Z", 0).unwrap().to_string(),
+        "9999-12-30T00:00:00Z"
+    );
+}

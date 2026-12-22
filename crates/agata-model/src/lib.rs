@@ -31,6 +31,7 @@ mod compile;
 pub mod diagnostics;
 pub mod expr;
 mod ext;
+pub mod identifier;
 pub mod model;
 pub mod options;
 mod xml;
