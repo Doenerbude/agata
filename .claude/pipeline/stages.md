@@ -18,6 +18,12 @@ Every pipeline skill (`/design`, `/feature`, `/fix`, `/review`, `/release`) read
   - **Session breaks** (ADR-0029). After APPROVE and after IMPLEMENT, if the plan has more than 3 steps, and always after FINAL: commit the state file and recommend `/clear` to the user. After APPROVE and IMPLEMENT, also give the exact command to continue, e.g. `/feature docs/plans/<slug>.md --from review`, and end the turn. If the user prefers to continue in the same session, do so. With `--auto`, do not stop; mention the break in the progress note.
   - Filter command output to the essentials (counts, errors), e.g. `grep -E "test result|FAILED|^error"`.
 - **Git.** Work on a branch (`feat/<slug>`, `fix/<slug>`, `design/<slug>` or `release/<version>`) created from an up-to-date `dev` (`git fetch`, then `origin/dev`); build on another branch only if the work depends on it. The working tree must be clean, otherwise ask. Commit after each green step, using the project's commit attribution. Pull requests go into `dev`; only a release goes from `dev` into `main`. Both change only through squash-merged pull requests with green CI (ADR-0040, `CONTRIBUTING.md`); never merge into them locally. Never push, open or merge a pull request, tag or rewrite history without the user's explicit yes.
+- **Tickets** (ADR-0041). One problem = one GitHub issue = one pull request.
+  - Every pipeline run that changes files has exactly one issue. Pass its number to every agent in the brief.
+  - Every agent ends its run with one comment on the issue: what it did, 1–2 sentences, e.g. `gh issue comment <n> --body "**code-reviewer:** Reviewed the parser change, 1 major finding."`. The orchestrator does the same for work it did itself. No findings lists, logs or reports in comments.
+  - A separate problem found on the way (an existing bug, an open minor item) gets its own issue and is not fixed in the current branch. Must-fix findings about the current change belong to the current issue. Search the open issues first to avoid duplicates.
+  - The repository is public. Never write details of an unfixed vulnerability, secrets or personal data into an issue, comment or pull request. Report a vulnerability in released or merged code to the user only.
+  - Creating issues and commenting on them needs no extra yes. Pushing, pull requests and merging still do.
 - **ADRs.** Every significant decision gets its own ADR (ADR-0001). New ADRs start as `Proposed`; only the user sets them to `Accepted`. Pick the next free number from `docs/adr/README.md` at the time of writing, and check the open pull requests too. If two branches use the same number, the one merged later renumbers.
 - **Severity mapping.** "Must fix" means: reviewer `blocker`/`major`, security `critical`/`high`/`medium`, QA `critical`/`major`, devils-advocate `blocker`/`major`. Everything else is "minor".
 
@@ -28,8 +34,9 @@ With `--from`: read the state file, check out its branch, and go straight to the
 
 1. Derive a short `<slug>` from the request.
 2. Check `git status`, then create the branch.
-3. Read `CLAUDE.md`, `docs/adr/README.md`, and for milestones `docs/03-architecture.md` §12.
-4. Create the state file.
+3. Use the issue named in the request. Otherwise search the open issues for the problem, and create one if there is none: `gh issue create --title "<problem>" --body "<1–3 sentences>"`. If the request contains several independent problems, create one issue for each and ask which to start with.
+4. Read `CLAUDE.md`, `docs/adr/README.md`, and for milestones `docs/03-architecture.md` §12.
+5. Create the state file, with the issue number.
 
 ### PLAN
 Run **planner** with the request and the context (milestone row, related requirement IDs). Output: `docs/plans/<slug>.md` with a TDD test list, steps and ADR drafts. Parameter `split`: for work too big for one feature run, the plan instead splits it into features, each with its own scope, requirement IDs and order (the input for later `/feature` runs).
@@ -101,5 +108,5 @@ Run VERIFY and commit `<slug>: docs`.
    - the verdicts
    - the open minor items
    - the loop rounds per loop
-3. Commit the report.
-4. Tell the user what was delivered, the branch, the open items and the `Proposed` ADRs. Ask whether to accept the ADRs, and whether to push the branch and open a pull request into `dev`. Merge it only after a further yes and green CI.
+3. Commit the report. Create an issue for each open minor item worth fixing.
+4. Tell the user what was delivered, the branch, the open items and the `Proposed` ADRs. Ask whether to accept the ADRs, and whether to push the branch and open a pull request into `dev` with `Closes #<n>` in its body. Merge it only after a further yes and green CI.

@@ -20,6 +20,6 @@ Read `.claude/pipeline/stages.md` first and follow its ground rules. You are the
 | 3 | CHALLENGE | max 3 rounds. Always ask the experts that fit the topic. |
 | 4 | APPROVE | skipped with `--auto`. The user accepts or rejects each ADR. |
 | 5 | DOCS | only ADR index, architecture doc and requirements, where the decision changes them |
-| 6 | FINAL | the report lists the next commands, e.g. `/feature docs/plans/<slug>.md#feature-1` |
+| 6 | FINAL | After a `split`, create one issue per feature. The report lists them with the next commands, e.g. `/feature docs/plans/<slug>.md#feature-1` |
 
 No IMPLEMENT, REVIEW or QA stages. Prototype code from experiments may be written only under `spikes/<slug>/` and never merges into `crates/`.

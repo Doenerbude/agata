@@ -60,5 +60,6 @@ Specialists on demand: **bpmn-expert** (BPMN/DMN/FEEL semantics, Camunda behavio
 ## Conventions
 
 - Git: `feat/…` and `fix/…` branches start from `dev` and return to `dev` by pull request; `main` only receives releases from `dev`. Green CI, squash merges only; `main` and `dev` are protected (ADR-0040, `CONTRIBUTING.md`).
+- Tickets: one problem = one GitHub issue = one pull request (`Closes #<n>`), also for work outside the pipelines. Whoever did the work leaves a comment of 1–2 sentences on the issue. Never put details of an unfixed vulnerability there (ADR-0041).
 - Docs and code comments are in English. Requirement IDs (e.g. `ENG-9`) are cited in plans, tests and ADRs.
 - Commit messages: imperative mood; reference the milestone or requirement IDs where useful.
