@@ -22,7 +22,7 @@ Agata uses GitHub Actions (`.github/workflows/ci.yml`) on pushes to `main`, on p
 - Every pull request gets the same checks as a local run.
 - Rust uses the current stable toolchain, so a new clippy release can fail CI without a code change.
 - Pinned actions need manual (or Dependabot) updates.
-- Follow-up: macOS and ARM builds, a check of the declared `rust-version`, and a PostgreSQL service once store tests need one (M4). Branch rules: ADR-0031.
+- Follow-up: macOS and ARM builds, a check of the declared `rust-version`, and a PostgreSQL service once store tests need one (M4). Branch rules: ADR-0040.
 
 ## Alternatives considered
 
