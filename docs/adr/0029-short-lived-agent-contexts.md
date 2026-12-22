@@ -1,6 +1,6 @@
 # ADR-0029: Short-lived agent contexts and session breaks
 
-- **Status:** Accepted. Point 2 (one agent per step) is partly superseded by ADR-0043
+- **Status:** Accepted. Point 2 (one agent per step) is partly superseded by ADR-0043; the rules for pipelines are superseded by ADR-0045
 - **Date:** 2026-12-21
 - **Source:** Token analysis of the M1a and `/fix` session transcripts, requested by the project owner. Partly supersedes ADR-0027 (point 4: resume and `/clear` rules) and ADR-0026 (QA stage of `/fix`).
 

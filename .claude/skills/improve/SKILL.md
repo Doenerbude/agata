@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 **Idea or area:** $ARGUMENTS
 
-For things that work but could work better. Wrong behavior goes to `/fix`. This skill proposes; it changes no files.
+For things that work but could work better. Wrong behavior gets an issue with the label `bug` and goes to `/pipeline <issue>`. This skill proposes; it changes no files.
 
 **If the user names an idea:** check whether the problem is real and the proposed change is the right one. Then go on with the steps of `.claude/skills/create-ticket/SKILL.md`.
 

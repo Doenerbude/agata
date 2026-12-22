@@ -12,17 +12,17 @@
 
 One problem = one issue = one pull request. Create the issue first, unless it exists. Another problem you find on the way gets its own issue. A release is the exception: one issue, two pull requests.
 
-1. **Branch** from an up-to-date `dev`: `git fetch && git switch -c feat/<slug> --no-track origin/dev`.
+1. **Branch** from an up-to-date `dev`: `git fetch && git switch -c feat/issue-<n>-<slug> --no-track origin/dev`.
 
    | Prefix | Use |
    |---|---|
    | `feat/` | new behavior |
    | `fix/` | bugs and small changes |
-   | `design/` | decisions and ADRs, no production code |
+   | `doc/` | documentation, decisions and ADRs, no production code |
    | `chore/` | tooling, CI, dependencies |
    | `release/` | release preparation |
 
-2. **Commit** in small, green steps. Use the imperative mood, and cite requirement IDs or ADRs where useful.
+2. **Commit** in small, green steps. Use the imperative mood, and cite requirement IDs or ADRs where useful. Add an entry to `CHANGELOG.md` under `## [Unreleased]`.
 3. **Check locally** before pushing:
 
    ```sh
@@ -40,7 +40,7 @@ If `dev` moved in the meantime, run `git fetch && git merge origin/dev` on your 
 
 ### A release: `dev` → `main`
 
-1. Prepare it on `release/<version>` and merge that into `dev` like any other change.
+1. Prepare it on `release/<version>`: security scan, all tests including PostgreSQL, move the `Unreleased` entries in `CHANGELOG.md` to the version, set the version in `Cargo.toml` and `web/package.json`. Merge that into `dev` like any other change.
 2. Create a branch from `main` that has exactly the content of `dev`, and open the pull request:
 
    ```sh
