@@ -1,8 +1,10 @@
 //! The built-in functions (DMN 1.3 §10.3.4).
 
+mod contexts;
 mod lists;
 mod numbers;
 mod patterns;
+mod ranges;
 mod strings;
 mod text;
 
@@ -29,6 +31,9 @@ pub(crate) struct Call<'a> {
     pub(crate) now: &'a Now,
     pub(crate) limits: &'a Limits,
     pub(crate) steps: &'a mut Steps,
+    /// The result is a part of an argument. Nothing is built, so its size does
+    /// not count, as with `order.id` (ADR-0037).
+    pub(crate) selects: bool,
 }
 
 impl Call<'_> {
@@ -64,6 +69,8 @@ pub(crate) fn functions() -> impl Iterator<Item = &'static Function> {
         .chain(numbers::FUNCTIONS)
         .chain(patterns::FUNCTIONS)
         .chain(lists::FUNCTIONS)
+        .chain(contexts::FUNCTIONS)
+        .chain(ranges::FUNCTIONS)
 }
 
 static FUNCTIONS: &[Function] = &[
@@ -143,6 +150,34 @@ static FUNCTIONS: &[Function] = &[
         name: "today",
         signatures: &[Signature::required(&[])],
         run: |_, call| Ok(call.now.date_time().date().into()),
+    },
+    Function {
+        name: "day of year",
+        signatures: DATE,
+        run: |arguments, _| Ok(date_of(arguments)?.day_of_year().into()),
+    },
+    Function {
+        name: "day of week",
+        signatures: DATE,
+        run: |arguments, _| Ok(date_of(arguments)?.day_of_week().into()),
+    },
+    Function {
+        name: "month of year",
+        signatures: DATE,
+        run: |arguments, _| Ok(date_of(arguments)?.month_of_year().into()),
+    },
+    Function {
+        name: "week of year",
+        signatures: DATE,
+        run: |arguments, _| Ok(date_of(arguments)?.week_of_year().into()),
+    },
+    Function {
+        name: "is",
+        signatures: &[Signature::required(&["value1", "value2"])],
+        run: |arguments, call| match arguments {
+            [a, b] => Ok(call.steps.identical(a, b)?.into()),
+            _ => Err(Failure::TYPE),
+        },
     },
     Function {
         name: "string",
@@ -253,6 +288,7 @@ static FUNCTIONS: &[Function] = &[
     },
 ];
 
+const DATE: &[Signature] = &[Signature::required(&["date"])];
 const MATCH: &[Signature] = &[Signature::required(&["string", "match"])];
 
 /// Why named arguments fit no signature.
@@ -279,6 +315,11 @@ pub(crate) fn order<'a>(
         if names[..i].contains(&name) {
             return Err(NameError::Repeated(name));
         }
+    }
+    // Two signatures may have the same names, as `before(point, range)` and
+    // `before(range, point)`. Then the written order tells which one is meant.
+    if signatures.iter().any(|s| s.parameters == names) {
+        return Ok((0..names.len()).collect());
     }
     let mut missing = None;
     for signature in signatures {
@@ -358,6 +399,12 @@ impl Failure {
     const NO_VALUE: Self = Self::Null(Reason {
         kind: WarningKind::NoResult,
         reason: "has no value for these arguments",
+        advice: None,
+    });
+
+    const UNKNOWN_KEY: Self = Self::Null(Reason {
+        kind: WarningKind::UnknownKey,
+        reason: "found no such key in the context",
         advice: None,
     });
 
@@ -445,6 +492,14 @@ fn local_date(value: &Value) -> Result<Date, Failure> {
     }
 }
 
+/// The date of the only argument.
+fn date_of(arguments: &[Value]) -> Result<Date, Failure> {
+    match arguments {
+        [value] => local_date(value),
+        _ => Err(Failure::TYPE),
+    }
+}
+
 fn time_of(hour: &Value, minute: &Value, second: &Value, offset: &Value) -> Result<Value, Failure> {
     let offset = match offset {
         Value::Null => None,
@@ -515,8 +570,9 @@ mod tests {
 
     /// Signatures of one function may take the same number of arguments if
     /// `run` chooses by the types of the values. Named arguments get the order
-    /// of the first signature that has all names, so signatures with the same
-    /// names must list them in the same order.
+    /// of the signature that is written the same way, else of the first one that
+    /// has all names. So signatures with the same names must list them in the
+    /// same order, or have two names: then each order is one that is written.
     #[test]
     fn named_arguments_map_to_one_order() {
         for function in functions() {
@@ -525,7 +581,7 @@ mod tests {
                     let same_names = a.parameters.len() == b.parameters.len()
                         && a.parameters.iter().all(|p| b.parameters.contains(p));
                     assert!(
-                        !same_names || a.parameters == b.parameters,
+                        !same_names || a.parameters == b.parameters || a.parameters.len() == 2,
                         "{}",
                         function.name
                     );

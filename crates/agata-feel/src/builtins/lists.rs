@@ -246,13 +246,13 @@ const SUM_DIGITS_PER_STEP: usize = 16;
 
 /// A list under construction: paid for and weighed while it grows.
 #[derive(Default)]
-struct Items {
+pub(super) struct Items {
     items: Vec<Value>,
     weight: u64,
 }
 
 impl Items {
-    fn push(&mut self, item: &Value, call: &mut Call<'_>) -> Result<(), LimitExceeded> {
+    pub(super) fn push(&mut self, item: &Value, call: &mut Call<'_>) -> Result<(), LimitExceeded> {
         call.pay(1)?;
         self.weight = self.weight.saturating_add(item.weight());
         if self.weight.saturating_add(BASE_WEIGHT) > call.limits.max_value_weight {
@@ -270,7 +270,7 @@ impl From<Items> for Value {
 }
 
 /// The elements of an argument that must be a list.
-fn items(list: &Value) -> Result<&[Value], Failure> {
+pub(super) fn items(list: &Value) -> Result<&[Value], Failure> {
     match list {
         Value::List(list) => Ok(list.items()),
         Value::Null => Err(Failure::TYPE),
