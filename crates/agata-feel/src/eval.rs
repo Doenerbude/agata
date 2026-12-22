@@ -505,7 +505,7 @@ impl Evaluator<'_> {
                 }
                 let mut result = Ok(true);
                 // A lookup compares the key with up to this many keys of `b`.
-                let comparisons = b.entries().len().checked_ilog2().unwrap_or(0) as usize + 1;
+                let comparisons = b.entries().len().next_power_of_two().ilog2() as usize + 1;
                 for (key, a) in a.entries() {
                     self.pay(key.len().saturating_mul(comparisons))?;
                     let equal = match b.get(key) {
