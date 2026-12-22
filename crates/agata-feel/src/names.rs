@@ -1,13 +1,22 @@
 //! Names that are not a single identifier (ADR-0038 point 1).
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 /// The names an expression may use although they contain spaces or operator
 /// characters, such as `first name` or `a-b`. Plain identifiers need no entry.
 #[derive(Debug, Clone, Default)]
 pub struct Names {
-    /// First identifier → names starting with it, longest first.
-    by_first: BTreeMap<String, Vec<String>>,
+    /// First identifier → names starting with it.
+    by_first: BTreeMap<String, Group>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Group {
+    /// Longest first.
+    names: Vec<String>,
+    /// Total length of `names`, what looking at all of them costs.
+    bytes: u64,
 }
 
 impl Names {
@@ -21,16 +30,28 @@ impl Names {
 
     /// Adds a name. Whitespace runs count as one space.
     pub fn insert(&mut self, name: &str) {
+        self.add(name);
+    }
+
+    /// [`Self::insert`], returning the work this took.
+    pub(crate) fn add(&mut self, name: &str) -> u64 {
         let name = normalize(name);
         let first = identifier_len(&name);
         if first == 0 || first == name.len() {
-            return;
+            return 0;
         }
-        let list = self.by_first.entry(name[..first].to_owned()).or_default();
-        if !list.contains(&name) {
-            list.push(name);
-            list.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        let group = self.by_first.entry(name[..first].to_owned()).or_default();
+        let order = |n: &String| (Reverse(n.len()), n.as_str()).cmp(&(Reverse(name.len()), &name));
+        if let Err(at) = group.names.binary_search_by(order) {
+            group.bytes += name.len() as u64;
+            group.names.insert(at, name);
         }
+        group.bytes
+    }
+
+    /// The work of one [`Self::longest_match`] for `first`.
+    pub(crate) fn match_work(&self, first: &str) -> u64 {
+        self.by_first.get(first).map_or(0, |group| group.bytes)
     }
 
     /// The longest known name at the start of `text`, whose first identifier
@@ -38,6 +59,7 @@ impl Names {
     pub(crate) fn longest_match(&self, first: &str, text: &str) -> Option<(&str, usize)> {
         self.by_first
             .get(first)?
+            .names
             .iter()
             .find_map(|name| Some((name.as_str(), match_len(name, text)?)))
     }

@@ -14,6 +14,9 @@ pub struct Limits {
     /// Logical size in bytes of a string, list or context that the
     /// expression builds. Shared parts count every time.
     pub max_value_weight: u64,
+    /// Work to resolve names with spaces or operator characters while
+    /// compiling, in bytes of the known names that are looked at (ADR-0046).
+    pub max_name_work: u64,
 }
 
 impl Default for Limits {
@@ -24,6 +27,7 @@ impl Default for Limits {
             max_steps: 1_000_000,
             max_value_depth: 128,
             max_value_weight: 4 * 1024 * 1024,
+            max_name_work: 4 * 1024 * 1024,
         }
     }
 }

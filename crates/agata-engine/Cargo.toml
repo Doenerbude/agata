@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+agata-feel.workspace = true
+agata-model.workspace = true
 agata-store-pg.workspace = true
 jiff.workspace = true
 sqlx.workspace = true

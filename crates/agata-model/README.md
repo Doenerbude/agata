@@ -66,6 +66,11 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `conflicting-form-definition` | `formKey` and `formRef` are both set. |
 | `conflicting-assignment` | More than one assignee (`humanPerformer`, `camunda:assignee`). |
 | `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter or map entry is malformed. |
+| `feel-syntax` | A FEEL expression cannot be parsed. Like the other `feel-*` codes, reported by `agata_engine::expr::compile_expressions`, not by the parser. |
+| `feel-unknown-function` | A FEEL expression calls a function that does not exist. |
+| `feel-wrong-arguments` | A FEEL function gets a number of arguments it does not take. |
+| `feel-unsupported` | Valid FEEL that Agata does not support yet. |
+| `feel-limit` | A FEEL expression is too long or nested too deeply. |
 
 ## Known limitations
 

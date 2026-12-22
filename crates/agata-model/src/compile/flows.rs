@@ -5,7 +5,7 @@ use roxmltree::Node;
 
 use super::nodes::Graph;
 use super::process::{Context, NewExpression, add_expression};
-use super::{Sink, to_u32};
+use super::{Sink, text_of, to_u32};
 use crate::diagnostics::{Code, quote};
 use crate::expr::{ExprId, Owner, classify_condition};
 use crate::ext::vendor_attr;
@@ -246,12 +246,7 @@ fn compile_condition(
             "a condition with camunda:resource is not supported".into(),
         );
     }
-    let mut text = String::new();
-    let mut first = None;
-    for t in cond.children().filter(|n| n.is_text()) {
-        first.get_or_insert(t.range().start);
-        text.push_str(t.text().unwrap_or_default());
-    }
+    let (text, first) = text_of(cond);
     let (dialect, source, skip) =
         match classify_condition(&text, cond.attribute("language"), ctx.limits.max_expr_len) {
             Ok(v) => v,
