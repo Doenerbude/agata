@@ -43,7 +43,7 @@ Pipelines (shared rules and stages in `.claude/pipeline/stages.md`). Work with u
 - **`/review [target]`**: code-reviewer + security-scanner, findings only.
 - **`/release <version>`**: full security scan → full QA incl. E2E → docs + changelog → version bump.
 
-Also: **`/pipeline <issue>`** (picks `/fix`, `/feature` or `/design` for an issue and runs it), **`/decide <decision>`** (records one decision as an ADR), **`/create-ticket <idea>`** (scope check and devil's advocate before an issue), **`/improve [area]`** (ranked proposals, no code), **`/merge-queue`** (merges ready pull requests into `dev` after your yes).
+Also: **`/pipeline <issue>`** (picks `/fix`, `/feature` or `/design` for an issue and runs it), **`/autorun [issues]`** (works through small open issues unattended, one pull request each, never merges; ADR-0044), **`/decide <decision>`** (records one decision as an ADR), **`/create-ticket <idea>`** (scope check and devil's advocate before an issue), **`/improve [area]`** (ranked proposals, no code), **`/merge-queue`** (merges ready pull requests into `dev` after your yes).
 
 Which command: new behavior → `/feature`; wrong behavior → `/fix`; an open decision → `/design`; shipping → `/release`.
 
