@@ -12,6 +12,8 @@ use crate::value::{Bound, Value};
 /// repeat this work without limit, so long names are not free.
 const NAME_BYTES_PER_STEP: usize = 64;
 
+type Other = fn(&Value, &Value) -> Answer;
+
 /// The steps that are left.
 pub(crate) struct Steps(u64);
 
@@ -33,9 +35,33 @@ impl Steps {
         self.pay(name.len() / NAME_BYTES_PER_STEP)
     }
 
+    /// Pays for finding `key` among the sorted keys of a context with this many
+    /// entries: up to this many of them are compared with it.
+    pub(crate) fn pay_lookup(&mut self, key: &str, entries: usize) -> Result<(), LimitExceeded> {
+        let comparisons = entries.next_power_of_two().ilog2() as usize + 1;
+        self.pay(key.len().saturating_mul(comparisons))
+    }
+
     /// Equality (DMN 1.3 table 42): `null` equals only `null`; other values
     /// of different types are not comparable.
     pub(crate) fn equal(&mut self, a: &Value, b: &Value) -> Result<Answer, LimitExceeded> {
+        self.same(a, b, |a, b| match temporal::order(a, b) {
+            Some(order) => order.map(Ordering::is_eq).map_err(NoAnswer::Undecided),
+            None => Err(NoAnswer::Types),
+        })
+    }
+
+    /// The function `is`: the same type and the same value, not only the same
+    /// instant. It always has an answer.
+    pub(crate) fn identical(&mut self, a: &Value, b: &Value) -> Result<bool, LimitExceeded> {
+        // Two values of different types, or two temporal ones, which are small.
+        let answer = self.same(a, b, |a, b| Ok(a == b))?;
+        Ok(answer == Ok(true))
+    }
+
+    /// Compares by structure. `other` is for two temporal values and for values
+    /// of different types, except `null`.
+    fn same(&mut self, a: &Value, b: &Value, other: Other) -> Result<Answer, LimitExceeded> {
         self.pay(1)?;
         Ok(match (a, b) {
             (Value::Null, Value::Null) => Ok(true),
@@ -52,7 +78,7 @@ impl Steps {
                 }
                 let mut result = Ok(true);
                 for (a, b) in a.items().iter().zip(b.items()) {
-                    result = both(result, self.equal(a, b)?);
+                    result = both(result, self.same(a, b, other)?);
                     if result == Ok(false) {
                         break;
                     }
@@ -64,12 +90,10 @@ impl Steps {
                     return Ok(Ok(false));
                 }
                 let mut result = Ok(true);
-                // A lookup compares the key with up to this many keys of `b`.
-                let comparisons = b.entries().len().next_power_of_two().ilog2() as usize + 1;
                 for (key, a) in a.entries() {
-                    self.pay(key.len().saturating_mul(comparisons))?;
+                    self.pay_lookup(key, b.entries().len())?;
                     let equal = match b.get(key) {
-                        Some(b) => self.equal(a, b)?,
+                        Some(b) => self.same(a, b, other)?,
                         None => Ok(false),
                     };
                     result = both(result, equal);
@@ -80,22 +104,19 @@ impl Steps {
                 result
             }
             (Value::Range(a), Value::Range(b)) => {
-                let start = self.equal_bounds(a.start(), b.start())?;
-                let end = self.equal_bounds(a.end(), b.end())?;
+                let start = self.same_bounds(a.start(), b.start(), other)?;
+                let end = self.same_bounds(a.end(), b.end(), other)?;
                 both(start, end)
             }
-            _ => match temporal::order(a, b) {
-                Some(order) => order.map(Ordering::is_eq).map_err(NoAnswer::Undecided),
-                None => Err(NoAnswer::Types),
-            },
+            _ => other(a, b),
         })
     }
 
-    fn equal_bounds(&mut self, a: &Bound, b: &Bound) -> Result<Answer, LimitExceeded> {
+    fn same_bounds(&mut self, a: &Bound, b: &Bound, other: Other) -> Result<Answer, LimitExceeded> {
         match (a, b) {
             (Bound::Unbounded, Bound::Unbounded) => Ok(Ok(true)),
             (Bound::Included(a), Bound::Included(b)) | (Bound::Excluded(a), Bound::Excluded(b)) => {
-                self.equal(a, b)
+                self.same(a, b, other)
             }
             _ => Ok(Ok(false)),
         }
