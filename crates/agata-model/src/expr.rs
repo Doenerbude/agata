@@ -37,7 +37,9 @@ pub struct Expression {
     pub offset: u32,
     pub line: u32,
     /// 1-based column of `offset` in UTF-16 code units (approximate like
-    /// `offset`).
+    /// `offset`). Positions inside `source` are also approximate for line
+    /// breaks and `&#10;` in attributes: a parser turns the former into
+    /// spaces and the latter into a line break the document does not have.
     pub column: u32,
 }
 
