@@ -24,6 +24,15 @@ const SYMBOLS: &[&str] = &[
     ",", ":", ".", "@",
 ];
 
+/// The built-in names with spaces (ADR-0038 point 1), and whether each is only
+/// a name when `(` follows. Otherwise its words keep their meaning, so that
+/// `date and time` can be a conjunction of two variables.
+const SPACED: &[(&str, bool)] = &[
+    ("date and time", true),
+    ("time offset", false),
+    ("years and months duration", true),
+];
+
 #[derive(Debug)]
 pub(crate) struct LexError {
     pub(crate) span: Span,
@@ -79,6 +88,41 @@ impl<'s> Lexer<'s> {
         }
     }
 
+    /// The built-in name with spaces at `pos`, whose first identifier is
+    /// `first`, and the number of source bytes it covers.
+    ///
+    /// A gap between words is read once for each name that reaches it, so the
+    /// time stays linear in the length of the source.
+    fn built_in(&self, first: &str) -> Option<(&'static str, usize)> {
+        SPACED.iter().find_map(|&(name, only_call)| {
+            let mut words = name.split(' ');
+            if words.next() != Some(first) {
+                return None;
+            }
+            let mut ahead = Lexer {
+                source: self.source,
+                pos: self.pos + first.len(),
+            };
+            for word in words {
+                // An unclosed comment is reported when the lexer gets there.
+                ahead.skip_blank().ok()?;
+                let rest = ahead.rest();
+                if &rest[..identifier_len(rest)] != word {
+                    return None;
+                }
+                ahead.pos += word.len();
+            }
+            let len = ahead.pos - self.pos;
+            if only_call {
+                ahead.skip_blank().ok()?;
+                if !ahead.rest().starts_with('(') {
+                    return None;
+                }
+            }
+            Some((name, len))
+        })
+    }
+
     pub(crate) fn next(&mut self, names: &Names) -> Result<(Token, Span), LexError> {
         self.skip_blank()?;
         let start = self.pos;
@@ -110,6 +154,9 @@ impl<'s> Lexer<'s> {
             let identifier = &rest[..len];
             let (name, len) = names
                 .longest_match(identifier, rest)
+                .into_iter()
+                .chain(self.built_in(identifier))
+                .max_by_key(|&(_, len)| len)
                 .unwrap_or((identifier, len));
             self.pos += len;
             Token::Name(name.into())

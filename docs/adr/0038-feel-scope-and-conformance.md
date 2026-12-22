@@ -1,6 +1,6 @@
 # ADR-0038: FEEL scope of M2, name resolution, and conformance through the DMN TCK
 
-- **Status:** Accepted (confirmed by project owner 2026-12-22)
+- **Status:** Accepted (confirmed by project owner 2026-12-22). Note: since M2 feature 2, a function name with spaces, such as `date and time`, is only recognized before `(` (point 1), so that `date and time` stays a conjunction of two variables
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-12, DMN-2
 
