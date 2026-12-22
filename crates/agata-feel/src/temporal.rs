@@ -1,5 +1,6 @@
 //! FEEL dates and times (ENG-12, ADR-0035, ADR-0042).
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -37,6 +38,23 @@ pub(crate) fn duration(text: &str) -> Result<Value, TemporalError> {
         text.parse::<DaysTimeDuration>()?.into()
     } else {
         text.parse::<YearsMonthsDuration>()?.into()
+    })
+}
+
+/// What to do if two values of the same type cannot be compared.
+const ADD_ZONE: &str = "add an offset or zone";
+const SAME_ZONE: &str = "use a time with the same zone name";
+
+/// How two temporal values of the same type are ordered, or what to do if
+/// they cannot be (ADR-0042 points 2 to 4). `None` for any other pair.
+pub(crate) fn order(a: &Value, b: &Value) -> Option<Result<Ordering, &'static str>> {
+    Some(match (a, b) {
+        (Value::Date(a), Value::Date(b)) => Ok(a.0.cmp(&b.0)),
+        (Value::Time(a), Value::Time(b)) => a.order(b),
+        (Value::DateTime(a), Value::DateTime(b)) => a.order(b),
+        (Value::DaysTimeDuration(a), Value::DaysTimeDuration(b)) => Ok(a.0.cmp(&b.0)),
+        (Value::YearsMonthsDuration(a), Value::YearsMonthsDuration(b)) => Ok(a.0.cmp(&b.0)),
+        _ => return None,
     })
 }
 
@@ -108,6 +126,32 @@ impl Time {
         .ok()?;
         Some(Self { time, zone })
     }
+
+    /// Times with an offset compare as clock time minus offset, not wrapped
+    /// at midnight; otherwise only times in the same zone compare.
+    fn order(&self, other: &Self) -> Result<Ordering, &'static str> {
+        let clock = |time: &Self| time.time.duration_since(civil::Time::midnight());
+        let utc = |time: &Self| {
+            let offset = time.zone.fixed_offset()?;
+            clock(time).checked_sub(SignedDuration::from_secs(offset.seconds().into()))
+        };
+        if let (Some(a), Some(b)) = (utc(self), utc(other)) {
+            return Ok(a.cmp(&b));
+        }
+        // jiff's `==` takes aliases for the same zone.
+        let same_zone = match (&self.zone, &other.zone) {
+            (Zone::Local, Zone::Local) => true,
+            (Zone::Named(a), Zone::Named(b)) => a == b,
+            _ => false,
+        };
+        if same_zone {
+            Ok(clock(self).cmp(&clock(other)))
+        } else if self.zone.changes_offset() || other.zone.changes_offset() {
+            Err(SAME_ZONE)
+        } else {
+            Err(ADD_ZONE)
+        }
+    }
 }
 
 impl FromStr for Time {
@@ -140,6 +184,21 @@ pub struct DateTime {
 }
 
 impl DateTime {
+    /// The time since the start of 1970 UTC; `None` for a local value.
+    fn instant(&self) -> Option<SignedDuration> {
+        let offset = SignedDuration::from_secs(self.offset?.seconds().into());
+        self.local.duration_since(EPOCH).checked_sub(offset)
+    }
+
+    /// Local values compare by the calendar, others by instant.
+    fn order(&self, other: &Self) -> Result<Ordering, &'static str> {
+        match (self.instant(), other.instant()) {
+            (Some(a), Some(b)) => Ok(a.cmp(&b)),
+            (None, None) => Ok(self.local.cmp(&other.local)),
+            _ => Err(ADD_ZONE),
+        }
+    }
+
     /// The value that `zone` shows `instant` after the start of 1970 UTC.
     /// `None` if that is beyond the calendar, or if `zone` is local.
     fn at(instant: SignedDuration, zone: Zone) -> Option<Self> {
@@ -451,6 +510,27 @@ enum Zone {
     Local,
     Offset(Offset),
     Named(TimeZone),
+}
+
+impl Zone {
+    /// The offset that is always in force: a written one, or that of a zone
+    /// that never had a transition, such as `Etc/UTC`.
+    fn fixed_offset(&self) -> Option<Offset> {
+        match self {
+            Self::Offset(offset) => Some(*offset),
+            Self::Named(named) if !self.changes_offset() => {
+                Some(named.to_offset(Timestamp::UNIX_EPOCH))
+            }
+            Self::Local | Self::Named(_) => None,
+        }
+    }
+
+    fn changes_offset(&self) -> bool {
+        match self {
+            Self::Named(named) => named.preceding(Timestamp::MAX).next().is_some(),
+            Self::Local | Self::Offset(_) => false,
+        }
+    }
 }
 
 /// Zones are equal if they are written the same way. jiff's `==` also takes

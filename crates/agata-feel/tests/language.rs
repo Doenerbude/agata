@@ -549,3 +549,278 @@ fn years_and_months_duration_function() {
     let result = run_with("years and `months duration`", &variables);
     assert_eq!(result.value, Value::Boolean(true));
 }
+
+/// Each `source` is the given `true`, `false` or `null`; `null` comes with a
+/// warning, the rest without one.
+#[track_caller]
+fn answers(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, run(expected), "{source}");
+        assert_eq!(
+            result.warnings.is_empty(),
+            *expected != "null",
+            "{source}: {:?}",
+            result.warnings
+        );
+    }
+}
+
+/// Each `source` is `null`, and the warning says what to do.
+#[track_caller]
+fn undecided(advice: &str, sources: &[&str]) {
+    for source in sources {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        assert_eq!(result.warnings[0].kind, WarningKind::TypeMismatch);
+        let message = &result.warnings[0].message;
+        assert!(message.ends_with(advice), "{source}: {message}");
+    }
+}
+
+const ADD_ZONE: &str = "add an offset or zone";
+const SAME_ZONE: &str = "use a time with the same zone name";
+
+#[test]
+fn temporal_equality() {
+    answers(&[
+        (r#"@"2024-02-29" = date(2024, 2, 29)"#, "true"),
+        (r#"@"2024-02-29" != @"2024-03-01""#, "true"),
+        (r#"@"2024-02-29" = @"2024-03-01""#, "false"),
+        (r#"@"2024-01-01T10:00:00" = @"2024-01-01T10:00:00""#, "true"),
+        (
+            r#"@"2024-01-01T10:00:00" = @"2024-01-01T11:00:00""#,
+            "false",
+        ),
+        (
+            r#"@"2024-01-01T10:00:00+01:00" = @"2024-01-01T09:00:00Z""#,
+            "true",
+        ),
+        (
+            r#"@"2024-01-01T10:00:00+01:00" = @"2024-01-01T10:00:00@Europe/Paris""#,
+            "true",
+        ),
+        (
+            r#"@"2024-07-01T10:00:00+01:00" = @"2024-07-01T10:00:00@Europe/Paris""#,
+            "false",
+        ),
+        (
+            r#"@"9999-12-31T23:59:59Z" = @"9999-12-31T23:59:59Z""#,
+            "true",
+        ),
+        (
+            r#"@"9999-12-31T23:59:59-14:00" = @"9999-12-31T23:59:59+14:00""#,
+            "false",
+        ),
+        (r#"@"10:00:00" = @"10:00:00""#, "true"),
+        (r#"@"10:00:00" = @"10:00:01""#, "false"),
+        (r#"@"P1D" = @"PT24H""#, "true"),
+        (r#"@"P1D" != @"PT23H""#, "true"),
+        (r#"@"P1Y" = @"P12M""#, "true"),
+        (r#"@"P1Y" = @"P11M""#, "false"),
+        (r#"@"P1D" = null"#, "false"),
+        (r#"@"P1D" = @"P1M""#, "null"),
+        (r#"@"2024-01-01" = @"2024-01-01T00:00:00""#, "null"),
+        (r#"@"2024-01-01" != "2024-01-01""#, "null"),
+        (
+            r#"[@"2024-01-01", @"P1D"] = [@"2024-01-01", @"PT24H"]"#,
+            "true",
+        ),
+    ]);
+    // Different types have nothing to advise.
+    let result = run_with(r#"@"2024-01-01" = @"10:00:00""#, &Context::new([]));
+    assert_eq!(
+        result.warnings[0].message,
+        "cannot compare a date with a time"
+    );
+}
+
+#[test]
+fn times_with_an_offset_are_not_wrapped() {
+    answers(&[
+        (r#"@"23:30:00-01:00" < @"00:45:00Z""#, "false"),
+        (r#"@"23:30:00-01:00" > @"00:45:00Z""#, "true"),
+        (r#"@"23:30:00-01:00" = @"00:30:00Z""#, "false"),
+        (r#"@"00:30:00+01:00" < @"00:00:00Z""#, "true"),
+        (r#"@"10:00:00+01:00" = @"09:00:00Z""#, "true"),
+        (r#"@"00:01:00Z" = @"00:01:00@Etc/UTC""#, "true"),
+        (r#"@"05:00:00@Etc/GMT-5" = @"00:00:00@UTC""#, "true"),
+    ]);
+}
+
+#[test]
+fn times_in_zones_with_transitions() {
+    answers(&[
+        (
+            r#"@"10:00:00@Europe/Berlin" = @"10:00:00@Europe/Berlin""#,
+            "true",
+        ),
+        (
+            r#"@"10:00:00@Europe/Berlin" < @"11:00:00@Europe/Berlin""#,
+            "true",
+        ),
+        (
+            r#"@"10:00:00@Asia/Calcutta" = @"10:00:00@Asia/Kolkata""#,
+            "true",
+        ),
+        (
+            r#"@"11:00:00@Asia/Calcutta" > @"10:00:00@Asia/Kolkata""#,
+            "true",
+        ),
+    ]);
+    undecided(
+        SAME_ZONE,
+        &[
+            r#"@"10:00:00@Europe/Berlin" = @"09:00:00Z""#,
+            r#"@"10:00:00@Europe/Berlin" != @"10:00:00+01:00""#,
+            r#"@"10:00:00+01:00" < @"10:00:00@Europe/Berlin""#,
+            r#"@"10:00:00@Europe/Berlin" = @"10:00:00@Europe/Paris""#,
+            r#"@"10:00:00" = @"10:00:00@Europe/Berlin""#,
+        ],
+    );
+}
+
+#[test]
+fn temporal_order_ranges_and_in() {
+    for [low, middle, high] in [
+        ["2023-12-31", "2024-01-01", "2024-01-02"],
+        ["09:00:00", "10:00:00", "11:00:00"],
+        ["09:00:00Z", "11:00:00+01:00", "11:00:00Z"],
+        [
+            "2024-01-01T09:00:00",
+            "2024-01-01T10:00:00",
+            "2024-01-02T00:00:00",
+        ],
+        [
+            "2024-01-01T09:00:00Z",
+            "2024-01-01T11:00:00@Europe/Paris",
+            "2024-01-01T11:00:00Z",
+        ],
+        ["-P1D", "PT1H", "P1D"],
+        ["-P1M", "P1M", "P1Y"],
+    ] {
+        let [low, middle, high] = [low, middle, high].map(|text| format!("@\"{text}\""));
+        for (source, expected) in [
+            (format!("{low} < {middle}"), "true"),
+            (format!("{middle} <= {middle}"), "true"),
+            (format!("{middle} > {high}"), "false"),
+            (format!("{high} >= {middle}"), "true"),
+            (format!("{middle} between {low} and {high}"), "true"),
+            (format!("{high} between {low} and {middle}"), "false"),
+            (format!("{middle} in [{low}..{high}]"), "true"),
+            (format!("{low} in ({low}..{high}]"), "false"),
+            (format!("{middle} in < {high}"), "true"),
+            (format!("{middle} in [{low}, {middle}]"), "true"),
+            (format!("{middle} in [{low}, {high}]"), "false"),
+            (format!("{middle} in ({low}, {middle})"), "true"),
+            (format!("[{low}..{high}] = [{low}..{high}]"), "true"),
+        ] {
+            answers(&[(&source, expected)]);
+        }
+    }
+    answers(&[
+        (r#"@"P1D" < @"P1M""#, "null"),
+        (r#"@"2024-01-01" < @"2024-01-01T00:00:00""#, "null"),
+    ]);
+    let result = run_with(r#"[@"P1D"..@"P1M"]"#, &Context::new([]));
+    assert_eq!(result.value, Value::Null);
+}
+
+/// Deviation from DMN 1.3 and the TCK, which compare whole seconds
+/// (ADR-0042 point 2).
+#[test]
+fn fractions_of_a_second_count() {
+    answers(&[
+        (r#"@"10:00:00.5" = @"10:00:00""#, "false"),
+        (r#"@"10:00:00" < @"10:00:00.000000001""#, "true"),
+        (r#"@"10:00:00.5Z" > @"10:00:00Z""#, "true"),
+        (
+            r#"@"2024-01-01T10:00:00.5" = @"2024-01-01T10:00:00""#,
+            "false",
+        ),
+        (
+            r#"@"2024-01-01T10:00:00Z" < @"2024-01-01T10:00:00.1Z""#,
+            "true",
+        ),
+        (r#"@"PT1.5S" = @"PT1S""#, "false"),
+    ]);
+}
+
+#[test]
+fn mixed_local_and_zoned_is_null_with_a_warning() {
+    let local = r#"@"2024-01-01T10:00:00""#;
+    let zoned = r#"@"2024-01-01T10:00:00Z""#;
+    for source in [
+        "L = Z",
+        "Z != L",
+        "L < Z",
+        "Z in < L",
+        "Z in [L]",
+        "Z in (L)",
+        "[L] = [Z]",
+        "[1, [L]] = [1, [Z]]",
+        "{a: L} = {a: Z}",
+        "[[L]] in [[[Z]]]",
+        "[L] in [Z]",
+        "Z in [1, L]",
+        "Z in [L, null]",
+        "[1, L] = [\"a\", Z]",
+    ] {
+        let source = source.replace('L', local).replace('Z', zoned);
+        undecided(ADD_ZONE, &[&source]);
+    }
+    // Every comparison warns for itself.
+    for source in [
+        "L between Z and Z",
+        "Z in [L..L]",
+        "Z in [[L..null]]",
+        "Z in [[L..L]]",
+    ] {
+        let source = source.replace('L', local).replace('Z', zoned);
+        let result = run_with(&source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.message.ends_with(ADD_ZONE)),
+            "{source}: {:?}",
+            result.warnings
+        );
+    }
+    undecided(ADD_ZONE, &[r#"@"10:00:00" = @"10:00:00Z""#]);
+
+    // The reason does not stick to the next comparison.
+    let source = format!("[{local} = {zoned}, 1 = \"x\"]");
+    let result = run_with(&source, &Context::new([]));
+    let messages: Vec<_> = result.warnings.iter().map(|w| &*w.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "cannot compare a date and time with a date and time: add an offset or zone",
+            "cannot compare a number with a string",
+        ]
+    );
+
+    // A match wins; elements of another type are no match.
+    for (source, expected) in [
+        ("Z in [L, Z]", "true"),
+        ("Z in [[L..null], Z]", "true"),
+        ("Z in (L, Z)", "true"),
+        ("[L, 1] = [Z, 2]", "false"),
+        ("Z in [1, \"a\", @\"2024-01-01\"]", "false"),
+    ] {
+        let source = source.replace('L', local).replace('Z', zoned);
+        assert_eq!(run(&source), run(expected), "{source}");
+    }
+    answers(&[(r#"@"2024-01-01" in [1, "a", @"10:00:00"]"#, "false")]);
+
+    let source = format!("[{local}..{zoned}]");
+    let result = run_with(&source, &Context::new([]));
+    assert_eq!(result.value, Value::Null);
+    assert_eq!(
+        result.warnings[0].message,
+        "the bounds of a range cannot be compared: add an offset or zone"
+    );
+}

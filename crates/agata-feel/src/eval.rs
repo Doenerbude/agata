@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
 use crate::builtins::Function;
 use crate::limits::{LimitExceeded, Limits};
+use crate::temporal;
 use crate::value::{Bound, Context, List, Range, Value};
 
 /// Warnings kept per evaluation; further ones are dropped.
@@ -203,14 +204,14 @@ impl Evaluator<'_> {
             NodeKind::Compare(op, sides) => {
                 let left = self.eval(&sides.0)?;
                 let right = self.eval(&sides.1)?;
-                Ok(truth(self.compare(node, *op, &left, &right)?))
+                Ok(truth(self.compare(node, *op, &left, &right)?.ok()))
             }
             NodeKind::Between(parts) => {
                 let value = self.eval(&parts.0)?;
                 let low = self.eval(&parts.1)?;
                 let high = self.eval(&parts.2)?;
-                let above = self.compare(node, CompareOp::Ge, &value, &low)?;
-                let below = self.compare(node, CompareOp::Le, &value, &high)?;
+                let above = self.compare(node, CompareOp::Ge, &value, &low)?.ok();
+                let below = self.compare(node, CompareOp::Le, &value, &high)?.ok();
                 Ok(truth(and(above, below)))
             }
             NodeKind::In(value, tests) => {
@@ -220,7 +221,7 @@ impl Evaluator<'_> {
                     let matched = match test {
                         Test::Compare(op, operand) => {
                             let operand = self.eval(operand)?;
-                            self.compare(node, *op, &value, &operand)?
+                            self.compare(node, *op, &value, &operand)?.ok()
                         }
                         Test::Matches(operand) => {
                             let operand = self.eval(operand)?;
@@ -312,7 +313,7 @@ impl Evaluator<'_> {
             None | Some(Value::Null) => None,
             Some(v) => Some((
                 v.type_name(),
-                matches!(v, Value::Number(_) | Value::String(_)),
+                matches!(v, Value::Number(_) | Value::String(_)) || temporal::order(v, v).is_some(),
             )),
         };
         let valid = match (kind(&start), kind(&end)) {
@@ -323,6 +324,13 @@ impl Evaluator<'_> {
         if !valid {
             return Ok(self.null(node, WarningKind::TypeMismatch, || {
                 "the bounds of a range must have the same, ordered type".to_owned()
+            }));
+        }
+        if let (Some(a), Some(b)) = (start.value(), end.value())
+            && let Some(Err(advice)) = temporal::order(a, b)
+        {
+            return Ok(self.null(node, WarningKind::TypeMismatch, || {
+                format!("the bounds of a range cannot be compared: {advice}")
             }));
         }
         self.built(Value::Range(Arc::new(Range::new(start, end))))
@@ -365,9 +373,9 @@ impl Evaluator<'_> {
         }
     }
 
-    /// `None` stands for `null`.
-    fn compare(&mut self, node: &Node, op: CompareOp, a: &Value, b: &Value) -> Eval<Option<bool>> {
-        let result = match op {
+    /// Compares, and warns if there is no answer.
+    fn compare(&mut self, node: &Node, op: CompareOp, a: &Value, b: &Value) -> Eval<Answer> {
+        let answer = match op {
             CompareOp::Eq => self.equal(a, b)?,
             CompareOp::Ne => self.equal(a, b)?.map(|e| !e),
             CompareOp::Lt => self.order(a, b)?.map(Ordering::is_lt),
@@ -375,39 +383,47 @@ impl Evaluator<'_> {
             CompareOp::Gt => self.order(a, b)?.map(Ordering::is_gt),
             CompareOp::Ge => self.order(a, b)?.map(Ordering::is_ge),
         };
-        if result.is_none() {
-            self.warn(node, WarningKind::TypeMismatch, || {
-                format!(
-                    "cannot compare a {} with a {}",
-                    a.type_name(),
-                    b.type_name()
-                )
-            });
+        if let Err(why) = answer {
+            self.warn_incomparable(node, a, b, why);
         }
-        Ok(result)
+        Ok(answer)
+    }
+
+    fn warn_incomparable(&mut self, node: &Node, a: &Value, b: &Value, why: NoAnswer) {
+        self.warn(node, WarningKind::TypeMismatch, || {
+            let types = format!(
+                "cannot compare a {} with a {}",
+                a.type_name(),
+                b.type_name()
+            );
+            match why {
+                NoAnswer::Types => types,
+                NoAnswer::Undecided(advice) => format!("{types}: {advice}"),
+            }
+        });
     }
 
     /// Equality (DMN 1.3 table 42): `null` equals only `null`; other values
     /// of different types are not comparable.
-    fn equal(&mut self, a: &Value, b: &Value) -> Eval<Option<bool>> {
+    fn equal(&mut self, a: &Value, b: &Value) -> Eval<Answer> {
         self.pay(1)?;
         Ok(match (a, b) {
-            (Value::Null, Value::Null) => Some(true),
-            (Value::Null, _) | (_, Value::Null) => Some(false),
-            (Value::Boolean(a), Value::Boolean(b)) => Some(a == b),
-            (Value::Number(a), Value::Number(b)) => Some(a == b),
+            (Value::Null, Value::Null) => Ok(true),
+            (Value::Null, _) | (_, Value::Null) => Ok(false),
+            (Value::Boolean(a), Value::Boolean(b)) => Ok(a == b),
+            (Value::Number(a), Value::Number(b)) => Ok(a == b),
             (Value::String(a), Value::String(b)) => {
                 self.pay(a.len().min(b.len()))?;
-                Some(a == b)
+                Ok(a == b)
             }
             (Value::List(a), Value::List(b)) => {
                 if a.items().len() != b.items().len() {
-                    return Ok(Some(false));
+                    return Ok(Ok(false));
                 }
-                let mut result = Some(true);
+                let mut result = Ok(true);
                 for (a, b) in a.items().iter().zip(b.items()) {
-                    result = and(result, self.equal(a, b)?);
-                    if result == Some(false) {
+                    result = both(result, self.equal(a, b)?);
+                    if result == Ok(false) {
                         break;
                     }
                 }
@@ -415,16 +431,16 @@ impl Evaluator<'_> {
             }
             (Value::Context(a), Value::Context(b)) => {
                 if a.entries().len() != b.entries().len() {
-                    return Ok(Some(false));
+                    return Ok(Ok(false));
                 }
-                let mut result = Some(true);
+                let mut result = Ok(true);
                 for (key, a) in a.entries() {
                     let equal = match b.get(key) {
                         Some(b) => self.equal(a, b)?,
-                        None => Some(false),
+                        None => Ok(false),
                     };
-                    result = and(result, equal);
-                    if result == Some(false) {
+                    result = both(result, equal);
+                    if result == Ok(false) {
                         break;
                     }
                 }
@@ -433,72 +449,98 @@ impl Evaluator<'_> {
             (Value::Range(a), Value::Range(b)) => {
                 let start = self.equal_bounds(a.start(), b.start())?;
                 let end = self.equal_bounds(a.end(), b.end())?;
-                and(start, end)
+                both(start, end)
             }
-            _ => None,
+            _ => match temporal::order(a, b) {
+                Some(order) => order.map(Ordering::is_eq).map_err(NoAnswer::Undecided),
+                None => Err(NoAnswer::Types),
+            },
         })
     }
 
-    fn equal_bounds(&mut self, a: &Bound, b: &Bound) -> Eval<Option<bool>> {
+    fn equal_bounds(&mut self, a: &Bound, b: &Bound) -> Eval<Answer> {
         match (a, b) {
-            (Bound::Unbounded, Bound::Unbounded) => Ok(Some(true)),
+            (Bound::Unbounded, Bound::Unbounded) => Ok(Ok(true)),
             (Bound::Included(a), Bound::Included(b)) | (Bound::Excluded(a), Bound::Excluded(b)) => {
                 self.equal(a, b)
             }
-            _ => Ok(Some(false)),
+            _ => Ok(Ok(false)),
         }
     }
 
-    fn order(&mut self, a: &Value, b: &Value) -> Eval<Option<Ordering>> {
+    fn order(&mut self, a: &Value, b: &Value) -> Eval<Answer<Ordering>> {
         self.pay(1)?;
         Ok(match (a, b) {
-            (Value::Number(a), Value::Number(b)) => Some(a.cmp(b)),
+            (Value::Number(a), Value::Number(b)) => Ok(a.cmp(b)),
             (Value::String(a), Value::String(b)) => {
                 self.pay(a.len().min(b.len()))?;
-                Some(a.cmp(b))
+                Ok(a.cmp(b))
             }
-            _ => None,
+            _ => match temporal::order(a, b) {
+                Some(order) => order.map_err(NoAnswer::Undecided),
+                None => Err(NoAnswer::Types),
+            },
         })
     }
 
     /// `value in test`: equal, inside a range, or one of a list of these.
     fn matches(&mut self, node: &Node, value: &Value, test: &Value) -> Eval<Option<bool>> {
         match test {
-            Value::Range(range) => self.contains(node, range, value),
+            Value::Range(range) => Ok(self.contains(node, range, value)?.ok()),
             Value::List(list) => {
-                if matches!(value, Value::List(_)) && self.equal(value, test)? == Some(true) {
-                    return Ok(Some(true));
+                // An element of another type is not a match (TCK 0072), but
+                // one that cannot be decided leaves the result open.
+                let mut open = false;
+                // The first such comparison that has not warned yet.
+                let mut unwarned = None;
+                if matches!(value, Value::List(_)) {
+                    match self.equal(value, test)? {
+                        Ok(true) => return Ok(Some(true)),
+                        Err(why @ NoAnswer::Undecided(_)) => unwarned = Some((test, why)),
+                        _ => {}
+                    }
                 }
-                // An element of another type is not a match (TCK 0072).
                 for item in list.items() {
-                    let matched = match item {
+                    let answer = match item {
                         Value::Range(range) if !matches!(value, Value::Range(_)) => {
-                            self.contains(node, range, value)?
+                            let answer = self.contains(node, range, value)?;
+                            open |= matches!(answer, Err(NoAnswer::Undecided(_)));
+                            answer
                         }
-                        item => self.equal(value, item)?,
+                        item => {
+                            let answer = self.equal(value, item)?;
+                            if let Err(why @ NoAnswer::Undecided(_)) = answer {
+                                unwarned.get_or_insert((item, why));
+                            }
+                            answer
+                        }
                     };
-                    if matched == Some(true) {
+                    if answer == Ok(true) {
                         return Ok(Some(true));
                     }
                 }
-                Ok(Some(false))
+                if let Some((other, why)) = unwarned {
+                    self.warn_incomparable(node, value, other, why);
+                    open = true;
+                }
+                Ok((!open).then_some(false))
             }
-            _ => self.compare(node, CompareOp::Eq, value, test),
+            _ => Ok(self.compare(node, CompareOp::Eq, value, test)?.ok()),
         }
     }
 
-    fn contains(&mut self, node: &Node, range: &Range, value: &Value) -> Eval<Option<bool>> {
+    fn contains(&mut self, node: &Node, range: &Range, value: &Value) -> Eval<Answer> {
         let above = match range.start() {
-            Bound::Unbounded => Some(true),
+            Bound::Unbounded => Ok(true),
             Bound::Included(start) => self.compare(node, CompareOp::Ge, value, start)?,
             Bound::Excluded(start) => self.compare(node, CompareOp::Gt, value, start)?,
         };
         let below = match range.end() {
-            Bound::Unbounded => Some(true),
+            Bound::Unbounded => Ok(true),
             Bound::Included(end) => self.compare(node, CompareOp::Le, value, end)?,
             Bound::Excluded(end) => self.compare(node, CompareOp::Lt, value, end)?,
         };
-        Ok(and(above, below))
+        Ok(both(above, below))
     }
 
     /// A value in a logical position. `null` is part of the ternary logic,
@@ -529,6 +571,27 @@ impl Evaluator<'_> {
             }
         }
         Ok(truth(result))
+    }
+}
+
+/// The result of a comparison, or why there is none.
+type Answer<T = bool> = Result<T, NoAnswer>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoAnswer {
+    /// The types cannot be compared.
+    Types,
+    /// Two temporal values of one type cannot be compared; holds what to do.
+    Undecided(&'static str),
+}
+
+/// `and` for answers. Of two reasons it keeps the one with advice.
+fn both(a: Answer, b: Answer) -> Answer {
+    match (a, b) {
+        (Ok(false), _) | (_, Ok(false)) => Ok(false),
+        (Ok(true), Ok(true)) => Ok(true),
+        (Err(why @ NoAnswer::Undecided(_)), _) => Err(why),
+        (_, Err(why)) | (Err(why), _) => Err(why),
     }
 }
 
