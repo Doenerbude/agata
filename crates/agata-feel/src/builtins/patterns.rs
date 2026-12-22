@@ -3,7 +3,7 @@
 
 mod syntax;
 
-use regex::{Regex, RegexBuilder};
+use regex::{Match, Regex, RegexBuilder};
 
 use self::syntax::Translated;
 use super::{Call, Failure, Function, Reason, Signature};
@@ -82,7 +82,7 @@ fn matches(
     let pattern = Pattern::new(pattern, flags, &[], input, call)?;
     let found = pattern.regex.find(input);
     if let Some(found) = found {
-        pattern.check_end(flags, input, found.end())?;
+        pattern.check_end(flags, input, found)?;
     }
     Ok(found.is_some().into())
 }
@@ -121,7 +121,7 @@ fn replace(
         let Some(whole) = found.get(0) else {
             break;
         };
-        pattern.check_end(flags, input, whole.end())?;
+        pattern.check_end(flags, input, whole)?;
         call.pay(parts.len())?;
         pattern.pay_rescan(input.len() - whole.end(), call)?;
         append(&mut out, &input[end..whole.start()], call)?;
@@ -304,7 +304,12 @@ impl Pattern {
             translated
                 .size
                 .saturating_mul(ATOM_STEPS)
-                .saturating_add(translated.classes.saturating_mul(CLASS_STEPS))
+                .saturating_add(
+                    translated
+                        .classes
+                        .saturating_add(translated.folds)
+                        .saturating_mul(CLASS_STEPS),
+                )
                 .saturating_add(COMPILE_STEPS),
         )?;
         let cost = translated
@@ -334,13 +339,12 @@ impl Pattern {
 
     /// With the flag `m`, XPath has neither a line start nor a line end after
     /// a final line break, and `regex` has both. Only a match that reaches
-    /// that place can depend on it.
-    fn check_end(&self, flags: Flags, input: &str, match_end: usize) -> Result<(), Failure> {
-        if flags.multi_line
-            && self.translated.anchored
-            && input.ends_with('\n')
-            && match_end == input.len()
-        {
+    /// that place can depend on it, and a `^` that leads an alternative only
+    /// if the match starts there.
+    fn check_end(&self, flags: Flags, input: &str, found: Match<'_>) -> Result<(), Failure> {
+        let depends = self.translated.other_anchor && found.end() == input.len()
+            || self.translated.leading_caret && found.start() == input.len();
+        if flags.multi_line && input.ends_with('\n') && depends {
             return Err(no_value(
                 "cannot decide `^` or `$` after a final line break",
             ));

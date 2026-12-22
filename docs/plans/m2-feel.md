@@ -114,12 +114,12 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 Pattern functions (#37), with the `regex` crate (linear-time search; only `std`, `perf`, `unicode-case` and `unicode-gencat`):
 - Patterns are translated from XPath syntax. Back-references, Unicode blocks (`\p{Is…}`), unknown flags (also `q`) and syntax XPath does not have give `null` with a warning, as does a `replace` or `split` pattern that matches `""`.
 - `.` leaves out `\n` and `\r` without the flag `s`. `\p`, `\i` and `\c` ignore the flag `i`, and in brackets cannot be combined with it.
-- With the flag `m`, XPath has neither a line start nor a line end after a final line break. A match of `matches` or `replace` that reaches the end of such an input, with a pattern that has `^` or `$`, is `null` with a warning. `split` has no flags.
+- With the flag `m`, XPath has neither a line start nor a line end after a final line break. In `matches` and `replace`, a match that reaches the end of such an input, with a pattern that has `$` or a `^` within it, is `null` with a warning; a `^` that leads a top-level alternative only if the match starts there. `split` has no flags.
 - `split("", ",")` gives `[""]`.
 - The flag `i` compares by Unicode simple case folding.
 - A `null` flags argument is the same as none.
 - `max_regex_size` limits the compiled size and the source length; groups and subtracted classes nest at most 32 deep, and one class in brackets has at most 10,000 items.
-- Steps: the pattern length with repetitions written out, times the input length (ADR-0037), once more for each captured group. A class counts by its items, and `|`, `^` and `$` count as one each. To compile: 10 per atom and 1000 per Unicode class, and the text of each class escape while translating. With the flag `i`, a class in brackets with a large set of characters costs more. After each match, the rest of the input divided by 64, because finding all matches can take quadratic time.
+- Steps: the pattern length with repetitions written out, times the input length (ADR-0037), once more for each captured group. A class counts by its items, and `|`, `^` and `$` count as one each. To compile: 10 per atom and 1000 per Unicode class, and the text of each class escape while translating. With the flag `i`, a class in brackets with a large set of characters costs more, once however often it is repeated. After each match, the rest of the input divided by 64, because finding all matches can take quadratic time.
 
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
