@@ -4,7 +4,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use agata_feel::{Context, DefaultZone, EvalContext, Limits, Names, Now, Value, compile};
+use agata_feel::{
+    Context, DefaultZone, EvalContext, Limits, List, Names, Now, Time, Value, compile,
+};
 
 fn main() {
     let limits = Limits::default();
@@ -57,5 +59,34 @@ fn main() {
             "{what:<21} compile {compiled:?}, evaluate {:?}",
             start.elapsed()
         );
+    }
+
+    // Two different lists, so that every pair of times is compared.
+    for (what, left, right) in [
+        ("times with an offset", "10:00:00Z", "10:00:00Z"),
+        (
+            "times in one zone",
+            "10:00:00@Pacific/Chatham",
+            "10:00:00@Pacific/Chatham",
+        ),
+        (
+            "times in an alias",
+            "10:00:00@Asia/Calcutta",
+            "10:00:00@Asia/Kolkata",
+        ),
+    ] {
+        let times = |text: &str| {
+            let time = Value::from(text.parse::<Time>().expect("valid"));
+            Value::from(List::new(vec![time; 400_000]))
+        };
+        let variables = Context::new([("a".into(), times(left)), ("b".into(), times(right))]);
+        let cx = EvalContext {
+            variables: &variables,
+            ..cx
+        };
+        let expr = compile("a = b", &names, &limits).expect("valid");
+        let start = Instant::now();
+        let result = black_box(expr.evaluate(&cx)).map(|e| e.value);
+        println!("compare 400,000 {what}: {:?}, {result:?}", start.elapsed());
     }
 }

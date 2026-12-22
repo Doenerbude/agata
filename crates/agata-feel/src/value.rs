@@ -65,7 +65,8 @@ impl Value {
     }
 }
 
-const BASE_WEIGHT: u64 = 16;
+/// The weight of a value without its contents.
+pub(crate) const BASE_WEIGHT: u64 = 16;
 
 /// Depth and weight, computed once when a value is built (ADR-0037).
 #[derive(Debug, Clone, Copy, PartialEq)]

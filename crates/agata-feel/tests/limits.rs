@@ -3,7 +3,7 @@
 
 use agata_feel::{
     CompileErrorKind, Context, DefaultZone, EvalContext, Expr, LimitExceeded, Limits, List, Names,
-    Now, Value, compile,
+    Now, Time, Value, compile,
 };
 
 /// A fixed time: the start of 1970 UTC.
@@ -167,6 +167,34 @@ fn comparing_shared_values_pays_for_every_part() {
         evaluate(&build("a = b"), &variables),
         Err(LimitExceeded::Steps)
     );
+}
+
+/// The weight limit applies while a list is collected, not only afterwards.
+#[test]
+fn collecting_a_list_stops_at_the_weight_limit() {
+    let mut shared = Value::from("10:00:00Z".parse::<Time>().unwrap());
+    let mut contexts = Value::from(Context::new([("k".into(), Value::from(1))]));
+    for _ in 0..21 {
+        shared = List::new([shared.clone(), shared]).into();
+        contexts = List::new([contexts.clone(), contexts]).into();
+    }
+    let row = Value::from(List::new(vec![Value::from(1); 200_000]));
+    let variables = Context::new([
+        ("times".into(), shared),
+        ("contexts".into(), contexts),
+        ("row".into(), row),
+    ]);
+    // Without the early stop, all of these run out of steps first.
+    let many = format!("[{}]", vec!["row.k"; 20].join(","));
+    let entries: Vec<_> = (0..20).map(|i| format!("k{i}: row.k")).collect();
+    let context = format!("{{{}}}", entries.join(","));
+    for source in ["times.timezone", "contexts.k", &many, &context] {
+        assert_eq!(
+            evaluate(&build(source), &variables),
+            Err(LimitExceeded::ValueWeight),
+            "{source}"
+        );
+    }
 }
 
 #[test]

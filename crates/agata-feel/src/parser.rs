@@ -538,7 +538,9 @@ impl Parser<'_> {
         };
         let arguments = self.arguments()?;
         if !function.accepts(arguments.len()) {
-            let message = format!("`{name}` does not take {} arguments", arguments.len());
+            let count = arguments.len();
+            let plural = if count == 1 { "" } else { "s" };
+            let message = format!("`{name}` does not take {count} argument{plural}");
             return Err(self.wrong_arguments(span.start, message));
         }
         Ok(self.node(span.start, NodeKind::Call(function, arguments)))

@@ -68,6 +68,23 @@ fn values() -> impl Strategy<Value = Value> {
         parsed::<YearsMonthsDuration>("-P9223372036854775808M"),
     ]);
     let zone = prop::sample::select(vec!["", "Z", "-14:00", "+05:45", "@Europe/Berlin"]);
+    let date = (-9999..=9999_i32, 1..=12_u8, 1..=28_u8).prop_map(|(year, month, day)| {
+        let sign = if year < 0 { "-" } else { "" };
+        let year = year.unsigned_abs();
+        parsed::<Date>(&format!("{sign}{year:04}-{month:02}-{day:02}"))
+    });
+    let time = (
+        0..24_u8,
+        0..60_u8,
+        0..60_u8,
+        0..1_000_000_000_u32,
+        zone.clone(),
+    )
+        .prop_map(|(hour, minute, second, nanos, zone)| {
+            parsed::<Time>(&format!(
+                "{hour:02}:{minute:02}:{second:02}.{nanos:09}{zone}"
+            ))
+        });
     let date_time = (-9999..=9999_i32, 1..=12_u8, 1..=28_u8, 0..24_u8, zone).prop_map(
         |(year, month, day, hour, zone)| {
             let sign = if year < 0 { "-" } else { "" };
@@ -79,6 +96,8 @@ fn values() -> impl Strategy<Value = Value> {
     );
     prop_oneof![
         extreme,
+        date,
+        time,
         date_time,
         any::<i64>().prop_map(Value::from),
         any::<i64>().prop_map(|n| parsed::<DaysTimeDuration>(&format!(

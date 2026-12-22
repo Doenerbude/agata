@@ -119,7 +119,7 @@ impl Number {
         Self::new(result)
     }
 
-    /// `None` if the value has more than 34 digits and is out of range.
+    /// Rounded to 34 digits, like every number.
     pub(crate) fn from_i128(value: i128) -> Option<Self> {
         Self::new(BigDecimal::from(value))
     }
@@ -187,6 +187,10 @@ fn round(value: BigDecimal, precision: u64) -> BigDecimal {
 }
 
 fn trunc(value: &BigDecimal) -> Option<i128> {
+    // The scale of a zero says nothing about its size.
+    if value.is_zero() {
+        return Some(0);
+    }
     // The exponent first: a huge or tiny number must not be written out.
     match exponent(value) {
         ..0 => Some(0),

@@ -227,6 +227,18 @@ fn compile_errors_have_a_kind_and_a_position() {
     }
 }
 
+#[test]
+fn wrong_arguments_are_counted() {
+    for (source, expected) in [
+        ("time()", "`time` does not take 0 arguments"),
+        ("years and months duration(1)", "does not take 1 argument"),
+        ("time(1, 2)", "`time` does not take 2 arguments"),
+    ] {
+        let e = compile(source, &Names::default(), &Limits::default()).unwrap_err();
+        assert!(e.to_string().ends_with(expected), "{source}: {e}");
+    }
+}
+
 /// ADR-0042 point 1.
 #[test]
 fn invalid_at_literals_are_compile_errors() {
@@ -242,6 +254,7 @@ fn invalid_at_literals_are_compile_errors() {
         ("99999-01-01", Unsupported),
         ("99999-01-01T10:00:00Z", Unsupported),
         ("9999-12-31T24:00:00", Unsupported),
+        ("9999-12-31T24:00:00@Europe/Nowhere", Syntax),
         ("10:00:00.1234567891", Unsupported),
         (&format!("P{digits}D"), Unsupported),
         (&format!("-PT{digits}S"), Unsupported),
@@ -826,6 +839,15 @@ fn mixed_local_and_zoned_is_null_with_a_warning() {
         assert_eq!(run(&source), run(expected), "{source}");
     }
     answers(&[(r#"@"2024-01-01" in [1, "a", @"10:00:00"]"#, "false")]);
+    // A match settles the answer, so earlier elements leave no warning.
+    for source in [
+        "Z in [L, Z]",
+        "Z in [[L..null], Z]",
+        "Z in [[L..L], [Z..Z]]",
+    ] {
+        let source = source.replace('L', local).replace('Z', zoned);
+        answers(&[(&source, "true")]);
+    }
 
     let source = format!("[{local}..{zoned}]");
     let result = run_with(&source, &Context::new([]));
@@ -901,11 +923,11 @@ fn adding_months_limits_the_day() {
         r#"@"2024-01-31T10:00:00Z" - @"P2M""#,
         "2023-11-30T10:00:00Z",
     );
-    // 02:30 is skipped on that day.
     gives::<DateTime>(
         r#"@"2026-02-28T02:30:00@Europe/Berlin" + @"P1M""#,
         "2026-03-28T02:30:00@Europe/Berlin",
     );
+    // 02:30 is skipped on March 29.
     gives::<DateTime>(
         r#"@"2026-02-28T02:30:00@Europe/Berlin" + @"P1M" + @"P1D""#,
         "2026-03-29T03:30:00@Europe/Berlin",
@@ -1052,6 +1074,9 @@ fn scaling_durations() {
         ),
         (r#"@"PT0.000000001S" * 1e-6000"#, "PT0S"),
         (r#"@"PT1S" / 1e6000"#, "PT0S"),
+        // Zero stays zero, however large the factor.
+        (r#"@"PT0S" * 1e39"#, "PT0S"),
+        (r#"1e6000 * @"PT0S""#, "PT0S"),
         (r#"-@"P1DT1S""#, "-P1DT1S"),
         // The longest duration stays exact.
         (
@@ -1071,6 +1096,7 @@ fn scaling_durations() {
         (r#"-1.3 * @"P1Y""#, "-P1Y3M"),
         (r#"@"P1Y1M" / 2"#, "P6M"),
         (r#"-@"P14M""#, "-P1Y2M"),
+        (r#"@"P0M" * 1e40"#, "P0M"),
         (r#"@"P9223372036854775807M" / 1"#, "P9223372036854775807M"),
     ] {
         gives::<YearsMonthsDuration>(source, expected);

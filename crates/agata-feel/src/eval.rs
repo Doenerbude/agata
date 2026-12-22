@@ -10,7 +10,7 @@ use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
 use crate::builtins::Function;
 use crate::limits::{LimitExceeded, Limits};
 use crate::temporal::{self, Now};
-use crate::value::{Bound, Context, List, Range, Value};
+use crate::value::{BASE_WEIGHT, Bound, Context, List, Range, Value};
 
 /// Warnings kept per evaluation; further ones are dropped.
 const MAX_WARNINGS: usize = 32;
@@ -138,6 +138,16 @@ impl Evaluator<'_> {
         Ok(value)
     }
 
+    /// Counts a part of a value under construction, so that it is not first
+    /// collected in full and then rejected.
+    fn add_weight(&self, total: &mut u64, weight: u64) -> Eval<()> {
+        *total = total.saturating_add(weight);
+        if *total > self.cx.limits.max_value_weight {
+            return Err(LimitExceeded::ValueWeight);
+        }
+        Ok(())
+    }
+
     fn check_depth(&self, value: &Value) -> Eval<()> {
         if value.depth() > self.cx.limits.max_value_depth {
             return Err(LimitExceeded::ValueDepth);
@@ -165,17 +175,22 @@ impl Evaluator<'_> {
                 Ok(value)
             }
             NodeKind::List(items) => {
-                let items = items
-                    .iter()
-                    .map(|item| self.eval(item))
-                    .collect::<Eval<Vec<_>>>()?;
-                self.built(List::new(items))
+                let mut weight = 0;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let value = self.eval(item)?;
+                    self.add_weight(&mut weight, value.weight())?;
+                    values.push(value);
+                }
+                self.built(List::new(values))
             }
             NodeKind::Context(entries) => {
                 self.scopes.push(HashMap::new());
+                let mut weight = 0;
                 let mut values = Vec::with_capacity(entries.len());
                 for (key, entry) in entries {
                     let value = self.eval(entry)?;
+                    self.add_weight(&mut weight, value.weight())?;
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.insert(key.clone(), value.clone());
                     }
@@ -284,6 +299,24 @@ impl Evaluator<'_> {
         Ok(value)
     }
 
+    /// `list.key` collects the key from every element, also in nested lists.
+    /// `weight` is that of the whole result so far.
+    fn path_of_list(&mut self, node: &Node, list: &List, key: &str, weight: &mut u64) -> Eval {
+        self.add_weight(weight, BASE_WEIGHT)?;
+        let mut values = Vec::new();
+        for item in list.items() {
+            values.push(if let Value::List(inner) = item {
+                self.pay(1)?;
+                self.path_of_list(node, inner, key, weight)?
+            } else {
+                let value = self.path(node, item, key)?;
+                self.add_weight(weight, value.weight())?;
+                value
+            });
+        }
+        self.built(List::new(values))
+    }
+
     fn path(&mut self, node: &Node, value: &Value, key: &str) -> Eval {
         self.pay(1)?;
         match value {
@@ -293,15 +326,7 @@ impl Evaluator<'_> {
                     format!("the context has no key `{key}`")
                 }),
             }),
-            // `list.key` collects the key from every element.
-            Value::List(list) => {
-                let values = list
-                    .items()
-                    .iter()
-                    .map(|item| self.path(node, item, key))
-                    .collect::<Eval<Vec<_>>>()?;
-                self.built(List::new(values))
-            }
+            Value::List(list) => self.path_of_list(node, list, key, &mut 0),
             other => match temporal::property(other, key) {
                 Some(Ok(value)) => self.built(value),
                 Some(Err(temporal::NoProperty::Key)) => {
@@ -519,6 +544,7 @@ impl Evaluator<'_> {
                 // An element of another type is not a match (TCK 0072), but
                 // one that cannot be decided leaves the result open.
                 let mut open = false;
+                let warned = self.warnings.len();
                 // The first such comparison that has not warned yet.
                 let mut unwarned = None;
                 if matches!(value, Value::List(_)) {
@@ -544,6 +570,8 @@ impl Evaluator<'_> {
                         }
                     };
                     if answer == Ok(true) {
+                        // The match settles what the elements before it left open.
+                        self.warnings.truncate(warned);
                         return Ok(Some(true));
                     }
                 }

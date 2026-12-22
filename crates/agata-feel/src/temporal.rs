@@ -47,8 +47,6 @@ pub(crate) fn duration(text: &str) -> Result<Value, TemporalError> {
 const ADD_ZONE: &str = "add an offset or zone";
 const SAME_ZONE: &str = "use a time with the same zone name";
 
-/// How two temporal values of the same type are ordered, or what to do if
-/// they cannot be (ADR-0042 points 2 to 4). `None` for any other pair.
 /// The property `key` of a temporal value, or why there is none; `None` for a
 /// value of another type.
 pub(crate) fn property(value: &Value, key: &str) -> Option<Result<Value, NoProperty>> {
@@ -121,7 +119,7 @@ fn zone_property(zone: &Zone, offset: Option<Offset>, key: &str) -> Result<Value
             DaysTimeDuration(seconds).into()
         }),
         "timezone" => match zone {
-            Zone::Named(named) => named.iana_name().map_or(Value::Null, Value::from),
+            Zone::Named { zone, .. } => zone.iana_name().map_or(Value::Null, Value::from),
             Zone::Local | Zone::Offset(_) => Value::Null,
         },
         _ => return Err(NoProperty::Key),
@@ -136,6 +134,8 @@ fn time_property(time: &Time, key: &str) -> Result<Value, NoProperty> {
     clock_property(time.time, key).or_else(|_| zone_property(&time.zone, offset, key))
 }
 
+/// How two temporal values of the same type are ordered, or what to do if
+/// they cannot be (ADR-0042 points 2 to 4). `None` for any other pair.
 pub(crate) fn order(a: &Value, b: &Value) -> Option<Result<Ordering, &'static str>> {
     Some(match (a, b) {
         (Value::Date(a), Value::Date(b)) => Ok(a.0.cmp(&b.0)),
@@ -437,12 +437,13 @@ impl Time {
         if let (Some(a), Some(b)) = (utc(self), utc(other)) {
             return Ok((a, b));
         }
-        // jiff's `==` takes aliases for the same zone.
-        let same_zone = match (&self.zone, &other.zone) {
-            (Zone::Local, Zone::Local) => true,
-            (Zone::Named(a), Zone::Named(b)) => a == b,
-            _ => false,
-        };
+        // jiff's `==` takes aliases for the same zone, but compares all their
+        // data, so the names come first.
+        let same_zone = self.zone == other.zone
+            || match (&self.zone, &other.zone) {
+                (Zone::Named { zone: a, .. }, Zone::Named { zone: b, .. }) => a == b,
+                _ => false,
+            };
         if same_zone {
             Ok((clock(self), clock(other)))
         } else if self.zone.changes_offset() || other.zone.changes_offset() {
@@ -546,7 +547,7 @@ impl DateTime {
         let offset = match &zone {
             Zone::Local => return None,
             Zone::Offset(offset) => *offset,
-            Zone::Named(named) => {
+            Zone::Named { zone: named, .. } => {
                 // jiff's instants end two days before the calendar does, and
                 // no zone changes its offset there.
                 let (min, max) = (Timestamp::MIN, Timestamp::MAX);
@@ -570,21 +571,23 @@ impl DateTime {
         let offset = match &zone {
             Zone::Local => None,
             Zone::Offset(offset) => Some(*offset),
-            Zone::Named(named) => Some(match named.to_ambiguous_zoned_datetime(local).offset() {
-                AmbiguousOffset::Unambiguous { offset } => offset,
-                AmbiguousOffset::Fold { before, after } => {
-                    if prefer == Some(after) {
-                        after
-                    } else {
-                        before
+            Zone::Named { zone: named, .. } => {
+                Some(match named.to_ambiguous_zoned_datetime(local).offset() {
+                    AmbiguousOffset::Unambiguous { offset } => offset,
+                    AmbiguousOffset::Fold { before, after } => {
+                        if prefer == Some(after) {
+                            after
+                        } else {
+                            before
+                        }
                     }
-                }
-                AmbiguousOffset::Gap { before, after } => {
-                    let gap = i64::from(after.seconds() - before.seconds());
-                    local = local.checked_add(SignedDuration::from_secs(gap)).ok()?;
-                    after
-                }
-            }),
+                    AmbiguousOffset::Gap { before, after } => {
+                        let gap = i64::from(after.seconds() - before.seconds());
+                        local = local.checked_add(SignedDuration::from_secs(gap)).ok()?;
+                        after
+                    }
+                })
+            }
         };
         Some(Self {
             local,
@@ -628,7 +631,10 @@ impl FromStr for DateTime {
             let next_day;
             (time, next_day) = scanner.time()?;
             if next_day {
-                date = date.tomorrow().map_err(|_| TemporalError::OutOfRange)?;
+                match date.tomorrow() {
+                    Ok(tomorrow) => date = tomorrow,
+                    Err(_) => scanner.out_of_range = true,
+                }
             }
             zone = scanner.zone()?;
         }
@@ -861,27 +867,33 @@ impl fmt::Display for YearsMonthsDuration {
 enum Zone {
     Local,
     Offset(Offset),
-    Named(TimeZone),
+    Named {
+        zone: TimeZone,
+        /// The offset, if the zone never had a transition. Looking for one is
+        /// slow, so it is done once.
+        fixed: Option<Offset>,
+    },
 }
 
 impl Zone {
+    fn named(zone: TimeZone) -> Self {
+        let changes = zone.preceding(Timestamp::MAX).next().is_some();
+        let fixed = (!changes).then(|| zone.to_offset(Timestamp::UNIX_EPOCH));
+        Self::Named { zone, fixed }
+    }
+
     /// The offset that is always in force: a written one, or that of a zone
     /// that never had a transition, such as `Etc/UTC`.
     fn fixed_offset(&self) -> Option<Offset> {
         match self {
             Self::Offset(offset) => Some(*offset),
-            Self::Named(named) if !self.changes_offset() => {
-                Some(named.to_offset(Timestamp::UNIX_EPOCH))
-            }
-            Self::Local | Self::Named(_) => None,
+            Self::Named { fixed, .. } => *fixed,
+            Self::Local => None,
         }
     }
 
     fn changes_offset(&self) -> bool {
-        match self {
-            Self::Named(named) => named.preceding(Timestamp::MAX).next().is_some(),
-            Self::Local | Self::Offset(_) => false,
-        }
+        matches!(self, Self::Named { fixed: None, .. })
     }
 }
 
@@ -892,7 +904,9 @@ impl PartialEq for Zone {
         match (self, other) {
             (Self::Local, Self::Local) => true,
             (Self::Offset(left), Self::Offset(right)) => left == right,
-            (Self::Named(left), Self::Named(right)) => left.iana_name() == right.iana_name(),
+            (Self::Named { zone: left, .. }, Self::Named { zone: right, .. }) => {
+                left.iana_name() == right.iana_name()
+            }
             _ => false,
         }
     }
@@ -945,7 +959,7 @@ fn write_zone(f: &mut fmt::Formatter<'_>, zone: &Zone) -> fmt::Result {
         Zone::Local => Ok(()),
         Zone::Offset(offset) => write_offset(f, *offset),
         // Only zones with an IANA name are accepted.
-        Zone::Named(zone) => write!(f, "@{}", zone.iana_name().unwrap_or_default()),
+        Zone::Named { zone, .. } => write!(f, "@{}", zone.iana_name().unwrap_or_default()),
     }
 }
 
@@ -1192,7 +1206,7 @@ impl<'a> Scanner<'a> {
         let name = std::mem::take(&mut self.rest);
         match ZONES.get(name) {
             // `Etc/Unknown` is in the database but has no name.
-            Ok(zone) if zone.iana_name().is_some() => Ok(Zone::Named(zone)),
+            Ok(zone) if zone.iana_name().is_some() => Ok(Zone::named(zone)),
             _ => Err(TemporalError::Invalid),
         }
     }
@@ -1408,6 +1422,8 @@ mod tests {
                 "99999-12-31T25:00:00",
                 "99999-12-31T00:00:00+19:00",
                 "2012-12-24T23:59:59.0000000001x",
+                "9999-12-31T24:00:00xyz",
+                "9999-12-31T24:00:00@Europe/Nowhere",
             ],
         );
     }
