@@ -467,6 +467,19 @@ impl Time {
     }
 }
 
+impl Time {
+    /// The ISO 8601 text: local, or with an offset (ADR-0048). `None` for a
+    /// time in a zone whose offset changes, which has none without a date.
+    pub fn to_iso8601(&self) -> Option<String> {
+        let zone = match self.zone {
+            Zone::Local => Zone::Local,
+            _ => Zone::Offset(self.zone.fixed_offset()?),
+        };
+        let time = self.time;
+        Some(Self { time, zone }.to_string())
+    }
+}
+
 impl FromStr for Time {
     type Err = TemporalError;
 
@@ -636,6 +649,22 @@ impl DateTime {
             time: self.local.time(),
             zone: self.zone.clone(),
         }
+    }
+}
+
+impl DateTime {
+    /// The ISO 8601 text. A zone name, which ISO 8601 cannot express, is
+    /// replaced by the offset in force at that time; a local value stays
+    /// local (ADR-0048).
+    pub fn to_iso8601(&self) -> String {
+        let zone = self.offset.map_or(Zone::Local, Zone::Offset);
+        let (local, offset) = (self.local, self.offset);
+        Self {
+            local,
+            zone,
+            offset,
+        }
+        .to_string()
     }
 }
 

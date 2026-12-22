@@ -86,7 +86,7 @@ Parallel joins use a counter on the join's scope (`element_instance` of type `jo
 
 ### 3.4 Variables
 
-- Values are stored as `jsonb` with a type tag (`string`, `number`, `decimal`, `bool`, `date`, `datetime`, `json`, `bytes-ref`) [VAR-1]. Precision is kept: `decimal` is stored as a string.
+- Values are stored as `jsonb` with a type tag (`null`, `string`, `number`, `decimal`, `bool`, `date`, `datetime`, `json`, `bytes-ref`) [VAR-1]. Precision is kept: `decimal` is stored as a string. The entries of a `json` value keep their own tags; a date and time is stored with an offset instead of a zone name (ADR-0048). `agata_engine::variable` converts between these values and FEEL, within the limits of ADR-0037.
 - The scope is either the instance or an element instance. Lookup goes up the scope chain [VAR-2].
 - Binary data goes into `blob` (or S3 later). The variable only holds a reference [VAR-3].
 - Sensitive variables are encrypted with AES-GCM using a key from the configuration, and masked in history [VAR-5].

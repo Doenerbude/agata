@@ -1,0 +1,315 @@
+//! Conversion between FEEL values and process variables (ENG-13, VAR-1;
+//! ADR-0034 points 5 to 7, ADR-0048).
+
+use agata_engine::variable::{VariableError, VariableValue};
+use agata_feel::{
+    Bound, Context, Date, DateTime, DaysTimeDuration, LimitExceeded, Limits, List, Number, Range,
+    Time, Value, YearsMonthsDuration,
+};
+
+use VariableValue as V;
+
+fn number(text: &str) -> Value {
+    Value::Number(text.parse().expect("a number"))
+}
+
+fn stored(value: &Value) -> Result<VariableValue, VariableError> {
+    V::from_value(value, &Limits::default())
+}
+
+fn read(variable: &VariableValue) -> Result<Value, VariableError> {
+    variable.to_value(&Limits::default())
+}
+
+fn context<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Context::new(entries.map(|(key, value)| (key.into(), value))).into()
+}
+
+#[track_caller]
+fn round_trip(value: Value, variable: VariableValue) {
+    assert_eq!(stored(&value).unwrap(), variable);
+    assert_eq!(read(&variable).unwrap(), value);
+}
+
+#[test]
+fn numbers_survive_the_round_trip() {
+    for n in [0, -1, i64::MAX, i64::MIN] {
+        round_trip(n.into(), V::Integer(n));
+    }
+    for (text, double) in [("0.1", 0.1), ("-2.5", -2.5), ("1e300", 1e300)] {
+        round_trip(number(text), V::Double(double));
+    }
+}
+
+#[test]
+fn numbers_that_neither_fit_i64_nor_f64_are_decimals() {
+    for text in [
+        "9223372036854775809",
+        "0.1000000000000000000000000000000001",
+        "1234567890123456789012345678901234",
+    ] {
+        round_trip(number(text), V::Decimal(text.to_owned()));
+    }
+    // Beyond the range of `f64` in both directions.
+    for text in ["1e400", "1e-400"] {
+        let variable = stored(&number(text)).unwrap();
+        assert_eq!(variable.type_tag(), "decimal", "{text}");
+        assert_eq!(read(&variable).unwrap(), number(text), "{text}");
+    }
+}
+
+#[test]
+fn the_extreme_numbers_of_feel_survive() {
+    for text in [
+        "-9.999999999999999999999999999999999e6144",
+        "-1.234567890123456789012345678901234e-6143",
+    ] {
+        let variable = stored(&number(text)).unwrap();
+        assert_eq!(read(&variable).unwrap(), number(text));
+    }
+}
+
+#[test]
+fn stored_numbers_are_never_changed_silently() {
+    for double in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(read(&V::Double(double)), Err(VariableError::NotFinite));
+    }
+    let long = "1".repeat(35);
+    let huge = format!("0.{}1", "0".repeat(100_000));
+    for text in [long.as_str(), "1e-7000", "1e7000", "abc", "", &huge] {
+        assert_eq!(
+            read(&V::Decimal(text.to_owned())),
+            Err(VariableError::InvalidDecimal)
+        );
+    }
+}
+
+#[test]
+fn null_booleans_and_strings_survive() {
+    round_trip(Value::Null, V::Null);
+    round_trip(true.into(), V::Bool(true));
+    round_trip("Grüße".into(), V::String("Grüße".to_owned()));
+}
+
+#[test]
+fn dates_and_date_times_survive() {
+    let date: Date = "2026-12-22".parse().unwrap();
+    round_trip(date.into(), V::Date("2026-12-22".to_owned()));
+    for text in [
+        "2026-12-22T10:00:00",
+        "2026-12-22T10:00:00.123456789Z",
+        "-0044-03-15T12:00:00+01:00",
+    ] {
+        let date_time: DateTime = text.parse().unwrap();
+        round_trip(date_time.into(), V::DateTime(text.to_owned()));
+    }
+}
+
+/// ADR-0048: the instant is kept, the zone name is not.
+#[test]
+fn a_date_time_with_a_zone_name_is_stored_with_its_offset() {
+    // The second 02:30 of this night exists only with its offset.
+    for (input, expected) in [
+        (
+            "2026-07-01T10:00:00@Europe/Berlin",
+            "2026-07-01T10:00:00+02:00",
+        ),
+        (
+            "2026-10-25T02:30:00@Europe/Berlin",
+            "2026-10-25T02:30:00+02:00",
+        ),
+        // Local mean time has an offset with seconds.
+        (
+            "1800-01-01T00:00:00@Europe/Berlin",
+            "1800-01-01T00:00:00+00:53:28",
+        ),
+    ] {
+        let original: DateTime = input.parse().unwrap();
+        let variable = stored(&original.clone().into()).unwrap();
+        assert_eq!(variable, V::DateTime(expected.to_owned()), "{input}");
+        let Value::DateTime(back) = read(&variable).unwrap() else {
+            panic!("not a date and time");
+        };
+        let zone = "Z".parse().unwrap();
+        assert_eq!(back.unix_time(&zone), original.unix_time(&zone));
+    }
+}
+
+#[test]
+fn times_and_durations_are_stored_as_iso_8601_text() {
+    let time: Time = "10:30:00+02:00".parse().unwrap();
+    let days: DaysTimeDuration = "PT36H".parse().unwrap();
+    let months: YearsMonthsDuration = "-P14M".parse().unwrap();
+    for (value, text) in [
+        (Value::from(time), "10:30:00+02:00"),
+        (days.into(), "P1DT12H"),
+        (months.into(), "-P1Y2M"),
+    ] {
+        assert_eq!(stored(&value).unwrap(), V::String(text.to_owned()));
+    }
+    let zoned: Time = "10:00:00@Europe/Berlin".parse().unwrap();
+    assert_eq!(stored(&zoned.into()), Err(VariableError::TimeWithZone));
+}
+
+#[test]
+fn lists_and_nested_contexts_keep_the_type_of_every_entry() {
+    let date: Date = "2026-12-22".parse().unwrap();
+    let decimal = "0.1000000000000000000000000000000001";
+    let value = context([
+        ("b", List::new([1.into(), Value::Null]).into()),
+        ("a", context([("day", date.into()), ("x", number(decimal))])),
+        ("empty", List::new([]).into()),
+    ]);
+    let variable = V::Object(vec![
+        ("b".to_owned(), V::List(vec![V::Integer(1), V::Null])),
+        (
+            "a".to_owned(),
+            V::Object(vec![
+                ("day".to_owned(), V::Date("2026-12-22".to_owned())),
+                ("x".to_owned(), V::Decimal(decimal.to_owned())),
+            ]),
+        ),
+        ("empty".to_owned(), V::List(Vec::new())),
+    ]);
+    assert_eq!(variable.type_tag(), "json");
+    round_trip(value, variable);
+}
+
+#[test]
+fn each_variable_has_the_tag_of_the_architecture() {
+    for (variable, tag) in [
+        (V::Null, "null"),
+        (V::Bool(true), "bool"),
+        (V::String(String::new()), "string"),
+        (V::Integer(1), "number"),
+        (V::Double(1.5), "number"),
+        (V::Decimal("1".to_owned()), "decimal"),
+        (V::Date("2026-01-01".to_owned()), "date"),
+        (V::DateTime("2026-01-01T00:00:00".to_owned()), "datetime"),
+        (V::List(Vec::new()), "json"),
+        (V::Object(Vec::new()), "json"),
+    ] {
+        assert_eq!(variable.type_tag(), tag);
+    }
+}
+
+#[test]
+fn a_range_cannot_be_stored_at_any_depth() {
+    let range: Value = Value::Range(Range::new(Bound::Unbounded, Bound::Included(1.into())).into());
+    let nested = context([("a", List::new([range.clone()]).into())]);
+    for value in [range, nested] {
+        assert_eq!(stored(&value), Err(VariableError::UnsupportedType("range")));
+    }
+}
+
+/// PostgreSQL stores no U+0000 in `jsonb`.
+#[test]
+fn a_nul_character_cannot_be_stored() {
+    for value in [
+        Value::from("a\0"),
+        List::new(["\0".into()]).into(),
+        context([("\0", 1.into())]),
+    ] {
+        assert_eq!(stored(&value), Err(VariableError::NulCharacter));
+    }
+}
+
+#[test]
+fn text_that_is_no_date_is_an_error() {
+    for variable in [
+        V::Date("2026-02-30".to_owned()),
+        V::Date("2026-01-01T00:00:00".to_owned()),
+        V::DateTime("secret".to_owned()),
+        V::List(vec![V::DateTime("secret".to_owned())]),
+    ] {
+        let error = read(&variable).unwrap_err();
+        assert!(matches!(error, VariableError::InvalidDate(_)), "{error}");
+        assert!(!error.to_string().contains("secret"), "{error}");
+    }
+}
+
+#[test]
+fn a_key_that_appears_twice_is_an_error() {
+    let object = V::Object(vec![
+        ("a".to_owned(), V::Integer(1)),
+        ("a".to_owned(), V::Integer(2)),
+    ]);
+    assert_eq!(read(&object), Err(VariableError::DuplicateKey));
+}
+
+/// ADR-0037, in both directions. `depth` lists around a number.
+#[test]
+fn the_depth_is_limited() {
+    let limits = Limits {
+        max_value_depth: 3,
+        ..Limits::default()
+    };
+    let too_deep = Err(VariableError::Limit(LimitExceeded::ValueDepth));
+    let mut value = Value::from(1);
+    let mut variable = V::Integer(1);
+    for depth in 1..=4 {
+        value = List::new([value]).into();
+        variable = V::List(vec![variable]);
+        let stored = V::from_value(&value, &limits);
+        let read = variable.to_value(&limits).map(|_| ());
+        if depth <= 3 {
+            assert_eq!(stored, Ok(variable.clone()));
+            assert_eq!(read, Ok(()));
+        } else {
+            assert_eq!(stored, too_deep);
+            assert_eq!(read, too_deep.clone().map(|_| ()));
+        }
+    }
+}
+
+#[test]
+fn a_very_deep_value_does_not_overflow_the_stack() {
+    let mut value = Value::from(1);
+    let mut variable = V::Integer(1);
+    for _ in 0..2_000 {
+        value = List::new([value]).into();
+        variable = V::Object(vec![("a".to_owned(), variable)]);
+    }
+    let too_deep = VariableError::Limit(LimitExceeded::ValueDepth);
+    assert_eq!(stored(&value), Err(too_deep.clone()));
+    assert_eq!(read(&variable), Err(too_deep));
+}
+
+#[test]
+fn the_size_is_limited() {
+    let limits = Limits {
+        max_value_weight: 1000,
+        ..Limits::default()
+    };
+    let too_large = VariableError::Limit(LimitExceeded::ValueWeight);
+    let text = "x".repeat(1000);
+    // 2^40 entries in the value, though it is small in memory.
+    let mut shared = Value::from(1);
+    for _ in 0..40 {
+        shared = List::new([shared.clone(), shared]).into();
+    }
+    for value in [
+        Value::from(text.as_str()),
+        context([(text.as_str(), 1.into())]),
+        List::new((0..100).map(Value::from)).into(),
+        // Short in FEEL, but long when written out.
+        number("1e6000"),
+        shared,
+    ] {
+        assert_eq!(V::from_value(&value, &limits), Err(too_large.clone()));
+    }
+    for variable in [
+        V::String(text.clone()),
+        V::Decimal(text.clone()),
+        V::Object(vec![(text.clone(), V::Null)]),
+        V::List(vec![V::Null; 100]),
+    ] {
+        assert_eq!(variable.to_value(&limits), Err(too_large.clone()));
+    }
+}
+
+#[test]
+fn a_number_is_decided_by_its_value() {
+    let tiny: Number = "1.50".parse().unwrap();
+    assert_eq!(stored(&tiny.into()), Ok(V::Double(1.5)));
+}
