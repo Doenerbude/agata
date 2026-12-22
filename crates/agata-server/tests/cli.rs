@@ -23,7 +23,10 @@ fn file(test: &str, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
 
 fn agata() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agata"));
-    command.stdin(Stdio::null());
+    // No test may reach a real database, even if a command starts the server.
+    command
+        .stdin(Stdio::null())
+        .env("AGATA_DATABASE_URL", "postgres://127.0.0.1:1/none");
     command
 }
 
@@ -91,7 +94,7 @@ fn check_accepts_a_good_model() {
         .args(["check", "good.bpmn"])
         .output()
         .unwrap();
-    prints(&output, 0, "good.bpmn: no problems\n");
+    prints(&output, 0, "checked good.bpmn: no problems\n");
     let output = agata()
         .arg("check")
         .arg(path)
@@ -121,7 +124,7 @@ fn check_reports_errors_of_the_parser_and_of_feel() {
         &check(&["feel.bpmn"]),
         1,
         "error[feel-unknown-function] at 5:40 (element 'T'): there is no function `nope`\n\
-         feel.bpmn: 1 error, 0 warnings\n",
+         checked feel.bpmn: 1 error, 0 warnings\n",
     );
     prints(
         &check(&["--json", "feel.bpmn"]),
@@ -135,6 +138,12 @@ fn check_reports_errors_of_the_parser_and_of_feel() {
     assert_eq!(code, 1);
     let report: Value = serde_json::from_str(stdout).unwrap();
     assert_eq!(report["problems"][0]["code"], "unresolved-reference");
+    // Nobody counted the expressions.
+    assert_eq!(report["unchecked"], Value::Null);
+    let output = check(&["bpmn.bpmn"]);
+    let (_, stdout, _) = parts(&output);
+    assert!(stdout.contains("\nnote: the expressions were not checked\n"));
+    assert!(stdout.ends_with(", expressions not checked\n"), "{stdout}");
 }
 
 /// Warnings of the parser and errors of FEEL are in document order, and
@@ -170,12 +179,16 @@ fn check_merges_warnings_and_errors() {
 #[test]
 fn check_says_what_it_did_not_check() {
     let path = file("juel", "juel.bpmn", user_task("${owner}"));
-    let output = agata().arg("check").arg(&path).output().unwrap();
-    let (code, stdout, _) = parts(&output);
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("1 JUEL expression was not checked"),
-        "{stdout}"
+    let output = agata()
+        .current_dir(dir("juel"))
+        .args(["check", "juel.bpmn"])
+        .output()
+        .unwrap();
+    prints(
+        &output,
+        0,
+        "note: 1 JUEL expression was not checked\n\
+         checked juel.bpmn: no problems, 1 JUEL expression not checked\n",
     );
     let output = agata()
         .args(["check", "--json"])
@@ -191,7 +204,7 @@ fn check_reads_stdin() {
     let mut command = agata();
     command.args(["check", "-"]);
     let output = with_stdin(command, user_task("=owner").as_bytes());
-    prints(&output, 0, "<stdin>: no problems\n");
+    prints(&output, 0, "checked <stdin>: no problems\n");
 }
 
 #[test]
@@ -241,6 +254,55 @@ fn commands_ignore_the_server_configuration() {
         .output()
         .unwrap();
     prints(&output, 0, "3\n");
+    for value in ["", "secret.toml"] {
+        let run = |args: &[&str]| {
+            let output = agata()
+                .env("AGATA_CONFIG", value)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{args:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(&["feel", "1 + 2"]), "3\n");
+        for command in ["check", "feel"] {
+            assert!(!run(&[command, "--help"]).contains("--config"));
+        }
+        for args in [
+            &["--help"][..],
+            &["serve", "--help"],
+            &["migrate", "--help"],
+        ] {
+            let help = run(args);
+            assert!(
+                help.contains("--config") && !help.contains("secret"),
+                "{help}"
+            );
+        }
+    }
+}
+
+/// The option works before and after the command, and before the variable.
+#[test]
+fn the_server_still_reads_its_configuration() {
+    let broken = file("server", "broken.toml", "not [ toml");
+    let fine = file("server", "fine.toml", "");
+    let broken = broken.to_str().unwrap();
+    for args in [
+        &["--config", broken][..],
+        &["-c", broken, "serve"],
+        &["serve", "--config", broken],
+        &["migrate", "-c", broken],
+    ] {
+        let output = agata()
+            .env("AGATA_CONFIG", &fine)
+            .args(args)
+            .output()
+            .unwrap();
+        fails(&output, 1, "loading configuration");
+    }
+    let output = agata().env("AGATA_CONFIG", broken).output().unwrap();
+    fails(&output, 1, "loading configuration");
 }
 
 #[test]
@@ -394,6 +456,126 @@ fn variables_are_limited() {
     let many = format!("{{\"a\": [{}0]}}", "0,".repeat(limit / 16));
     let many = from_file("many.json", many);
     fails(&many, 2, "larger than 16777216 bytes");
+}
+
+/// NFR-15: a small value can have a long text. Writing stops at the limit, and
+/// nothing of the result is printed.
+#[test]
+fn the_length_of_the_result_is_limited() {
+    let items = vec!["1e6000"; 100_000].join(",");
+    let vars = file("output", "vars.json", format!("{{\"a\": [{items}]}}"));
+    let vars = ["--vars-file", vars.to_str().unwrap()];
+    for expression in ["for i in 1..10000 return 10 ** 6000", "a", "{b: a}"] {
+        let args = [&[expression][..], &vars].concat();
+        prints(
+            &feel(&args),
+            1,
+            "error[feel-limit]: the result is longer than 16777216 bytes\n",
+        );
+        prints(
+            &feel(&[&args[..], &["--json"]].concat()),
+            1,
+            "{\"version\":1,\"valid\":false,\"problems\":[{\"code\":\"feel-limit\",\
+             \"severity\":\"error\",\"element\":null,\"line\":null,\"column\":null,\
+             \"message\":\"the result is longer than 16777216 bytes\"}]}\n",
+        );
+    }
+}
+
+/// The main thread of a Windows program has a stack of 1 MiB.
+#[test]
+fn deep_nesting_fits_the_stack() {
+    let nested = |open: &str, n, close: &str| format!("{}1{}", open.repeat(n), close.repeat(n));
+    let list = nested("[", 31, "]");
+    prints(&feel(&[&list]), 0, &format!("{list}\n"));
+    let choice = nested("if true then ", 62, " else 2");
+    prints(&feel(&[&choice]), 0, "1\n");
+    let list = nested("[", 126, "]");
+    let vars = format!("{{\"a\":{list}}}");
+    prints(&feel(&["a", "--vars", &vars]), 0, &format!("{list}\n"));
+    let output = feel(&["a", "--json", "--vars", &vars]);
+    assert!(parts(&output).1.contains(&list));
+}
+
+/// A result that cannot be written is no success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_has_its_own_exit_code() {
+    let full = fs::OpenOptions::new().write(true).open("/dev/full");
+    let output = agata()
+        .args(["feel", "1"])
+        .stdout(full.unwrap())
+        .output()
+        .unwrap();
+    fails(&output, 3, "cannot write the result");
+}
+
+/// Texts from outside cannot give commands to a CI system: its two forms are
+/// `::` at the start of a line and `##` anywhere.
+#[test]
+fn output_contains_no_ci_commands() {
+    let text = "::error::x\n::error::y ##[error]z ###";
+    let has_command = |output: &Output| {
+        let (_, stdout, stderr) = parts(output);
+        let all = [stdout, stderr].concat();
+        all.contains("##") || all.lines().any(|line| line.trim_start().starts_with("::"))
+    };
+    let vars = json!({ "a": text }).to_string();
+    prints(
+        &feel(&["a", "--vars", &vars]),
+        0,
+        "\"::error::x\\n::error::y \\u0023#[error]z \\u0023\\u0023#\"\n",
+    );
+    for expression in ["a", "[a]", "{b: a}", "a.b", "a + 1", "`::x ##[error]y`"] {
+        assert!(!has_command(&feel(&[expression, "--vars", &vars])));
+        let output = feel(&[expression, "--json", "--vars", &vars]);
+        assert!(!has_command(&output));
+        let report: Value = serde_json::from_str(parts(&output).1).unwrap();
+        if expression == "a" {
+            assert_eq!(report["value"], text);
+        }
+    }
+
+    let content = user_task("=`::x ##[error]y`(");
+    let mut command = agata();
+    command.args(["check", "-"]);
+    assert!(!has_command(&with_stdin(command, content.as_bytes())));
+    // Windows does not allow a colon in a file name.
+    #[cfg(unix)]
+    {
+        file("ci", "::error::##[error]x.bpmn", user_task("=owner"));
+        let output = agata()
+            .current_dir(dir("ci"))
+            .args(["check", "::error::##[error]x.bpmn"])
+            .output()
+            .unwrap();
+        assert!(!has_command(&output));
+        assert_eq!(output.status.code(), Some(0));
+    }
+
+    let hostile = format!("--{text}\u{1b}[31m");
+    for args in [
+        &["check", "x", &hostile][..],
+        &[text],
+        &["check", &hostile],
+        &["feel", "1", "--vars-file", text],
+        &["feel", "1", "2", text],
+    ] {
+        let output = agata().args(args).output().unwrap();
+        assert!(!has_command(&output), "{args:?}: {output:?}");
+        is_harmless(&output);
+        assert_ne!(output.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn help_and_version_are_results() {
+    for args in [&["--version"][..], &["--help"], &["help", "feel"]] {
+        let output = agata().args(args).output().unwrap();
+        let (code, stdout, stderr) = parts(&output);
+        assert_eq!((code, stderr), (0, ""), "{args:?}");
+        assert!(stdout.starts_with("agata ") || stdout.contains("Usage: agata"));
+    }
 }
 
 /// Whether text can reach a terminal as it is.

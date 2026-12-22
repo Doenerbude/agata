@@ -1,15 +1,15 @@
 //! Variables for `agata feel`, from untrusted JSON (NFR-15).
 //!
-//! `serde_json::Value` would turn numbers into `f64` and drop repeated keys, so
-//! the JSON is read level by level and converted like a process variable.
+//! `serde_json::Value` would turn numbers into `f64` and drop repeated keys.
+//! So `serde_json` only checks the syntax, and a cursor builds the values in
+//! one more pass.
 
-use std::fmt;
+use std::sync::Arc;
 
 use agata_engine::expr::ExprOptions;
-use agata_engine::feel::{Context, LimitExceeded, Value};
+use agata_engine::feel::{Context, LimitExceeded, Limits, List, Value};
 use agata_engine::variable::{VariableError, VariableValue};
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use serde_json::value::RawValue;
+use serde::de::IgnoredAny;
 
 use super::Failure;
 
@@ -18,35 +18,33 @@ const BASE_SIZE: usize = 16;
 
 pub(super) fn parse(json: &[u8], options: &ExprOptions) -> Result<Context, Failure> {
     let usage = |problem: String| Failure::Usage(format!("the variables are {problem}"));
+    let invalid =
+        |error: VariableError| Failure::Usage(format!("the variables cannot be used: {error}"));
+    let not_json = |error: serde_json::Error| usage(format!("not valid JSON: {error}"));
     let max = options.max_variable_size;
     if json.len() > max {
-        return Err(invalid(&VariableError::TooLarge { max }));
+        return Err(invalid(VariableError::TooLarge { max }));
     }
     let text = std::str::from_utf8(json).map_err(|_| usage("not UTF-8".to_owned()))?;
     // PowerShell writes a byte order mark, which RFC 8259 allows to ignore.
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let not_json = |error: serde_json::Error| usage(format!("not valid JSON: {error}"));
-    let raw: &RawValue = serde_json::from_str(text).map_err(not_json)?;
-    if !raw.get().starts_with('{') {
+    // This neither recurses nor builds anything.
+    serde_json::from_str::<IgnoredAny>(text).map_err(not_json)?;
+    let mut cursor = Cursor {
+        rest: text,
+        limits: &options.limits,
+        left: max,
+        max,
+    };
+    if cursor.peek() != Some(b'{') {
         return Err(usage("not a JSON object".to_owned()));
     }
-    let mut reader = Reader { left: max, max };
-    let variables =
-        reader
-            .read(raw, options.limits.max_value_depth)
-            .map_err(|error| match error {
-                ReadError::Json(error) => not_json(error),
-                ReadError::Variable(error) => invalid(&error),
-            })?;
-    match variables.to_value(&options.limits) {
+    match cursor.value(options.limits.max_value_depth) {
         Ok(Value::Context(context)) => Ok(context),
         Ok(_) => Err(usage("not a JSON object".to_owned())),
-        Err(error) => Err(invalid(&error)),
+        Err(ReadError::Json(error)) => Err(not_json(error)),
+        Err(ReadError::Variable(error)) => Err(invalid(error)),
     }
-}
-
-fn invalid(error: &VariableError) -> Failure {
-    Failure::Usage(format!("the variables cannot be used: {error}"))
 }
 
 enum ReadError {
@@ -60,91 +58,127 @@ impl From<serde_json::Error> for ReadError {
     }
 }
 
-/// Counts the size like the engine does for a stored variable (ADR-0048), so
-/// that many small values cannot fill the memory.
-struct Reader {
+impl From<VariableError> for ReadError {
+    fn from(error: VariableError) -> Self {
+        Self::Variable(error)
+    }
+}
+
+/// Reads JSON whose syntax is known to be valid.
+///
+/// The size counts like that of a stored variable (ADR-0048) and is charged
+/// before a value is built, so that many small ones cannot fill the memory.
+struct Cursor<'a> {
+    rest: &'a str,
+    limits: &'a Limits,
     left: usize,
     max: usize,
 }
 
-impl Reader {
+impl<'a> Cursor<'a> {
     fn charge(&mut self, bytes: usize) -> Result<(), ReadError> {
         let left = self.left.checked_sub(bytes);
-        self.left = left.ok_or(ReadError::Variable(VariableError::TooLarge {
-            max: self.max,
-        }))?;
+        self.left = left.ok_or(VariableError::TooLarge { max: self.max })?;
         Ok(())
     }
 
+    /// The first byte of the next token.
+    fn peek(&mut self) -> Option<u8> {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
+        self.rest.as_bytes().first().copied()
+    }
+
+    /// Takes the next token if it is `token`.
+    fn eat(&mut self, token: u8) -> bool {
+        let found = self.peek() == Some(token);
+        if found {
+            self.take(1);
+        }
+        found
+    }
+
+    fn take(&mut self, len: usize) -> &'a str {
+        let (taken, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        taken
+    }
+
     /// `depth` is the number of arrays and objects that may still be opened.
-    fn read(&mut self, raw: &RawValue, depth: u32) -> Result<VariableValue, ReadError> {
-        let json = raw.get();
+    fn value(&mut self, depth: u32) -> Result<Value, ReadError> {
         self.charge(BASE_SIZE)?;
-        Ok(match json.as_bytes().first() {
-            Some(b'{') => {
-                let depth = deeper(depth)?;
-                let Entries(raw) = serde_json::from_str(json)?;
-                let mut entries = Vec::new();
-                for (key, value) in raw {
-                    self.charge(BASE_SIZE + key.len())?;
-                    entries.push((key, self.read(value, depth)?));
-                }
-                VariableValue::Object(entries)
-            }
-            Some(b'[') => {
-                let depth = deeper(depth)?;
-                let raw: Vec<&RawValue> = serde_json::from_str(json)?;
-                let mut items = Vec::new();
-                for value in raw {
-                    items.push(self.read(value, depth)?);
-                }
-                VariableValue::List(items)
-            }
-            Some(b'"') => {
-                self.charge(json.len())?;
-                VariableValue::String(serde_json::from_str(json)?)
-            }
-            Some(b't' | b'f') => VariableValue::Bool(serde_json::from_str(json)?),
-            Some(b'n') => VariableValue::Null,
-            // `to_value` checks the number of digits.
-            _ => {
-                self.charge(json.len())?;
-                VariableValue::Decimal(json.to_owned())
+        match self.peek() {
+            Some(b'{') => self.object(deeper(depth)?),
+            Some(b'[') => self.array(deeper(depth)?),
+            Some(b'"') => Ok(Value::String(self.string()?)),
+            _ => self.word(),
+        }
+    }
+
+    fn object(&mut self, depth: u32) -> Result<Value, ReadError> {
+        self.take(1);
+        let mut entries = Vec::new();
+        while !self.eat(b'}') {
+            self.eat(b',');
+            self.peek();
+            self.charge(BASE_SIZE)?;
+            let key = self.string()?;
+            self.eat(b':');
+            entries.push((key, self.value(depth)?));
+        }
+        let count = entries.len();
+        let context = Context::new(entries);
+        // A repeated key has only one entry.
+        if context.entries().len() < count {
+            return Err(VariableError::DuplicateKey.into());
+        }
+        Ok(context.into())
+    }
+
+    fn array(&mut self, depth: u32) -> Result<Value, ReadError> {
+        self.take(1);
+        let mut items = Vec::new();
+        while !self.eat(b']') {
+            self.eat(b',');
+            items.push(self.value(depth)?);
+        }
+        Ok(List::new(items).into())
+    }
+
+    /// A string at the start of `rest`.
+    fn string(&mut self) -> Result<Arc<str>, ReadError> {
+        let bytes = self.rest.as_bytes();
+        let mut end = 1;
+        while bytes.get(end).is_some_and(|byte| *byte != b'"') {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        let json = self.take((end + 1).min(bytes.len()));
+        self.charge(json.len())?;
+        // This also rejects half of a surrogate pair.
+        let text: String = serde_json::from_str(json)?;
+        if text.contains('\0') {
+            return Err(VariableError::NulCharacter.into());
+        }
+        Ok(text.into())
+    }
+
+    /// `null`, `true`, `false` or a number.
+    fn word(&mut self) -> Result<Value, ReadError> {
+        let end = self.rest.find([',', ']', '}', ' ', '\t', '\n', '\r']);
+        let word = self.take(end.unwrap_or(self.rest.len()));
+        Ok(match word {
+            "null" => Value::Null,
+            "true" => true.into(),
+            "false" => false.into(),
+            number => {
+                self.charge(number.len())?;
+                // The engine checks the number of digits and the range.
+                VariableValue::Decimal(number.to_owned()).to_value(self.limits)?
             }
         })
     }
 }
 
 fn deeper(depth: u32) -> Result<u32, ReadError> {
-    depth
-        .checked_sub(1)
-        .ok_or(ReadError::Variable(LimitExceeded::ValueDepth.into()))
-}
-
-/// The entries of an object in their order, also with repeated keys, which are
-/// an error later.
-struct Entries<'a>(Vec<(String, &'a RawValue)>);
-
-impl<'de> Deserialize<'de> for Entries<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EntriesVisitor;
-
-        impl<'de> Visitor<'de> for EntriesVisitor {
-            type Value = Entries<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    entries.push(entry);
-                }
-                Ok(Entries(entries))
-            }
-        }
-
-        deserializer.deserialize_map(EntriesVisitor)
-    }
+    let error = VariableError::from(LimitExceeded::ValueDepth);
+    Ok(depth.checked_sub(1).ok_or(error)?)
 }
