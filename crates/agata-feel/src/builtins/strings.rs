@@ -21,7 +21,7 @@ pub(super) fn substring(
     call: &mut Call<'_>,
 ) -> Result<Value, Failure> {
     call.pay(string.len())?;
-    let start = start.trunc_to_i128().ok_or(Failure::NO_VALUE)?;
+    let start = whole(start);
     let skip = match start {
         0 => return Err(Failure::NO_VALUE),
         1.. => start - 1,
@@ -30,13 +30,36 @@ pub(super) fn substring(
     let take = match length {
         None => usize::MAX,
         Some(length) if *length < Number::zero() => return Err(Failure::NO_VALUE),
-        Some(length) => length
-            .trunc_to_i128()
-            .map(saturated)
-            .ok_or(Failure::NO_VALUE)?,
+        Some(length) => saturated(whole(length)),
     };
-    let part: String = string.chars().skip(saturated(skip)).take(take).collect();
-    Ok(Value::String(part.into()))
+    let from = byte_of(string, saturated(skip));
+    let part = &string[from..];
+    copied(&part[..byte_of(part, take)], call)
+}
+
+/// The integer part. A number outside `i128` is its bound of the same sign,
+/// which is beyond every string like the number itself.
+fn whole(number: &Number) -> i128 {
+    let bound = if *number < Number::zero() {
+        i128::MIN
+    } else {
+        i128::MAX
+    };
+    number.trunc_to_i128().unwrap_or(bound)
+}
+
+/// Where the character at `index` starts, or the end of the string.
+fn byte_of(string: &str, index: usize) -> usize {
+    string
+        .char_indices()
+        .nth(index)
+        .map_or(string.len(), |(i, _)| i)
+}
+
+/// A copy of a part of a string, if it is not too large.
+fn copied(part: &str, call: &mut Call<'_>) -> Result<Value, Failure> {
+    call.check_string(part.len())?;
+    Ok(part.into())
 }
 
 /// A count of characters: 0 if negative, at most `usize::MAX`.
@@ -44,18 +67,37 @@ fn saturated(n: i128) -> usize {
     usize::try_from(n.max(0)).unwrap_or(usize::MAX)
 }
 
-/// A function of a string and a part of it to look for. The search takes
-/// linear time.
-pub(super) fn with_match(
+/// A test of a string against a part to look for. The search takes linear
+/// time.
+pub(super) fn test(
     arguments: &[Value],
     call: &mut Call<'_>,
-    find: fn(&str, &str) -> Value,
+    test: fn(&str, &str) -> bool,
 ) -> Result<Value, Failure> {
+    let (string, part) = with_match(arguments, call)?;
+    Ok(test(string, part).into())
+}
+
+/// The part of a string before or after a match.
+pub(super) fn cut(
+    arguments: &[Value],
+    call: &mut Call<'_>,
+    cut: for<'a> fn(&'a str, &str) -> &'a str,
+) -> Result<Value, Failure> {
+    let (string, part) = with_match(arguments, call)?;
+    copied(cut(string, part), call)
+}
+
+/// The two strings of a function that looks for one in the other, paid for.
+fn with_match<'a>(
+    arguments: &'a [Value],
+    call: &mut Call<'_>,
+) -> Result<(&'a str, &'a str), Failure> {
     let [Value::String(string), Value::String(part)] = arguments else {
         return Err(Failure::TYPE);
     };
     call.pay(string.len().saturating_add(part.len()))?;
-    Ok(find(string, part))
+    Ok((string, part))
 }
 
 pub(super) fn upper_case(string: &str, call: &mut Call<'_>) -> Result<Value, Failure> {

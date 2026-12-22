@@ -34,7 +34,7 @@ fn scalar(value: &Value) -> Option<String> {
         Value::Number(n) => n.to_string(),
         Value::Date(d) => d.to_string(),
         Value::Time(t) => t.to_string(),
-        Value::DateTime(d) => d.to_string(),
+        Value::DateTime(d) => d.to_feel_text(),
         Value::DaysTimeDuration(d) => d.to_string(),
         Value::YearsMonthsDuration(d) => d.to_string(),
         Value::Null | Value::String(_) | Value::List(_) | Value::Context(_) | Value::Range(_) => {
