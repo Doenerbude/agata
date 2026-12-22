@@ -41,6 +41,10 @@ Endpoints so far: `GET /health/live`, `GET /health/ready`, `GET /api/v1/info`.
 
 Run everything in Docker: `docker compose -f deploy/docker-compose.yml --profile full up --build`.
 
+## Contributing
+
+New contributors are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities in private, as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE.md)
