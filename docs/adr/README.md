@@ -50,6 +50,7 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0044 | [Unattended runs over several issues with one approval](0044-unattended-runs.md) | Accepted |
 | 0045 | [One pipeline with five fixed stages](0045-one-pipeline-command.md) | Accepted |
 | 0046 | [Limits for compiling FEEL](0046-feel-compile-limits.md) | Accepted |
+| 0047 | [Converting expression results to identifiers, priorities and dates](0047-typed-targets.md) | Proposed |
 | 0049 | [`max_list_items` limits each candidate field over all its sources](0049-candidate-limit-per-field.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

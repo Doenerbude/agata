@@ -123,7 +123,8 @@ impl CompiledExpressions {
     pub fn value(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
         -> Result<Evaluated, ExprError>;
     pub fn identifier(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
-        -> Result<String, ExprError>;
+        -> Result<Typed<String>, ExprError>;
+    // Also `identifier_list`, `priority` (i32) and `timestamp` (ADR-0047).
 }
 ```
 
