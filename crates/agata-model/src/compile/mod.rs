@@ -11,6 +11,7 @@ mod tasks;
 mod validate;
 
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 use crate::ParsedBpmn;
 use crate::diagnostics::{
@@ -230,6 +231,58 @@ enum Slot {
     Expression(usize, usize),
 }
 
+/// The merged text of `node`, and the offset to which a position inside that
+/// text is added, so that its first non-blank character is where the document
+/// has it. `None` if the node has no text.
+fn text_of(node: roxmltree::Node<'_, '_>) -> (String, Option<usize>) {
+    let mut text = String::new();
+    let mut start = None;
+    for t in node.children().filter(|n| n.is_text()) {
+        start.get_or_insert(t.range().start);
+        text.push_str(t.text().unwrap_or_default());
+    }
+    let blank = text.len() - text.trim_start().len();
+    let start = start.map(|start| {
+        let range = start..node.range().end;
+        content_start(node.document().input_text(), range).saturating_sub(blank)
+    });
+    (text, start)
+}
+
+/// The offset of the first non-blank character of the text in `range` of the
+/// raw document, past CDATA markers, comments and instructions. Inside a CDATA
+/// section everything but whitespace is text.
+fn content_start(input: &str, range: Range<usize>) -> usize {
+    let input = input.get(..range.end).unwrap_or(input);
+    let mut at = range.start;
+    let mut in_cdata = false;
+    loop {
+        let rest = input.get(at..).unwrap_or_default();
+        let trimmed = rest.trim_start();
+        at += rest.len() - trimmed.len();
+        let past = |end: &str| trimmed.find(end).map(|i| i + end.len());
+        let length = if in_cdata {
+            trimmed.starts_with("]]>").then(|| {
+                in_cdata = false;
+                "]]>".len()
+            })
+        } else if trimmed.starts_with("<![CDATA[") {
+            in_cdata = true;
+            Some("<![CDATA[".len())
+        } else if trimmed.starts_with("<!--") {
+            past("-->")
+        } else if trimmed.starts_with("<?") {
+            past("?>")
+        } else {
+            None
+        };
+        match length {
+            Some(length) => at += length,
+            None => return at,
+        }
+    }
+}
+
 /// Compiles every executable process of `doc`.
 pub(crate) fn compile(
     doc: &roxmltree::Document<'_>,
@@ -280,7 +333,11 @@ pub(crate) fn compile(
             Slot::Process(pi) => processes[pi].process.line = at.line,
             Slot::Element(pi, ei) => processes[pi].process.elements[ei].line = at.line,
             Slot::Flow(pi, fi) => processes[pi].process.flows[fi].line = at.line,
-            Slot::Expression(pi, xi) => processes[pi].process.expressions[xi].line = at.line,
+            Slot::Expression(pi, xi) => {
+                let x = &mut processes[pi].process.expressions[xi];
+                x.line = at.line;
+                x.column = at.column;
+            }
         }
     }
     for (p, related) in items.into_iter().zip(related_lines) {
@@ -322,6 +379,18 @@ pub(crate) struct Compiled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing behind the end of the node decides where its text starts.
+    #[test]
+    fn content_start_stays_inside_the_node() {
+        let input = " <!-- a --> <?b ?> x";
+        assert_eq!(content_start(input, 0..input.len()), 19);
+        // The terminators are outside the range.
+        assert_eq!(content_start(input, 0..8), 1);
+        assert_eq!(content_start(input, 12..16), 12);
+        assert_eq!(content_start("<![CDATA[ <!-- a --> x", 0..22), 10);
+        assert_eq!(content_start("<![CDATA[ ]]> <!-- a --> x", 0..26), 25);
+    }
 
     /// Review R2 S-MEDIUM-1: the sink keeps the first `max` diagnostics in
     /// document order and remembers the worst evicted severity.

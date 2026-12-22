@@ -356,6 +356,7 @@ pub(super) fn add_expression(
         owner: new.owner,
         offset: to_u32(new.offset),
         line: 0,
+        column: 0,
     });
     Some(id)
 }

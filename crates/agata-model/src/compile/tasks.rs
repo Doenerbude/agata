@@ -8,7 +8,7 @@ use roxmltree::{Attribute, Node};
 
 use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
-use super::{Sink, check_identifier};
+use super::{Sink, check_identifier, text_of};
 use crate::diagnostics::{Code, quote};
 use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
@@ -425,15 +425,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         let expression = performer
             .descendants()
             .find(|n| n.is_element() && is_bpmn(*n, "formalExpression"));
-        let mut text = String::new();
-        let mut start = None;
-        for t in expression
-            .iter()
-            .flat_map(|e| e.children().filter(|n| n.is_text()))
-        {
-            start.get_or_insert(t.range().start);
-            text.push_str(t.text().unwrap_or_default());
-        }
+        let (text, start) = expression.map(text_of).unwrap_or_default();
         (text, start.unwrap_or_else(|| performer.range().start))
     }
 
