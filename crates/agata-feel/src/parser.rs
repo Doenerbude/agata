@@ -144,8 +144,8 @@ fn error(kind: CompileErrorKind, span: &Span, message: impl Into<String>) -> Com
     }
 }
 
-fn unknown_function(name: &str, span: &Span) -> CompileError {
-    let message = format!("there is no function `{}`", quote_name(name));
+fn unknown(what: &str, name: &str, span: &Span) -> CompileError {
+    let message = format!("there is no {what} `{}`", quote_name(name));
     error(CompileErrorKind::UnknownFunction, span, message)
 }
 
@@ -563,7 +563,7 @@ impl Parser<'_> {
             };
         }
         let Some(function) = Function::find(name) else {
-            return Err(unknown_function(name, &span));
+            return Err(unknown("function", name, &span));
         };
         let arguments = self.call_arguments(span.start, name, function.signatures)?;
         if !function.accepts(arguments.len()) {
@@ -586,7 +586,8 @@ impl Parser<'_> {
             .words_before(start as usize, '(', ends_function_name);
         match words {
             // The end is inside the source, whose length fits in `u32`.
-            Some((name, end)) => Err(unknown_function(&name, &(start..end as u32))),
+            // The words may also hold a mistyped operator, as in `x nad (y)`.
+            Some((name, end)) => Err(unknown("function or operator", &name, &(start..end as u32))),
             None => Ok(()),
         }
     }

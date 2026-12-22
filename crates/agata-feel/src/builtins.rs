@@ -315,14 +315,23 @@ mod tests {
         assert_eq!(order(&[signature], &["list"]), Ok(vec![0]));
     }
 
-    /// The order of the parameters is the order of the positional arguments,
-    /// so two signatures of one function never take the same number.
+    /// Signatures of one function may take the same number of arguments if
+    /// `run` chooses by the types of the values. Named arguments get the order
+    /// of the first signature that has all names, so signatures with the same
+    /// names must list them in the same order.
     #[test]
-    fn signatures_of_a_function_differ_in_length() {
+    fn named_arguments_map_to_one_order() {
         for function in FUNCTIONS {
-            for n in 0..10 {
-                let fitting = function.signatures.iter().filter(|s| s.accepts(n));
-                assert!(fitting.count() <= 1, "{} with {n}", function.name);
+            for a in function.signatures {
+                for b in function.signatures {
+                    let same_names = a.parameters.len() == b.parameters.len()
+                        && a.parameters.iter().all(|p| b.parameters.contains(p));
+                    assert!(
+                        !same_names || a.parameters == b.parameters,
+                        "{}",
+                        function.name
+                    );
+                }
             }
         }
     }

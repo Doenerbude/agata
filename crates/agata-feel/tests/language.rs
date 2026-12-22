@@ -545,8 +545,13 @@ fn unknown_names_with_spaces_are_unknown_functions() {
         let e = compile(source, &Names::default(), &Limits::default()).unwrap_err();
         assert_eq!(e.kind, CompileErrorKind::UnknownFunction, "{source}");
         assert_eq!(e.span, span, "{source}");
-        assert_eq!(e.to_string(), format!("there is no function `{name}`"));
+        let message = format!("there is no function or operator `{name}`");
+        assert_eq!(e.to_string(), message);
     }
+    // A mistyped operator looks the same.
+    let e = compile("x nad (y)", &Names::default(), &Limits::default()).unwrap_err();
+    assert_eq!(e.to_string(), "there is no function or operator `x nad`");
+    assert_eq!(fail("string lenght /* (x)").0, CompileErrorKind::Syntax);
     // Without `(` it is no call.
     for source in ["string lenght", "a b + (1)", "a instance of(b)"] {
         assert_ne!(
