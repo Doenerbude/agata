@@ -9,6 +9,7 @@ use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
     CompiledExpression, CompiledExpressions, Condition, ExprError, ExprOptions, compile_expressions,
 };
+use agata_engine::variable::VariableValue;
 use agata_feel::{
     Context, DefaultZone, EvalContext, LimitExceeded, Limits, Names, Now, Value, WarningKind,
 };
@@ -476,4 +477,58 @@ fn names_in_feel_messages_are_escaped_like_quoted_input() {
             format!("there is no variable `{}`", quote(&name))
         );
     }
+}
+
+/// Mappings (ENG-13) take any value, also `null`, and keep the warnings.
+#[test]
+fn a_mapping_value_may_be_null_and_keeps_its_warnings() {
+    let value = |text: &str| {
+        condition_table(text, &ExprOptions::default()).value(
+            ExprId(0),
+            &variables("n", Value::from(2)),
+            &clock_at("2026-01-15T12:00:00Z"),
+        )
+    };
+    let result = value("n * 3").expect("a value");
+    assert_eq!(result.value, Value::from(6));
+    assert!(result.warnings.is_empty());
+    let null = value("typo").expect("a value");
+    assert_eq!(null.value, Value::Null);
+    assert!(!null.warnings.is_empty());
+}
+
+#[test]
+fn the_value_of_a_literal_is_its_text_and_juel_has_none() {
+    let p = process(&[task("A", "alice"), task("B", "${user}")].join("\n"));
+    let (table, _) = compile_expressions(&p, &ExprOptions::default());
+    let value = |id| {
+        table.value(
+            ExprId(id),
+            &Context::new([]),
+            &clock_at("2026-01-15T12:00:00Z"),
+        )
+    };
+    assert_eq!(value(0).expect("a value").value, Value::from("alice"));
+    assert!(matches!(value(1), Err(ExprError::NotTranslated)));
+}
+
+/// A mapping such as `=order` passes on an input that is larger than what an
+/// expression may build (ADR-0037).
+#[test]
+fn a_large_input_can_be_mapped_to_a_variable() {
+    let options = ExprOptions::default();
+    let large = VariableValue::String("x".repeat(5 * 1024 * 1024));
+    let order = VariableValue::Object(vec![("note".to_owned(), large)]);
+    let input = order.to_value(&options.limits).expect("a value");
+    let result = condition_table("order", &options)
+        .value(
+            ExprId(0),
+            &variables("order", input),
+            &clock_at("2026-01-15T12:00:00Z"),
+        )
+        .expect("a value");
+    assert_eq!(
+        VariableValue::from_value(&result.value, &options),
+        Ok(order)
+    );
 }
