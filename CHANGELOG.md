@@ -19,6 +19,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 ### Changed
 
 - The README says what works today and what is planned, and its quick start describes each step and the expected result (#44).
+- Comparing FEEL contexts counts key comparisons exactly towards the step limit (#35).
 - `jiff` replaces the unmaintained `chrono`; the exception in `deny.toml` is gone (#9).
 - Development: `/pipeline <issue>` runs every issue through five fixed stages and replaces `/design`, `/feature`, `/fix`, `/review` and `/release`; `CLAUDE.md` is restructured (#21).
 
