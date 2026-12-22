@@ -107,9 +107,15 @@ impl Expr {
     }
 }
 
-/// Steps of `/`, which costs far more than the other operators: the quotient
-/// is computed to 100 digits.
-const QUOTIENT_STEPS: usize = 30;
+/// Steps of a sum, difference or product of two numbers besides those of the
+/// operator: the digits are aligned, multiplied and rounded.
+const NUMBER_STEPS: usize = 1;
+
+/// Steps of `/`: the quotient is computed to 80 digits.
+const QUOTIENT_STEPS: usize = 10;
+
+/// Steps for each bit of a whole exponent.
+const EXPONENT_BIT_STEPS: usize = 6;
 
 /// Steps of a power, paid before the work. A whole exponent takes one
 /// multiplication or two for each of its bits, and a negative one also a
@@ -118,7 +124,7 @@ fn power_steps(exponent: &Number) -> usize {
     match exponent.to_i64() {
         Some(n) => {
             let quotient = if n < 0 { QUOTIENT_STEPS } else { 0 };
-            quotient + 4 * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize
+            quotient + EXPONENT_BIT_STEPS * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize
         }
         None => 2 * SERIES_STEPS,
     }
@@ -699,8 +705,11 @@ impl Evaluator<'_> {
         }
         match (a, b) {
             (Value::Number(a), Value::Number(b)) => {
-                if op == Pow {
-                    self.pay(power_steps(b))?;
+                match op {
+                    Add | Sub | Mul => self.pay(NUMBER_STEPS)?,
+                    // Paid above.
+                    Div => {}
+                    Pow => self.pay(power_steps(b))?,
                 }
                 let result = match op {
                     Add => a.checked_add(b),
@@ -806,6 +815,7 @@ impl Evaluator<'_> {
                     };
                     if answer == Ok(true) {
                         // The match settles what the elements before it left open.
+                        self.pay(self.warnings.len().saturating_sub(warned))?;
                         self.warnings.truncate(warned);
                         return Ok(Some(true));
                     }

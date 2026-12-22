@@ -480,14 +480,52 @@ fn expensive_operations_cost_more_steps() {
     }
 }
 
-/// A quotient is computed to 100 digits before it is rounded.
-#[test]
-fn a_division_costs_more_steps_than_other_arithmetic() {
-    assert_eq!(with_steps("1 / 7", 30), Err(LimitExceeded::Steps));
-    assert!(with_steps("1 * 7", 8).is_ok());
+/// The steps an expression needs.
+fn steps(source: &str) -> u64 {
+    (1..1_000)
+        .find(|n| with_steps(source, *n) != Err(LimitExceeded::Steps))
+        .unwrap()
 }
 
-/// A whole exponent costs by its size.
+/// Numbers have 34 digits to align and to round, so they cost more than the
+/// operators of the logic, and a quotient costs most.
+#[test]
+fn arithmetic_costs_what_its_digits_need() {
+    let of_numbers = ["1 + 7", "1 - 7", "1 * 7"].map(steps);
+    assert_eq!(of_numbers, [5; 3]);
+    assert_eq!(steps("1 + null"), 4);
+    assert!(steps("1 / 7") > steps("1 * 7"));
+}
+
+/// What a match settles costs as much as what stays open.
+#[test]
+fn undecided_elements_before_a_match_cost_steps() {
+    let test = |undecided: usize| {
+        let range = r#"[@"2026-01-01T10:00:00Z"..@"2026-01-02T10:00:00Z"], "#;
+        steps(&format!(
+            r#"@"2026-01-01T10:00:00" in [{}@"2026-01-01T10:00:00"]"#,
+            range.repeat(undecided)
+        ))
+    };
+    // Three for the range and its ends, two comparisons and two warnings.
+    assert_eq!(test(5) - test(4), 7);
+}
+
+/// ADR-0037: the limits must leave room for ordinary expressions.
+#[test]
+fn an_ordinary_condition_works_on_a_long_list() {
+    let order = |i: i64| -> Value {
+        Context::new([
+            ("amount".into(), Value::from(i)),
+            ("status".into(), Value::from("open")),
+        ])
+        .into()
+    };
+    let source = r#"count(orders[amount * 1.19 / 2 > 100 and status = "open"])"#;
+    let variables = Context::new([("orders".into(), List::new((0..10_000).map(order)).into())]);
+    assert_eq!(evaluate(&build(source), &variables), Ok(Value::from(9_831)));
+}
+
 #[test]
 fn pattern_flags_are_paid_by_their_length() {
     for last in ["i", "q"] {
@@ -502,6 +540,7 @@ fn pattern_flags_are_paid_by_their_length() {
     }
 }
 
+/// A whole exponent costs by its size.
 #[test]
 fn powers_are_charged_by_the_size_of_the_exponent() {
     let large = "1.000000000000000001 ** 9000000000000000000";
@@ -509,11 +548,12 @@ fn powers_are_charged_by_the_size_of_the_exponent() {
     assert!(with_steps(large, 1000).is_ok());
     assert_eq!(with_steps("2 ** 10", 30), Ok(Value::from(1024)));
     // A negative one also divides.
-    assert_eq!(with_steps("7 ** -1", 30), Err(LimitExceeded::Steps));
-    assert!(with_steps("7 ** -1", 50).is_ok());
+    assert_eq!(steps("7 ** -1") - steps("7 ** 1"), 11);
     // A fractional power is a logarithm and an exponential.
     assert_eq!(with_steps("2 ** 0.5", 200), Err(LimitExceeded::Steps));
     assert!(with_steps("2 ** 0.5", 210).is_ok());
+    // Each bit costs the same.
+    assert_eq!(steps("1 ** 3") - steps("1 ** 1"), 6);
 }
 
 #[test]

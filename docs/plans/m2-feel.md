@@ -107,7 +107,7 @@ Loops (#38), where DMN 1.3 leaves a choice:
 - `some` and `every` also take `a..b`. A condition that is no boolean counts as `null`, with a warning. They stop at the first round that decides.
 - The variables of one loop must have different names. A name may have several words without backquotes, as a context key, but no numbers; a reserved word, `true`, `false` or `null` ends it.
 - `partial` is the list of all results so far, over all variables. A variable of this name hides it, and outside a `for` body it is a plain name. It is copied only if the body keeps it, at one step per element.
-- Each value of each variable costs a step. Names and keys cost a step per 64 bytes where they are bound, removed or looked up, a lookup costs that and a step for each further scope it searches, `odd` and `even` cost 10 more steps, and `/` costs 30 more.
+- Each value of each variable costs a step. Names and keys cost a step per 64 bytes where they are bound, removed or looked up, a lookup costs that and a step for each further scope it searches, `odd` and `even` cost 10 more steps.
 
 Number functions (#36), where DMN 1.3 leaves a choice:
 - A scale is from -6111 to 6176, else `null`; a fraction of it is cut off.
@@ -115,7 +115,7 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 - `modulo` has the sign of the divisor and is exact before it is rounded to 34 digits.
 - `abs` also takes durations. A number with a fraction is neither `odd` nor `even`.
 - `number` takes `null` for a separator it does not have; without a decimal separator a point is one.
-- `log` and `exp` cost 100 steps, `**` 4 steps for each bit of a whole exponent (30 more if it is negative) and 200 for an exponent that is no `i64` integer, `sqrt` and `modulo` 10.
+- `+`, `-` and `*` of two numbers cost 1 step more than other operators, and `/` 10 more. `log` and `exp` cost 100 steps, `**` 6 steps for each bit of a whole exponent (10 more if it is negative) and 200 for an exponent that is no `i64` integer, `sqrt` and `modulo` 10.
 - They are computed with integers to 120 decimal places, without `f64`.
 
 List functions (#39), where DMN 1.3 leaves a choice:
@@ -124,7 +124,7 @@ List functions (#39), where DMN 1.3 leaves a choice:
 - `sum`, `mean`, `median` and `stddev` (of a sample) are exact and rounded once, so the order of the entries does not matter. `product` keeps 100 digits on the way. Only the result must be in range.
 - Values of different types are different. A comparison that cannot be decided, such as a time with and one without an offset, gives `null` with a warning; in `list contains` a match still decides.
 - `insert before`, `remove` and `list replace` need a position that exists, also counted from the end (-1), else `null`. `sublist` treats positions as `substring` does.
-- `distinct values` and `union` keep the first of equal values. They compare every pair, so about 1,400 different values reach the default step limit.
+- `distinct values` and `union` keep the first of equal values. They compare every pair, which bounds the number of different values; see "Measured limits".
 - `list replace` with a function argument is not supported, like every `function(…)`.
 - Steps: one per element read or copied, and those of each comparison. Sorting costs the number of elements times the bits of that number, `product` 4 more per number, and a sum 1 per 16 digits between its largest and smallest scale and at least 1 per different scale (`stddev` three times that).
 
@@ -159,6 +159,26 @@ Pattern functions (#37), with the `regex` crate (linear-time search; only `std`,
 - A `null` flags argument is the same as none.
 - `max_regex_size` limits the compiled size and the source length; groups and subtracted classes nest at most 32 deep, and one class in brackets has at most 10,000 items.
 - Steps: the pattern length with repetitions written out, times the input length (ADR-0037), once more for each captured group. A class counts by its items, and `|`, `^` and `$` count as one each. To compile: 10 per atom and 1000 per Unicode class, and the text of each class escape while translating. With the flag `i`, a class in brackets with a large set of characters costs more, once however often it is repeated. After each match, the rest of the input divided by 64, because finding all matches can take quadratic time.
+
+Measured limits (#42), with `cargo run --release -p agata-feel --example bench -- worst all` (also `compile` and `memory`) on a virtual server with 2 cores of an AMD EPYC 7502, best of 3 runs. About 450 cases repeat an operator, a built-in function or a pair of them with expensive arguments until the default step limit stops them:
+
+| Slowest cases at `max_steps` | Time |
+|---|---|
+| `modulo` with a small context literal | 0.70 s |
+| `-` with a power of a large exponent | 0.66 s |
+| `modulo` with `sum` of one number | 0.65 s |
+| `modulo`, operands far apart | 0.64 s |
+| `+` with `modulo` | 0.63 s |
+| `-` with `modulo` | 0.62 s |
+| `*` with `modulo` | 0.59 s |
+| `sqrt` with `modulo` | 0.53 s |
+| `+` of 34-digit numbers | 0.51 s |
+| `**` with a large exponent | 0.51 s |
+
+- So a step costs at most about 0.7 µs, and `max_steps` stays at 1,000,000. These are samples, not a proof. Before the prices of the number operators were adjusted, `+`, `-`, `/` and `**` took 0.8 to 0.95 s.
+- Compiling: the longest allowed expression takes at most about 45 ms, also when it reaches the limit for names.
+- Memory: a value of the greatest weight takes at most about 36 MiB, and one evaluation that keeps as many of them as its steps allow about 150 MiB.
+- `distinct values` and `union` reach the step limit at about 1,410 different numbers, or 230 different texts of 36 characters. That is enough for the lists of a form or an order, not for bulk data; `max_steps` can be raised.
 
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
@@ -237,7 +257,7 @@ Doc changes (done): architecture §3.4 (decimal results), §3.5 (where compilati
 ## 6. Risks
 
 1. **Effort of the built-in functions.** The TCK list shows progress; feature 4 does not depend on feature 3.
-2. **Limits are estimates.** Feature 3 measures them; they are configurable.
+2. **Limits are measured on samples** (feature 3); they are configurable.
 3. **JUEL behavior** is written down from knowledge of Camunda 7 and has not been checked against a running engine. Feature 5 starts by checking the ADR-0039 table against the Camunda 7 source.
 4. **`bigdecimal` edge cases** (`exp`, `log`, large powers): `log` may need our own code. Feature 3 decides from TCK 0052 and 0053.
 5. **TCK license**: the README and the license file disagree, so CI downloads the cases instead of copying them (ADR-0038).

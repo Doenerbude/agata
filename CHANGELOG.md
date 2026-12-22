@@ -27,6 +27,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- The step limit of FEEL is measured: at the default of 1,000,000 steps, the slowest of about 450 cases takes about 0.7 s in a release build. To keep it below one second, `+`, `-` and `*` of numbers cost one step more and `**` 6 instead of 4 per bit of a whole exponent, while `/` is faster and costs 10 steps instead of 30. Results and defaults do not change (#42).
 - An empty `AGATA_CONFIG` counts as not set, and the help no longer shows the value of the variable (#54).
 - Charge `/` 30 more steps, `odd` and `even` 10, long names and context keys by their length, and name lookups by the scopes they search, towards the step limit, because loops repeat them (#38).
 - Development: `/autorun` chooses Opus or Sonnet per issue by its complexity (#62, ADR-0052).
