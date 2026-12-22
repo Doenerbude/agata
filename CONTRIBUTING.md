@@ -1,5 +1,29 @@
 # Contributing to Agata
 
+Thank you for your interest in Agata.
+
+## New here?
+
+1. **Find an issue** or open one. Issues labeled [`good first issue`](https://github.com/Doenerbude/agata/labels/good%20first%20issue) are a good start.
+2. **Comment on it and wait for an answer** before you write code. Someone may already be working on it, even if nobody is assigned.
+3. **Fork** the repository, branch from `dev` and follow the steps in [Git workflow](#git-workflow). Your pull request goes into `dev`.
+
+A pull request needs:
+
+- one issue it solves, with `Closes #<n>` in the description
+- tests that fail without the change. We write the test first
+- an entry in `CHANGELOG.md`
+- green checks. For your first pull request, a maintainer has to start them
+- an ADR with the status `Proposed` if it changes a significant decision. Do not rewrite an accepted one (see [docs/adr](docs/adr/README.md))
+
+Small corrections, such as typos, need no issue.
+
+**AI tools** are welcome; we use them too. You are responsible for the result: run the checks yourself, read every line, and be able to explain the change. Pull requests that nobody has run may be closed without a review.
+
+**Vulnerabilities** do not belong into an issue or a pull request. See [SECURITY.md](SECURITY.md).
+
+**License:** Agata is licensed under [Apache 2.0](LICENSE.md). By contributing, you agree that your contribution is under the same license, and you confirm that you have the right to submit it.
+
 ## Git workflow
 
 | Branch | Purpose | Changes through |
