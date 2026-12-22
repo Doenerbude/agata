@@ -397,3 +397,105 @@ fn every_category_and_the_deepest_nesting_compile() {
         assert_eq!(result.warnings, [], "{source}");
     }
 }
+
+#[test]
+fn a_class_is_read_in_linear_time() {
+    let pattern = format!("[{}]", "a".repeat(200_000));
+    let started = std::time::Instant::now();
+    let result = with_text(r#"matches("a", text)"#, &pattern, &Limits::default());
+    assert_eq!(result, Err(LimitExceeded::RegexSize));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_class_has_a_limited_number_of_items() {
+    let limits = Limits::default();
+    let class = |items: usize| format!("[{}]", "a".repeat(items));
+    let subtracted = format!("[{}-{}]", "a".repeat(6000), class(6000));
+    for pattern in [class(10_001), subtracted] {
+        let result = with_text(r#"matches("a", text)"#, &pattern, &limits);
+        assert_eq!(result, Err(LimitExceeded::RegexSize));
+    }
+    let result = with_text(r#"matches("a", text)"#, &class(10_000), &limits);
+    assert_eq!(result, Ok(Value::from(true)));
+}
+
+#[test]
+fn wide_escapes_in_brackets_are_paid_with_the_flag_i() {
+    let limits = Limits::default();
+    for class in [r"[a\S]", r"[\Sa]", r"[\Da]", r"[\wa]", r"[\W]", r"[^a-[b]]"] {
+        for pattern in [class.repeat(100), format!("[{}]", r"\S".repeat(100))] {
+            let result = with_text(r#"matches("", text, "i")"#, &pattern, &limits);
+            assert_eq!(result, Err(LimitExceeded::Steps), "{class}");
+        }
+        // Once is affordable.
+        let result = with_text(r#"matches("b", text, "i")"#, class, &limits);
+        assert!(result.is_ok(), "{class}: {result:?}");
+    }
+    // Without the flag, or with narrow escapes, there is nothing to fold.
+    for (source, class) in [
+        (r#"matches("", text)"#, r"[a\S]"),
+        (r#"matches("", text, "i")"#, r"[a\s]"),
+    ] {
+        let result = with_text(source, &class.repeat(100), &limits);
+        assert_eq!(result, Ok(Value::from(false)), "{class}");
+    }
+}
+
+#[test]
+fn anchors_after_a_final_line_break_are_not_guessed() {
+    warns(
+        WarningKind::NoResult,
+        &[
+            r#"matches("a\n", "a\n$", "m")"#,
+            r#"matches("a\n", "\s$", "m")"#,
+            r#"matches("a\n", "a\n^", "m")"#,
+            r#"replace("a\n", "\n$", "X", "m")"#,
+        ],
+    );
+    gives(&[
+        (r#"matches("a\n", "a$", "m")"#, "true"),
+        (r#"matches("a\n", "a\s", "m")"#, "true"),
+        (r#"replace("a\nb\n", "b$", "X", "m")"#, r#""a\nX\n""#),
+        (r#"replace("a\n", "\n", "X", "m")"#, r#""aX""#),
+    ]);
+}
+
+#[test]
+fn replace_follows_the_flags() {
+    gives(&[
+        (r#"replace("a\nb", "a.b", "x", "s")"#, r#""x""#),
+        (r#"replace("a\nb", "a.b", "x")"#, r#""a\nb""#),
+        (r#"replace("a\nb", "^b$", "x", "m")"#, r#""a\nx""#),
+        (r#"replace("a\nb", "^b$", "x")"#, r#""a\nb""#),
+        (r#"replace("abc", " a b ", "x", "x")"#, r#""xc""#),
+    ]);
+    gives(&[(r#"split(",a", ",")"#, r#"["", "a"]"#)]);
+}
+
+#[test]
+fn alternations_anchors_and_class_items_count_as_atoms() {
+    let limits = Limits::default();
+    let text = "a".repeat(10_000);
+    for pattern in [
+        "b(c|||||||||||||||||||||||||){40}".to_owned(),
+        "b(?:^^^^^^^^^^^^^^^^^^^^$$$$$$$){40}".to_owned(),
+        format!("b[{}]", "cd".repeat(100)),
+        format!("b(?:[{}]){{40}}", "cdefg"),
+    ] {
+        let variables = Context::new([
+            ("text".into(), Value::from(text.as_str())),
+            ("pattern".into(), Value::from(pattern.as_str())),
+        ]);
+        let result = evaluate("matches(text, pattern)", &variables, &limits);
+        assert_eq!(result.unwrap_err(), LimitExceeded::Steps, "{pattern}");
+    }
+}
+
+#[test]
+fn classes_are_paid_while_they_are_translated() {
+    // The replacement is refused after the pattern has been translated.
+    let pattern = r"\c".repeat(5000);
+    let result = with_text(r#"replace("", text, "$")"#, &pattern, &Limits::default());
+    assert_eq!(result, Err(LimitExceeded::Steps));
+}

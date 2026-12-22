@@ -42,3 +42,10 @@ Limits are configurable. Exceeding one is an error, never `null`.
 - **Wall-clock timeout**: not deterministic, needs a clock in the core, and cannot stop a running thread.
 - **An iterative parser and evaluator without a depth limit**: more complex, and dropping deep values still recurses.
 - **`regex-lite`**: smaller, but without the Unicode classes that FEEL patterns use.
+
+## Note (2026-12-22, #37)
+
+How the pattern functions apply the decision above:
+
+- A pattern is charged by its real cost: its length with repetitions written out times the input length, and also for compiling it (more for Unicode classes and for case-insensitive large sets), for each captured group and for searching again after each match. The numbers are in `docs/plans/m2-feel.md`, "Feature 3".
+- `max_regex_size` limits the compiled pattern and also its source. Groups and subtracted classes nest at most 32 deep, and one class has at most 10,000 items. Exceeding any of these is an error.
