@@ -120,8 +120,10 @@ impl CompiledExpressions {
     // Warnings are kept on success too.
     pub fn condition(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
         -> Result<Condition, ExprError>;
-    pub fn value(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<Evaluated, ExprError>;
-    pub fn identifier(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<String, ExprError>;
+    pub fn value(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+        -> Result<Evaluated, ExprError>;
+    pub fn identifier(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+        -> Result<String, ExprError>;
 }
 ```
 
