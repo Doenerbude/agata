@@ -653,6 +653,17 @@ impl DateTime {
 }
 
 impl DateTime {
+    /// The text that `string` gives: that of `Display`, except for the second
+    /// occurrence of a repeated time in a named zone. The zone name alone reads
+    /// as the first one (ADR-0035), so this one has its offset instead.
+    pub(crate) fn to_feel_text(&self) -> String {
+        let read = Self::resolve(self.local, self.zone.clone(), None);
+        match read.and_then(|read| read.offset) == self.offset {
+            true => self.to_string(),
+            false => self.to_iso8601().unwrap_or_else(|| self.to_string()),
+        }
+    }
+
     /// The ISO 8601 text. A zone name, which ISO 8601 cannot express, is
     /// replaced by the offset in force at that time; a local value stays
     /// local. `None` for an offset over 14 hours, which this crate does not
