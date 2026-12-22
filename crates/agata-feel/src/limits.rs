@@ -49,11 +49,3 @@ pub enum LimitExceeded {
     #[error("a regular expression is too large or nested too deeply")]
     RegexSize,
 }
-
-/// Takes `steps` from those that are left.
-pub(crate) fn pay(steps_left: &mut u64, steps: usize) -> Result<(), LimitExceeded> {
-    *steps_left = steps_left
-        .checked_sub(steps as u64)
-        .ok_or(LimitExceeded::Steps)?;
-    Ok(())
-}
