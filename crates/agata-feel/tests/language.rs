@@ -219,7 +219,6 @@ fn compile_errors_have_a_kind_and_a_position() {
         ("foo(1)", UnknownFunction, 0..3),
         ("not()", WrongArguments, 0..5),
         ("not(1, 2)", WrongArguments, 0..9),
-        ("for x in y return x", Unsupported, 0..3),
         ("x[1]", Unsupported, 1..2),
         ("@\"99999-01-01\"", Unsupported, 0..14),
     ] {

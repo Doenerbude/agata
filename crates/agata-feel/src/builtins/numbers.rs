@@ -123,12 +123,20 @@ pub(super) static FUNCTIONS: &[Function] = &[
     Function {
         name: "odd",
         signatures: NUMBER,
-        run: |arguments, _| remainder_of_two(one(arguments)?, 1),
+        run: |arguments, call| {
+            let number = one(arguments)?;
+            call.pay(DIVISION_STEPS)?;
+            remainder_of_two(number, 1)
+        },
     },
     Function {
         name: "even",
         signatures: NUMBER,
-        run: |arguments, _| remainder_of_two(one(arguments)?, 0),
+        run: |arguments, call| {
+            let number = one(arguments)?;
+            call.pay(DIVISION_STEPS)?;
+            remainder_of_two(number, 0)
+        },
     },
 ];
 
