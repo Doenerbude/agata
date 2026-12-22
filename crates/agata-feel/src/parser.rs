@@ -614,10 +614,13 @@ impl Parser<'_> {
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
         loop {
-            let Some((key, span)) = self.lexer.context_key()? else {
-                return Err(self.expected_in_type("a key"));
+            let (key, span): (Arc<str>, Span) = match self.lexer.context_key()? {
+                Some((key, span)) => (normalize(key).into(), span),
+                None => match self.lexer.next(&self.names)? {
+                    (Token::String(key) | Token::QuotedName(key), span) => (key, span),
+                    _ => return Err(self.expected_in_type("a key")),
+                },
             };
-            let key: Arc<str> = normalize(key).into();
             if !keys.insert(key.clone()) {
                 let message = format!("the key `{}` appears twice", quote_name(&key));
                 return Err(error(CompileErrorKind::Syntax, &span, message));
@@ -928,7 +931,20 @@ impl Parser<'_> {
         self.in_range_end = false;
         let end = if self.eat("]")? {
             BoundNode::Included(last)
-        } else if self.eat(")")? || self.eat("[")? {
+        } else if self.eat(")")? {
+            BoundNode::Excluded(last)
+        } else if self.eat("[")? {
+            // No range is followed by a value.
+            let filter = match &self.token {
+                Token::Number(_) | Token::String(_) | Token::QuotedName(_) => true,
+                Token::Symbol(symbol) => matches!(*symbol, "{" | "@"),
+                Token::Name(name) => !ends_function_name(name),
+                Token::End => false,
+            };
+            if filter {
+                let message = "`[` ends the range here; a filter at its end needs parentheses, as in `[1..(a[1])]`";
+                return Err(error(CompileErrorKind::Syntax, &self.span, message));
+            }
             BoundNode::Excluded(last)
         } else {
             return Err(self.unexpected("`]` or `)`"));

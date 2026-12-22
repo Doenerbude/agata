@@ -842,3 +842,21 @@ fn filters_work_on_the_deepest_value() {
         );
     });
 }
+
+/// Every selector costs a step, whatever it is applied to.
+#[test]
+fn every_filter_of_a_chain_costs_steps() {
+    for base in ["null", "[]", "1", "[1]", "{a: 1}"] {
+        for selector in ["[1]", "[true]", "[null]", ".a"] {
+            let source = format!("{base}{}", selector.repeat(1_000));
+            assert_eq!(
+                with_steps(&source, 1_000),
+                Err(LimitExceeded::Steps),
+                "{base}{selector}"
+            );
+        }
+    }
+    let source = format!("for i in 1..1000 return null{}", "[1]".repeat(2_000));
+    let result = evaluate(&build(&source), &Context::new([]));
+    assert_eq!(result, Err(LimitExceeded::Steps));
+}

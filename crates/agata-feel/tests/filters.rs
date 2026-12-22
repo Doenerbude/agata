@@ -98,6 +98,19 @@ fn empty_lists() {
     same("[][open]", "[]");
 }
 
+/// Only the filter of an empty list is silent, also if it holds another one.
+#[test]
+fn warnings_around_the_filter_of_an_empty_list() {
+    same("[][[][x] = y]", "[]");
+    same("[][[][[][x] = y] = z]", "[]");
+    let unknown = WarningKind::UnknownVariable;
+    warns("[x, [][y], z]", "[null, [], null]", &[unknown, unknown]);
+    warns("[[][[][x] = y], z]", "[[], null]", &[unknown]);
+    warns("[[1][[][x] = y], z]", "[[], null]", &[unknown, unknown]);
+    let many = format!("[[][[{}] = 1], z]", ["x"; 40].join(","));
+    warns(&many, "[[], null]", &[unknown]);
+}
+
 #[test]
 fn a_null_condition_drops_the_element() {
     same("[1, 2][null]", "[]");
@@ -155,6 +168,11 @@ fn entries_and_item_hide_outer_variables() {
     same("[{item: 1}, {item: 2}][item >= 2]", "[{item: 2}]");
     // The entries are gone after the filter.
     same("{a: 5, r: [[{a: 1}][a = 1], a]}.r", "[[{a: 1}], 5]");
+    // An element without the entry sees the outer variable.
+    same("{a: 1, r: [{a: 2}, {b: 1}][a = 1]}.r", "[{b: 1}]");
+    same("for a in [1] return [{a: 2}][a = 2]", "[[{a: 2}]]");
+    // Without an element, a name is the outer variable and may be a position.
+    warns("{a: 1, r: [][a]}.r", "null", &[WarningKind::NoResult]);
     // The inner element hides the outer one.
     same("[[1, 2], [3]][count(item[item > 1]) = 1]", "[[1, 2], [3]]");
     same(
@@ -218,6 +236,30 @@ fn brackets_keep_their_meaning() {
     fails("a[1..2]", CompileErrorKind::Syntax);
 }
 
+/// `[` ends the range, so what follows gets a hint.
+#[test]
+fn a_filter_at_the_end_of_a_range_gets_a_hint() {
+    let message = |source: &str| {
+        let e = compile(source, &Names::default(), &Limits::default()).unwrap_err();
+        assert_eq!(e.kind, CompileErrorKind::Syntax, "{source}");
+        e.to_string()
+    };
+    for source in [
+        "[1..a[1]]",
+        "[1..a[item > 1]]",
+        "x in (1..a[1])",
+        "if x in [1..a[1]] then 1 else 2",
+    ] {
+        assert!(message(source).contains("parentheses"), "{source}");
+    }
+    for source in ["[1..a", "[1..5[ ]", "[1..5] 1"] {
+        assert!(!message(source).contains("parentheses"), "{source}");
+    }
+    same("if 1 in [1..5[ then 1 else 2", "1");
+    same("for x in [1..3[ return x", "[1, 2]");
+    same("[1..3[ instance of range<number>", "true");
+}
+
 #[test]
 fn the_warning_points_to_the_filter() {
     let result = run_with("[1, 2].a[7]", &Context::new([]));
@@ -269,6 +311,12 @@ fn instance_of_types_with_parts() {
         (
             "{a: {b: 1}} instance of context<a: context<b: string>>",
             "false",
+        ),
+        ("{\"a:b\": 1} instance of context<\"a:b\": number>", "true"),
+        ("{\"a,b\": 1} instance of context<`a,b`: string>", "false"),
+        (
+            "{`a>b`: 1, c: 2} instance of context< `a>b` : number, \"c\": number>",
+            "true",
         ),
         ("[1..2] instance of range<string>", "false"),
         // `null` as a part is of every type (TCK 0070).
@@ -329,6 +377,9 @@ fn unknown_types_are_rejected() {
         "[] instance of list<number",
         "[] instance of number<number>",
         "{} instance of context<>",
+        "{} instance of context<\"a: number>",
+        "{} instance of context<\"a\": number, a: string>",
+        "{} instance of context<1: number>",
         "{} instance of context<a>",
         "{} instance of context<a: number, a: string>",
         "{} instance of context<a: number,>",

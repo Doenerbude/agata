@@ -129,7 +129,7 @@ List functions (#39), where DMN 1.3 leaves a choice:
 - Steps: one per element read or copied, and those of each comparison. Sorting costs the number of elements times the bits of that number, `product` 4 more per number, and a sum 1 per 16 digits between its largest and smallest scale and at least 1 per different scale (`stddev` three times that).
 
 Filters and `instance of` (#40), where DMN 1.3 leaves a choice:
-- The filter is evaluated with the first element: a number is a position, anything else makes it a condition, evaluated for every element. For an empty list it is evaluated without an element, and its warnings are dropped.
+- The filter is evaluated with the first element: a number is a position, anything else makes it a condition, evaluated for every element. For an empty list it is evaluated without an element and without warnings, so a bare name is the outer variable: `[][a]` is `null` if `a` is a number, otherwise `[]`.
 - A position counts from 1, or from the end if it is negative. 0, a fraction and a position outside the list give `null` with a warning.
 - A condition keeps the elements for which it is `true`; `false` and `null` drop them. Any other type, also a number after the first element, makes the whole result `null` with a warning.
 - A single value, also a range, counts as a list of one. `null` does not, as in the list functions (`null` with a warning); the TCK has no case for it.
@@ -137,7 +137,7 @@ Filters and `instance of` (#40), where DMN 1.3 leaves a choice:
 - `[` after the end of a range closes the range (`[1..a[`). A filter there needs parentheses: `[1..(a[1])]`.
 - `instance of` binds tighter than arithmetic, also than a minus sign: `(-1) instance of number`. The longest type name wins: `x instance of date and time` is one test.
 - `list`, `context`, `range` and `function` may stand without their parts. A context may have more entries than the type. `null` is only an instance of `Null`, but as an element, entry or bound it is of every type (TCK 0070). Nothing is an instance of a function type. A type name that is not built in is `feel-unsupported` at deployment.
-- Steps: one per element, and those of the filter for it; a position looks at the first element only. `instance of` costs a step per value it looks at. Measured in a release build: at most about 0.3 s for the default step limit.
+- Steps: one per filter and per element, and those of the filter for each element; a position looks at the first element only. `instance of` costs a step per value it looks at. Measured in a release build: at most about 0.35 s for the default step limit (samples, not a proof).
 
 Pattern functions (#37), with the `regex` crate (linear-time search; only `std`, `perf`, `unicode-case` and `unicode-gencat`):
 - Patterns are translated from XPath syntax. Back-references, Unicode blocks (`\p{Is…}`), unknown flags (also `q`) and syntax XPath does not have give `null` with a warning, as does a `replace` or `split` pattern that matches `""`.

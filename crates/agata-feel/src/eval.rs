@@ -97,6 +97,7 @@ impl Expr {
             scopes: Vec::new(),
             partial: "partial".into(),
             warnings: Vec::new(),
+            muted: false,
         };
         let value = evaluator.eval(&self.root)?;
         Ok(Evaluated {
@@ -131,6 +132,8 @@ struct Evaluator<'a> {
     /// The name under which a `for` body sees the results so far.
     partial: Arc<str>,
     warnings: Vec<Warning>,
+    /// Warnings are neither built nor kept.
+    muted: bool,
 }
 
 /// Names that hide those of the scopes around them.
@@ -170,6 +173,9 @@ impl Evaluator<'_> {
 
     /// Adds a warning. The message is only built if it is kept.
     fn warn(&mut self, node: &Node, kind: WarningKind, message: impl FnOnce() -> String) {
+        if self.muted {
+            return;
+        }
         let (kind, message) = match self.warnings.len().cmp(&MAX_WARNINGS) {
             Ordering::Less => (kind, message()),
             Ordering::Equal => (WarningKind::Truncated, "there are more warnings".to_owned()),
@@ -575,6 +581,7 @@ impl Evaluator<'_> {
     /// `value[filter]`. The result for the first element tells whether the
     /// filter is a position or a condition.
     fn filter(&mut self, filter: &Node, value: &Value) -> Eval {
+        self.pay(1)?;
         let list = match value {
             Value::List(list) => list.clone(),
             Value::Null => {
@@ -587,10 +594,10 @@ impl Evaluator<'_> {
         if list.items().is_empty() {
             // Only a position has a meaning here. A condition would warn
             // about the names of the elements.
-            let warned = self.warnings.len();
-            let result = self.eval(filter)?;
-            self.warnings.truncate(warned);
-            return Ok(match result {
+            let outer = std::mem::replace(&mut self.muted, true);
+            let result = self.eval(filter);
+            self.muted = outer;
+            return Ok(match result? {
                 Value::Number(position) => self.at_position(filter, &list, &position),
                 _ => list.into(),
             });
