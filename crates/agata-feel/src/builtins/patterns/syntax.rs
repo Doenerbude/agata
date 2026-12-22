@@ -43,8 +43,14 @@ pub(super) struct Translated {
     pub(super) size: usize,
     /// The number of Unicode classes, with repetitions written out too.
     pub(super) classes: usize,
-    /// Whether there is a `^` or a `$`.
-    pub(super) anchored: bool,
+    /// The work to find the other cases of large sets of characters, in
+    /// Unicode classes. It is done once, however often a class is repeated.
+    pub(super) folds: usize,
+    /// Whether there is a `^` at the start of the pattern or of one of its
+    /// alternatives, outside groups.
+    pub(super) leading_caret: bool,
+    /// Whether there is a `$`, or a `^` anywhere else.
+    pub(super) other_anchor: bool,
 }
 
 /// The size of a part of a pattern, with repetitions written out.
@@ -176,7 +182,9 @@ pub(super) fn translate(
             groups: 0,
             size: 0,
             classes: 0,
-            anchored: false,
+            folds: 0,
+            leading_caret: false,
+            other_anchor: false,
         },
     };
     translator.run(captured)?;
@@ -219,7 +227,10 @@ impl Translator<'_, '_> {
         let mut group = Group::default();
         // Whether a quantifier may follow.
         let mut atom = false;
+        // Whether this is the start of the pattern or of an alternative of it.
+        let mut start = true;
         while let Some(c) = self.source.next() {
+            let leading = std::mem::replace(&mut start, c == '|' && outer.is_empty());
             match c {
                 '(' => {
                     let capturing = !self.source.eat('?');
@@ -249,7 +260,8 @@ impl Translator<'_, '_> {
                     atom = true;
                 }
                 '|' | '^' | '$' => {
-                    self.out.anchored |= c != '|';
+                    self.out.leading_caret |= c == '^' && leading;
+                    self.out.other_anchor |= c == '$' || c == '^' && !leading;
                     group.add(Size {
                         atoms: 1,
                         classes: 0,
@@ -382,7 +394,7 @@ impl Translator<'_, '_> {
         // looks for their other cases again.
         let large = |(negated, items): &(bool, Items)| items.wide || *negated && levels.len() > 1;
         if self.ignore_case && levels.iter().any(large) {
-            self.classes += ALL_CHARACTERS * levels.len();
+            self.out.folds += ALL_CHARACTERS * levels.len();
         }
         let last = levels.len() - 1;
         for (i, (negated, items)) in levels.iter().enumerate() {
@@ -436,7 +448,7 @@ impl Translator<'_, '_> {
                         // many characters that are not in words.
                         if self.ignore_case && (negated || class == NOT_WORD) {
                             items.wide = true;
-                            self.classes += ALL_CHARACTERS;
+                            self.out.folds += ALL_CHARACTERS;
                         }
                         if negated {
                             let _ = write!(items.text, "[^{class}]");
@@ -474,7 +486,7 @@ impl Translator<'_, '_> {
             let width = u32::from(end) - u32::from(start);
             if self.ignore_case && width > 256 {
                 items.wide = true;
-                self.classes += (width >> 16) as usize + 1;
+                self.out.folds += (width >> 16) as usize + 1;
             }
         }
     }

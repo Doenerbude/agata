@@ -400,10 +400,11 @@ fn every_category_and_the_deepest_nesting_compile() {
 
 #[test]
 fn a_class_is_read_in_linear_time() {
-    let pattern = format!("[{}]", "a".repeat(200_000));
+    // Each class is within its limit, so the whole pattern is read.
+    let pattern = "[a]".repeat(100_000);
     let started = std::time::Instant::now();
     let result = with_text(r#"matches("a", text)"#, &pattern, &Limits::default());
-    assert_eq!(result, Err(LimitExceeded::RegexSize));
+    assert_eq!(result, Err(LimitExceeded::Steps));
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
@@ -498,4 +499,32 @@ fn classes_are_paid_while_they_are_translated() {
     let pattern = r"\c".repeat(5000);
     let result = with_text(r#"replace("", text, "$")"#, &pattern, &Limits::default());
     assert_eq!(result, Err(LimitExceeded::Steps));
+}
+
+#[test]
+fn a_repeated_class_finds_the_other_cases_once() {
+    matching(&[
+        r#"matches("abc", "^[\S]{1,60}$", "i")"#,
+        r#"matches("abc", "^[\s\S]{0,30}$", "i")"#,
+        r#"matches("abc", "^[^a-z-[x]]{0,30}$", "i") = false"#,
+        r#"matches("123", "^[^a-z-[x]]{0,30}$", "i")"#,
+        "matches(\"abc\", \"^[ -\\U10FFFF]{1,60}$\", \"i\")",
+    ]);
+}
+
+#[test]
+fn only_a_leading_caret_is_certain_about_the_last_line() {
+    gives(&[
+        (r#"replace("a\n# c\n", "^#.*\n", "", "m")"#, r#""a\n""#),
+        (r#"matches("x\nab\n", "^ab\s", "m")"#, "true"),
+        (r#"replace("a\nb\n", "^a\n|^b\n", "", "m")"#, r#""""#),
+    ]);
+    warns(
+        WarningKind::NoResult,
+        &[
+            r#"matches("a\n", "a\n(^)", "m")"#,
+            r#"matches("a\n", "a\n|\n^", "m")"#,
+            r#"matches("a\n", "^a\n$", "m")"#,
+        ],
+    );
 }
