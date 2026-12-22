@@ -1,6 +1,6 @@
 # ADR-0049: `max_list_items` limits each candidate field over all its sources
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Issue #30; DEP-3, NFR-15
 
