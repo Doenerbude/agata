@@ -1,0 +1,16 @@
+# Learnings
+
+Non-obvious facts that cost time once. Search here before researching a problem: `grep -n -i <keyword> docs/learnings.md`. One entry = what happens, why, what to do, in at most 3 lines. Decisions belong in `docs/adr/`, not here.
+
+## Tools and tests
+
+- **`TCK_UPDATE=1` ends in a failed assertion** although it has rewritten `tck-expected-failures.txt`. Run the TCK test again without the variable to see the real result.
+- **`cargo` is not found in Git Bash on Windows:** `export PATH="$HOME/.cargo/bin:$PATH"`.
+
+## Libraries
+
+- **jiff: many constructors and operators panic outside their range**, for example `Span::months`, `SignedDuration::from_hours` and `+`. For input from outside, use the `try_*` and `checked_*` variants.
+
+## Claude Code
+
+- **A subagent resumed after more than 5 minutes writes its whole context to the cache again.** Start a fresh one instead (ADR-0029).
