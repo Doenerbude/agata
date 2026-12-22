@@ -181,7 +181,7 @@ pub(crate) const MAX_QUOTE: usize = 120;
 ///
 /// The table is the union of those two properties in Unicode 18.0.0. It must be
 /// regenerated on Unicode upgrades.
-pub(crate) fn is_unsafe_char(c: char) -> bool {
+pub fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

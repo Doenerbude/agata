@@ -15,6 +15,11 @@ pub mod expr;
 pub mod id;
 pub mod variable;
 
+/// The FEEL crate, whose types are part of this API.
+pub use agata_feel as feel;
+/// The model crate, whose types are part of this API.
+pub use agata_model as model;
+
 use agata_store_pg::{Pool, StoreConfig, StoreError};
 
 pub use clock::{Clock, SystemClock};
