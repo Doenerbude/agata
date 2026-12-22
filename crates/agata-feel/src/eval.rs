@@ -31,10 +31,9 @@ pub trait Variables {
     fn get(&self, name: &str) -> Option<Value>;
 
     /// How many variables [`Self::get`] searches, which decides the steps of a
-    /// reference. The default is for a search that does not depend on it.
-    fn count(&self) -> usize {
-        0
-    }
+    /// reference. 0 only if the search does not depend on their number; a
+    /// wrapper forwards the call.
+    fn count(&self) -> usize;
 }
 
 impl Variables for Context {

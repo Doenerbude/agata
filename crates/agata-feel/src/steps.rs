@@ -43,7 +43,7 @@ impl Steps {
     /// entries: for the search in a large one, and for a long key in each
     /// comparison. The step of the operation covers a small one.
     pub(crate) fn pay_lookup(&mut self, key: &str, entries: usize) -> Result<(), LimitExceeded> {
-        let comparisons = entries.next_power_of_two().ilog2() as usize + 1;
+        let comparisons = (usize::BITS - entries.saturating_sub(1).leading_zeros()) as usize + 1;
         let bytes = (key.len() / NAME_BYTES_PER_STEP).saturating_mul(comparisons);
         self.pay(bytes.saturating_add(comparisons / COMPARISONS_PER_STEP))
     }
@@ -166,5 +166,28 @@ pub(crate) fn both(a: Answer, b: Answer) -> Answer {
         (Ok(true), Ok(true)) => Ok(true),
         (Err(why @ NoAnswer::Undecided(_)), _) => Err(why),
         (_, Err(why)) | (Err(why), _) => Err(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_pays_for_the_size_of_the_context() {
+        let long = "k".repeat(NAME_BYTES_PER_STEP);
+        for (key, entries, steps) in [
+            ("k", 0, 0),
+            ("k", 4, 0),
+            ("k", 5, 1),
+            ("k", 500_000, 5),
+            ("k", usize::MAX, 16),
+            (long.as_str(), 1, 1),
+            (long.as_str(), 5, 5),
+        ] {
+            let mut left = Steps::new(100);
+            left.pay_lookup(key, entries).unwrap();
+            assert_eq!(100 - left.0, steps, "{} bytes in {entries}", key.len());
+        }
     }
 }
