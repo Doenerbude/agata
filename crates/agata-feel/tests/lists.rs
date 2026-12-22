@@ -220,6 +220,7 @@ fn mode() {
     gives(&[
         ("mode([6, 3, 9, 6, 6])", "[6]"),
         ("mode(6, 1, 9, 6, 1)", "[1, 6]"),
+        ("mode([1.0, 2, 1, 2.0])", "[1, 2]"),
         ("mode([])", "[]"),
         ("mode(3)", "[3]"),
     ]);
@@ -238,6 +239,9 @@ fn all_and_any() {
         ("all([true, null])", "null"),
         ("all([])", "true"),
         ("all(true)", "true"),
+        // `null` is an unknown condition here, as in a list.
+        ("all(null)", "null"),
+        ("any(null)", "null"),
         ("any([false, true])", "true"),
         ("any(false, false)", "false"),
         ("any([null, true])", "true"),
