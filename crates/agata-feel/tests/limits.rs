@@ -3,7 +3,7 @@
 
 use agata_feel::{
     CompileErrorKind, Context, DefaultZone, EvalContext, Expr, LimitExceeded, Limits, List, Names,
-    Now, Time, Value, compile,
+    Now, Time, Value, WarningKind, compile,
 };
 
 /// A fixed time: the start of 1970 UTC.
@@ -207,7 +207,96 @@ fn warnings_are_bounded() {
         limits: &limits,
         now: &epoch(),
     };
-    assert_eq!(build(&source).evaluate(&cx).unwrap().warnings.len(), 32);
+    // The first 32, then a marker that says there were more.
+    let warnings = build(&source).evaluate(&cx).unwrap().warnings;
+    assert_eq!(warnings.len(), 33);
+    assert_eq!(warnings[31].kind, WarningKind::UnknownVariable);
+    assert_eq!(warnings[32].kind, WarningKind::Truncated);
+
+    let source = format!("[{}]", vec!["x"; 32].join(","));
+    let warnings = build(&source).evaluate(&cx).unwrap().warnings;
+    assert_eq!(warnings.len(), 32);
+    assert_eq!(warnings[31].kind, WarningKind::UnknownVariable);
+}
+
+/// Names in messages are escaped and shortened.
+#[test]
+fn names_in_warnings_are_escaped_and_shortened() {
+    let limits = Limits::default();
+    let variables = Context::new([]);
+    let cx = EvalContext {
+        variables: &variables,
+        limits: &limits,
+        now: &epoch(),
+    };
+    let warnings = |source: &str| build(source).evaluate(&cx).unwrap().warnings;
+    let name = "`a\u{1B}b\nc\u{202E}d`";
+    let escaped = "`a\\u{001B}b\\u{000A}c\\u{202E}d`";
+    for source in [
+        name.to_owned(),
+        format!("{{a: 1}}.{name}"),
+        format!("1.{name}"),
+        format!("date(\"2024-01-01\").{name}"),
+    ] {
+        let message = warnings(&source).pop().unwrap().message;
+        assert!(message.contains(escaped), "{message}");
+    }
+
+    let long = "n".repeat(10_000);
+    let message = warnings(&long).remove(0).message;
+    let shortened = format!("there is no variable `{}…`", "n".repeat(60));
+    assert_eq!(message, shortened);
+
+    let source = format!("[{}]", vec![long; 6].join(","));
+    let total: usize = warnings(&source).iter().map(|w| w.message.len()).sum();
+    assert!(total < 6 * 100, "{total}");
+    let source = format!("[{}]", vec!["`\u{1B}`"; 1_000].join(","));
+    let total: usize = warnings(&source).iter().map(|w| w.message.len()).sum();
+    assert!(total < 33 * 100, "{total}");
+}
+
+#[test]
+fn names_in_compile_errors_are_escaped_and_shortened() {
+    let long = "n".repeat(1_000);
+    // An unquoted name may contain a zero width joiner.
+    for source in [
+        format!("a\u{200D}{long}()"),
+        format!("{{\"a\u{200D}{long}\": 1, \"a\u{200D}{long}\": 2}}"),
+    ] {
+        let e = compile(&source, &Names::default(), &Limits::default()).unwrap_err();
+        let start = format!("`a\\u{{200D}}{}…`", "n".repeat(58));
+        assert!(e.message.contains(&start), "{}", e.message);
+    }
+}
+
+#[test]
+fn comparing_contexts_counts_towards_the_step_limit() {
+    let entries = (0..4).map(|i| (format!("{i}{}", "k".repeat(999)).into(), Value::from(i)));
+    let large = Value::from(Context::new(entries));
+    let variables = Context::new([("a".into(), large.clone()), ("b".into(), large)]);
+    let expr = build("a = b");
+    let run = |max_steps| {
+        let limits = Limits {
+            max_steps,
+            ..Limits::default()
+        };
+        let cx = EvalContext {
+            variables: &variables,
+            limits: &limits,
+            now: &epoch(),
+        };
+        expr.evaluate(&cx).map(|result| result.value)
+    };
+    assert_eq!(run(4_000), Err(LimitExceeded::Steps));
+    assert_eq!(run(20_000), Ok(Value::from(true)));
+    assert_eq!(
+        evaluate(&build("{x: 1, y: \"a\"} = {y: \"a\", x: 1}"), &variables),
+        Ok(Value::from(true))
+    );
+    assert_eq!(
+        evaluate(&build("{x: 1} = {x: 2}"), &variables),
+        Ok(Value::from(false))
+    );
 }
 
 #[test]

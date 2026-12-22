@@ -2,16 +2,22 @@
 //!
 //! [`compile_expressions`] turns the expression table of a
 //! [`CompiledProcess`] into a parallel table and reports every mistake in it
-//! (DEP-3, ADR-0036). Nothing is evaluated here.
+//! (DEP-3, ADR-0036). The result evaluates gateway conditions, which are
+//! strict: nothing but `true` and `false` is accepted.
 
 use std::collections::BTreeMap;
 
-use agata_feel::{CompileError, CompileErrorKind, Expr, Limits, Names};
+use agata_feel::{
+    CompileError, CompileErrorKind, DefaultZone, EvalContext, Evaluated, Expr, LimitExceeded,
+    Limits, Names, Now, TemporalError, Value, Variables, Warning,
+};
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 
-/// How to compile the expressions of a process.
+use crate::Clock;
+
+/// How to compile and evaluate the expressions of a process.
 ///
 /// The caps apply to one process. A caller that compiles several processes,
 /// such as those of one deployment, must share them out.
@@ -24,6 +30,8 @@ pub struct ExprOptions {
     pub max_total_source: usize,
     /// Errors reported before `too-many-diagnostics`.
     pub max_diagnostics: usize,
+    /// The zone of `now()` and `today()`; UTC by default (ADR-0042).
+    pub default_zone: DefaultZone,
 }
 
 impl Default for ExprOptions {
@@ -32,6 +40,7 @@ impl Default for ExprOptions {
             limits: Limits::default(),
             max_total_source: 1024 * 1024,
             max_diagnostics: 200,
+            default_zone: DefaultZone::default(),
         }
     }
 }
@@ -52,6 +61,61 @@ pub enum CompiledExpression {
 #[derive(Debug, Clone)]
 pub struct CompiledExpressions {
     entries: Vec<CompiledExpression>,
+    limits: Limits,
+    default_zone: DefaultZone,
+}
+
+/// The result of a gateway condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Condition {
+    pub holds: bool,
+    /// Kept also on success: with `typo = "x"`, a warning is the only sign
+    /// of the mistake (ADR-0036).
+    pub warnings: Vec<Warning>,
+}
+
+/// Why an expression has no usable result.
+///
+/// The `Display` messages contain neither variable values nor expression text.
+/// The warnings contain names from the expression.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExprError {
+    /// The result has a type that is not accepted here.
+    #[error("expected a {expected}, but got {found}")]
+    WrongType {
+        /// FEEL type names.
+        expected: &'static str,
+        found: &'static str,
+        /// Why parts of the expression became `null`.
+        warnings: Vec<Warning>,
+    },
+    /// JUEL, which is not translated to FEEL yet (ADR-0039).
+    #[error("JUEL expressions are not supported yet")]
+    NotTranslated,
+    /// [`compile_expressions`] reported a mistake in the expression.
+    #[error("the expression has a mistake and was not compiled")]
+    NotCompiled,
+    /// One of the [`Limits`] was exceeded (ADR-0037).
+    #[error(transparent)]
+    Limit(#[from] LimitExceeded),
+    /// The time of the clock cannot be expressed in the default zone. This is
+    /// defensive: no `Timestamp` of a [`Clock`] is known to cause it.
+    #[error("the current time is out of range")]
+    Clock(#[source] TemporalError),
+    /// The ID belongs to another process.
+    #[error("the process has no expression number {}", .0.0)]
+    NoSuchExpression(ExprId),
+}
+
+impl ExprError {
+    /// The warnings of the evaluation; empty if it did not get that far.
+    pub fn warnings(&self) -> &[Warning] {
+        match self {
+            Self::WrongType { warnings, .. } => warnings,
+            _ => &[],
+        }
+    }
 }
 
 impl CompiledExpressions {
@@ -66,6 +130,61 @@ impl CompiledExpressions {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Evaluates a gateway condition (ADR-0036 point 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ExprError::WrongType`] for any result but `true` and `false`; the
+    /// other variants if there is no result at all.
+    pub fn condition(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Condition, ExprError> {
+        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        match value {
+            Value::Boolean(holds) => Ok(Condition { holds, warnings }),
+            other => Err(ExprError::WrongType {
+                expected: "boolean",
+                found: other.type_name(),
+                warnings,
+            }),
+        }
+    }
+
+    /// Evaluates `id`. The clock is read once, so `now()` cannot change
+    /// during the evaluation.
+    fn evaluate(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Evaluated, ExprError> {
+        match self.get(id).ok_or(ExprError::NoSuchExpression(id))? {
+            CompiledExpression::Literal(text) => Ok(Evaluated {
+                value: Value::from(text.as_str()),
+                warnings: Vec::new(),
+            }),
+            CompiledExpression::Feel(expr) => {
+                let instant = clock.now();
+                let now = Now::new(
+                    instant.as_second(),
+                    instant.subsec_nanosecond(),
+                    &self.default_zone,
+                )
+                .map_err(ExprError::Clock)?;
+                Ok(expr.evaluate(&EvalContext {
+                    variables,
+                    limits: &self.limits,
+                    now: &now,
+                })?)
+            }
+            CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
+            CompiledExpression::Failed => Err(ExprError::NotCompiled),
+        }
     }
 }
 
@@ -111,7 +230,12 @@ pub fn compile_expressions(
             }
         })
         .collect();
-    (CompiledExpressions { entries }, report.finish())
+    let compiled = CompiledExpressions {
+        entries,
+        limits: options.limits.clone(),
+        default_zone: options.default_zone.clone(),
+    };
+    (compiled, report.finish())
 }
 
 /// The first errors in document order, at most `max` of them.

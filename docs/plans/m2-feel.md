@@ -116,9 +116,14 @@ Scope:
 pub struct CompiledExpressions { /* parallel to CompiledProcess::expressions */ }
 pub fn compile_expressions(p: &CompiledProcess, o: &ExprOptions) -> (CompiledExpressions, Vec<Diagnostic>);
 impl CompiledExpressions {
-    pub fn condition(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<bool, ExprError>;
-    pub fn value(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<Evaluated, ExprError>;
-    pub fn identifier(&self, id: ExprId, cx: &EvalContext<'_>) -> Result<String, ExprError>;
+    // The clock is read once per call; limits and zone come from `ExprOptions`.
+    // Warnings are kept on success too.
+    pub fn condition(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+        -> Result<Condition, ExprError>;
+    pub fn value(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+        -> Result<Evaluated, ExprError>;
+    pub fn identifier(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+        -> Result<String, ExprError>;
 }
 ```
 
