@@ -6,7 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
-- `agata check <file>` reports the problems of a BPMN model and its FEEL expressions, and `agata feel <expression>` evaluates an expression with variables from JSON. Both work without a database and a running engine, print JSON with stable codes with `--json`, and have separate exit codes for errors, wrong usage and unreadable files. JUEL expressions are counted but not checked yet. See [docs/cli.md](docs/cli.md) (#54).
+- `agata check <file>` reports the problems of a BPMN model and its FEEL expressions, and `agata feel <expression>` evaluates an expression with variables from JSON. Both work without a database and a running engine, print JSON with stable codes with `--json`, and have separate exit codes for errors, wrong usage and unreadable files. JUEL expressions are counted but not checked yet. See [docs/cli.md](docs/cli.md) and ADR-0050 (#54).
 - FEEL supports the context functions `get value`, `get entries`, `context`, `context put` (also with a path of keys) and `context merge`, the date functions `day of year`, `day of week`, `month of year` and `week of year` (ISO 8601), `is`, and the range functions `before`, `after`, `meets`, `met by`, `overlaps`, `overlaps before`, `overlaps after`, `finishes`, `finished by`, `includes`, `during`, `starts`, `started by` and `coincides`. Keys and copied entries count towards the step and size limits. The function `range`, which reads a range from text, is not supported (#41).
 - FEEL supports filters by position (`orders[1]`, `orders[-1]`) and by condition (`orders[total > 100].id`, `numbers[item > 2]`), also on a single value, and `instance of` for the built-in types, including `list<…>`, `context<…>`, `range<…>` and `function<…>`. Every element counts towards the step limit. Types defined by a DMN model are not supported yet and are rejected at deployment (#40).
 - FEEL supports the list functions `list contains`, `count`, `min`, `max`, `sum`, `mean`, `median`, `mode`, `stddev`, `product`, `all`, `any`, `sublist`, `append`, `concatenate`, `insert before`, `remove`, `list replace`, `reverse`, `index of`, `union`, `distinct values` and `flatten`. Sums and averages are exact and rounded once, and every function counts towards the step and size limits. `list replace` with a function argument is not supported (#39).
@@ -27,6 +27,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- An empty `AGATA_CONFIG` counts as not set, and the help no longer shows the value of the variable (#54).
 - Charge `/` 30 more steps, `odd` and `even` 10, long names and context keys by their length, and name lookups by the scopes they search, towards the step limit, because loops repeat them (#38).
 - Development: `/autorun` chooses Opus or Sonnet per issue by its complexity (#62, ADR-0052).
 - Charge powers by their size towards the step limit (#36).
