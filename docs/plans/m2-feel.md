@@ -111,6 +111,14 @@ Number functions (#36), where DMN 1.3 leaves a choice:
 - `log` and `exp` cost 100 steps, `**` 4 steps for each bit of a whole exponent and 200 for an exponent that is no `i64` integer, `sqrt` and `modulo` 10.
 - They are computed with integers to 120 decimal places, without `f64`.
 
+Pattern functions (#37), with the `regex` crate (linear-time search; only `std`, `perf`, `unicode-case` and `unicode-gencat`):
+- Patterns are translated from XPath syntax. Back-references, Unicode blocks (`\p{Is…}`), unknown flags (also `q`) and syntax XPath does not have give `null` with a warning, as does a `replace` or `split` pattern that matches `""`.
+- `.` leaves out `\n` and `\r` without the flag `s`. `\p`, `\i` and `\c` ignore the flag `i`, and in brackets cannot be combined with it.
+- With the flag `m`, a match after a final line break that could be due to `^` is `null`.
+- A `null` flags argument is the same as none.
+- `max_regex_size` limits the compiled size and the source length; groups and subtracted classes nest at most 32 deep.
+- Steps: the pattern length with repetitions written out, times the input length (ADR-0037), once more for each captured group; 10 per atom and 1000 per Unicode class to compile; after each match, the rest of the input divided by 64, because finding all matches can take quadratic time.
+
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156
 - the loop and doubling attacks from ADR-0037; dropping the largest allowed value does not overflow the stack
