@@ -1,17 +1,27 @@
 //! Behavior of the FEEL core (ENG-12, DMN-2; ADR-0036, ADR-0038).
 
 use agata_feel::{
-    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, EvalContext, Evaluated, Limits,
-    Names, Time, Value, WarningKind, YearsMonthsDuration, compile,
+    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, DefaultZone, EvalContext,
+    Evaluated, Limits, Names, Now, Time, Value, WarningKind, YearsMonthsDuration, compile,
 };
 
+/// The start of 1970 UTC, for expressions that do not ask for the time.
+fn epoch() -> Now {
+    now_in(0, "Z")
+}
+
 fn run_with(source: &str, variables: &Context) -> Evaluated {
+    evaluate_at(source, variables, &epoch())
+}
+
+fn evaluate_at(source: &str, variables: &Context, now: &Now) -> Evaluated {
     let limits = Limits::default();
     let expr = compile(source, &Names::default(), &limits)
         .unwrap_or_else(|e| panic!("{source}: {e} at {:?}", e.span));
     expr.evaluate(&EvalContext {
         variables,
         limits: &limits,
+        now,
     })
     .unwrap()
 }
@@ -157,6 +167,7 @@ fn names_with_operators() {
     let cx = EvalContext {
         variables: &variables,
         limits: &limits,
+        now: &epoch(),
     };
     assert_eq!(expr.evaluate(&cx).unwrap().value, Value::from(100));
 }
@@ -1141,4 +1152,178 @@ fn arithmetic_out_of_range_is_null() {
         &format!(r#"@"00:00:00" - @"{shortest}""#),
         "15:30:08.999999999",
     );
+}
+
+/// Plan test 38.
+#[test]
+fn properties() {
+    for (source, expected) in [
+        (r#"@"2018-12-10".year"#, "2018"),
+        (r#"@"-0001-12-10".year"#, "-1"),
+        (r#"@"2018-12-10".month"#, "12"),
+        (r#"@"2018-12-10".day"#, "10"),
+        // 2018-12-10 is a Monday.
+        (r#"@"2018-12-10".weekday"#, "1"),
+        (r#"@"2018-12-16".weekday"#, "7"),
+        (r#"@"10:30:01.9".hour"#, "10"),
+        (r#"@"10:30:01.9".minute"#, "30"),
+        (r#"@"10:30:01.9".second"#, "1"),
+        (r#"@"2018-12-11T10:30:01.9".year"#, "2018"),
+        (r#"@"2018-12-11T10:30:01.9".month"#, "12"),
+        (r#"@"2018-12-11T10:30:01.9".day"#, "11"),
+        (r#"@"2018-12-11T10:30:01.9".weekday"#, "2"),
+        (r#"@"2018-12-11T10:30:01.9".hour"#, "10"),
+        (r#"@"2018-12-11T10:30:01.9".minute"#, "30"),
+        (r#"@"2018-12-11T10:30:01.9".second"#, "1"),
+        (r#"@"P2DT3H4M5.9S".days"#, "2"),
+        (r#"@"P2DT3H4M5.9S".hours"#, "3"),
+        (r#"@"P2DT3H4M5.9S".minutes"#, "4"),
+        (r#"@"P2DT3H4M5.9S".seconds"#, "5"),
+        (r#"@"-P2DT3H4M5.9S".days"#, "-2"),
+        (r#"@"-P2DT3H4M5.9S".hours"#, "-3"),
+        (r#"@"-P2DT3H4M5.9S".minutes"#, "-4"),
+        (r#"@"-P2DT3H4M5.9S".seconds"#, "-5"),
+        (
+            r#"@"-PT9223372036854775808.999999999S".days"#,
+            "-106751991167300",
+        ),
+        (r#"@"-PT9223372036854775808.999999999S".hours"#, "-15"),
+        (r#"@"-PT9223372036854775808.999999999S".minutes"#, "-30"),
+        (r#"@"-PT9223372036854775808.999999999S".seconds"#, "-8"),
+        (r#"@"P1Y14M".years"#, "2"),
+        (r#"@"P1Y14M".months"#, "2"),
+        (r#"@"-P26M".years"#, "-2"),
+        (r#"@"-P26M".months"#, "-2"),
+        (r#"@"-P9223372036854775808M".years"#, "-768614336404564650"),
+        (r#"@"-P9223372036854775808M".months"#, "-8"),
+        (r#"@"10:30:00+05:00".time offset"#, r#"@"PT5H""#),
+        (r#"@"10:30:00-01:30".time offset"#, r#"@"-PT1H30M""#),
+        (r#"@"10:30:00Z".time offset"#, r#"@"PT0S""#),
+        (r#"@"10:30:00@Etc/UTC".time offset"#, r#"@"PT0S""#),
+        (r#"@"10:30:00@Etc/UTC".timezone"#, r#""Etc/UTC""#),
+        (
+            r#"@"10:30:00@Europe/Berlin".timezone"#,
+            r#""Europe/Berlin""#,
+        ),
+        (r#"@"2024-01-01T10:00:00+05:00".time offset"#, r#"@"PT5H""#),
+        (
+            r#"@"2024-01-01T10:00:00@Etc/UTC".time offset"#,
+            r#"@"PT0S""#,
+        ),
+        (
+            r#"@"2024-01-01T10:00:00@Europe/Berlin".time offset"#,
+            r#"@"PT1H""#,
+        ),
+        (
+            r#"@"2024-07-01T10:00:00@Europe/Berlin".time offset"#,
+            r#"@"PT2H""#,
+        ),
+        (
+            r#"@"2024-01-01T10:00:00@Europe/Berlin".timezone"#,
+            r#""Europe/Berlin""#,
+        ),
+        // Without the value: no offset, or no zone name.
+        (r#"@"10:30:00".time offset"#, "null"),
+        (r#"@"10:30:00".timezone"#, "null"),
+        (r#"@"10:30:00+05:00".timezone"#, "null"),
+        (r#"@"2024-01-01T10:00:00".time offset"#, "null"),
+        (r#"@"2024-01-01T10:00:00".timezone"#, "null"),
+        (r#"@"2024-01-01T10:00:00Z".timezone"#, "null"),
+        // `list.key`.
+        (r#"[@"2024-01-01", @"2025-02-03"].year"#, "[2024, 2025]"),
+    ] {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, run(expected), "{source}");
+        assert!(
+            result.warnings.is_empty(),
+            "{source}: {:?}",
+            result.warnings
+        );
+    }
+    for (source, kind) in [
+        // The offset of this zone depends on the date.
+        (
+            r#"@"10:30:00@Europe/Berlin".time offset"#,
+            WarningKind::NoResult,
+        ),
+        (r#"@"2024-01-01".hour"#, WarningKind::UnknownKey),
+        (r#"@"2024-01-01".timezone"#, WarningKind::UnknownKey),
+        (r#"@"10:30:00".day"#, WarningKind::UnknownKey),
+        (r#"@"10:30:00".weekday"#, WarningKind::UnknownKey),
+        (r#"@"2024-01-01T10:00:00".days"#, WarningKind::UnknownKey),
+        (r#"@"P1D".years"#, WarningKind::UnknownKey),
+        (r#"@"P1Y".seconds"#, WarningKind::UnknownKey),
+        (r#"@"P1Y".foo"#, WarningKind::UnknownKey),
+    ] {
+        let result = run_with(source, &Context::new([]));
+        assert_eq!(result.value, Value::Null, "{source}");
+        assert_eq!(result.warnings.len(), 1, "{source}: {:?}", result.warnings);
+        assert_eq!(result.warnings[0].kind, kind, "{source}");
+    }
+}
+
+fn now_in(seconds: i64, zone: &str) -> Now {
+    Now::new(seconds, 0, &zone.parse::<DefaultZone>().unwrap()).unwrap()
+}
+
+/// Plan test 39.
+#[test]
+fn now_and_today() {
+    // 2024-01-01T23:30:00Z, so it is already January 2 east of +00:30.
+    let around_midnight = 1_704_151_800;
+    for (zone, now, today) in [
+        ("Z", "2024-01-01T23:30:00Z", "2024-01-01"),
+        ("+02:00", "2024-01-02T01:30:00+02:00", "2024-01-02"),
+        (
+            "Europe/Berlin",
+            "2024-01-02T00:30:00@Europe/Berlin",
+            "2024-01-02",
+        ),
+    ] {
+        let at = now_in(around_midnight, zone);
+        let value = |source: &str| evaluate_at(source, &Context::new([]), &at).value;
+        assert_eq!(value("now()"), run(&format!(r#"@"{now}""#)), "{zone}");
+        assert_eq!(value("today()"), run(&format!(r#"@"{today}""#)), "{zone}");
+        assert_eq!(value("now() = now()"), Value::from(true), "{zone}");
+    }
+    // 10:00 in Berlin; the date of the subtraction is midnight UTC.
+    let at = now_in(1_705_309_200, "Europe/Berlin");
+    let result = evaluate_at("now() - today()", &Context::new([]), &at);
+    assert_eq!(result.value, run(r#"@"PT9H""#));
+    assert!(result.warnings.is_empty());
+
+    // Without brackets these are variables.
+    let variables = Context::new([("now".into(), 1.into()), ("today".into(), 2.into())]);
+    assert_eq!(run_with("now + today", &variables).value, Value::from(3));
+    for source in ["now(123)", "today(123)"] {
+        assert_eq!(fail(source).0, CompileErrorKind::WrongArguments, "{source}");
+    }
+}
+
+/// Plan test 40.
+#[test]
+fn time_of_now_against_a_literal() {
+    let morning = 1_705_312_800; // 2024-01-15T10:00:00Z
+    let night = 1_705_359_600; // 2024-01-15T23:00:00Z
+    let after = r#"time(now()) >= @"08:00:00Z""#;
+    for (seconds, zone, expected) in [
+        (morning, "Z", Value::from(true)),
+        (morning, "UTC", Value::from(true)),
+        (morning, "+01:00", Value::from(true)),
+        (morning, "Europe/Berlin", Value::Null),
+        (night, "Z", Value::from(true)),
+        // 01:00+02:00, not wrapped.
+        (night, "+02:00", Value::from(false)),
+    ] {
+        let result = evaluate_at(after, &Context::new([]), &now_in(seconds, zone));
+        assert_eq!(result.value, expected, "{seconds} {zone}");
+        let warnings = usize::from(expected == Value::Null);
+        assert_eq!(result.warnings.len(), warnings, "{zone}");
+    }
+    let result = evaluate_at(
+        r#"time(now()) >= @"08:00:00@Europe/Berlin""#,
+        &Context::new([]),
+        &now_in(morning, "Europe/Berlin"),
+    );
+    assert_eq!(result.value, Value::from(true));
 }

@@ -1,10 +1,15 @@
 //! Random input never panics, and errors point into the source (NFR-15).
 
 use agata_feel::{
-    Context, Date, DateTime, DaysTimeDuration, EvalContext, Limits, Names, Time, Value,
-    YearsMonthsDuration, compile,
+    Context, Date, DateTime, DaysTimeDuration, DefaultZone, EvalContext, Limits, Names, Now, Time,
+    Value, YearsMonthsDuration, compile,
 };
 use proptest::prelude::*;
+
+/// A fixed time: the start of 1970 UTC.
+fn epoch() -> Now {
+    Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap()
+}
 
 fn check(source: &str) {
     let limits = Limits::default();
@@ -15,6 +20,7 @@ fn check(source: &str) {
             let cx = EvalContext {
                 variables: &variables,
                 limits: &limits,
+                now: &epoch(),
             };
             if let Ok(result) = expr.evaluate(&cx) {
                 for w in result.warnings {
@@ -114,6 +120,7 @@ proptest! {
         let cx = EvalContext {
             variables: &variables,
             limits: &limits,
+            now: &epoch(),
         };
         for source in [
             "a + b", "b + a", "a - b", "b - a", "a * b", "b * a", "a / b", "b / a", "a ** b",

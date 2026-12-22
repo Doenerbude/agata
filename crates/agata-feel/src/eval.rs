@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::ast::{ArithmeticOp, BoundNode, CompareOp, Node, NodeKind, Test};
 use crate::builtins::Function;
 use crate::limits::{LimitExceeded, Limits};
-use crate::temporal;
+use crate::temporal::{self, Now};
 use crate::value::{Bound, Context, List, Range, Value};
 
 /// Warnings kept per evaluation; further ones are dropped.
@@ -32,6 +32,9 @@ impl Variables for Context {
 pub struct EvalContext<'a> {
     pub variables: &'a dyn Variables,
     pub limits: &'a Limits,
+    /// What `now()` and `today()` see. It is given here, so it cannot change
+    /// during an evaluation.
+    pub now: &'a Now,
 }
 
 /// A compiled expression. See [`crate::compile`].
@@ -262,7 +265,7 @@ impl Evaluator<'_> {
         if let [Value::String(text)] = arguments {
             self.pay(text.len())?;
         }
-        match function.apply(arguments) {
+        match function.apply(arguments, self.cx.now) {
             Ok(value) => self.built(value),
             Err(failure) => Ok(self.null(node, failure.kind, || failure.message(function))),
         }
@@ -299,9 +302,22 @@ impl Evaluator<'_> {
                     .collect::<Eval<Vec<_>>>()?;
                 self.built(List::new(values))
             }
-            other => Ok(self.null(node, WarningKind::TypeMismatch, || {
-                format!("a {} has no key `{key}`", other.type_name())
-            })),
+            other => match temporal::property(other, key) {
+                Some(Ok(value)) => self.built(value),
+                Some(Err(temporal::NoProperty::Key)) => {
+                    Ok(self.null(node, WarningKind::UnknownKey, || {
+                        format!("a {} has no property `{key}`", other.type_name())
+                    }))
+                }
+                Some(Err(temporal::NoProperty::Offset)) => {
+                    Ok(self.null(node, WarningKind::NoResult, || {
+                        "the offset of a time in this zone depends on the date".to_owned()
+                    }))
+                }
+                None => Ok(self.null(node, WarningKind::TypeMismatch, || {
+                    format!("a {} has no key `{key}`", other.type_name())
+                })),
+            },
         }
     }
 

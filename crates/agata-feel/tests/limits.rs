@@ -2,9 +2,14 @@
 //! stack, the size of a Tokio worker thread.
 
 use agata_feel::{
-    CompileErrorKind, Context, EvalContext, Expr, LimitExceeded, Limits, List, Names, Value,
-    compile,
+    CompileErrorKind, Context, DefaultZone, EvalContext, Expr, LimitExceeded, Limits, List, Names,
+    Now, Value, compile,
 };
+
+/// A fixed time: the start of 1970 UTC.
+fn epoch() -> Now {
+    Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap()
+}
 
 fn on_small_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -24,6 +29,7 @@ fn evaluate(expr: &Expr, variables: &Context) -> Result<Value, LimitExceeded> {
     expr.evaluate(&EvalContext {
         variables,
         limits: &limits,
+        now: &epoch(),
     })
     .map(|e| e.value)
 }
@@ -171,6 +177,7 @@ fn warnings_are_bounded() {
     let cx = EvalContext {
         variables: &variables,
         limits: &limits,
+        now: &epoch(),
     };
     assert_eq!(build(&source).evaluate(&cx).unwrap().warnings.len(), 32);
 }

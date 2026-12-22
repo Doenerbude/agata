@@ -15,10 +15,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use agata_feel::{
-    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, EvalContext, Limits, List, Names,
-    Number, Time, Value, YearsMonthsDuration, compile,
+    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, DefaultZone, EvalContext, Limits,
+    List, Names, Now, Number, Time, Value, YearsMonthsDuration, compile,
 };
 use roxmltree::{Document, Node};
+
+/// A fixed time: the start of 1970 UTC.
+fn epoch() -> Now {
+    Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap()
+}
 
 type Failures = BTreeMap<String, BTreeSet<String>>;
 
@@ -235,6 +240,7 @@ impl Run<'_, '_> {
                 let cx = EvalContext {
                     variables: &Context::new(variables),
                     limits: &limits,
+                    now: &epoch(),
                 };
                 expr.evaluate(&cx)
                     .map_err(|e| format!("{source}: {e}"))?

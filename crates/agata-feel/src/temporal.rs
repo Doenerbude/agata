@@ -49,6 +49,93 @@ const SAME_ZONE: &str = "use a time with the same zone name";
 
 /// How two temporal values of the same type are ordered, or what to do if
 /// they cannot be (ADR-0042 points 2 to 4). `None` for any other pair.
+/// The property `key` of a temporal value, or why there is none; `None` for a
+/// value of another type.
+pub(crate) fn property(value: &Value, key: &str) -> Option<Result<Value, NoProperty>> {
+    let property = match value {
+        Value::Date(date) => date_property(date.0, key),
+        Value::Time(time) => time_property(time, key),
+        Value::DateTime(value) => date_property(value.local.date(), key)
+            .or_else(|_| clock_property(value.local.time(), key))
+            .or_else(|_| zone_property(&value.zone, value.offset, key)),
+        Value::DaysTimeDuration(duration) => {
+            // Division truncates toward zero, so no part of a negative
+            // duration is positive.
+            let seconds = duration.0.as_secs();
+            match key {
+                "days" => Ok(number(seconds / 86_400)),
+                "hours" => Ok(number(seconds / 3600 % 24)),
+                "minutes" => Ok(number(seconds / 60 % 60)),
+                "seconds" => Ok(number(seconds % 60)),
+                _ => Err(NoProperty::Key),
+            }
+        }
+        Value::YearsMonthsDuration(duration) => match key {
+            "years" => Ok(number(duration.0 / 12)),
+            "months" => Ok(number(duration.0 % 12)),
+            _ => Err(NoProperty::Key),
+        },
+        _ => return None,
+    };
+    Some(property)
+}
+
+/// Why a temporal value has no property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoProperty {
+    /// Its type has no property of this name.
+    Key,
+    /// The offset of a time in a zone depends on the date.
+    Offset,
+}
+
+fn number(n: impl Into<i64>) -> Value {
+    Number::from(n.into()).into()
+}
+
+fn date_property(date: civil::Date, key: &str) -> Result<Value, NoProperty> {
+    Ok(match key {
+        "year" => number(date.year()),
+        "month" => number(date.month()),
+        "day" => number(date.day()),
+        "weekday" => number(date.weekday().to_monday_one_offset()),
+        _ => return Err(NoProperty::Key),
+    })
+}
+
+fn clock_property(time: civil::Time, key: &str) -> Result<Value, NoProperty> {
+    Ok(match key {
+        "hour" => number(time.hour()),
+        "minute" => number(time.minute()),
+        "second" => number(time.second()),
+        _ => return Err(NoProperty::Key),
+    })
+}
+
+/// `offset` is the one in force, if it is known. A value without one, or
+/// without a zone name, has `null` there.
+fn zone_property(zone: &Zone, offset: Option<Offset>, key: &str) -> Result<Value, NoProperty> {
+    Ok(match key {
+        "time offset" => offset.map_or(Value::Null, |offset| {
+            let seconds = SignedDuration::from_secs(offset.seconds().into());
+            DaysTimeDuration(seconds).into()
+        }),
+        "timezone" => match zone {
+            Zone::Named(named) => named.iana_name().map_or(Value::Null, Value::from),
+            Zone::Local | Zone::Offset(_) => Value::Null,
+        },
+        _ => return Err(NoProperty::Key),
+    })
+}
+
+fn time_property(time: &Time, key: &str) -> Result<Value, NoProperty> {
+    let offset = time.zone.fixed_offset();
+    if key == "time offset" && offset.is_none() && time.zone.changes_offset() {
+        return Err(NoProperty::Offset);
+    }
+    clock_property(time.time, key).or_else(|_| zone_property(&time.zone, offset, key))
+}
+
 pub(crate) fn order(a: &Value, b: &Value) -> Option<Result<Ordering, &'static str>> {
     Some(match (a, b) {
         (Value::Date(a), Value::Date(b)) => Ok(a.0.cmp(&b.0)),
@@ -597,6 +684,11 @@ impl Now {
             .and_then(|instant| DateTime::at(instant, zone.0.clone()))
             .map(Self)
             .ok_or(TemporalError::OutOfRange)
+    }
+
+    /// The instant as its zone shows it.
+    pub(crate) fn date_time(&self) -> &DateTime {
+        &self.0
     }
 }
 

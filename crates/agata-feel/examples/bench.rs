@@ -4,7 +4,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use agata_feel::{Context, EvalContext, Limits, Names, Value, compile};
+use agata_feel::{Context, DefaultZone, EvalContext, Limits, Names, Now, Value, compile};
 
 fn main() {
     let limits = Limits::default();
@@ -13,9 +13,13 @@ fn main() {
         ("amount".into(), Value::from(1500)),
         ("status".into(), Value::from("open")),
     ]);
+    // A fixed time, so that runs can be compared.
+    let zone: DefaultZone = "Z".parse().expect("valid");
+    let now = Now::new(0, 0, &zone).expect("valid");
     let cx = EvalContext {
         variables: &variables,
         limits: &limits,
+        now: &now,
     };
 
     let source = "amount * 1.19 > 1000 and status = \"open\"";

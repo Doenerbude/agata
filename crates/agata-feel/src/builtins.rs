@@ -2,7 +2,7 @@
 
 use crate::eval::WarningKind;
 use crate::number::Number;
-use crate::temporal::{self, Date, DateTime, TemporalError, Time, YearsMonthsDuration};
+use crate::temporal::{self, Date, DateTime, Now, TemporalError, Time, YearsMonthsDuration};
 use crate::value::Value;
 
 #[derive(Debug, Clone, Copy)]
@@ -12,6 +12,8 @@ pub(crate) enum Function {
     DateAndTime,
     Duration,
     YearsAndMonthsDuration,
+    Now,
+    Today,
 }
 
 impl Function {
@@ -22,6 +24,8 @@ impl Function {
             "date and time" => Some(Self::DateAndTime),
             "duration" => Some(Self::Duration),
             "years and months duration" => Some(Self::YearsAndMonthsDuration),
+            "now" => Some(Self::Now),
+            "today" => Some(Self::Today),
             _ => None,
         }
     }
@@ -33,6 +37,7 @@ impl Function {
             Self::DateAndTime => matches!(arguments, 1 | 2),
             Self::Duration => arguments == 1,
             Self::YearsAndMonthsDuration => arguments == 2,
+            Self::Now | Self::Today => arguments == 0,
         }
     }
 
@@ -43,12 +48,16 @@ impl Function {
             Self::DateAndTime => "date and time",
             Self::Duration => "duration",
             Self::YearsAndMonthsDuration => "years and months duration",
+            Self::Now => "now",
+            Self::Today => "today",
         }
     }
 
     /// The value of a call whose number of arguments is accepted.
-    pub(crate) fn apply(self, arguments: &[Value]) -> Result<Value, Failure> {
+    pub(crate) fn apply(self, arguments: &[Value], now: &Now) -> Result<Value, Failure> {
         match (self, arguments) {
+            (Self::Now, []) => Ok(now.date_time().clone().into()),
+            (Self::Today, []) => Ok(now.date_time().date().into()),
             (Self::Date, [from]) => date(from),
             (Self::Date, [year, month, day]) => {
                 Date::from_parts(whole(year)?, whole(month)?, whole(day)?)
