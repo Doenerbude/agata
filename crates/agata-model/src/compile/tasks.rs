@@ -474,7 +474,14 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                     }
                 };
                 for (item, at) in items {
-                    let (users, inner, shift) = owner_item(item);
+                    let Some((users, inner, shift)) = owner_item(item) else {
+                        self.error_at(
+                            Code::InvalidAttribute,
+                            format!("potentialOwner item '{}' does not end in ')'", quote(item)),
+                            base + at,
+                        );
+                        continue;
+                    };
                     if let Some(id) = self.classify(
                         Content::Identifier,
                         "potentialOwner",
@@ -546,14 +553,20 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
 }
 
 /// One `potentialOwner` item: (is a user, the user or group, its offset in the
-/// item). `user(x)` is a user; `group(x)` and a plain item are groups.
-fn owner_item(item: &str) -> (bool, &str, usize) {
+/// item). `user(x)` is a user; `group(x)` and a plain item are groups. `None`
+/// for `user(=…` or `group(=…` without the closing `)`: that FEEL is incomplete.
+fn owner_item(item: &str) -> Option<(bool, &str, usize)> {
     for (prefix, users) in [("user(", true), ("group(", false)] {
-        if let Some(inner) = item.strip_prefix(prefix).and_then(|i| i.strip_suffix(')')) {
-            return (users, inner, prefix.len());
+        if let Some(rest) = item.strip_prefix(prefix) {
+            if let Some(inner) = rest.strip_suffix(')') {
+                return Some((users, inner, prefix.len()));
+            }
+            if rest.trim_start().starts_with('=') {
+                return None;
+            }
         }
     }
-    (false, item, 0)
+    Some((false, item, 0))
 }
 
 /// The topic of a Java delegate (ADR-0025).

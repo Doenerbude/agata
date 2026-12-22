@@ -946,3 +946,28 @@ fn potential_owner_keeps_wrapped_feel_together() {
         (vec![literal("x")], vec![literal("y")])
     );
 }
+
+/// ADR-0023: an unclosed `user(=…` is an error, not a literal group.
+#[test]
+fn potential_owner_rejects_unclosed_feel_wrapper() {
+    for text in [
+        "user(=f(x in ]1..5], admins, y))",
+        "user(=x in ]1..5], admins)",
+        "user(=x in [1..5[), y",
+        "user(=f(a, b), admins",
+        "user(=f(a, b",
+        "group( = f(a, b",
+    ] {
+        let res = parse_task("userTask", "", &performer("potentialOwner", text));
+        let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+        assert!(d.line.is_some(), "{d:?}");
+        assert!(d.message.contains("potentialOwner item '"), "{d:?}");
+    }
+    let (p, _) = ok_task("userTask", "", &performer("potentialOwner", "user(x"));
+    let d = user(&p);
+    assert!(d.candidate_users.is_empty());
+    assert_eq!(
+        sources(&p, &d.candidate_groups),
+        [(Dialect::Literal, "user(x".to_owned())]
+    );
+}
