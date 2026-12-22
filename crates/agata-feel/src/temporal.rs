@@ -781,7 +781,7 @@ impl fmt::Display for Now {
 
 /// A duration of days, hours, minutes and seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DaysTimeDuration(SignedDuration);
+pub struct DaysTimeDuration(pub(crate) SignedDuration);
 
 impl DaysTimeDuration {
     /// This duration as an offset from UTC.
@@ -875,7 +875,7 @@ impl fmt::Display for DaysTimeDuration {
 
 /// A duration of years and months, held as a number of months.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct YearsMonthsDuration(i64);
+pub struct YearsMonthsDuration(pub(crate) i64);
 
 impl YearsMonthsDuration {
     /// The whole months from `from` to `to`, negative if `to` is earlier. A

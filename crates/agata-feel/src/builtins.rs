@@ -1,5 +1,6 @@
 //! The built-in functions (DMN 1.3 §10.3.4).
 
+mod numbers;
 mod strings;
 mod text;
 
@@ -9,7 +10,9 @@ use crate::number::Number;
 use crate::temporal::{self, Date, DateTime, Now, TemporalError, Time, YearsMonthsDuration};
 use crate::value::{BASE_WEIGHT, Value};
 
-/// A built-in function: one entry of [`FUNCTIONS`].
+pub(crate) use numbers::SERIES_STEPS;
+
+/// A built-in function: one entry of the tables that [`functions`] lists.
 #[derive(Debug)]
 pub(crate) struct Function {
     pub(crate) name: &'static str,
@@ -51,7 +54,12 @@ pub(crate) struct Signature {
     variadic: bool,
 }
 
-pub(crate) static FUNCTIONS: &[Function] = &[
+/// Every built-in function.
+pub(crate) fn functions() -> impl Iterator<Item = &'static Function> {
+    FUNCTIONS.iter().chain(numbers::FUNCTIONS)
+}
+
+static FUNCTIONS: &[Function] = &[
     Function {
         name: "date",
         signatures: &[
@@ -303,7 +311,7 @@ impl Signature {
 
 impl Function {
     pub(crate) fn find(name: &str) -> Option<&'static Self> {
-        FUNCTIONS.iter().find(|f| f.name == name)
+        functions().find(|f| f.name == name)
     }
 
     pub(crate) fn accepts(&self, arguments: usize) -> bool {
@@ -486,7 +494,7 @@ mod tests {
     /// names must list them in the same order.
     #[test]
     fn named_arguments_map_to_one_order() {
-        for function in FUNCTIONS {
+        for function in functions() {
             for a in function.signatures {
                 for b in function.signatures {
                     let same_names = a.parameters.len() == b.parameters.len()
