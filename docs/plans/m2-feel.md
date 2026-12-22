@@ -124,7 +124,8 @@ impl CompiledExpressions {
         -> Result<Evaluated, ExprError>;
     pub fn identifier(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
         -> Result<Typed<String>, ExprError>;
-    // Also `identifier_list`, `priority` (i32) and `timestamp` (ADR-0047).
+    // Also `identifier_list` (all expressions of one field), `priority` (i32)
+    // and `timestamp` (ADR-0047).
 }
 ```
 

@@ -3,7 +3,7 @@
 
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{CompiledExpressions, ExprError, ExprOptions, Typed, compile_expressions};
-use agata_feel::{Context, List, Value, WarningKind};
+use agata_feel::{Context, Date, DateTime, List, TemporalError, Value, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::identifier::IdentifierError;
 use agata_model::{ParseOptions, parse_bpmn};
@@ -58,8 +58,20 @@ fn identifier(source: &str, value: impl Into<Value>) -> Result<String, ExprError
 
 fn candidates(source: &str, value: impl Into<Value>) -> Result<Vec<String>, ExprError> {
     table(source)
-        .identifier_list(ExprId(0), &with(value), &clock())
+        .identifier_list(&[ExprId(0)], &with(value), &clock())
         .map(|typed| typed.value)
+}
+
+/// The candidate users of one task, which has one expression per entry.
+fn field(users: &str, value: impl Into<Value>) -> Result<Typed<Vec<String>>, ExprError> {
+    let model = model("demo").replace("agata:assignee", "agata:candidateUsers");
+    let model = model.replace(&xml("demo"), &xml(users));
+    let parsed = parse_bpmn(model.as_bytes(), &ParseOptions::default()).expect("valid");
+    let count = parsed.processes[0].expressions.len();
+    let ids: Vec<_> = (0..count).map(|i| ExprId(i as u32)).collect();
+    let (table, found) = compile_expressions(&parsed.processes[0], &ExprOptions::default());
+    assert_eq!(found, []);
+    table.identifier_list(&ids, &with(value), &clock())
 }
 
 fn priority(source: &str, value: impl Into<Value>) -> Result<i32, ExprError> {
@@ -176,7 +188,7 @@ fn an_expression_without_a_result_never_yields_its_source() {
     let error = juel.identifier(ExprId(0), &with(0), &clock()).unwrap_err();
     assert!(matches!(error, ExprError::NotTranslated), "{error:?}");
     assert!(matches!(
-        juel.identifier_list(ExprId(0), &with(0), &clock()),
+        juel.identifier_list(&[ExprId(0)], &with(0), &clock()),
         Err(ExprError::NotTranslated)
     ));
     assert!(matches!(
@@ -232,10 +244,59 @@ fn the_number_of_candidates_is_limited() {
 }
 
 #[test]
+fn the_entries_of_a_field_are_collected_in_order() {
+    let typed = field("a,=x,=typo = 1,d", list(&["b", "c"]));
+    // `typo = 1` is no string.
+    assert_eq!(found(typed), "boolean");
+    let typed = field("a,=x,=if typo = 1 then \"z\" else \"d\"", list(&["b", "c"])).unwrap();
+    assert_eq!(typed.value, ["a", "b", "c", "d"]);
+    assert_eq!(typed.warnings[0].kind, WarningKind::UnknownVariable);
+    let none = table("demo")
+        .identifier_list(&[], &with(0), &clock())
+        .unwrap();
+    assert!(none.value.is_empty());
+}
+
+/// NFR-15: the expressions of one field share the limit.
+#[test]
+fn the_entries_of_a_field_share_one_limit() {
+    let half = vec!["a"; 128].join(",");
+    assert_eq!(field("=x,=x", half.as_str()).unwrap().value.len(), 256);
+    let more = vec!["a"; 129];
+    for value in [Value::from(more.join(",").as_str()), list(&more)] {
+        assert!(matches!(
+            field("=x,=x", value),
+            Err(ExprError::TooManyEntries { max: 256, .. })
+        ));
+    }
+    assert!(matches!(
+        field("=x,b", vec!["a"; 256].join(",").as_str()),
+        Err(ExprError::TooManyEntries { .. })
+    ));
+}
+
+#[test]
+fn an_over_long_candidate_is_too_long() {
+    let long = "a".repeat(1025);
+    for value in [Value::from(long.as_str()), list(&["a", &long])] {
+        assert_eq!(
+            problem(candidates("=x", value)),
+            IdentifierError::TooLong { max: 1024 }
+        );
+    }
+}
+
+#[test]
+fn a_list_literal_keeps_a_value_with_a_comma_as_one_entry() {
+    assert_eq!(candidates("=[x]", "a,b").unwrap(), ["a,b"]);
+}
+
+#[test]
 fn a_priority_is_a_whole_number() {
     assert_eq!(priority("=x", 7).unwrap(), 7);
     assert_eq!(priority("=x", " -7 ").unwrap(), -7);
     assert_eq!(priority("50", 0).unwrap(), 50);
+    assert_eq!(priority("=x", "+5").unwrap(), 5);
     assert_eq!(priority("=2.5 * 2", 0).unwrap(), 5);
     assert_eq!(priority("=10.0", 0).unwrap(), 10);
     assert_eq!(priority("=x", i64::from(i32::MIN)).unwrap(), i32::MIN);
@@ -251,6 +312,7 @@ fn a_priority_of_the_wrong_type_is_an_error() {
         priority("=1.5", 0),
         priority("=x", i64::from(i32::MAX) + 1),
         priority("=x", "high"),
+        priority("=x", "2147483648"),
         priority("=x", "1.0"),
         priority("=x", ""),
         priority("high", 0),
@@ -347,4 +409,76 @@ fn an_unusable_date_is_an_error_without_the_value() {
         instant("9999-12-30T00:00:00Z", 0).unwrap().to_string(),
         "9999-12-30T00:00:00Z"
     );
+}
+
+#[test]
+fn date_variables_are_converted() {
+    let date: Date = "2026-02-01".parse().unwrap();
+    assert_eq!(instant("=x", date).unwrap(), at("2026-02-01T00:00:00Z"));
+    let date_time: DateTime = "2026-02-01T10:00:00+01:00".parse().unwrap();
+    assert_eq!(
+        instant("=x", date_time).unwrap(),
+        at("2026-02-01T09:00:00Z")
+    );
+    assert_eq!(
+        instant("=x", "2026-07-01T10:00:00@Europe/Berlin").unwrap(),
+        at("2026-07-01T08:00:00Z")
+    );
+    assert_eq!(
+        instant("=x", "1969-12-31T23:59:59.5Z").unwrap(),
+        at("1969-12-31T23:59:59.5Z")
+    );
+}
+
+#[test]
+fn a_local_date_follows_the_default_zone_through_offsets_and_overlaps() {
+    for (zone, source, expected) in [
+        ("+02:00", "2026-02-01T10:00:00", "2026-02-01T08:00:00Z"),
+        // A repeated time has the earlier offset (ADR-0035).
+        (
+            "Europe/Berlin",
+            "2026-10-25T02:30:00",
+            "2026-10-25T00:30:00Z",
+        ),
+    ] {
+        let options = ExprOptions {
+            default_zone: zone.parse().unwrap(),
+            ..ExprOptions::default()
+        };
+        let result = table_with(source, &options).timestamp(ExprId(0), &with(0), &clock());
+        assert_eq!(result.unwrap().value, at(expected), "{source}");
+    }
+}
+
+/// ADR-0047 point 5.
+#[test]
+fn dates_from_year_1_to_the_end_of_timestamp_are_accepted() {
+    for text in ["0001-01-01T00:00:00Z", "9999-12-30T22:00:00.999999999Z"] {
+        assert_eq!(instant("=x", text).unwrap(), at(text));
+    }
+    for text in [
+        "0000-12-31T23:59:59.999999999Z",
+        "0001-01-01T00:00:00+01:00",
+        "-0001-01-01T00:00:00Z",
+        "-9000-01-01",
+        "9999-12-30T22:00:01Z",
+    ] {
+        match instant("=x", text) {
+            Err(ExprError::InvalidDate { problem, .. }) => {
+                assert_eq!(problem, TemporalError::OutOfRange, "{text}");
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
+/// ADR-0047: forms that are errors for now.
+#[test]
+fn durations_and_short_forms_are_not_dates() {
+    for text in ["P2D", "2026-02-01T10:00", "2026-02-01T10:00:00+0100"] {
+        assert!(
+            matches!(instant("=x", text), Err(ExprError::InvalidDate { .. })),
+            "{text}"
+        );
+    }
 }
