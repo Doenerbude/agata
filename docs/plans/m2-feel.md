@@ -145,8 +145,8 @@ Context, date and range functions (#41), where DMN 1.3 leaves a choice:
 - `context put` with a list of keys creates no contexts on the way: a key before the last that is missing or holds no context gives `null` with a warning, as does an empty list.
 - The date functions take a date, or the local date of a date and time. Weeks are those of ISO 8601, so January 1 can be in week 53. Names are English. Text is not converted.
 - `is` compares type and value: times with different offsets are different, also at the same instant, and so are values that `=` cannot compare. It never gives `null`.
-- The range functions follow the formulas of DMN 1.3. A missing end, such as that of `(< 5)`, or a comparison that cannot be decided gives `null` with a warning if the result depends on it.
-- By name, `before(point, range)` and `before(range, point)` (also `after`) differ only in the order in which the arguments are written, so there it counts. `key` and `keys` of `context put` both take a string or a list.
+- The range functions follow the formulas of DMN 1.3. A missing end, such as the start of `(< 5)`, lies beyond every value, so `includes((< 5), 1)` is `true` as `1 in (< 5)` is. An end that is `null` or cannot be compared gives `null` with a warning if the result depends on it.
+- By name, `before(point, range)` and `before(range, point)` (also `after`) differ only in the order in which the arguments are written, so there it counts. The names only choose the order of the arguments; the form then follows from their types, so `before(point: [1..2], range: 5)` works. `key` and `keys` of `context put` both take a string or a list.
 - Steps: a key costs its bytes times the comparisons of a lookup, as in a comparison of contexts, for each lookup and each entry that is copied. So a changed context costs as much as a copy, on every level of the path.
 - Not supported: `sort` (needs function definitions, DMN milestone), and `range` with a text, which is newer than DMN 1.3.
 

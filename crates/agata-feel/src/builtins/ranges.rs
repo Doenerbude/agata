@@ -2,7 +2,8 @@
 //!
 //! An open end lies just inside its value: `(1` after 1 and `4)` before 4. With
 //! that, each formula of the standard is a comparison of ends, and a point is
-//! a range whose ends are both the point.
+//! a range whose ends are both the point. A missing end, as in `(< 5)`, lies
+//! beyond every value, as for `in`.
 
 use std::cmp::Ordering;
 
@@ -131,33 +132,36 @@ struct Span<'a> {
     is_point: bool,
 }
 
-/// One end of a span, or `None` if the range has none.
-type End<'a> = Option<Position<'a>>;
-
-struct Position<'a> {
-    value: &'a Value,
+struct End<'a> {
+    /// `Less` if it lies before every value, as the start of `(< 5)`, and
+    /// `Greater` if it lies after every value, as the end of `(> 5)`.
+    far: Ordering,
+    /// The value of the end. A far one has that of the other end, if there is
+    /// one: it tells which values the range can be compared with.
+    value: Option<&'a Value>,
     /// Where the end lies next to `value`: `Greater` for `(1`, `Less` for `4)`.
     side: Ordering,
 }
 
 impl<'a> Span<'a> {
     fn of(value: &'a Value) -> Self {
-        let end = |bound: &'a Bound, open| {
-            let (value, side) = match bound {
-                Bound::Unbounded => return None,
-                Bound::Included(value) => (value, Ordering::Equal),
-                Bound::Excluded(value) => (value, open),
+        let end = |bound: &'a Bound, other: &'a Bound, outwards: Ordering| {
+            let (far, value, side) = match bound {
+                Bound::Unbounded => (outwards, other.value(), Ordering::Equal),
+                Bound::Included(value) => (Ordering::Equal, Some(value), Ordering::Equal),
+                Bound::Excluded(value) => (Ordering::Equal, Some(value), outwards.reverse()),
             };
-            Some(Position { value, side })
+            End { far, value, side }
         };
-        let point = || {
-            let side = Ordering::Equal;
-            Some(Position { value, side })
+        let point = || End {
+            far: Ordering::Equal,
+            value: Some(value),
+            side: Ordering::Equal,
         };
         match value {
             Value::Range(range) => Self {
-                start: end(range.start(), Ordering::Greater),
-                end: end(range.end(), Ordering::Less),
+                start: end(range.start(), range.end(), Ordering::Less),
+                end: end(range.end(), range.start(), Ordering::Greater),
                 is_point: false,
             },
             _ => Self {
@@ -202,11 +206,18 @@ fn compare(
     call: &mut Call<'_>,
     test: fn(Ordering) -> bool,
 ) -> Result<Answer, LimitExceeded> {
-    let (Some(a), Some(b)) = (a, b) else {
-        return Ok(Err(NoAnswer::Undecided("the range needs both ends")));
+    // Also for a far end: values that cannot be compared have no relation.
+    let order = match (a.value, b.value) {
+        (Some(a), Some(b)) => call.steps.order(a, b)?,
+        (Some(only), None) | (None, Some(only)) => call.steps.order(only, only)?,
+        (None, None) => Ok(Ordering::Equal),
     };
-    let order = call.steps.order(a.value, b.value)?;
-    Ok(order.map(|order| test(order.then(a.side.cmp(&b.side)))))
+    Ok(order.map(|order| {
+        let near = a.far.is_eq() && b.far.is_eq();
+        let order = if near { order } else { Ordering::Equal };
+        let far = a.far.cmp(&b.far);
+        test(far.then(order).then(a.side.cmp(&b.side)))
+    }))
 }
 
 fn before(a: &Span<'_>, b: &Span<'_>, call: &mut Call<'_>) -> Result<Answer, LimitExceeded> {
