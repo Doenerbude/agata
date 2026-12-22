@@ -11,6 +11,7 @@ mod tasks;
 mod validate;
 
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 use crate::ParsedBpmn;
 use crate::diagnostics::{
@@ -241,27 +242,37 @@ fn text_of(node: roxmltree::Node<'_, '_>) -> (String, Option<usize>) {
         text.push_str(t.text().unwrap_or_default());
     }
     let blank = text.len() - text.trim_start().len();
-    let start =
-        start.map(|start| content_start(node.document().input_text(), start).saturating_sub(blank));
+    let start = start.map(|start| {
+        let range = start..node.range().end;
+        content_start(node.document().input_text(), range).saturating_sub(blank)
+    });
     (text, start)
 }
 
-/// The offset of the first non-blank character of the text at or after `at`
-/// in the raw document, past CDATA markers, comments and instructions.
-fn content_start(input: &str, mut at: usize) -> usize {
+/// The offset of the first non-blank character of the text in `range` of the
+/// raw document, past CDATA markers, comments and instructions. Inside a CDATA
+/// section everything but whitespace is text.
+fn content_start(input: &str, range: Range<usize>) -> usize {
+    let input = input.get(..range.end).unwrap_or(input);
+    let mut at = range.start;
+    let mut in_cdata = false;
     loop {
         let rest = input.get(at..).unwrap_or_default();
         let trimmed = rest.trim_start();
         at += rest.len() - trimmed.len();
-        let skip = |end: &str| trimmed.find(end).map(|i| i + end.len());
-        let length = if trimmed.starts_with("<![CDATA[") {
+        let past = |end: &str| trimmed.find(end).map(|i| i + end.len());
+        let length = if in_cdata {
+            trimmed.starts_with("]]>").then(|| {
+                in_cdata = false;
+                "]]>".len()
+            })
+        } else if trimmed.starts_with("<![CDATA[") {
+            in_cdata = true;
             Some("<![CDATA[".len())
-        } else if trimmed.starts_with("]]>") {
-            Some("]]>".len())
         } else if trimmed.starts_with("<!--") {
-            skip("-->")
+            past("-->")
         } else if trimmed.starts_with("<?") {
-            skip("?>")
+            past("?>")
         } else {
             None
         };
@@ -368,6 +379,18 @@ pub(crate) struct Compiled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing behind the end of the node decides where its text starts.
+    #[test]
+    fn content_start_stays_inside_the_node() {
+        let input = " <!-- a --> <?b ?> x";
+        assert_eq!(content_start(input, 0..input.len()), 19);
+        // The terminators are outside the range.
+        assert_eq!(content_start(input, 0..8), 1);
+        assert_eq!(content_start(input, 12..16), 12);
+        assert_eq!(content_start("<![CDATA[ <!-- a --> x", 0..22), 10);
+        assert_eq!(content_start("<![CDATA[ ]]> <!-- a --> x", 0..26), 25);
+    }
 
     /// Review R2 S-MEDIUM-1: the sink keeps the first `max` diagnostics in
     /// document order and remembers the worst evicted severity.
