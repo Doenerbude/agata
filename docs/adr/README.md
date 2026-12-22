@@ -34,7 +34,7 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0028 | [Supply-chain checks with cargo-audit and cargo-deny](0028-supply-chain-checks.md) | Accepted |
 | 0029 | [Short-lived agent contexts and session breaks](0029-short-lived-agent-contexts.md) | Accepted |
 | 0030 | [GitHub Actions as the CI gate](0030-github-actions-ci.md) | Accepted |
-| 0031 | [Pull requests into a protected main branch](0031-pull-requests-and-branch-rules.md) | Accepted |
+| 0031 | [Pull requests into a protected main branch](0031-pull-requests-and-branch-rules.md) | Superseded by 0040 |
 | 0032 | [Agate as the design system of the web UI](0032-agate-design-system.md) | Accepted |
 | 0033 | [Agata implements FEEL itself instead of using DSNTK](0033-own-feel-implementation.md) | Accepted |
 | 0034 | [FEEL numbers are 34-digit decimals on top of bigdecimal](0034-feel-numbers-decimal128.md) | Accepted |
@@ -43,5 +43,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0037 | [Resource limits for FEEL expressions](0037-feel-resource-limits.md) | Accepted |
 | 0038 | [FEEL scope of M2, name resolution, and conformance through the DMN TCK](0038-feel-scope-and-conformance.md) | Accepted |
 | 0039 | [JUEL is translated to FEEL only where a difference cannot go unnoticed](0039-juel-to-feel-translation.md) | Accepted |
+| 0040 | [Main for releases, dev for integration, feature and fix branches](0040-main-dev-branch-model.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

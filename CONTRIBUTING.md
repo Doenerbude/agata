@@ -2,9 +2,15 @@
 
 ## Git workflow
 
-`main` is always releasable. Every change reaches it through a pull request.
+| Branch | Purpose | Changes through |
+|---|---|---|
+| `main` | released state, protected | pull requests from `dev` only |
+| `dev` | integration, default branch, protected | pull requests from short-lived branches |
+| `feat/…`, `fix/…`, … | one change each, deleted after the merge | direct commits |
 
-1. **Branch** from an up-to-date `main`: `git fetch && git switch -c fix/<slug> --no-track origin/main`.
+### A change: `feat/…` or `fix/…` → `dev`
+
+1. **Branch** from an up-to-date `dev`: `git fetch && git switch -c feat/<slug> --no-track origin/dev`.
 
    | Prefix | Use |
    |---|---|
@@ -25,24 +31,35 @@
    cd web && npm run lint && npm run build  # if web/ changed
    ```
 
-4. **Open a pull request**: `git push -u origin HEAD && gh pr create`.
+4. **Open a pull request**: `git push -u origin HEAD && gh pr create --base dev`.
 5. **Merge** when CI is green: `gh pr merge --merge --delete-branch`. Only merge commits are allowed, so the individual steps stay in the history.
 
-If `main` moved in the meantime, run `git fetch && git merge origin/main` on your branch and push again.
+If `dev` moved in the meantime, run `git fetch && git merge origin/dev` on your branch and push again.
+
+### A release: `dev` → `main`
+
+1. Prepare it on `release/<version>` and merge that into `dev` like any other change.
+2. Open the pull request: `gh pr create --base main --head dev --title "release: v<version>"`.
+3. Merge when CI is green: `gh pr merge --merge`, **without** `--delete-branch`, because `dev` is permanent.
+4. Tag `v<version>` on the merge commit in `main`.
+
+Urgent fixes take the same path: `fix/…` → `dev` → `main`. Nothing else is merged into `main`, so `main` never has to be merged back into `dev`.
 
 **ADR numbers:** if two branches use the same number, the one merged later renumbers its ADR.
 
-## Branch rules for `main`
+## Branch rules for `main` and `dev`
 
 - Changes only through pull requests, for administrators too. No approval is required, but review threads must be resolved.
-- These checks must pass on a branch that is up to date with `main`: `Rust (ubuntu-latest)`, `Rust (windows-latest)`, `Supply chain`, `Web`.
+- These checks must pass: `Rust (ubuntu-latest)`, `Rust (windows-latest)`, `Supply chain`, `Web`. For `dev`, the branch must also be up to date with `dev`.
 - No force pushes and no deletion.
+- GitHub cannot restrict the source branch of a pull request. That only `dev` goes into `main` is a convention.
 
-The rules are defined in `.github/rulesets/main.json`. GitHub does not read that file by itself. After changing it, an administrator applies it:
+The rules are defined in `.github/rulesets/main.json` and `.github/rulesets/dev.json`. GitHub does not read these files by itself. After changing one, an administrator applies it:
 
 ```sh
-id=$(gh api repos/{owner}/{repo}/rulesets --jq '.[] | select(.name == "main") | .id')
-gh api -X PUT "repos/{owner}/{repo}/rulesets/$id" --input .github/rulesets/main.json
+branch=main  # or dev
+id=$(gh api repos/{owner}/{repo}/rulesets --jq ".[] | select(.name == \"$branch\") | .id")
+gh api -X PUT "repos/{owner}/{repo}/rulesets/$id" --input ".github/rulesets/$branch.json"
 ```
 
-If a CI job is renamed, update the ruleset too. Otherwise pull requests wait forever for the old name.
+If a CI job is renamed, update both rulesets too. Otherwise pull requests wait forever for the old name.
