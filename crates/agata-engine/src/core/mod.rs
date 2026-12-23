@@ -11,6 +11,7 @@
 mod changes;
 mod definition;
 mod execute;
+mod paths;
 mod state;
 
 pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};

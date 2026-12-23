@@ -1,6 +1,8 @@
 //! Running one command.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use agata_model::diagnostics::quote;
 use agata_model::identifier::{self, IdentifierError};
@@ -10,9 +12,10 @@ use uuid::Uuid;
 
 use super::changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 use super::definition::Definition;
-use super::state::InstanceState;
+use super::paths::Paths;
+use super::state::{InstanceState, hidden};
 use crate::Clock;
-use crate::expr::{Evaluation, ExprOptions};
+use crate::expr::Evaluation;
 use crate::variable::{Variable, VariableError};
 
 /// What a row or a step counts at least (ADR-0059).
@@ -21,16 +24,36 @@ const MIN_WRITTEN: usize = 64;
 /// What to do with a process instance.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// Starts the instance. Its state is [`InstanceState::new`].
+    /// Starts the instance. Its state is [`InstanceState::new`] with a new ID.
+    /// An ended instance has the same state as one that has not started, so
+    /// `execute` cannot refuse its ID: after [`HistoryEvent::InstanceEnded`],
+    /// never use it again.
     Start(Start),
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// `Debug` does not show the business key and the user, which can be personal
+/// data.
+#[derive(Clone, Default, PartialEq)]
 pub struct Start {
+    /// At most `max_identifier_len` bytes of
+    /// [`ExprOptions`](crate::expr::ExprOptions), without control and invisible
+    /// characters, as every identifier. It can be empty, as in Camunda 7
+    /// (`ProcessDefinitionEntity.createProcessInstance`, 7.24.0).
     pub business_key: Option<String>,
     /// The variables of the process instance.
     pub variables: BTreeMap<String, Variable>,
+    /// An identifier, so not empty.
     pub start_user: Option<String>,
+}
+
+impl fmt::Debug for Start {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Start")
+            .field("business_key", &hidden(self.business_key.as_ref()))
+            .field("variables", &self.variables)
+            .field("start_user", &hidden(self.start_user.as_ref()))
+            .finish()
+    }
 }
 
 /// What a command needs from outside.
@@ -39,16 +62,15 @@ pub struct Ctx<'a> {
     pub clock: &'a dyn Clock,
     /// Every call returns another ID.
     pub new_id: &'a dyn Fn() -> Uuid,
-    /// The options that the expressions of the process were compiled with.
-    pub options: &'a ExprOptions,
     pub limits: &'a CommandLimits,
 }
 
 /// The limits of one command (ADR-0059). The one for all its expressions is
-/// [`ExprOptions::max_command_steps`].
+/// [`max_command_steps`](crate::expr::ExprOptions::max_command_steps).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLimits {
-    /// Elements that are entered; 10,000 by default.
+    /// Elements that are entered; 10,000 by default. Also the most chosen flows
+    /// that may wait to be followed, if not all flows of an element are chosen.
     pub max_elements: usize,
     /// Bytes written to rows and to the history, each at least 64; 64 MiB by
     /// default. A variable counts for its row and for its history.
@@ -98,6 +120,10 @@ pub enum Cause {
     TooManyElements { max: usize },
     #[error("the command writes more than {max} bytes")]
     TooMuchWritten { max: usize },
+    #[error("the business key cannot be used: {0}")]
+    BusinessKey(IdentifierError),
+    #[error("the start user cannot be used: {0}")]
+    StartUser(IdentifierError),
     #[error("the name of a variable cannot be used: {0}")]
     VariableName(IdentifierError),
     #[error("the variable '{}' cannot be stored: {error}", quote(.name))]
@@ -120,11 +146,11 @@ pub fn execute(
     let mut run = Run {
         definition,
         ctx,
-        evaluation: Evaluation::new(&now, ctx.options),
+        evaluation: Evaluation::new(&now, definition.options()),
         state,
         changes: Changes::default(),
         history: Vec::new(),
-        open: Vec::new(),
+        not_started: Paths::default(),
         current: None,
         entered: 0,
         written: 0,
@@ -157,17 +183,14 @@ struct Run<'a> {
     state: InstanceState,
     changes: Changes,
     history: Vec<HistoryEvent>,
-    /// The paths that have not started yet: for each element that was left, the
-    /// rest of its flows. The last entry goes first. There is at most one entry
-    /// per entered element, however many flows it has.
-    open: Vec<std::slice::Iter<'a, FlowIdx>>,
+    not_started: Paths<'a>,
     /// The element that an error names.
     current: Option<ElementIdx>,
     entered: usize,
     written: usize,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     fn start(&mut self, start: Start) -> Result<(), Cause> {
         if self.state != InstanceState::new(self.state.id) {
             return Err(Cause::AlreadyStarted);
@@ -177,21 +200,23 @@ impl Run<'_> {
             variables,
             start_user,
         } = start;
+        let max_len = self.definition.options().max_identifier_len;
+        if let Some(key) = &business_key {
+            check_business_key(key, max_len).map_err(Cause::BusinessKey)?;
+        }
+        if let Some(user) = &start_user {
+            identifier::check_exact(user, max_len).map_err(Cause::StartUser)?;
+        }
         let len = |text: &Option<String>| text.as_ref().map_or(0, String::len);
         let size = len(&business_key).saturating_add(len(&start_user));
         self.charge(size)?;
         self.state.business_key.clone_from(&business_key);
-        self.changes.instance = Some(RowChange::Insert(InstanceRow {
-            business_key: business_key.clone(),
-            start_user: start_user.clone(),
-        }));
-        self.record(
-            size,
-            HistoryEvent::InstanceStarted {
-                business_key,
-                start_user,
-            },
-        )?;
+        let row = InstanceRow {
+            business_key,
+            start_user,
+        };
+        self.changes.instance = Some(RowChange::Insert(row.clone()));
+        self.record(size, HistoryEvent::InstanceStarted(row))?;
         for (name, value) in variables {
             self.create_variable(name, value)?;
         }
@@ -200,7 +225,7 @@ impl Run<'_> {
 
     /// Creates a variable of the process instance.
     fn create_variable(&mut self, name: String, value: Variable) -> Result<(), Cause> {
-        let options = self.ctx.options;
+        let options = self.definition.options();
         identifier::check_exact(&name, options.max_identifier_len).map_err(Cause::VariableName)?;
         let size = value.stored().size();
         let max = options.max_variable_size;
@@ -225,19 +250,10 @@ impl Run<'_> {
         )
     }
 
-    /// Runs every open path, and ends the instance if nothing waits then.
+    /// Runs every path that has not started, and ends the instance if nothing waits then.
     fn follow_flows(&mut self) -> Result<(), Cause> {
-        while let Some(flows) = self.open.last_mut() {
-            let Some(flow) = flows.next() else {
-                self.open.pop();
-                continue;
-            };
-            let flow = self.definition.process().flow(*flow);
-            if flow.condition.is_some() {
-                self.current = Some(flow.source);
-                return Err(Cause::NotSupported("a condition"));
-            }
-            self.enter(flow.target)?;
+        while let Some(flow) = self.not_started.next() {
+            self.enter(self.definition.process().flow(flow).target)?;
         }
         if self.state.elements.is_empty() {
             self.end_instance()?;
@@ -245,7 +261,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Runs one element and leaves it.
+    /// Starts an element, and leaves it, as none of them waits yet.
     fn enter(&mut self, idx: ElementIdx) -> Result<(), Cause> {
         self.current = Some(idx);
         let max = self.ctx.limits.max_elements;
@@ -267,11 +283,33 @@ impl Run<'_> {
                 element: idx,
             },
         )?;
+        self.leave(idx, id)
+    }
+
+    /// Ends the element instance `id` and chooses the flows that go on.
+    fn leave(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
+        let flows = self.choose_flows(idx)?;
         self.record(0, HistoryEvent::ElementEnded { id })?;
-        self.open.push(element.outgoing.iter());
+        let max = self.ctx.limits.max_elements;
+        if !self.not_started.add(flows, max) {
+            return Err(Cause::TooManyElements { max });
+        }
         Ok(())
     }
 
+    /// All flows, as long as there are no conditions.
+    fn choose_flows(&self, idx: ElementIdx) -> Result<Cow<'a, [FlowIdx]>, Cause> {
+        let element = self.definition.process().element(idx);
+        if element.default_flow.is_some() {
+            return Err(Cause::NotSupported("a default flow"));
+        }
+        if self.definition.has_conditions(idx) {
+            return Err(Cause::NotSupported("a condition"));
+        }
+        Ok(Cow::Borrowed(&element.outgoing))
+    }
+
+    /// Only for an instance that runs.
     fn end_instance(&mut self) -> Result<(), Cause> {
         let ended = InstanceState::new(self.state.id);
         for key in std::mem::replace(&mut self.state, ended)
@@ -302,8 +340,20 @@ impl Run<'_> {
     }
 }
 
+/// Like every identifier, except that it can be empty or blank.
+fn check_business_key(key: &str, max_len: usize) -> Result<(), IdentifierError> {
+    match identifier::check_exact(key, max_len) {
+        // A line break is blank, too.
+        Err(IdentifierError::Empty) if identifier::unsafe_char(key).is_some() => {
+            Err(IdentifierError::UnsafeCharacter)
+        }
+        Err(IdentifierError::Empty) => Ok(()),
+        result => result,
+    }
+}
+
 /// The part of `element` that cannot be executed yet, if there is one.
-/// Conditions are found when their flow is followed.
+/// `choose_flows` looks at its flows.
 fn unsupported(element: &Element) -> Option<&'static str> {
     let behavior = match &element.behavior {
         Behavior::StartEvent(event) => event.initiator.as_ref().map(|_| "an initiator"),
@@ -326,8 +376,6 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         Some("an async boundary")
     } else if !element.io.inputs.is_empty() || !element.io.outputs.is_empty() {
         Some("an input or output parameter")
-    } else if element.default_flow.is_some() {
-        Some("a default flow")
     } else {
         None
     }
