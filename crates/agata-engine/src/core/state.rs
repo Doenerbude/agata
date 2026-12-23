@@ -59,28 +59,40 @@ impl InstanceState {
         !self.elements.is_empty()
     }
 
-    /// The variables that an expression sees: those of the process instance.
-    pub(super) fn visible(&self) -> Visible<'_> {
-        Visible { state: self }
+    /// The variables that an expression sees in `scopes`, the innermost one
+    /// first. A variable hides those with its name in the scopes after it, also
+    /// if it is `null`.
+    pub(super) fn visible<'a>(&'a self, scopes: &'a [Uuid]) -> Visible<'a> {
+        Visible {
+            variables: &self.variables,
+            scopes,
+        }
     }
 }
 
 /// Looks up the variables of expressions, see [`InstanceState::visible`].
 pub(super) struct Visible<'a> {
-    state: &'a InstanceState,
+    variables: &'a BTreeMap<(Uuid, String), Variable>,
+    scopes: &'a [Uuid],
 }
 
 impl Variables for Visible<'_> {
     fn get(&self, name: &str) -> Option<Value> {
-        let variable = self
-            .state
-            .variables
-            .get(&(self.state.id, name.to_owned()))?;
+        let mut key = (Uuid::nil(), name.to_owned());
+        let variable = self.scopes.iter().find_map(|scope| {
+            key.0 = *scope;
+            self.variables.get(&key)
+        })?;
         Some(variable.value().clone())
     }
 
+    /// The price of a search is the logarithm of this number, so the power is
+    /// the price of one search per scope. It saturates: with many large scopes,
+    /// as nested subprocesses can have from M5 on, the price stops at 64
+    /// comparisons.
     fn count(&self) -> usize {
-        self.state.variables.len()
+        let scopes = u32::try_from(self.scopes.len()).unwrap_or(u32::MAX);
+        self.variables.len().saturating_pow(scopes)
     }
 }
 

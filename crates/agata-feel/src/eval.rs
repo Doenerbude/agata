@@ -32,9 +32,10 @@ pub trait Variables {
     /// of the value.
     fn get(&self, name: &str) -> Option<Value>;
 
-    /// How many variables [`Self::get`] searches, which decides the steps of a
-    /// reference. 0 only if the search does not depend on their number; a
-    /// wrapper forwards the call.
+    /// The number whose logarithm is the price of one [`Self::get`]: for a
+    /// single map, how many variables it has. A chain of maps that are searched
+    /// one after the other returns the product of their numbers. 0 only if the
+    /// search does not depend on the number; a wrapper forwards the call.
     fn count(&self) -> usize;
 }
 

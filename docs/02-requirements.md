@@ -54,7 +54,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-11 | Compensation and cancel semantics | C |
 | ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2 features 1–2: FEEL core, dates and durations)* | M (FEEL), S (JS), C (WASM) |
 | ENG-21 | Camunda JUEL compatibility: translate the common JUEL patterns (`${var}`, comparisons, boolean logic, method-free expressions) to FEEL at deploy time, warn on the rest | S |
-| ENG-13 | Input/output variable mappings per activity *(M1a: model only)* | M |
+| ENG-13 | Input/output variable mappings per activity *(M1a: model; M3: applied in the engine core, in memory)* | M |
 | ENG-14 | Execution listeners and task listeners, modeled as hooks that emit events or webhooks rather than running code | S |
 | ENG-15 | Suspend and activate definitions and instances | M |
 | ENG-16 | Business key and business-key correlation | M |

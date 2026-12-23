@@ -79,6 +79,10 @@ const MAX_DECIMAL_LEN: usize = 6200;
 /// The size of a value without its contents, as in `agata-feel`.
 const BASE_SIZE: usize = 16;
 
+/// What a row, a step, and every value and key in a variable count at least
+/// towards the bytes that a command writes (ADR-0059).
+pub(crate) const MIN_WRITTEN: usize = 64;
+
 impl fmt::Debug for VariableValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "VariableValue({})", self.type_tag())
@@ -108,18 +112,33 @@ impl VariableValue {
     /// copies it. Recursive, so the depth must be limited, as that of a
     /// [`Variable`] is.
     pub fn size(&self) -> usize {
-        let content = match self {
-            Self::Null | Self::Bool(_) | Self::Integer(_) => 0,
-            Self::Double(double) => plain_len(*double),
-            Self::String(text) => text.len(),
-            Self::Decimal(text) | Self::Date(text) | Self::DateTime(text) => text.len(),
-            Self::List(items) => items.iter().map(Self::size).fold(0, usize::saturating_add),
+        self.weigh(BASE_SIZE)
+    }
+
+    /// What the value counts towards the bytes that a command writes: like
+    /// [`size`](Self::size), but at least [`MIN_WRITTEN`] for every value and
+    /// every key in it (ADR-0059).
+    pub(crate) fn written(&self) -> usize {
+        self.weigh(MIN_WRITTEN)
+    }
+
+    /// The size with at least `min` for every value and key.
+    fn weigh(&self, min: usize) -> usize {
+        let own = |content: usize| content.saturating_add(BASE_SIZE).max(min);
+        match self {
+            Self::Null | Self::Bool(_) | Self::Integer(_) => own(0),
+            Self::Double(double) => own(plain_len(*double)),
+            Self::String(text) => own(text.len()),
+            Self::Decimal(text) | Self::Date(text) | Self::DateTime(text) => own(text.len()),
+            Self::List(items) => items
+                .iter()
+                .map(|item| item.weigh(min))
+                .fold(own(0), usize::saturating_add),
             Self::Object(entries) => entries
                 .iter()
-                .map(|(key, value)| (BASE_SIZE + key.len()).saturating_add(value.size()))
-                .fold(0, usize::saturating_add),
-        };
-        content.saturating_add(BASE_SIZE)
+                .map(|(key, value)| own(key.len()).saturating_add(value.weigh(min)))
+                .fold(own(0), usize::saturating_add),
+        }
     }
 
     /// The variable that stores a FEEL value. Times and durations become
@@ -131,8 +150,7 @@ impl VariableValue {
     /// [`VariableError`] if the value or a part of it cannot be stored, or
     /// exceeds `max_value_depth` or `max_variable_size`.
     pub fn from_value(value: &Value, options: &ExprOptions) -> Result<Self, VariableError> {
-        let max = options.max_variable_size;
-        Writer { left: max, max }.store(value, options.limits.max_value_depth)
+        Writer::new(options, usize::MAX).store(value, options.limits.max_value_depth)
     }
 
     /// The FEEL value of the variable. Its size is not limited: the caller
@@ -189,24 +207,68 @@ impl Variable {
     }
 }
 
-/// The room that is left for one stored value. It is charged before anything
-/// is copied, and shared parts count every time.
-struct Writer {
+/// The room that is left for one stored value, which can be built from several
+/// FEEL values. It is charged before anything is copied, and shared parts count
+/// every time.
+pub(crate) struct Writer {
     left: usize,
     max: usize,
+    /// What is left of the bytes that the command may write, counted like
+    /// [`VariableValue::written`].
+    command_left: usize,
+    /// The part of [`MIN_WRITTEN`] that the last value or key has paid for, but
+    /// not used yet.
+    paid: usize,
+    /// Whether `command_left` was the limit that was exceeded.
+    command_exceeded: bool,
 }
 
 impl Writer {
+    pub(crate) fn new(options: &ExprOptions, command_left: usize) -> Self {
+        let max = options.max_variable_size;
+        Self {
+            left: max,
+            max,
+            command_left,
+            paid: 0,
+            command_exceeded: false,
+        }
+    }
+
+    /// Whether the error of this writer is the limit of the command and not
+    /// that of a variable.
+    pub(crate) fn command_exceeded(&self) -> bool {
+        self.command_exceeded
+    }
+
+    /// Takes room of the command for something else.
+    pub(crate) fn reserve(&mut self, bytes: usize) {
+        self.command_left = self.command_left.saturating_sub(bytes);
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), VariableError> {
         self.left = self
             .left
             .checked_sub(bytes)
             .ok_or(VariableError::TooLarge { max: self.max })?;
+        self.charge_command(bytes.saturating_sub(self.paid))?;
+        self.paid = self.paid.saturating_sub(bytes);
         Ok(())
     }
 
-    fn value(&mut self) -> Result<(), VariableError> {
-        self.charge(BASE_SIZE)
+    fn charge_command(&mut self, bytes: usize) -> Result<(), VariableError> {
+        let left = self.command_left.checked_sub(bytes);
+        self.command_exceeded = left.is_none();
+        self.command_left = left.ok_or(VariableError::TooLarge { max: self.max })?;
+        Ok(())
+    }
+
+    /// The room for a value without its contents.
+    pub(crate) fn value(&mut self) -> Result<(), VariableError> {
+        self.paid = 0;
+        self.charge(BASE_SIZE)?;
+        self.paid = MIN_WRITTEN - BASE_SIZE;
+        self.charge_command(self.paid)
     }
 
     fn check(&mut self, text: &str) -> Result<(), VariableError> {
@@ -219,13 +281,18 @@ impl Writer {
         Ok(text.to_owned())
     }
 
-    fn key(&mut self, key: &str) -> Result<String, VariableError> {
+    /// The room for a key.
+    pub(crate) fn check_key(&mut self, key: &str) -> Result<(), VariableError> {
         self.value()?;
-        self.text(key)
+        self.check(key)
     }
 
     /// `depth` is the number of lists and contexts that may still be opened.
-    fn store(&mut self, value: &Value, depth: u32) -> Result<VariableValue, VariableError> {
+    pub(crate) fn store(
+        &mut self,
+        value: &Value,
+        depth: u32,
+    ) -> Result<VariableValue, VariableError> {
         use VariableValue as V;
 
         self.value()?;
@@ -256,7 +323,8 @@ impl Writer {
             }
             Value::List(list) => {
                 let depth = deeper(depth)?;
-                let mut items = Vec::new();
+                // Exact: a doubling `Vec` has room for four at once.
+                let mut items = Vec::with_capacity(list.items().len());
                 for item in list.items() {
                     items.push(self.store(item, depth)?);
                 }
@@ -264,9 +332,10 @@ impl Writer {
             }
             Value::Context(context) => {
                 let depth = deeper(depth)?;
-                let mut entries = Vec::new();
+                let mut entries = Vec::with_capacity(context.entries().len());
                 for (key, value) in context.entries() {
-                    entries.push((self.key(key)?, self.store(value, depth)?));
+                    self.check_key(key)?;
+                    entries.push((key.to_string(), self.store(value, depth)?));
                 }
                 V::Object(entries)
             }
@@ -359,7 +428,7 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
         }
         V::List(items) => {
             let depth = deeper(depth)?;
-            let mut values = Vec::new();
+            let mut values = Vec::with_capacity(items.len());
             for item in items {
                 values.push(read(item, depth)?);
             }
@@ -368,7 +437,7 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
         V::Object(entries) => {
             let depth = deeper(depth)?;
             let mut keys = HashSet::new();
-            let mut values = Vec::new();
+            let mut values = Vec::with_capacity(entries.len());
             for (key, value) in entries {
                 check_text(key)?;
                 if !keys.insert(key.as_str()) {
@@ -389,6 +458,52 @@ fn check_text(text: &str) -> Result<(), VariableError> {
     Ok(())
 }
 
-fn deeper(depth: u32) -> Result<u32, VariableError> {
+pub(crate) fn deeper(depth: u32) -> Result<u32, VariableError> {
     depth.checked_sub(1).ok_or(LimitExceeded::ValueDepth.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The writer takes exactly what the finished value counts, for both limits.
+    #[test]
+    fn the_writer_counts_like_the_finished_value() {
+        use VariableValue as V;
+
+        let long = "x".repeat(100);
+        let values = [
+            V::Null,
+            V::Double(1e300),
+            V::Decimal("0.1234567890123456789012345678901234".into()),
+            V::Date("2026-01-15".into()),
+            V::String("x".repeat(48).into()),
+            V::String("x".repeat(49).into()),
+            V::List(vec![
+                V::Null,
+                V::List(vec![V::String(long.as_str().into())]),
+            ]),
+            V::Object(vec![
+                ("k".into(), V::Bool(true)),
+                (long, V::List(Vec::new())),
+            ]),
+        ];
+        let limits = Limits::default();
+        for stored in values {
+            let value = stored.to_value(&limits).expect("a valid value");
+            let store = |size, written| {
+                let options = ExprOptions {
+                    max_variable_size: size,
+                    ..ExprOptions::default()
+                };
+                let mut writer = Writer::new(&options, written);
+                let result = writer.store(&value, limits.max_value_depth);
+                (result.is_ok(), writer.command_exceeded())
+            };
+            let (size, written) = (stored.size(), stored.written());
+            assert_eq!(store(size, written), (true, false), "{stored:?}");
+            assert_eq!(store(size - 1, written), (false, false), "{stored:?}");
+            assert_eq!(store(size, written - 1), (false, true), "{stored:?}");
+        }
+    }
 }
