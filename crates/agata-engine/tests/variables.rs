@@ -1,8 +1,10 @@
 //! Conversion between FEEL values and process variables (ENG-13, VAR-1;
 //! ADR-0034 points 5 to 7, ADR-0048).
 
+use std::sync::Arc;
+
 use agata_engine::expr::ExprOptions;
-use agata_engine::variable::{VariableError, VariableValue};
+use agata_engine::variable::{Variable, VariableError, VariableValue};
 use agata_feel::{
     Bound, Context, Date, DateTime, DaysTimeDuration, LimitExceeded, Limits, List, Number, Range,
     Time, Value, YearsMonthsDuration,
@@ -97,7 +99,7 @@ fn stored_numbers_are_never_changed_silently() {
 fn null_booleans_and_strings_survive() {
     round_trip(Value::Null, V::Null);
     round_trip(true.into(), V::Bool(true));
-    round_trip("Grüße".into(), V::String("Grüße".to_owned()));
+    round_trip("Grüße".into(), V::String("Grüße".into()));
 }
 
 #[test]
@@ -154,7 +156,7 @@ fn times_and_durations_are_stored_as_iso_8601_text() {
         (days.into(), "P1DT12H"),
         (months.into(), "-P1Y2M"),
     ] {
-        assert_eq!(stored(&value).unwrap(), V::String(text.to_owned()));
+        assert_eq!(stored(&value).unwrap(), V::String(text.into()));
     }
     let zoned: Time = "10:00:00@Europe/Berlin".parse().unwrap();
     assert_eq!(stored(&zoned.into()), Err(VariableError::TimeWithZone));
@@ -189,7 +191,7 @@ fn each_variable_has_the_tag_of_the_architecture() {
     for (variable, tag) in [
         (V::Null, "null"),
         (V::Bool(true), "bool"),
-        (V::String(String::new()), "string"),
+        (V::String("".into()), "string"),
         (V::Integer(1), "number"),
         (V::Double(1.5), "number"),
         (V::Decimal("1".to_owned()), "decimal"),
@@ -297,7 +299,7 @@ fn the_size_of_a_stored_value_is_limited() {
     let fits = "x".repeat(984);
     assert_eq!(
         V::from_value(&fits.as_str().into(), &options),
-        Ok(V::String(fits.clone()))
+        Ok(V::String(fits.into()))
     );
     let text = "x".repeat(985);
     // 2^40 entries, though parts are shared.
@@ -324,11 +326,39 @@ fn the_default_size_limit_is_16_mib() {
     assert_eq!(message, "the value is larger than 1000 bytes");
 }
 
+/// ADR-0059: neither reading a variable nor storing a text again copies it.
+#[test]
+fn a_variable_is_shared_and_not_copied() {
+    let limits = Limits::default();
+    let text = V::String("x".repeat(1024).into());
+    let variable = Variable::new(text, &limits).unwrap();
+    let (V::String(kept), Value::String(first)) = (&**variable.stored(), variable.value()) else {
+        panic!("{variable:?}");
+    };
+    assert!(Arc::ptr_eq(kept, first));
+    let Ok(V::String(again)) = stored(variable.value()) else {
+        panic!("{variable:?}");
+    };
+    assert!(Arc::ptr_eq(kept, &again));
+
+    let object = V::Object(vec![("a".to_owned(), V::List(vec![V::Integer(1)]))]);
+    let variable = Variable::new(Arc::new(object), &limits).unwrap();
+    let copy = variable.clone();
+    assert!(Arc::ptr_eq(variable.stored(), copy.stored()));
+    let (Value::Context(a), Value::Context(b)) = (variable.value(), copy.value()) else {
+        panic!("{variable:?}");
+    };
+    assert!(std::ptr::eq(a.entries(), b.entries()));
+
+    let invalid = Variable::new(V::Date("no date".to_owned()), &limits);
+    assert!(matches!(invalid, Err(VariableError::InvalidDate(_))));
+}
+
 /// ADR-0037: input variables do not count towards `max_value_weight`.
 #[test]
 fn reading_has_no_size_limit() {
     let text = "x".repeat(5 * 1024 * 1024);
-    let variable = V::Object(vec![("a".to_owned(), V::String(text.clone()))]);
+    let variable = V::Object(vec![("a".to_owned(), V::String(text.as_str().into()))]);
     let limits = Limits {
         max_value_weight: 1,
         ..Limits::default()
@@ -363,8 +393,8 @@ fn a_date_time_with_a_zone_name_or_without_a_time_is_not_read() {
 #[test]
 fn a_nul_character_is_not_read() {
     for variable in [
-        V::String("a\0".to_owned()),
-        V::List(vec![V::String("\0".to_owned())]),
+        V::String("a\0".into()),
+        V::List(vec![V::String("\0".into())]),
         V::Object(vec![("\0".to_owned(), V::Null)]),
     ] {
         assert_eq!(read(&variable), Err(VariableError::NulCharacter));

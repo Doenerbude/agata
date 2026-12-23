@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
-    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, TemporalError, Value, Variables, Warning,
-    WarningKind, juel,
+    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, StepBudget, TemporalError, Value, Variables,
+    Warning, WarningKind, juel,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
@@ -58,9 +58,9 @@ pub struct ExprOptions {
     /// Whether JUEL without a safe translation to FEEL is an error instead of
     /// a warning; off by default (ADR-0039).
     pub strict_expressions: bool,
-    /// Most keys of one map that are expressions; 32 by default. Each is
-    /// evaluated with its own [`Limits::max_steps`]. Literal keys do not count.
-    pub max_map_key_expressions: usize,
+    /// Evaluation steps of all expressions of one command together, see
+    /// [`Evaluation`]; 5,000,000 by default (ADR-0059).
+    pub max_command_steps: u64,
 }
 
 impl Default for ExprOptions {
@@ -75,7 +75,7 @@ impl Default for ExprOptions {
             max_list_items: model.max_list_items,
             max_variable_size: 16 * 1024 * 1024,
             strict_expressions: false,
-            max_map_key_expressions: 32,
+            max_command_steps: 5_000_000,
         }
     }
 }
@@ -106,7 +106,23 @@ pub struct CompiledExpressions {
     default_zone: DefaultZone,
     max_identifier_len: usize,
     max_list_items: usize,
-    max_map_key_expressions: usize,
+}
+
+/// What the evaluations of one command share: the clock and the steps that they
+/// may take together (ADR-0059). Literals take none.
+pub struct Evaluation<'a> {
+    pub clock: &'a dyn Clock,
+    pub budget: StepBudget,
+}
+
+impl<'a> Evaluation<'a> {
+    /// With a budget of [`ExprOptions::max_command_steps`].
+    pub fn new(clock: &'a dyn Clock, options: &ExprOptions) -> Self {
+        Self {
+            clock,
+            budget: StepBudget::new(options.max_command_steps),
+        }
+    }
 }
 
 /// The result of a typed target.
@@ -121,8 +137,8 @@ pub struct Typed<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
     pub holds: bool,
-    /// Kept also on success: with `typo = "x"`, a warning is the only sign
-    /// of the mistake (ADR-0036).
+    /// Kept also on success: with `order.totl = 1`, a warning is the only sign
+    /// of the mistake (ADR-0060).
     pub warnings: Vec<Warning>,
 }
 
@@ -152,9 +168,6 @@ pub enum ExprError {
     /// The entries of a field are more than the limit.
     #[error("the list has more than {max} entries")]
     TooManyEntries { max: usize, warnings: Vec<Warning> },
-    /// More keys of a map are expressions than the limit.
-    #[error("the map has more than {max} keys that are expressions")]
-    TooManyKeys { max: usize },
     /// Two keys of a map are the same.
     #[error("the map has the same key twice")]
     DuplicateKey { warnings: Vec<Warning> },
@@ -173,15 +186,20 @@ pub enum ExprError {
     /// [`ExprOptions::max_total_source`] was reached before the expression.
     #[error("the expression was not compiled, because the expressions are too long in total")]
     Skipped,
-    /// An operation of a JUEL expression has no result (ADR-0053). The kind is
-    /// [`WarningKind::UnknownVariable`] for a variable that does not exist. The
+    /// A condition or an expression from JUEL reads a variable that does not
+    /// exist (ADR-0053, ADR-0060). Holds the warning about the first one; the
     /// other warnings of the evaluation are not kept.
+    #[error("the expression reads a variable that does not exist")]
+    UnknownVariable(Box<Warning>),
+    /// An operation of a JUEL expression has no result (ADR-0053). The other
+    /// warnings of the evaluation are not kept.
     #[error("an operation of the JUEL expression has no result")]
     Failed(Box<Warning>),
     /// [`compile_expressions`] reported a mistake in the expression.
     #[error("the expression has a mistake and was not compiled")]
     NotCompiled,
-    /// One of the [`Limits`] was exceeded (ADR-0037).
+    /// One of the [`Limits`] (ADR-0037) or the budget of the command (ADR-0059)
+    /// was exceeded.
     #[error(transparent)]
     Limit(#[from] LimitExceeded),
     /// The time of the clock cannot be expressed in the default zone. This is
@@ -212,7 +230,7 @@ impl ExprError {
             | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
-            Self::Failed(warning) => std::slice::from_ref(warning),
+            Self::UnknownVariable(warning) | Self::Failed(warning) => std::slice::from_ref(warning),
             _ => &[],
         }
     }
@@ -241,15 +259,25 @@ impl CompiledExpressions {
     ///
     /// # Errors
     ///
-    /// [`ExprError::WrongType`] for any result but `true` and `false`; the
-    /// other variants if there is no result at all.
+    /// [`ExprError::UnknownVariable`] if it reads one, whatever the result.
+    /// Names that may be a missing key are not found, see
+    /// [`Evaluated::unknown_variable`]. [`ExprError::WrongType`] for any other
+    /// result but `true` and `false`; the other variants if there is no result
+    /// at all.
     pub fn condition(
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Condition, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value,
+            warnings,
+            unknown_variable,
+        } = self.evaluate(id, variables, evaluation)?;
+        if let Some(warning) = unknown_variable {
+            return Err(ExprError::UnknownVariable(Box::new(warning)));
+        }
         match value {
             Value::Boolean(holds) => Ok(Condition { holds, warnings }),
             other => Err(wrong_type("boolean", &other, warnings)),
@@ -268,9 +296,9 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Evaluated, ExprError> {
-        self.evaluate(id, variables, clock)
+        self.evaluate(id, variables, evaluation)
     }
 
     /// Evaluates an identifier: a topic, assignee, key, reference or tenant.
@@ -289,9 +317,11 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<String>, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value, warnings, ..
+        } = self.evaluate(id, variables, evaluation)?;
         match value {
             Value::String(text) => match identifier::check(&text, self.max_identifier_len) {
                 Ok(checked) => Ok(Typed {
@@ -326,17 +356,17 @@ impl CompiledExpressions {
         &self,
         ids: &[ExprId],
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Vec<String>>, ExprError> {
         let max = self.max_list_items;
         let mut warnings = FieldWarnings::default();
         if ids.len() > max {
             return Err(EntryError::TooMany.into_error(max, warnings.finish()));
         }
-        let instant = clock.now();
+        let instant = evaluation.clock.now();
         let mut entries = Vec::new();
         for &id in ids {
-            let evaluated = self.evaluate_at(id, variables, instant)?;
+            let evaluated = self.evaluate_at(id, variables, instant, &mut evaluation.budget)?;
             warnings.extend(evaluated.warnings);
             if let Err(problem) = self.add_entries(&evaluated.value, &mut entries) {
                 return Err(problem.into_error(max, warnings.finish()));
@@ -394,39 +424,35 @@ impl CompiledExpressions {
     /// Camunda 7 keeps a number as a key of its own type, and silently drops an
     /// entry if its key becomes equal to another one. Both are errors here.
     ///
-    /// The limits are per map: [`ExprOptions::max_map_key_expressions`], so at
-    /// most that many times `max_identifier_len` bytes of evaluated keys, and
-    /// the warnings of at most one evaluation.
+    /// The keys share the budget of the command, and each is at most
+    /// `max_identifier_len` bytes long. The warnings are limited to those of
+    /// one evaluation.
     ///
     /// # Errors
     ///
-    /// As [`identifier`](Self::identifier), [`ExprError::TooManyKeys`] before
-    /// anything is evaluated, and [`ExprError::DuplicateKey`]. The first error
-    /// ends the evaluation. If a result is not accepted, the error carries the
-    /// warnings of the keys up to it; if there is no result at all, the
-    /// warnings of the keys before it are lost.
+    /// As [`identifier`](Self::identifier), and [`ExprError::DuplicateKey`].
+    /// The first error ends the evaluation. If a result is not accepted, the
+    /// error carries the warnings of the keys up to it; if there is no result
+    /// at all, the warnings of the keys before it are lost.
     pub fn map_keys(
         &self,
         entries: &[(MapKey, MappingValue)],
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Vec<String>>, MapKeyError> {
-        let max = self.max_map_key_expressions;
-        let mut expressions = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, (key, _))| matches!(key, MapKey::Expr(_)));
-        if let Some((index, _)) = expressions.nth(max) {
-            let error = ExprError::TooManyKeys { max };
-            return Err(MapKeyError { index, error });
-        }
-        let instant = clock.now();
+        let instant = evaluation.clock.now();
         let mut warnings = FieldWarnings::default();
         let mut seen = HashSet::new();
         let mut keys = Vec::new();
         for (index, (key, _)) in entries.iter().enumerate() {
             let key = self
-                .map_key(key, variables, instant, &mut warnings)
+                .map_key(
+                    key,
+                    variables,
+                    instant,
+                    &mut evaluation.budget,
+                    &mut warnings,
+                )
                 .and_then(|key| {
                     if seen.insert(key.clone()) {
                         Ok(key)
@@ -451,13 +477,14 @@ impl CompiledExpressions {
         key: &MapKey,
         variables: &dyn Variables,
         instant: Timestamp,
+        budget: &mut StepBudget,
         warnings: &mut FieldWarnings,
     ) -> Result<String, ExprError> {
         let value;
         let text: &str = match key {
             MapKey::Literal(text) => text,
             MapKey::Expr(id) => {
-                let evaluated = self.evaluate_at(*id, variables, instant)?;
+                let evaluated = self.evaluate_at(*id, variables, instant, budget)?;
                 warnings.extend(evaluated.warnings);
                 value = evaluated.value;
                 match &value {
@@ -490,9 +517,11 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<i32>, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value, warnings, ..
+        } = self.evaluate(id, variables, evaluation)?;
         let priority = match &value {
             Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
             Value::String(text) => text.trim().parse().ok(),
@@ -518,9 +547,11 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Timestamp>, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value, warnings, ..
+        } = self.evaluate(id, variables, evaluation)?;
         let date_time = match &value {
             Value::DateTime(date_time) => Ok(date_time.clone()),
             Value::Date(date) => Ok(date.midnight()),
@@ -546,9 +577,14 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Evaluated, ExprError> {
-        self.evaluate_at(id, variables, clock.now())
+        self.evaluate_at(
+            id,
+            variables,
+            evaluation.clock.now(),
+            &mut evaluation.budget,
+        )
     }
 
     fn evaluate_at(
@@ -556,22 +592,28 @@ impl CompiledExpressions {
         id: ExprId,
         variables: &dyn Variables,
         instant: Timestamp,
+        budget: &mut StepBudget,
     ) -> Result<Evaluated, ExprError> {
         match self.get(id).ok_or(ExprError::NoSuchExpression(id))? {
             CompiledExpression::Literal(text) => Ok(Evaluated {
                 value: Value::from(text.as_str()),
                 warnings: Vec::new(),
+                unknown_variable: None,
             }),
             CompiledExpression::Feel(expr) => {
                 let now = self.now(instant)?;
-                Ok(expr.evaluate(&self.context(variables, &now))?)
+                Ok(expr.evaluate_within(&self.context(variables, &now), budget)?)
             }
             CompiledExpression::Juel(translation) => {
                 let now = self.now(instant)?;
-                let result = translation.expr.evaluate(&self.context(variables, &now));
+                let cx = self.context(variables, &now);
+                let result = translation.expr.evaluate_within(&cx, budget);
                 result.map_err(|error| match error {
                     juel::EvalError::Limit(limit) => ExprError::Limit(limit),
-                    juel::EvalError::Failed(warning) => ExprError::Failed(warning),
+                    juel::EvalError::Failed(warning) => match warning.kind {
+                        WarningKind::UnknownVariable => ExprError::UnknownVariable(warning),
+                        _ => ExprError::Failed(warning),
+                    },
                 })
             }
             CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
@@ -720,7 +762,6 @@ impl<'a> Compiler<'a> {
             default_zone: self.options.default_zone.clone(),
             max_identifier_len: self.options.max_identifier_len,
             max_list_items: self.options.max_list_items,
-            max_map_key_expressions: self.options.max_map_key_expressions,
         }
     }
 
