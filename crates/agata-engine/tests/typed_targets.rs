@@ -100,13 +100,13 @@ fn field_at(
 fn priority(source: &str, value: impl Into<Value>) -> Result<i32, ExprError> {
     table(source)
         .priority(ExprId(0), &with(value), &mut on(&clock()))
-        .map(|typed| typed.value)
+        .map(|typed| typed.value.expect("not null"))
 }
 
 fn instant(source: &str, value: impl Into<Value>) -> Result<Timestamp, ExprError> {
     table(source)
         .timestamp(ExprId(0), &with(value), &mut on(&clock()))
-        .map(|typed| typed.value)
+        .map(|typed| typed.value.expect("not null"))
 }
 
 fn at(text: &str) -> Timestamp {
@@ -329,9 +329,42 @@ fn a_priority_is_a_whole_number() {
     assert_eq!(priority("=x", i64::from(i32::MAX)).unwrap(), i32::MAX);
 }
 
+/// ADR-0061: `null` is "not set", but not if a mistake made it `null`.
+#[test]
+fn null_is_no_value_unless_it_comes_from_a_mistake() {
+    type Target = fn(&CompiledExpressions, &Context) -> Result<bool, ExprError>;
+    let targets: [Target; 3] = [
+        |t, v| {
+            t.optional_identifier(ExprId(0), v, &mut on(&clock()))
+                .map(|typed| typed.value.is_none())
+        },
+        |t, v| {
+            t.priority(ExprId(0), v, &mut on(&clock()))
+                .map(|typed| typed.value.is_none())
+        },
+        |t, v| {
+            t.timestamp(ExprId(0), v, &mut on(&clock()))
+                .map(|typed| typed.value.is_none())
+        },
+    ];
+    for target in targets {
+        let run = |source| target(&table(source), &with(Value::Null));
+        for source in ["=x", "=null", "${x}"] {
+            assert!(run(source).unwrap(), "{source}");
+        }
+        for source in ["=typo", "=[typo, null][2]", "${typo}"] {
+            assert!(
+                matches!(run(source), Err(ExprError::UnknownVariable(_))),
+                "{source}"
+            );
+        }
+        assert_eq!(found(run("=x + 1")), "null");
+        assert_eq!(found(run("=true")), "boolean");
+    }
+}
+
 #[test]
 fn a_priority_of_the_wrong_type_is_an_error() {
-    assert_eq!(found(priority("=x", Value::Null)), "null");
     assert_eq!(found(priority("=x", true)), "boolean");
     assert_eq!(found(priority("=x", list(&["1"]))), "list");
     for result in [
@@ -389,7 +422,7 @@ fn a_local_date_is_in_the_default_zone() {
         ("2026-03-29T02:30:00", "2026-03-29T01:30:00Z"),
     ] {
         let result = table_with(source, &berlin).timestamp(ExprId(0), &with(0), &mut on(&clock()));
-        assert_eq!(result.unwrap().value, at(expected), "{source}");
+        assert_eq!(result.unwrap().value, Some(at(expected)), "{source}");
     }
     assert_eq!(
         instant("2026-02-01T10:00:00", 0).unwrap(),
@@ -399,7 +432,6 @@ fn a_local_date_is_in_the_default_zone() {
 
 #[test]
 fn a_date_of_the_wrong_type_is_an_error() {
-    assert_eq!(found(instant("=x", Value::Null)), "null");
     assert_eq!(found(instant("=x", 1_700_000_000)), "number");
     assert_eq!(found(instant("=time(\"10:00:00Z\")", 0)), "time");
     assert_eq!(
@@ -472,7 +504,7 @@ fn a_local_date_follows_the_default_zone_through_offsets_and_overlaps() {
             ..ExprOptions::default()
         };
         let result = table_with(source, &options).timestamp(ExprId(0), &with(0), &mut on(&clock()));
-        assert_eq!(result.unwrap().value, at(expected), "{source}");
+        assert_eq!(result.unwrap().value, Some(at(expected)), "{source}");
     }
 }
 
