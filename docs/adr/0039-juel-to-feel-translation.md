@@ -3,7 +3,7 @@
 - **Status:** Accepted (confirmed by project owner 2026-12-22)
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-21, DEP-5, NFR-14; ADR-0011, ADR-0023
-- **Checked** against the source of Camunda 7.24.0 and Operaton 2.2.3 on 2026-12-23 (#71): `docs/plans/juel-table.md`. ADR-0053 changes the rows `c ? x : y` and `empty x` and the rules on `null`, failed operations and unknown variables.
+- **Checked** against the source of Camunda 7.24.0 and Operaton 2.2.3 on 2026-12-23 (#71): `docs/plans/juel-table.md`. ADR-0053 changes the rows `c ? x : y` and `empty x` and the rules on `null`, failed operations and unknown variables. ADR-0054 refines the paragraph "Diagnostics".
 
 ## Context
 

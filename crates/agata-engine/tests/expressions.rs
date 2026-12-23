@@ -190,8 +190,8 @@ fn total_source_of_a_process_is_limited() {
     assert_eq!(found[0].element_id.as_deref(), Some("C"));
     let entry = |i| table.get(agata_model::expr::ExprId(i));
     assert!(matches!(entry(1), Some(CompiledExpression::Feel(_))));
-    assert!(matches!(entry(2), Some(CompiledExpression::Failed)));
-    assert!(matches!(entry(3), Some(CompiledExpression::Failed)));
+    assert!(matches!(entry(2), Some(CompiledExpression::Skipped)));
+    assert!(matches!(entry(3), Some(CompiledExpression::Skipped)));
     assert!(matches!(entry(4), Some(CompiledExpression::Literal(_))));
 }
 
@@ -245,7 +245,7 @@ fn hostile_input_is_cut_and_escaped() {
 }
 
 #[test]
-fn literals_stay_literals_and_juel_is_not_translated() {
+fn each_dialect_has_its_entry() {
     let p = process(&[task("A", "alice"), task("B", "${user}"), task("C", "=user")].join("\n"));
     let (table, found) = compile_expressions(&p, &ExprOptions::default());
     assert_eq!(found, []);
@@ -253,10 +253,7 @@ fn literals_stay_literals_and_juel_is_not_translated() {
         .map(|i| table.get(agata_model::expr::ExprId(i)))
         .collect();
     assert!(matches!(entries[0], Some(CompiledExpression::Literal(s)) if s == "alice"));
-    assert!(matches!(
-        entries[1],
-        Some(CompiledExpression::NotTranslated)
-    ));
+    assert!(matches!(entries[1], Some(CompiledExpression::Juel(_))));
     assert!(matches!(entries[2], Some(CompiledExpression::Feel(_))));
     assert!(table.get(agata_model::expr::ExprId(3)).is_none());
 }
@@ -401,7 +398,7 @@ fn an_exceeded_limit_and_untranslated_juel_are_separate_errors() {
         run("=1 = 1", 0),
         Err(ExprError::Limit(LimitExceeded::Steps))
     ));
-    assert!(matches!(run("${x}", 0), Err(ExprError::NotTranslated)));
+    assert!(matches!(run("${x()}", 0), Err(ExprError::NotTranslated)));
     assert!(matches!(run("=1 +", 0), Err(ExprError::NotCompiled)));
     assert!(matches!(
         run("=true", 7),
@@ -539,8 +536,8 @@ fn a_mapping_value_may_be_null_and_keeps_its_warnings() {
 }
 
 #[test]
-fn the_value_of_a_literal_is_its_text_and_juel_has_none() {
-    let p = process(&[task("A", "alice"), task("B", "${user}")].join("\n"));
+fn the_value_of_a_literal_is_its_text_and_untranslated_juel_has_none() {
+    let p = process(&[task("A", "alice"), task("B", "${user()}")].join("\n"));
     let (table, _) = compile_expressions(&p, &ExprOptions::default());
     let value = |id| {
         table.value(

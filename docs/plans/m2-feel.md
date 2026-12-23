@@ -197,7 +197,7 @@ Scope:
 - strict conditions, mapping values, typed targets
 - `Value` to and from variables (ADR-0034 points 5 to 7, ADR-0048), as `agata_engine::variable`
 - evaluated identifiers (topic, assignee, candidates, references, keys, tenant) pass the same check as literals. `agata-model` makes that check public. This closes the open item in `m1-deferred.md`; M3 must use these functions.
-- until feature 5, JUEL entries compile to "not translated"
+- JUEL entries compile through the translation of feature 5
 
 ```rust
 pub struct CompiledExpressions { /* parallel to CompiledProcess::expressions */ }
@@ -240,7 +240,11 @@ Built in #72, in `agata_feel::juel`:
 - Positions beyond 32 bits are not translated, because Java cuts them off.
 - Among the measured expressions of the longest allowed size, translating takes at most about 35 ms and evaluating about 70 ms (release build, 2 cores).
 
-Left for #73: the connection to models and the engine, `strict_expressions` and the diagnostics.
+Built in #73, in `agata_engine::expr`:
+- `compile_processes` translates JUEL, with `strict_expressions` and the diagnostics `juel-syntax`, `juel-untranslatable` and `juel-text-format` (ADR-0054). JUEL sources and their FEEL texts count towards `max_total_source`.
+- `CompiledExpression::Juel` keeps the FEEL text for `migrate check`. Escape it where it is shown.
+- `ExprError::Failed` keeps the kind of the failed operation. Conditional events (not parsed yet) must treat `UnknownVariable` as `false`.
+- In the fixture, `${payments.charge(order)}` is a `camunda:expression`, so the parser reports it as `java-delegate-as-external-task`. In other fields it is `juel-untranslatable`.
 
 Tests:
 - the result pairs of juel-table.md
@@ -261,6 +265,7 @@ Tests:
 | [0037](../adr/0037-feel-resource-limits.md) | Deterministic limits |
 | [0038](../adr/0038-feel-scope-and-conformance.md) | Scope, names, TCK |
 | [0039](../adr/0039-juel-to-feel-translation.md) | JUEL translation rules |
+| [0054](../adr/0054-juel-problems-at-deployment.md) | Which JUEL problems stop a deployment |
 
 Doc changes (done): architecture §3.4 (decimal results), §3.5 (where compilation happens, "AST rewriter" → FEEL text), §12 (M2 row without DSNTK); requirements §5 (FEEL/DMN row).
 
