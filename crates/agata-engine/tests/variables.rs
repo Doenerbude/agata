@@ -445,3 +445,31 @@ fn a_number_is_decided_by_its_value() {
     let tiny: Number = "1.50".parse().unwrap();
     assert_eq!(stored(&tiny.into()), Ok(V::Double(1.5)));
 }
+
+/// The size of a value is what storing it counts (ADR-0048).
+#[test]
+fn the_size_is_the_smallest_limit_that_a_value_fits() {
+    let entry = |key: &str, value| (key.to_owned(), value);
+    let value = VariableValue::Object(vec![
+        entry("null", VariableValue::Null),
+        entry("text", VariableValue::String("four".into())),
+        entry("date", VariableValue::Date("2026-01-15".into())),
+        entry(
+            "list",
+            VariableValue::List(vec![VariableValue::Bool(true), VariableValue::Integer(12)]),
+        ),
+    ]);
+    assert_eq!(value.size(), 11 * 16 + 4 * 4 + 4 + 10);
+    let feel = value
+        .to_value(&ExprOptions::default().limits)
+        .expect("valid");
+    let store = |max_variable_size| {
+        let options = ExprOptions {
+            max_variable_size,
+            ..ExprOptions::default()
+        };
+        VariableValue::from_value(&feel, &options)
+    };
+    assert_eq!(store(value.size()), Ok(value.clone()));
+    assert!(store(value.size() - 1).is_err());
+}

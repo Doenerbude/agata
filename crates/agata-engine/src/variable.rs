@@ -100,6 +100,24 @@ impl VariableValue {
         }
     }
 
+    /// The size in bytes, counted as for
+    /// [`max_variable_size`](ExprOptions::max_variable_size), except that a
+    /// [`Double`](Self::Double) counts without its digits. Recursive, so the
+    /// depth must be limited, as that of a [`Variable`] is.
+    pub fn size(&self) -> usize {
+        let content = match self {
+            Self::Null | Self::Bool(_) | Self::Integer(_) | Self::Double(_) => 0,
+            Self::String(text) => text.len(),
+            Self::Decimal(text) | Self::Date(text) | Self::DateTime(text) => text.len(),
+            Self::List(items) => items.iter().map(Self::size).fold(0, usize::saturating_add),
+            Self::Object(entries) => entries
+                .iter()
+                .map(|(key, value)| (BASE_SIZE + key.len()).saturating_add(value.size()))
+                .fold(0, usize::saturating_add),
+        };
+        content.saturating_add(BASE_SIZE)
+    }
+
     /// The variable that stores a FEEL value. Times and durations become
     /// ISO 8601 strings, and a date and time with a zone name keeps its offset
     /// but not the name.
