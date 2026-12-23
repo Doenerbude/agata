@@ -10,16 +10,18 @@ In FEEL, an unknown variable is `null` with a warning. A typo then decides a pat
 
 ## Decision
 
-1. If a condition on a sequence flow reads a variable that does not exist, evaluating it fails, whatever its result would be. The default flow is not taken.
+1. If a condition on a sequence flow reads a name that no variable scope and no enclosing expression defines, evaluating it fails, whatever its result would be. The default flow is not taken.
 2. A variable that exists with the value `null` is not unknown: `comment = null` keeps working.
-3. Mappings and other fields keep the rules of ADR-0036.
-4. Only names that are really read count: `if` and other expressions that skip a part do not fail because of it.
+3. **Filters stay as they are.** In `items[discount > 0]`, an item without `discount` is a missing key, not an unknown variable, and gives `null` with a warning. Data often lacks optional keys.
+4. Mappings and other fields keep the rules of ADR-0036.
+5. Only names that are really read count: a part that `if`, `and` or `or` skips does not fail because of it.
 
 ## Consequences
 
-- A typo leads to an error, not to a wrong path, in FEEL and JUEL alike.
+- A typo in a variable name leads to an error, not to a wrong path, in FEEL and JUEL alike.
 - An optional variable has to be set, if need be to `null`, before a condition reads it.
-- The evaluator must report an unknown variable reliably, also when it no longer keeps every warning.
+- **Not found:** a typo in a key inside a filter, in a path such as `order.totl`, or in a filter over an empty list. The warning stays the only sign, if there is one.
+- The evaluator must report an unknown variable separately from the list of warnings, because that list is cut when it gets long, and must tell it apart from a missing key in a filter.
 - DMN keeps the behavior of the standard.
 
 ## Alternatives considered

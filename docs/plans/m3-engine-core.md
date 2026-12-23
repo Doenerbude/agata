@@ -30,8 +30,19 @@ pub struct Definition { /* CompiledProcess + CompiledExpressions, checked once *
 pub struct InstanceState {
     pub id: Uuid,
     pub business_key: Option<String>,
-    pub elements: BTreeMap<Uuid, ElementInstance>,   // waiting elements only
-    pub variables: BTreeMap<(Uuid, String), VariableValue>, // (scope, name)
+    pub elements: BTreeMap<Uuid, ElementInstance>,      // waiting elements and open scopes
+    pub variables: BTreeMap<(Uuid, String), Arc<VariableValue>>, // (scope, name)
+}
+
+pub struct ElementInstance { pub element: ElementIdx, pub parent: Option<Uuid>, pub kind: Kind }
+
+pub enum Kind {
+    AsyncBefore { arrived_by: Option<FlowIdx> },
+    AsyncAfter { flow: Option<FlowIdx> },
+    Join { arrivals: Vec<FlowIdx> },
+    ExternalTask,
+    UserTask,
+    // Scope: with M5
 }
 
 pub enum Command {
@@ -43,88 +54,111 @@ pub enum Command {
 }
 
 pub fn execute(definition: &Definition, state: InstanceState, command: Command, ctx: &Ctx)
-    -> Result<Outcome, ExecutionError>;   // Outcome { state, effects }
+    -> Result<Outcome, ExecutionError>;   // Outcome { state, changes, history }
 ```
 
 - `Ctx` supplies the time, the IDs and the limits. Tests use a counter for the IDs.
-- Paths to follow are kept in a list, not on the call stack, so a long process cannot overflow it.
+- Paths to follow are kept in a list, not on the call stack, so a long process cannot overflow it. Terminate and `Cancel` clear this list too.
 - `ExecutionError` names the element and the cause (condition, mapping, no matching flow, limit, unknown element instance). It contains no values of variables.
-- Conditions on the flows of an activity: every flow without a condition or with a true one is taken, otherwise the default flow; none at all is an error. A parallel gateway ignores conditions. Both as in Camunda 7 (`BpmnActivityBehavior`).
+- Conditions on the flows of an activity: the default flow is set aside first. Every other flow without a condition or with a true one is taken; if there is none, the default flow; if there is no default flow either, it is an error (`BpmnActivityBehavior`). A parallel gateway ignores conditions.
 - An exclusive gateway takes the first matching flow in document order, then the default flow; none at all is an error (`ExclusiveGatewayActivityBehavior`).
 - A path without an outgoing flow ends. The instance ends with its last path.
-- Terminate end event and `Cancel` remove all waiting elements, and there is an effect for each.
+- Terminate end event and `Cancel` remove all waiting elements; changes and history name each of them.
 - A business rule task with a DMN decision cannot be executed yet: creating the `Definition` fails and names the element.
 
 ## 3. Decisions
 
 | ADR | Question | Proposal |
 |---|---|---|
-| [0056](../adr/0056-engine-core-execution.md) | What does a command store, and what happens after an error? | only waiting elements; all or nothing |
+| [0056](../adr/0056-engine-core-execution.md) | What does a command store, and what happens after an error? | waiting elements and open scopes; all or nothing |
 | [0057](../adr/0057-parallel-join-per-path.md) | When does a parallel join continue? | one token per incoming flow (BPMN), and a stuck instance is reported |
-| [0058](../adr/0058-variable-scopes-and-mappings.md) | Where do the results of a task go? | as in Camunda 7 |
-| [0059](../adr/0059-limits-per-command.md) | What stops an endless loop? | 10,000 elements and 5,000,000 FEEL steps per command |
-| [0060](../adr/0060-unknown-variable-in-conditions.md) | What does a typo in a condition do? | an error, never a path |
+| [0058](../adr/0058-variable-scopes-and-mappings.md) | Where do the results of a task go? | as in Camunda 7, also in the order: result, conditions, outputs |
+| [0059](../adr/0059-limits-per-command.md) | What stops an endless loop? | 10,000 elements, 5,000,000 FEEL steps and 64 MiB of written variables per command |
+| [0060](../adr/0060-unknown-variable-in-conditions.md) | What does a typo in a condition do? | for an unknown variable an error, never a path |
 
 ## 4. Features
 
-Each feature is one issue and one pull request. Order: 1 → 2 → 3 → 4 → 5 → 6. Only 5 and 6 can swap places.
+Each feature is one issue and one pull request. Order: 1 to 8. Feature 1 does not depend on the others and can start at once.
 
-### Feature 1: start, follow, end (ENG-1, ENG-2, ENG-3, NFR-15)
+### Feature 1: FEEL support for commands (ENG-12, NFR-15)
 
-`Definition`, `InstanceState`, `Command::Start`, `Ctx`, effects; none start and end events, none and manual tasks, throw event, flows without conditions including several from one element; the limits for elements.
+In `agata-feel` and `agata_engine::expr`: one step budget for several evaluations; a reliable report of unknown variables (ADR-0060); reading a large variable without copying it.
 
 Tests:
-- start → task → end gives the expected effects in order
+- an unknown variable in `not(…)`, `!=` and `if`, for FEEL and JUEL; after many other warnings; in a part that is skipped
+- the same variable with the value `null`; a filter over items without the key, and over an empty list
+- many expressions share one budget; the measured worst cases stay as they are
+
+### Feature 2: start, follow, end (ENG-1, ENG-2, ENG-3, NFR-15)
+
+`Definition`, the types of section 2, `Command::Start`, `Ctx`, changes and history; none start and end events, none and manual tasks, throw event, flows without conditions including several from one element; the limit for elements.
+
+Tests:
+- start → task → end gives the expected history in order and no rows
 - several flows leave one element: each path ends, then the instance
 - a loop without a wait state ends at the limit and names the element
 - 10,000 elements in a row do not overflow a 2 MiB stack
 - the same input gives the same result twice
 - a DMN decision is refused with its element
 
-### Feature 2: conditions (ENG-4, ENG-12)
+### Feature 3: conditions (ENG-4, ENG-12)
 
-Exclusive gateway, conditional flows, default flows; ADR-0060; the shared FEEL steps of a command.
+Exclusive gateway, conditional flows, default flows.
 
 Tests:
-- first match in document order, default flow, no match
-- conditions that give `null`, text or an error; the default flow is not taken
-- an unknown variable in `not(…)`, `!=` and `if`, for FEEL and JUEL; the same variable with the value `null`; the unknown variable after many other warnings
-- many conditions share one limit
+- first match in document order, default flow, no match; a default flow without a condition next to true ones
+- conditions that give `null`, text or an error, or read an unknown variable; the default flow is not taken
 
-### Feature 3: variables and mappings (ENG-13, VAR-2)
+### Feature 4: variables and mappings (ENG-13, VAR-2)
 
-Scopes, lookup, setting, inputs, outputs, lists and maps, the initiator.
+Scopes, lookup, setting, inputs, outputs, lists and maps, the initiator; the limit for bytes written.
 
-Tests: one for each of the six rules of ADR-0058; an input that names an earlier input; an output that hides a process variable; a mapping that fails leaves the state unchanged.
+Tests:
+- the rules 1 to 3, 5 and 6 of ADR-0058 for activities that do not wait
+- a condition reads a variable that an output of the same activity changes: it sees the old value, a gateway afterwards the new one
+- an input that names an earlier input; an output that hides a process variable
+- a mapping that fails leaves the state unchanged
+- a loop that copies a large variable ends at the limit, also with literal values
 
-### Feature 4: external and user tasks (ENG-5)
+### Feature 5: external and user tasks (ENG-5)
 
 Wait states, `CompleteExternalTask`, `CompleteUserTask`; topic, priority, assignee, candidates, dates and form through the typed functions of `agata_engine::expr` (ADR-0047).
 
 Tests:
 - create, wait, complete, continue; the result of a worker with and without an input of the same name
+- a condition after the task reads a local variable of the worker; it is gone afterwards
+- a topic that uses an input of its task
 - completing an unknown, finished or wrong kind of element instance
 - a condition after the task fails: the task is still there
 - an invalid topic, assignee or date
 
-### Feature 5: parallel gateways, terminate, cancel (ENG-3, ENG-4)
+### Feature 6: async boundaries (ENG-10)
+
+`asyncBefore`, `asyncAfter`, `ContinueAsync`.
 
 Tests:
-- split and join in every order of arrival; a gateway that joins and splits
+- before: inputs run only after the boundary; every token waits on its own
+- after: two of three flows are chosen, each waits on its own, no condition is evaluated again
+- an activity without outgoing flows
+
+### Feature 7: parallel gateways, terminate, cancel (ENG-3, ENG-4)
+
+Tests:
+- split and join in every order of arrival; a gateway that joins and splits; two joins in a row; a join with `asyncBefore`
 - one flow delivers twice; the second round of a loop
-- an exclusive split before a parallel join reports `Stuck`
-- terminate and cancel with open tasks and waiting joins
+- an exclusive split before a parallel join reports `Stuck`; not while a task or an async boundary is open
+- terminate and cancel with open tasks, waiting joins, and paths that have not started yet
 
-### Feature 6: async boundaries and scenarios (ENG-10, NFR-10)
+### Feature 8: scenarios and random processes (NFR-10)
 
-`asyncBefore`, `asyncAfter`, `ContinueAsync`; the fixture `order-m1a.bpmn` from start to end; random processes.
+The fixture `order-m1a.bpmn` from start to end; random processes with random orders of commands.
 
 Tests:
-- where inputs and outputs run compared with the boundary (check the source of Camunda 7 first)
-- for random processes and command orders: applying the effects gives the new state, a finished instance has no elements or variables left, no panic
+- applying the changes gives the new state; a finished instance has no elements or variables left; no panic
+- the time for a three-step process is measured and written down (NFR-1)
 
 ## 5. Risks
 
-1. **Subprocesses and multi-instance (M5) need nested scopes.** `ElementInstance` has a `parent` from the start, and variables belong to a scope ID, so M5 adds levels instead of changing the shape.
-2. **The effects are written before the store exists.** M4 may need more fields. Nothing is persisted or public before that, so changes are cheap.
+1. **Subprocesses and multi-instance (M5) need nested scopes.** `ElementInstance` has a `parent` from the start, variables belong to a scope ID, and `Kind` gets an entry for open scopes, so M5 adds levels instead of changing the shape.
+2. **Changes and history are designed before the store exists.** M4 may need more fields. Nothing is persisted or public before that, so changes are cheap.
 3. **Compatibility is checked against the source of Camunda 7.24.0**, not against a running engine. Running the same scenarios in both is worth an issue of its own after M4.
