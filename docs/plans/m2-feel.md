@@ -205,11 +205,11 @@ Recorded (2026-12-22, release build, 2 cores): 1,000 conditions of the form `if 
 
 ### Feature 5
 
-**JUEL translation** (ENG-21, NFR-14, DEP-5; ADR-0039, ADR-0053 Proposed; evidence and result pairs: [juel-table.md](juel-table.md))
+**JUEL translation** (ENG-21, NFR-14, DEP-5; ADR-0039, ADR-0053; evidence and result pairs: [juel-table.md](juel-table.md))
 
 Scope: the JUEL parser, the translator, composite text, `strict_expressions`, the diagnostics, the FEEL text for `migrate check`. Needs `string join` and `get value` from feature 3.
 
-The translator (#72) starts only after the owner has decided on ADR-0053. #72 includes the JUEL mode in the evaluator.
+The translator (#72) includes the JUEL mode in the evaluator (ADR-0053).
 
 Tests:
 - the result pairs of juel-table.md

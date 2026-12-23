@@ -1,6 +1,6 @@
 # ADR-0053: In expressions from JUEL, `null` behaves as in Camunda 7
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by project owner 2026-12-23)
 - **Date:** 2026-12-23
 - **Source:** Issue #71; requirements ENG-21, DEP-5. Evidence: `docs/plans/juel-table.md`. Changes two rows and the rule for unknown variables in ADR-0039. For expressions from JUEL it is an exception to ADR-0036 points 2 (a failed operation gives `null` and a warning) and 4 (a mapping may then store that `null`).
 
