@@ -53,6 +53,11 @@ pub(crate) struct Lexer<'s> {
 }
 
 impl<'s> Lexer<'s> {
+    /// What is left of the work that [`Self::new`] allowed.
+    pub(crate) fn name_work_left(&self) -> u64 {
+        self.name_work
+    }
+
     /// `source` must be shorter than 4 GiB.
     pub(crate) fn new(source: &'s str, name_work: u64) -> Self {
         Self {

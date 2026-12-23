@@ -43,6 +43,15 @@ pub const STORED_FORMAT: i16 = 1;
 /// stays below it.
 pub const MAX_STORED_LEN: usize = 64 * 1024 * 1024;
 
+/// The most text in bytes that the FEEL and JUEL expressions of a definition and
+/// their translations have together. It is the same on every node and does not
+/// depend on settings, so all nodes load the same definitions.
+pub const MAX_STORED_SOURCE: usize = 8 * 1024 * 1024;
+const _: () = assert!(
+    MAX_STORED_SOURCE >= 8 * 1024 * 1024,
+    "definitions with 8 MiB exist"
+);
+
 /// A definition as it is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDefinition {
@@ -80,6 +89,8 @@ pub enum DecodeError {
     Format { format: i16 },
     #[error("the stored definition has {len} bytes, more than {MAX_STORED_LEN}")]
     TooLarge { len: usize },
+    #[error("the expressions of the stored definition have more than {MAX_STORED_SOURCE} bytes")]
+    TooMuchSource,
     /// No JSON, or fields that are missing or not known.
     #[error("the stored definition is damaged at line {line} column {column}: {message}")]
     Json {
@@ -110,7 +121,8 @@ impl Definition {
     /// # Errors
     ///
     /// An [`EncodeError`]. For a process that comes from the parser, only a
-    /// size above [`MAX_STORED_LEN`] is known to cause one.
+    /// size above [`MAX_STORED_LEN`] or [`MAX_STORED_SOURCE`] is known to cause
+    /// one.
     pub fn encode(&self) -> Result<StoredDefinition, EncodeError> {
         let json = serde_json::to_vec(&Document::new(self)?).map_err(EncodeError::Json)?;
         let stored = read(&json).map_err(EncodeError::Unreadable)?;
@@ -174,6 +186,14 @@ fn read(json: &[u8]) -> Result<Stored, DecodeError> {
     // `serde_json` refuses more than 128 levels. The deepest mapping of the
     // parser needs less.
     let document: Document<'_> = serde_json::from_slice(json).map_err(|e| json_error(&e))?;
+    let expressions = document.process.expressions.iter();
+    let source: usize = expressions
+        .filter(|e| e.dialect != Dialect::Literal)
+        .map(|e| e.source.len() + e.translation.as_ref().map_or(0, |t| t.len()))
+        .sum();
+    if source > MAX_STORED_SOURCE {
+        return Err(DecodeError::TooMuchSource);
+    }
     let format = document.format().map_err(DecodeError::NotStorable)?;
     let default_zone = document.time_zone.parse().map_err(DecodeError::TimeZone)?;
     let (process, translations) = document.link().map_err(DecodeError::Damaged)?;

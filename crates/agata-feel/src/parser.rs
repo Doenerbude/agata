@@ -46,6 +46,18 @@ pub enum CompileErrorKind {
 /// Parses `source`. Names with spaces or operator characters must be listed
 /// in `names` or written in backquotes (ADR-0038).
 pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, CompileError> {
+    compile_within(source, names, limits, &mut { u64::MAX })
+}
+
+/// [`compile`] with a budget for the work to resolve names that several
+/// expressions share. [`Limits::max_name_work`] still applies to each of them.
+/// The work is taken from `name_work`, also if the expression has a mistake.
+pub fn compile_within(
+    source: &str,
+    names: &Names,
+    limits: &Limits,
+    name_work: &mut u64,
+) -> Result<Expr, CompileError> {
     if source.len() > limits.max_source_len || u32::try_from(source.len()).is_err() {
         return Err(CompileError {
             kind: CompileErrorKind::Limit,
@@ -56,8 +68,9 @@ pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, Com
             ),
         });
     }
+    let allowed = limits.max_name_work.min(*name_work);
     let mut parser = Parser {
-        lexer: Lexer::new(source, limits.max_name_work),
+        lexer: Lexer::new(source, allowed),
         names: names.clone(),
         token: Token::End,
         span: 0..0,
@@ -66,12 +79,9 @@ pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, Com
         max_depth: limits.max_nesting,
         in_range_end: false,
     };
-    parser.advance()?;
-    let root = parser.expression()?;
-    if parser.token != Token::End {
-        return Err(parser.unexpected("the end of the expression"));
-    }
-    Ok(Expr::new(root))
+    let result = parser.whole();
+    *name_work -= allowed - parser.lexer.name_work_left();
+    result
 }
 
 /// Words that cannot be used as a variable name without backquotes.
@@ -166,6 +176,16 @@ impl From<LexError> for CompileError {
 }
 
 impl Parser<'_> {
+    /// The expression that is the whole source.
+    fn whole(&mut self) -> Result<Expr, CompileError> {
+        self.advance()?;
+        let root = self.expression()?;
+        if self.token != Token::End {
+            return Err(self.unexpected("the end of the expression"));
+        }
+        Ok(Expr::new(root))
+    }
+
     /// Consumes the current token and returns it.
     fn advance(&mut self) -> Result<Token, CompileError> {
         let (token, span) = self.lexer.next(&self.names)?;

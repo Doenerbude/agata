@@ -68,6 +68,7 @@ pub(super) fn compile(
         .filter(|n| n.is_element() && n.tag_name().namespace() == Some(crate::ns::BPMN))
         .filter(|n| n.tag_name().name() == "extensionElements")
         .collect();
+    containers.iter().for_each(|c| tc.sink.set_read(*c));
     for child in containers
         .iter()
         .flat_map(|c| c.children().filter(|n| n.is_element()))
@@ -114,6 +115,7 @@ pub(super) fn compile(
 /// condition. The engine reads nothing there; `properties` are data for other
 /// tools.
 pub(super) fn report_unread(sink: &mut Sink, id: Option<&str>, container: Node<'_, '_>) {
+    sink.set_read(container);
     for child in container.children().filter(|n| n.is_element()) {
         if vendor_of(child).is_none() {
             if !is_foreign(child, &[]) {
@@ -123,6 +125,22 @@ pub(super) fn report_unread(sink: &mut Sink, id: Option<&str>, container: Node<'
             report_extension(sink, id, child);
         }
     }
+}
+
+/// Whether Agata or Camunda 7 knows a vendor element with this name.
+pub(super) fn is_known_extension(name: &str) -> bool {
+    matches!(
+        name,
+        "inputOutput"
+            | "failedJobRetryTimeCycle"
+            | "connector"
+            | "script"
+            | "formData"
+            | "taskListener"
+            | "executionListener"
+            | "field"
+            | "errorEventDefinition"
+    )
 }
 
 /// Reports a vendor extension that is not read (ADR-0024 point 4).

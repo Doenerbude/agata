@@ -1,0 +1,398 @@
+//! What a deployment refuses, without a database (DEP-3). The pool here cannot
+//! connect, so an error about a file also shows that no connection was needed.
+
+#[path = "common/models.rs"]
+mod models;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agata_engine::SystemClock;
+use agata_engine::core::MAX_STORED_SOURCE;
+use agata_engine::runtime::{
+    DeployError, Deployed, DeploymentOptions, Deployments, FileDiagnostics, NewDeployment,
+};
+use agata_model::{Code, Diagnostic, Severity};
+use models::{body, deployment, document, file, large, simple};
+use sqlx::postgres::PgPoolOptions;
+
+async fn deploy_with(
+    options: DeploymentOptions,
+    deployment: NewDeployment,
+) -> Result<Deployed, DeployError> {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+        .expect("an address");
+    Deployments::new(pool, Arc::new(SystemClock), options)
+        .deploy(deployment)
+        .await
+}
+
+async fn deploy(deployment: NewDeployment) -> Result<Deployed, DeployError> {
+    deploy_with(DeploymentOptions::default(), deployment).await
+}
+
+fn rejected(result: Result<Deployed, DeployError>) -> Vec<FileDiagnostics> {
+    match result {
+        Err(DeployError::Rejected(files)) => files,
+        other => panic!("not rejected: {other:?}"),
+    }
+}
+
+/// The file, code, element and line of each error.
+fn errors(files: &[FileDiagnostics]) -> Vec<(&str, Code, Option<&str>, Option<u32>)> {
+    let mut all = Vec::new();
+    for file in files {
+        for d in &file.diagnostics {
+            if d.severity == Severity::Error {
+                all.push((file.file.as_str(), d.code, d.element_id.as_deref(), d.line));
+            }
+        }
+    }
+    all
+}
+
+/// The files are good, so the database is asked, and that fails.
+fn assert_accepted(result: &Result<Deployed, DeployError>) {
+    let database = matches!(result, Err(DeployError::Busy | DeployError::Db(_)));
+    assert!(database, "{result:?}");
+}
+
+#[tokio::test]
+async fn every_file_is_checked_and_named() {
+    let two = document(&[
+        ("A", &body("A", "= 1 +")),
+        (
+            "B",
+            r#"<bpmn:startEvent id="S"/><bpmn:callActivity id="C"/>"#,
+        ),
+    ]);
+    let expression = document(&[("D", &body("D", "= 1 +")), ("E", &body("E", "${a +}"))]);
+    let warning = document(&[("G", &body("G", "${a.b()}"))]);
+    let files = rejected(
+        deploy(deployment(vec![
+            file("two.bpmn", two),
+            file("good.bpmn", simple("Good")),
+            file("expression.bpmn", expression),
+            file("warning.bpmn", warning),
+            file("text.txt", "hello"),
+        ]))
+        .await,
+    );
+    assert_eq!(
+        errors(&files),
+        [
+            // An error of the structure hides those of the expressions.
+            ("two.bpmn", Code::UnsupportedElement, Some("C"), Some(3)),
+            ("expression.bpmn", Code::FeelSyntax, Some("T_D"), Some(2)),
+            ("expression.bpmn", Code::JuelSyntax, Some("T_E"), Some(3)),
+            ("text.txt", Code::XmlMalformed, None, Some(1)),
+        ]
+    );
+    // Warnings are there, too, and a file without any problem is not.
+    let names: Vec<_> = files.iter().map(|f| f.file.as_str()).collect();
+    assert_eq!(
+        names,
+        ["two.bpmn", "expression.bpmn", "warning.bpmn", "text.txt"]
+    );
+    assert_eq!(files[2].diagnostics[0].code, Code::JuelUntranslatable);
+}
+
+#[tokio::test]
+async fn files_without_an_executable_process_are_errors() {
+    let not_executable = simple("P").replace("\"true\"", "\"false\"");
+    let without = simple("P").replace(" isExecutable=\"true\"", "");
+    let dmn = r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/"/>"#;
+    let files = rejected(
+        deploy(deployment(vec![
+            file("a", not_executable),
+            file("b", without),
+            file("c", document(&[])),
+            file("d.dmn", dmn),
+        ]))
+        .await,
+    );
+    let errors = errors(&files);
+    let codes: Vec<_> = errors.iter().map(|e| (e.0, e.1)).collect();
+    assert_eq!(
+        codes,
+        [
+            ("a", Code::NoExecutableProcess),
+            ("b", Code::NoExecutableProcess),
+            ("c", Code::NoExecutableProcess),
+            ("d.dmn", Code::NotBpmnDefinitions),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn one_key_in_two_files_is_an_error() {
+    let files = rejected(
+        deploy(deployment(vec![
+            file("a.bpmn", simple("P")),
+            file(
+                "b.bpmn",
+                document(&[("Q", &body("Q", "x")), ("P", &body("P", "x"))]),
+            ),
+        ]))
+        .await,
+    );
+    assert_eq!(
+        errors(&files),
+        [("b.bpmn", Code::DuplicateId, Some("P"), Some(3))]
+    );
+    let message = &files[0].diagnostics[0].message;
+    assert!(message.contains("'a.bpmn' at line 2"), "{message}");
+}
+
+/// The core knows async boundaries, but nothing runs their jobs yet.
+#[tokio::test]
+async fn what_cannot_run_yet_is_refused() {
+    let nodes = r#"<bpmn:startEvent id="S"/>
+<bpmn:businessRuleTask id="D" camunda:decisionRef="d"/>
+<bpmn:task id="B" camunda:asyncBefore="true"/>
+<bpmn:task id="A" camunda:asyncAfter="true"/>
+<bpmn:task id="Old" camunda:async="true"/>
+<bpmn:inclusiveGateway id="G"/>"#;
+    let runs = nodes.replace("<bpmn:inclusiveGateway id=\"G\"/>", "");
+    let refused = |body: &str| deployment(vec![file("f", document(&[("P", body)]))]);
+    let files = rejected(deploy(refused(&runs)).await);
+    let code = Code::UnsupportedElement;
+    assert_eq!(
+        errors(&files),
+        [
+            ("f", code, Some("D"), Some(3)),
+            ("f", code, Some("B"), Some(4)),
+            ("f", code, Some("A"), Some(5)),
+            ("f", code, Some("Old"), Some(6)),
+        ]
+    );
+    let files = rejected(deploy(refused(nodes)).await);
+    assert_eq!(errors(&files), [("f", code, Some("G"), Some(7))]);
+    let files = rejected(deploy(refused(&runs)).await);
+    let is_old =
+        |d: &&Diagnostic| d.element_id.as_deref() == Some("Old") && d.severity == Severity::Error;
+    let old = files[0].diagnostics.iter().find(is_old);
+    let old = &old.expect("an error").message;
+    assert!(old.contains("'async'") && old.contains("jobs"), "{old}");
+}
+
+#[tokio::test]
+async fn a_history_time_beyond_all_dates_is_an_error() {
+    let with = |days: &str| {
+        let attribute = format!("<bpmn:process camunda:historyTimeToLive=\"{days}\"");
+        let xml = simple("P").replace("<bpmn:process", &attribute);
+        deployment(vec![file("f", xml)])
+    };
+    // Some models say "keep it forever" with a large number.
+    assert_accepted(&deploy(with("999999")).await);
+    assert_accepted(&deploy(with("1000000")).await);
+    let files = rejected(deploy(with("1000001")).await);
+    assert_eq!(
+        errors(&files),
+        [("f", Code::InvalidAttribute, Some("P"), Some(2))]
+    );
+}
+
+/// The files of a deployment share the limits for all expressions (ADR-0046).
+#[tokio::test]
+async fn the_expressions_of_all_files_share_their_limit() {
+    let one = |key: &str| file(key, document(&[(key, &body(key, "= user1"))]));
+    let files = || deployment(vec![one("A"), one("B"), one("C")]);
+    let mut options = DeploymentOptions::default();
+    // One `= user1` counts 6.
+    options.expressions.max_total_source = 18;
+    assert_accepted(&deploy_with(options.clone(), files()).await);
+    options.expressions.max_total_source = 10;
+    let files = rejected(deploy_with(options, files()).await);
+    // One error, and nothing after it.
+    assert_eq!(
+        errors(&files),
+        [("B", Code::FeelLimit, Some("T_B"), Some(2))]
+    );
+}
+
+/// The work to resolve names has a limit of its own.
+#[tokio::test]
+async fn all_files_share_the_work_for_names() {
+    let names = "= {a b: 1, c: a b + a b + a b}";
+    let one = |key: &str| file(key, document(&[(key, &body(key, names))]));
+    let files = || deployment(vec![one("A"), one("B"), one("C")]);
+    assert_accepted(&deploy(files()).await);
+    let mut options = DeploymentOptions::default();
+    options.expressions.max_total_name_work = 20;
+    let files = rejected(deploy_with(options, files()).await);
+    assert_eq!(
+        errors(&files),
+        [("B", Code::FeelLimit, Some("T_B"), Some(2))]
+    );
+    let messages = files.iter().flat_map(|file| &file.diagnostics);
+    let mut messages = messages.map(|diagnostic| &diagnostic.message);
+    assert!(messages.any(|m| m.ends_with("the rest are not checked")));
+}
+
+/// 200 warnings before it hide the one of the parser.
+#[tokio::test]
+async fn no_executable_process_is_an_error_behind_many_warnings() {
+    let warnings = "<camunda:bogus/>".repeat(300);
+    let xml = document(&[]).replace(
+        "</bpmn:definitions>",
+        &format!("<bpmn:message id=\"M\">{warnings}</bpmn:message></bpmn:definitions>"),
+    );
+    let files = rejected(deploy(deployment(vec![file("f", xml)])).await);
+    let codes: Vec<_> = errors(&files).iter().map(|e| e.1).collect();
+    assert!(codes.contains(&Code::NoExecutableProcess), "{codes:?}");
+}
+
+/// All files together have one cap, and errors are kept before warnings.
+#[tokio::test]
+async fn the_diagnostics_of_a_deployment_are_capped() {
+    let tasks: String = (0..150)
+        .map(|n| format!(r#"<bpmn:task id="A{n}" camunda:asyncBefore="true"/>"#))
+        .collect();
+    let bad = |key: &str| {
+        let body = format!(r#"<bpmn:startEvent id="S"/>{tasks}"#);
+        file(key, document(&[(key, &body)]))
+    };
+    let warnings = file("w", document(&[("W", &body("W", "${a.b()}"))]));
+    let count =
+        |files: &[FileDiagnostics]| files.iter().map(|f| f.diagnostics.len()).sum::<usize>();
+    let last = |files: &[FileDiagnostics]| {
+        let last = files.last().and_then(|f| f.diagnostics.last());
+        last.expect("a marker").clone()
+    };
+
+    let files = vec![warnings.clone(), bad("X"), bad("Y"), bad("Z")];
+    let result = deploy(deployment(files)).await;
+    let shown = format!("{result:?}");
+    assert!(shown.len() < 200 && shown.contains("201"), "{shown}");
+    let files = rejected(result);
+    assert_eq!(count(&files), 201);
+    assert_eq!(errors(&files).len(), 201, "no warning took a place");
+    let marker = last(&files);
+    assert_eq!(marker.code, Code::TooManyDiagnostics);
+    assert_eq!(marker.severity, Severity::Error);
+
+    // Only a warning is missing.
+    let options = DeploymentOptions {
+        max_diagnostics: 150,
+        ..DeploymentOptions::default()
+    };
+    let files = vec![warnings, bad("X")];
+    let files = rejected(deploy_with(options, deployment(files)).await);
+    assert_eq!(count(&files), 151);
+    assert_eq!(last(&files).severity, Severity::Warning);
+}
+
+/// It could be deployed, but would not fit into the cache of a node.
+#[tokio::test]
+async fn a_definition_with_too_much_memory_is_refused() {
+    let with = |size| deployment(vec![file("f", document(&[("P", &large("P", size))]))]);
+    assert_accepted(&deploy(with(100_000)).await);
+    let files = rejected(deploy(with(900_000)).await);
+    assert_eq!(errors(&files), [("f", Code::LimitSize, Some("P"), Some(2))]);
+}
+
+#[tokio::test]
+async fn all_compiled_processes_share_a_limit() {
+    assert_eq!(
+        DeploymentOptions::default().max_stored_size,
+        64 * 1024 * 1024
+    );
+    let files = || deployment(vec![file("a", simple("A")), file("b", simple("B"))]);
+    let with = |max_stored_size| DeploymentOptions {
+        max_stored_size,
+        ..DeploymentOptions::default()
+    };
+    // Each of them takes between 300 and 500 bytes.
+    assert_accepted(&deploy_with(with(1000), files()).await);
+    let files = rejected(deploy_with(with(500), files()).await);
+    assert_eq!(errors(&files), [("b", Code::LimitSize, Some("B"), Some(2))]);
+}
+
+#[tokio::test]
+async fn strict_expressions_apply_at_the_deployment() {
+    let model = || deployment(vec![file("f", document(&[("P", &body("P", "${a.b()}"))]))]);
+    assert_accepted(&deploy(model()).await);
+    let mut options = DeploymentOptions::default();
+    options.expressions.strict_expressions = true;
+    let files = rejected(deploy_with(options, model()).await);
+    assert_eq!(errors(&files).len(), 1);
+}
+
+#[tokio::test]
+async fn the_number_and_size_of_files_are_limited() {
+    let options = DeploymentOptions {
+        max_files: 2,
+        max_total_size: 2 * simple("A").len(),
+        ..DeploymentOptions::default()
+    };
+    let deploy = |files| deploy_with(options.clone(), deployment(files));
+    let a = || file("a", simple("A"));
+    let b = || file("b", simple("B"));
+    assert_accepted(&deploy(vec![a(), b()]).await);
+    let result = deploy(vec![]).await;
+    assert!(matches!(result, Err(DeployError::NoFiles)), "{result:?}");
+    let result = deploy(vec![a(), b(), file("c", "")]).await;
+    let expected = matches!(result, Err(DeployError::TooManyFiles { max: 2 }));
+    assert!(expected, "{result:?}");
+    let result = deploy(vec![a(), file("b", simple("B") + " ")]).await;
+    assert!(
+        matches!(result, Err(DeployError::TooLarge { .. })),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn names_are_checked() {
+    let long = "n".repeat(256);
+    for name in ["", " ", "a\0b", "a\nb", &long] {
+        let named = NewDeployment {
+            name: name.into(),
+            files: vec![file("f", simple("P"))],
+        };
+        let result = deploy(named).await;
+        assert!(matches!(result, Err(DeployError::Name(_))), "{result:?}");
+        let result = deploy(deployment(vec![file("f", simple("P")), file(name, "")])).await;
+        let expected = matches!(result, Err(DeployError::FileName { number: 2, .. }));
+        assert!(expected, "{result:?}");
+    }
+    let twice = vec![file("f", simple("P")), file("f", simple("Q"))];
+    let result = deploy(deployment(twice)).await;
+    assert!(
+        matches!(result, Err(DeployError::SameFileName(_))),
+        "{result:?}"
+    );
+}
+
+/// Other nodes could not load the variables of its instances (ADR-0065), or the
+/// definition.
+#[tokio::test]
+async fn settings_that_no_node_can_use_are_an_error() {
+    let mut options = DeploymentOptions::default();
+    options.expressions.limits.max_value_depth = 10_000;
+    let result = deploy_with(options, deployment(vec![file("f", simple("P"))])).await;
+    assert!(
+        matches!(result, Err(DeployError::Settings(_))),
+        "{result:?}"
+    );
+
+    let mut options = DeploymentOptions::default();
+    options.expressions.max_total_source = MAX_STORED_SOURCE + 1;
+    let result = deploy_with(options, deployment(vec![file("f", simple("P"))])).await;
+    let expected = matches!(result, Err(DeployError::Settings(_)));
+    assert!(expected, "{result:?}");
+}
+
+/// Neither the content of a file nor the address of the database.
+#[tokio::test]
+async fn errors_show_no_content() {
+    let shown = format!("{:?}", file("f", "secret"));
+    assert!(
+        shown.contains("bytes: 6") && !shown.contains("115"),
+        "{shown}"
+    );
+    let result = deploy(deployment(vec![file("f", simple("P"))])).await;
+    assert!(!format!("{result:?}").contains("nobody"), "{result:?}");
+}

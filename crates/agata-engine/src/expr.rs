@@ -39,6 +39,10 @@ pub struct ExprOptions {
     /// of the FEEL texts made from JUEL. When it is reached, `feel-limit` is
     /// reported and nothing more is compiled.
     pub max_total_source: usize,
+    /// Work to resolve names while compiling, for all of these expressions
+    /// together, counted like [`Limits::max_name_work`]; 64 MiB by default.
+    /// Behind it, nothing more is compiled either.
+    pub max_total_name_work: u64,
     /// Errors and warnings reported before `too-many-diagnostics`. If there
     /// are more, errors are kept before warnings.
     pub max_diagnostics: usize,
@@ -70,6 +74,7 @@ impl Default for ExprOptions {
         Self {
             limits: Limits::default(),
             max_total_source: 1024 * 1024,
+            max_total_name_work: 64 * 1024 * 1024,
             max_diagnostics: 200,
             default_zone: DefaultZone::default(),
             max_identifier_len: model.max_name_len,
@@ -908,8 +913,37 @@ pub fn compile_processes(
     processes: &[CompiledProcess],
     options: &ExprOptions,
 ) -> (Vec<CompiledExpressions>, Vec<Diagnostic>) {
+    compile_within(processes, options, &mut CompileBudget::new(options))
+}
+
+/// What the expressions of several documents may still need together.
+#[derive(Clone, Copy)]
+pub(crate) struct CompileBudget {
+    /// Bytes of source. `None` once a limit is reached: nothing more is compiled.
+    source: Option<usize>,
+    name_work: u64,
+}
+
+impl CompileBudget {
+    pub(crate) fn new(options: &ExprOptions) -> Self {
+        Self {
+            source: Some(options.max_total_source),
+            name_work: options.max_total_name_work,
+        }
+    }
+}
+
+/// [`compile_processes`] for one of several documents that share a budget. Only
+/// the expression that uses it up is reported.
+pub(crate) fn compile_within(
+    processes: &[CompiledProcess],
+    options: &ExprOptions,
+    budget: &mut CompileBudget,
+) -> (Vec<CompiledExpressions>, Vec<Diagnostic>) {
     let mut compiler = Compiler::new(options);
+    compiler.budget = *budget;
     let compiled = processes.iter().map(|p| compiler.compile(p)).collect();
+    *budget = compiler.budget;
     (compiled, compiler.report.finish())
 }
 
@@ -927,7 +961,10 @@ pub(crate) fn load_expressions(
     options: &ExprOptions,
 ) -> (CompiledExpressions, Vec<Diagnostic>) {
     let mut compiler = Compiler::new(options);
-    compiler.source_left = Some(usize::MAX);
+    compiler.budget = CompileBudget {
+        source: Some(usize::MAX),
+        name_work: u64::MAX,
+    };
     let expressions = compiler.table(process, |compiler, index, expression| {
         match translations.get(index) {
             Some(Some(feel)) => compiler.stored(process, expression, feel),
@@ -941,8 +978,7 @@ struct Compiler<'a> {
     options: &'a ExprOptions,
     names: Names,
     report: Report,
-    /// `None` once the total source limit is reached.
-    source_left: Option<usize>,
+    budget: CompileBudget,
 }
 
 impl<'a> Compiler<'a> {
@@ -952,7 +988,7 @@ impl<'a> Compiler<'a> {
             // A name in a process model is one identifier (ADR-0038 point 1).
             names: Names::default(),
             report: Report::new(options.max_diagnostics),
-            source_left: Some(options.max_total_source),
+            budget: CompileBudget::new(options),
         }
     }
 
@@ -992,9 +1028,19 @@ impl<'a> Compiler<'a> {
         if !self.charge(process, expression, expression.source.len()) {
             return CompiledExpression::Skipped;
         }
-        match agata_feel::compile(&expression.source, &self.names, &self.options.limits) {
+        let limits = &self.options.limits;
+        let before = self.budget.name_work;
+        let work = &mut self.budget.name_work;
+        match agata_feel::compile_within(&expression.source, &self.names, limits, work) {
             Ok(compiled) => CompiledExpression::Feel(compiled),
-            Err(error) => self.failed(process, expression, &error, error.span.start),
+            Err(mut error) => {
+                // The shared budget was the smaller limit, so this can be its end.
+                if error.kind == CompileErrorKind::Limit && before < limits.max_name_work {
+                    self.budget.source = None;
+                    error.message.push_str(": the rest are not checked");
+                }
+                self.failed(process, expression, &error, error.span.start)
+            }
         }
     }
 
@@ -1055,8 +1101,9 @@ impl<'a> Compiler<'a> {
             }
             Err(error) => {
                 // This expression was checked, so the next one reports the limit.
-                self.source_left = self
-                    .source_left
+                self.budget.source = self
+                    .budget
+                    .source
                     .map(|left| left.saturating_sub(error.written));
                 let (severity, code, entry) = self.untranslated(error.reason);
                 let message = match error.reason {
@@ -1099,11 +1146,11 @@ impl<'a> Compiler<'a> {
     /// Takes `bytes` from the total length that is left. The expression that
     /// exceeds it is reported, and nothing is compiled from then on.
     fn charge(&mut self, process: &CompiledProcess, expression: &Expression, bytes: usize) -> bool {
-        let Some(left) = self.source_left else {
+        let Some(left) = self.budget.source else {
             return false;
         };
-        self.source_left = left.checked_sub(bytes);
-        if self.source_left.is_none() {
+        self.budget.source = left.checked_sub(bytes);
+        if self.budget.source.is_none() {
             let message = format!(
                 "the expressions and their translations exceed {} bytes in total: this one and the rest are not checked",
                 self.options.max_total_source
@@ -1111,7 +1158,7 @@ impl<'a> Compiler<'a> {
             let kind = (Severity::Error, Code::FeelLimit);
             self.report.add(process, expression, kind, &message, 0);
         }
-        self.source_left.is_some()
+        self.budget.source.is_some()
     }
 }
 
