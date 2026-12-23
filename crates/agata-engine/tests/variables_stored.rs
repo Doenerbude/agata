@@ -4,7 +4,9 @@
 mod stored_samples;
 
 use agata_engine::feel::{LimitExceeded, Limits};
-use agata_engine::variable::{JsonError, Variable, VariableError, VariableValue as V};
+use agata_engine::variable::{
+    JsonError, MAX_STORED_DEPTH, Numbers, Variable, VariableError, VariableValue as V,
+};
 use proptest::prelude::*;
 use stored_samples::samples;
 
@@ -13,7 +15,7 @@ fn variable(value: V) -> Variable {
 }
 
 fn load(kind: &str, value: &str) -> Result<Variable, JsonError> {
-    Variable::from_stored(kind, value, &Limits::default())
+    Variable::from_stored(kind, value)
 }
 
 /// `==` does not see the sign of a zero.
@@ -94,35 +96,52 @@ fn nested(depth: u32, wrap: impl Fn(V) -> V) -> V {
     (1..depth).fold(wrap(V::Null), |inner, _| wrap(inner))
 }
 
-/// An object takes three levels of JSON for each of its own.
+/// Rows do not depend on the settings of a node: whatever its `max_value_depth`
+/// is, it loads what another one has written. The threads of tests have the
+/// default stack.
 #[test]
-fn the_depth_follows_the_option() {
+fn every_depth_that_can_be_stored_can_be_loaded() {
     let list = |inner| V::List(vec![inner]);
     let object = |inner| V::Object(vec![("k".into(), inner)]);
-    let default = Limits::default().max_value_depth;
-    for max_value_depth in [1, 5, default, 300] {
-        let limits = Limits {
-            max_value_depth,
-            ..Limits::default()
-        };
-        for value in [
-            nested(max_value_depth, list),
-            nested(max_value_depth, object),
-        ] {
-            let variable = Variable::new(value, &limits).expect("not too deep");
+    let limits = |max_value_depth| Limits {
+        max_value_depth,
+        ..Limits::default()
+    };
+    let too_deep = |result: Result<Variable, JsonError>| {
+        assert!(matches!(
+            result.expect_err("too deep"),
+            JsonError::Variable(VariableError::Limit(LimitExceeded::ValueDepth))
+        ));
+    };
+    for depth in [1, 129, MAX_STORED_DEPTH] {
+        for value in [nested(depth, list), nested(depth, object)] {
+            let variable = Variable::new(value.clone(), &limits(depth)).expect("not too deep");
             let json = variable.to_stored();
-            let loaded = Variable::from_stored("json", &json, &limits).expect("not too deep");
-            assert!(loaded == variable);
-            let less = Limits {
-                max_value_depth: max_value_depth - 1,
-                ..Limits::default()
-            };
-            let error = Variable::from_stored("json", &json, &less).expect_err("too deep");
-            assert!(matches!(
-                error,
-                JsonError::Variable(VariableError::Limit(LimitExceeded::ValueDepth))
-            ));
+            let loaded = load("json", &json).expect("not too deep");
+            assert!(loaded == variable && loaded.stored().as_ref() == &value);
+            assert_eq!(loaded.to_stored(), json);
+            serde_json::to_string(&loaded.to_client(Numbers::Text)).expect("JSON");
+            // New values have the limit of the node.
+            too_deep(Variable::new(value, &limits(depth - 1)).map_err(JsonError::from));
         }
+    }
+    let deeper = MAX_STORED_DEPTH + 1;
+    for value in [nested(deeper, list), nested(deeper, object)] {
+        // Nothing that no node could load is ever made.
+        too_deep(Variable::new(value, &limits(u32::MAX)).map_err(JsonError::from));
+    }
+    let deeper = deeper as usize;
+    let (open, close) = ("[".repeat(deeper), "]".repeat(deeper));
+    too_deep(load("json", &format!("{open}{close}")));
+}
+
+/// Its size, too, which is a part of what is compared.
+#[test]
+fn a_negative_zero_is_equal_after_loading() {
+    for value in [V::Double(-0.0), V::List(vec![V::Double(-0.0)])] {
+        let variable = variable(value);
+        let kind = variable.stored().type_tag();
+        assert!(load(kind, &variable.to_stored()).expect("a value") == variable);
     }
 }
 

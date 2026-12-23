@@ -9,6 +9,7 @@
 //!   look like one, and that an object is an array of pairs, in their order
 //! - that a `number` with a point or an exponent, or outside of `i64`, is an
 //!   `f64`
+//! - that every node reads [`MAX_STORED_DEPTH`] levels, which can only grow
 //!
 //! A new type needs a new name or tag. The samples in
 //! `tests/common/stored_samples.rs` pin the form: add to them, but never change
@@ -17,9 +18,10 @@
 //! `jsonb` writes numbers without an exponent, so `1e300` comes back with 301
 //! digits, keeps zeros behind the point, and has no negative zero.
 
+use std::fmt::{self, Write};
+
 use super::json::{Cursor, JsonError, integer, unquote};
-use super::{Variable, VariableValue, deeper, exact_double, parse_decimal};
-use agata_feel::Limits;
+use super::{MAX_STORED_DEPTH, Variable, VariableValue, deeper, exact_double, parse_decimal};
 
 impl Variable {
     /// The JSON for the column `value`. The column `type` has the
@@ -37,22 +39,26 @@ impl Variable {
         json
     }
 
-    /// Reads the columns `type` and `value`. Only the depth is limited: the size
-    /// was when the variable was set, and what `jsonb` returns can be longer than
-    /// what was written.
+    /// Reads the columns `type` and `value`. This does not depend on the settings
+    /// of the node, so that it can go on with whatever another one has written:
+    /// the depth is limited by [`MAX_STORED_DEPTH`], and the size was when the
+    /// variable was set. What `jsonb` returns can be longer than what was written.
+    ///
+    /// A command can keep, replace and remove a variable that is deeper than
+    /// `max_value_depth`. Only an expression that reads it fails, with
+    /// [`LimitExceeded::ValueDepth`](agata_feel::LimitExceeded::ValueDepth).
     ///
     /// # Errors
     ///
-    /// [`JsonError`] if the columns are damaged, or the variable exceeds
-    /// `max_value_depth`.
-    pub fn from_stored(kind: &str, value: &str, limits: &Limits) -> Result<Self, JsonError> {
+    /// [`JsonError`] if the columns are damaged.
+    pub fn from_stored(kind: &str, value: &str) -> Result<Self, JsonError> {
         let mut cursor = Cursor::new(value)?;
         let stored = match kind {
             "decimal" => VariableValue::Decimal(string(&mut cursor)?),
             "date" => VariableValue::Date(string(&mut cursor)?),
             "datetime" => VariableValue::DateTime(string(&mut cursor)?),
             "null" | "bool" | "string" | "number" | "json" => {
-                let stored = read(&mut cursor, limits.max_value_depth)?;
+                let stored = read(&mut cursor, MAX_STORED_DEPTH)?;
                 if stored.type_tag() != kind {
                     return Err(JsonError::Damaged);
                 }
@@ -60,7 +66,7 @@ impl Variable {
             }
             _ => return Err(JsonError::UnknownType),
         };
-        Ok(Self::new(stored, limits)?)
+        Ok(Self::with_depth(stored.into(), MAX_STORED_DEPTH)?)
     }
 }
 
@@ -70,7 +76,7 @@ fn push(json: &mut String, value: &VariableValue) {
         VariableValue::Null => json.push_str("null"),
         VariableValue::Bool(true) => json.push_str("true"),
         VariableValue::Bool(false) => json.push_str("false"),
-        VariableValue::Integer(integer) => json.push_str(&integer.to_string()),
+        VariableValue::Integer(integer) => put(json, format_args!("{integer}")),
         VariableValue::Double(double) => push_double(json, *double),
         VariableValue::String(text) => push_string(json, text),
         VariableValue::Decimal(text) => push_tag(json, "decimal", |json| push_string(json, text)),
@@ -115,11 +121,17 @@ fn push_all<T>(json: &mut String, items: &[T], push: impl Fn(&mut String, &T)) {
 fn push_double(json: &mut String, double: f64) {
     // `-0.0` becomes `0.0`.
     let double = double + 0.0;
-    json.push_str(&if double.fract() == 0.0 && double.abs() < 1e19 {
-        format!("{double}.0")
+    if double.fract() == 0.0 && double.abs() < 1e19 {
+        put(json, format_args!("{double}.0"));
     } else {
-        format!("{double:?}")
-    });
+        put(json, format_args!("{double:?}"));
+    }
+}
+
+/// Writes without a text of its own.
+fn put(json: &mut String, text: fmt::Arguments<'_>) {
+    // Writing to a `String` never fails.
+    let _ = json.write_fmt(text);
 }
 
 fn push_string(json: &mut String, text: &str) {
@@ -129,7 +141,7 @@ fn push_string(json: &mut String, text: &str) {
             '"' => json.push_str("\\\""),
             '\\' => json.push_str("\\\\"),
             // JSON allows no control character of ASCII except U+007F.
-            c if c < ' ' => json.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c if c < ' ' => put(json, format_args!("\\u{:04x}", u32::from(c))),
             c => json.push(c),
         }
     }

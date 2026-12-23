@@ -6,7 +6,7 @@ mod database;
 mod stored_samples;
 
 use agata_engine::feel::Limits;
-use agata_engine::variable::{Variable, VariableValue as V};
+use agata_engine::variable::{MAX_STORED_DEPTH, Variable, VariableValue as V};
 use database::plain_connection;
 use stored_samples::samples;
 
@@ -15,12 +15,16 @@ use stored_samples::samples;
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn jsonb_returns_every_sample() {
-    let limits = Limits::default();
+    let limits = Limits {
+        max_value_depth: MAX_STORED_DEPTH,
+        ..Limits::default()
+    };
     let mut values: Vec<V> = samples().into_iter().map(|(value, ..)| value).collect();
     values.push(V::List(values.clone()));
     let deepest =
-        (0..limits.max_value_depth).fold(V::Null, |inner, _| V::Object(vec![("k".into(), inner)]));
+        (0..MAX_STORED_DEPTH).fold(V::Null, |inner, _| V::Object(vec![("k".into(), inner)]));
     values.push(deepest);
+    values.push(V::Double(-0.0));
     values.push(V::List(vec![V::Double(1e300); 10_000]));
     let mut connection = plain_connection().await;
     for value in values {
@@ -31,7 +35,7 @@ async fn jsonb_returns_every_sample() {
             .fetch_one(&mut connection)
             .await
             .expect("jsonb takes it");
-        let loaded = Variable::from_stored(kind, &back, &limits).expect("it can be read");
+        let loaded = Variable::from_stored(kind, &back).expect("it can be read");
         assert!(loaded == variable, "{kind}");
         assert_eq!(loaded.written("x"), variable.written("x"), "{kind}");
         assert_eq!(loaded.to_stored(), sent, "{kind}");

@@ -180,7 +180,7 @@ pub enum Cause {
     /// The element is the one that has set the variable; `None` at the start.
     #[error("with the variable '{}', all variables of the process instance are larger than {max} bytes", quote(.variable))]
     TooManyVariables {
-        /// The first one that did not fit.
+        /// The one that has grown most in the command.
         variable: String,
         max: usize,
     },

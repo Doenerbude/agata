@@ -3,6 +3,7 @@
 //!
 //! A chain of scopes has the innermost one first and the process instance last.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use agata_feel::{Value, Warning};
@@ -14,7 +15,7 @@ use uuid::Uuid;
 use super::changes::{HistoryEvent, RowChange};
 use super::execute::{Cause, Run, warnings_size};
 use crate::expr::{ExprError, MapKeyError};
-use crate::variable::{Variable, VariableError, VariableValue, Writer, deeper};
+use crate::variable::{Variable, VariableError, VariableValue, Writer, deeper, max_depth};
 
 /// Which parameters of an element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +75,21 @@ pub(super) struct VariablesSize {
     now: usize,
     /// The limit, or what the instance had before the command if that is more.
     most: usize,
-    /// The variable with which `now` has become more than `most`, and the element
-    /// that has set it. `None` while `now` is not more.
-    exceeded_by: Option<(Option<ElementIdx>, String)>,
+    /// By scope and name, what the command has changed. As the instance had at
+    /// most `most` before, one of them has grown if `now` is more.
+    changed: BTreeMap<(Uuid, String), Changed>,
+    /// How often a variable has changed.
+    changes: usize,
+}
+
+struct Changed {
+    /// The bytes before the command.
+    before: usize,
+    now: usize,
+    /// The number of its last change.
+    last: usize,
+    /// The element that has set the variable last.
+    element: Option<ElementIdx>,
 }
 
 impl VariablesSize {
@@ -84,27 +97,55 @@ impl VariablesSize {
         Self {
             now,
             most: max.max(now),
-            exceeded_by: None,
+            changed: BTreeMap::new(),
+            changes: 0,
         }
     }
 
-    fn remove(&mut self, bytes: usize) {
-        self.now = self.now.saturating_sub(bytes);
-        if self.now <= self.most {
-            self.exceeded_by = None;
-        }
-    }
-
-    fn add(&mut self, bytes: usize, element: Option<ElementIdx>, name: &str) {
-        self.now = self.now.saturating_add(bytes);
-        if self.now > self.most && self.exceeded_by.is_none() {
-            self.exceeded_by = Some((element, name.to_owned()));
+    /// A variable has `new` instead of `old` bytes; 0 if there is none.
+    fn replace(
+        &mut self,
+        key: &(Uuid, String),
+        old: usize,
+        new: usize,
+        element: Option<ElementIdx>,
+    ) {
+        self.now = self.now.saturating_sub(old).saturating_add(new);
+        self.changes += 1;
+        if let Some(changed) = self.changed.get_mut(key) {
+            changed.now = new;
+            changed.last = self.changes;
+            changed.element = element;
+            // Of a scope that came and went.
+            if changed.before == 0 && new == 0 {
+                self.changed.remove(key);
+            }
+        } else if old != new {
+            let changed = Changed {
+                before: old,
+                now: new,
+                last: self.changes,
+                element,
+            };
+            self.changed.insert(key.clone(), changed);
         }
     }
 
     /// The instance has ended.
     pub(super) fn clear(&mut self) {
-        self.remove(self.now);
+        self.now = 0;
+        self.changed.clear();
+    }
+
+    /// The variable that has grown most, the last one of several, and the element
+    /// that has set it, if the instance has more than it may.
+    fn exceeded_by(&self) -> Option<(&str, Option<ElementIdx>)> {
+        if self.now <= self.most {
+            return None;
+        }
+        let grown = |c: &Changed| (c.now.saturating_sub(c.before), c.last);
+        let most = self.changed.iter().max_by_key(|(_, c)| grown(c));
+        most.map(|((_, name), changed)| (name.as_str(), changed.element))
     }
 }
 
@@ -112,12 +153,12 @@ impl Run<'_> {
     /// Fails if the command has made the variables larger than they may be. Only
     /// the end counts, so variables of a task that has ended do not.
     pub(super) fn check_size(&mut self) -> Result<(), Cause> {
-        let Some((element, variable)) = self.size.exceeded_by.take() else {
+        let Some((variable, element)) = self.size.exceeded_by() else {
             return Ok(());
         };
         self.current = element;
         Err(Cause::TooManyVariables {
-            variable,
+            variable: variable.to_owned(),
             max: self.ctx.limits.max_instance_variables,
         })
     }
@@ -204,11 +245,8 @@ impl Run<'_> {
         self.charge(written)?;
         let key = (scope, name.clone());
         let earlier = self.state.variables.insert(key.clone(), value.clone());
-        // First, so that only what the variable grows by can be too much.
-        if let Some(earlier) = &earlier {
-            self.size.remove(earlier.written(&name));
-        }
-        self.size.add(written, self.current, &name);
+        let old = earlier.as_ref().map_or(0, |earlier| earlier.written(&name));
+        self.size.replace(&key, old, written, self.current);
         let change = match earlier {
             None => RowChange::Insert(value.clone()),
             Some(_) => RowChange::Update(value.clone()),
@@ -225,7 +263,8 @@ impl Run<'_> {
         {
             let key = key.clone();
             if let Some(variable) = self.state.variables.remove(&key) {
-                self.size.remove(variable.written(&key.1));
+                let old = variable.written(&key.1);
+                self.size.replace(&key, old, 0, self.current);
             }
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
@@ -253,7 +292,7 @@ impl Run<'_> {
                     .saturating_sub(parameter.name.len().saturating_mul(2)),
             ),
         };
-        let stored = self.part(&mut target, &parameter.value, limits.max_value_depth)?;
+        let stored = self.part(&mut target, &parameter.value, max_depth(limits))?;
         Variable::new(stored, limits).map_err(|error| target.error(error))
     }
 
