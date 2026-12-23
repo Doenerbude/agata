@@ -126,12 +126,20 @@ struct TestNode {
     pool: Pool,
     commands: Commands,
     gate: Arc<Gate>,
+    slots: ComputingSlots,
 }
 
 fn patient() -> CommandOptions {
     CommandOptions {
         max_wait: PATIENT,
         ..CommandOptions::default()
+    }
+}
+
+fn patient_deployment() -> DeploymentOptions {
+    DeploymentOptions {
+        max_wait: PATIENT,
+        ..DeploymentOptions::default()
     }
 }
 
@@ -171,21 +179,25 @@ impl Test {
         let slots = ComputingSlots::new(2);
         let definitions = Definitions::new(pool.clone(), expressions, MAX_CACHED_MEMORY)
             .with_slots(slots.clone());
-        let commands = Commands::new(pool.clone(), definitions, gate.clone(), slots, options)
-            .expect("valid options");
+        let commands = Commands::new(
+            pool.clone(),
+            definitions,
+            gate.clone(),
+            slots.clone(),
+            options,
+        )
+        .expect("valid options");
         TestNode {
             pool,
             commands,
             gate,
+            slots,
         }
     }
 
     async fn deploy(&self, body: &str) -> Uuid {
-        let options = DeploymentOptions {
-            max_wait: PATIENT,
-            ..DeploymentOptions::default()
-        };
-        let deployments = Deployments::new(self.pool.clone(), Arc::new(SystemClock), options);
+        let clock = Arc::new(SystemClock);
+        let deployments = Deployments::new(self.pool.clone(), clock, patient_deployment());
         let new = deployment(vec![file("f.bpmn", document(&[("P", body)]))]);
         deployments.deploy(new).await.expect("deployed").definitions[0].id
     }
@@ -585,6 +597,52 @@ async fn slow_commands_in_all_computing_slots_do_not_stop_reads() {
                 .expect("computing is not waiting");
         }
         node.check_free(definition).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn deployments_and_the_loading_of_definitions_use_the_computing_slots() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test.deploy(TWO_KINDS).await;
+        node.gate.set(true);
+        let slow: Vec<_> = (0..2)
+            .map(|_| {
+                let commands = node.commands.clone();
+                tokio::spawn(async move { commands.start(definition, Start::default()).await })
+            })
+            .collect();
+        node.gate.until_inside(2).await;
+
+        let definitions =
+            Definitions::new(node.pool.clone(), ExprOptions::default(), MAX_CACHED_MEMORY)
+                .with_slots(node.slots.clone());
+        let load = tokio::spawn(async move { definitions.get(definition).await });
+        let options = DeploymentOptions {
+            max_wait: impatient().max_wait,
+            ..DeploymentOptions::default()
+        };
+        let deployments = Deployments::new(node.pool.clone(), Arc::new(SystemClock), options)
+            .with_slots(node.slots.clone());
+        let new = deployment(vec![file("f.bpmn", document(&[("P", TWO_KINDS)]))]);
+        let busy = deployments.deploy(new.clone()).await;
+        assert!(matches!(busy, Err(DeployError::Busy)), "{busy:?}");
+        assert!(!load.is_finished());
+
+        node.gate.set(false);
+        load.await.expect("no panic").expect("loaded");
+        for start in slow {
+            start.await.expect("no panic").expect("started");
+        }
+        let node = Deployments::new(
+            node.pool.clone(),
+            Arc::new(SystemClock),
+            patient_deployment(),
+        )
+        .with_slots(node.slots.clone());
+        node.deploy(new).await.expect("deployed");
     })
     .await;
 }

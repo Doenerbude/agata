@@ -17,9 +17,18 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
 
    **Note (2026-12-23, #110; decided during the implementation, reported to the owner in the pull request of #110):** whoever inserts a row with a foreign key to an instance locks the instance first, too. The check of the key locks the instance row, so any other order can end in a deadlock.
 5. **Slots:** a command first takes a database slot, then a computing slot, then a connection. The computing slot is given back after the core has run, so writing and `COMMIT` do not hold it. The number of computing slots follows the number of cores.
+
+   **Note (2026-12-23, #112; decided during the implementation, reported to the owner in the pull request of #112):** without a setting, 60 % of the connections are database slots, so 12 of 20, and a smaller pool needs no second setting. A start has no row to lock, so it computes before it takes a connection.
 6. **Memory:** all loaded variables of a node share a budget. The size is known from the locked row, before anything is loaded. Without room, the command gives back everything and tries again.
 
    **Note (2026-12-23, #110; decided during the implementation, reported to the owner in the pull request of #110):** the row has two sums, the size as ADR-0059 counts it and the length of the variables as JSON text. The budget counts the memory that is computed from both. Loading stops with an error if the variables are larger than recorded, so a later version may count a variable as smaller, but never as larger. `Cancel` loads no variables, so it needs no room. It works with every damaged row: the history leaves out an element that the definition does not know, and the log says so.
+
+   **Note (2026-12-23, #112; decided during the implementation, reported to the owner in the pull request of #112):**
+   - A command that found no room gives back everything, waits in a queue for exactly the room that it needs, and keeps this room for its next attempt. Otherwise, small instances could overtake a large one until its deadline. Nobody who holds a slot waits for this room, so there is no deadlock.
+   - The budget is also the most that loading one instance may need. A command that would leave more fails, unless the instance needed as much before. With 64 MiB, an instance can have about 6 MiB of plain text, and less if its JSON is longer than its text. The limit of 32 MiB (ADR-0065) therefore needs a budget of 320 MiB.
+   - An instance that needs more than the budget, because somebody has lowered it, gets the whole budget and runs alone.
+   - Before it writes, a command reserves the memory for that in a second budget of the same size. Whoever has room there waits only for the database.
+   - If the definition of an instance cannot be loaded at all, `Cancel` deletes the instance without it, and the log says so.
 7. **Few round trips:** all changes, the history, tasks and jobs are written by one statement.
 8. One deadline covers all waiting. A command that has started to compute is finished, also if the client is gone. Time limits of the database end the transaction of a node that has disappeared.
 9. Only errors that surely changed nothing are repeated: serialization errors and deadlocks, up to 3 times. If the result of `COMMIT` is unknown, the client is told so.
