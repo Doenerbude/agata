@@ -53,7 +53,9 @@ pub(super) fn run(args: &FeelArgs) -> Result<Report, Failure> {
         (None, None) => Context::new([]),
     };
     let (value, mut problems) = match evaluate(&args.expression, &variables, &options) {
-        Ok(Evaluated { value, warnings }) => {
+        Ok(Evaluated {
+            value, warnings, ..
+        }) => {
             let warnings = warnings.into_iter();
             let problems = warnings.map(|w| warning(&args.expression, w)).collect();
             (Some(value), problems)
