@@ -54,8 +54,18 @@ pub(crate) fn audit_attributes(
     ignored: &[&str],
     sink: &mut Sink,
 ) {
+    audit_attributes_of(node, node.attribute("id"), known, ignored, sink);
+}
+
+/// [`audit_attributes`] for a `node` that belongs to the element `id`.
+pub(crate) fn audit_attributes_of(
+    node: Node<'_, '_>,
+    id: Option<&str>,
+    known: &[&str],
+    ignored: &[&str],
+    sink: &mut Sink,
+) {
     let at = node.range().start;
-    let id = node.attribute("id");
     let mut seen: Vec<&str> = Vec::new();
     for attr in node.attributes() {
         if attr.namespace().and_then(VendorNs::from_uri).is_none() {

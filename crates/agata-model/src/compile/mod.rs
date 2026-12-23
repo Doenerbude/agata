@@ -3,6 +3,7 @@
 //! The compiler records byte offsets only; one batch position lookup at the
 //! end fills every line and column (ADR-0021).
 
+mod content;
 mod extensions;
 mod flows;
 mod nodes;
