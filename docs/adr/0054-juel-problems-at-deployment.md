@@ -1,6 +1,6 @@
 # ADR-0054: Which JUEL problems stop a deployment
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Issue #73; requirements ENG-21, DEP-5, NFR-15. Refines the paragraph "Diagnostics" of ADR-0039 and the limits of ADR-0046
 
