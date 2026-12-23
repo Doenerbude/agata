@@ -202,7 +202,7 @@ Built in #86:
 - An element that cannot be executed yet fails when the path arrives, not behind its boundary.
 - `ContinueAsync` has the errors of the task commands. If anything fails, the boundary still waits.
 - For feature 7: `AsyncBefore` keeps `arrived_by`, but `Run::enter` does not take it yet. A parallel join needs it.
-- For M4: every new `AsyncBefore` or `AsyncAfter` row in `Changes::elements` needs a job, and its deletion ends the job. `exclusive` and the retry cycle are in the model, at the element of the row; `camunda:jobPriority` is not, the parser only reports it. `element_instance` needs a column for the flow.
+- For M4: every new `AsyncBefore` or `AsyncAfter` row in `Changes::elements` needs a job, and its deletion ends the job. `exclusive` and the retry cycle are in the model, at the element of the row; `camunda:jobPriority` is not, the parser only reports it. `element_instance` needs columns for the flow and for the kind of boundary (before or after).
 
 ### Feature 7: parallel gateways, terminate, cancel (ENG-3, ENG-4)
 
