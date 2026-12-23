@@ -166,6 +166,7 @@ The results with null come from `NumberOperations` (two nulls give 0 before anyt
 | `a[0]` | list | first element | first element |
 | | empty list | null | null |
 | | map | null | error (old: the map) |
+| `a[4294967296]` | list | first element (memory: `Number.intValue` keeps 32 bits) | not translated |
 
 ### Text
 

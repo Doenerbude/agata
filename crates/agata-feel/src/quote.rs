@@ -23,7 +23,7 @@ pub(crate) fn quote_name(name: &str) -> String {
 
 /// The rule of `agata-model` for diagnostics, copied because this crate does
 /// not depend on it; a test in `agata-engine` keeps the two equal.
-fn is_unsafe_char(c: char) -> bool {
+pub(crate) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

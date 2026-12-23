@@ -32,6 +32,7 @@
 mod ast;
 mod builtins;
 mod eval;
+pub mod juel;
 mod lexer;
 mod limits;
 mod loops;
