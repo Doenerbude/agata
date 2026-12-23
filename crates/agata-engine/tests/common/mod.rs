@@ -1,0 +1,158 @@
+//! Running commands of the core on small models.
+
+use std::cell::Cell;
+
+use agata_engine::Clock;
+use agata_engine::core::{
+    Changes, Command, CommandLimits, Ctx, Definition, DefinitionError, ExecutionError,
+    HistoryEvent, InstanceState, Outcome, RowChange, execute,
+};
+use agata_engine::expr::{ExprOptions, compile_expressions};
+use agata_model::{CompiledProcess, ParseOptions, parse_bpmn};
+use jiff::Timestamp;
+use uuid::Uuid;
+
+pub const INSTANCE: Uuid = Uuid::from_u128(1000);
+pub const NOW: &str = "2026-01-15T12:00:00Z";
+
+/// The only process of a document with `body` inside.
+pub fn parse(body: &str) -> CompiledProcess {
+    let mut options = ParseOptions::default();
+    options.limits.max_flow_elements = 30_000;
+    let xml = format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
+<bpmn:process id="P" isExecutable="true">{body}</bpmn:process></bpmn:definitions>"#
+    );
+    let mut parsed = parse_bpmn(xml.as_bytes(), &options).expect("a valid model");
+    parsed.processes.remove(0)
+}
+
+pub fn try_definition(body: &str) -> Result<Definition, DefinitionError> {
+    let process = parse(body);
+    let (expressions, _) = compile_expressions(&process, &ExprOptions::default());
+    Definition::new(process, expressions)
+}
+
+pub fn definition(body: &str) -> Definition {
+    try_definition(body).expect("an executable process")
+}
+
+/// Sequence flows from pairs such as `S>A`, with IDs from `f0` on.
+pub fn flows(pairs: &str) -> String {
+    pairs
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, pair)| {
+            let (from, to) = pair.split_once('>').expect("a pair");
+            format!(r#"<bpmn:sequenceFlow id="f{i}" sourceRef="{from}" targetRef="{to}"/>"#)
+        })
+        .collect()
+}
+
+/// A clock that nobody may read twice in one command.
+pub struct OnceClock(std::sync::atomic::AtomicBool);
+
+impl OnceClock {
+    pub fn new() -> Self {
+        Self(false.into())
+    }
+}
+
+impl Clock for OnceClock {
+    fn now(&self) -> Timestamp {
+        let again = self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!again, "the clock was read twice");
+        NOW.parse().expect("a timestamp")
+    }
+}
+
+pub fn run_with(
+    definition: &Definition,
+    state: InstanceState,
+    command: Command,
+    limits: &CommandLimits,
+) -> Result<Outcome, ExecutionError> {
+    let next = Cell::new(0);
+    let new_id = || {
+        next.set(next.get() + 1);
+        Uuid::from_u128(next.get())
+    };
+    let outcome = execute(
+        definition,
+        state.clone(),
+        command,
+        &Ctx {
+            clock: &OnceClock::new(),
+            new_id: &new_id,
+            options: &ExprOptions::default(),
+            limits,
+        },
+    )?;
+    assert!(
+        apply(state, &outcome.changes) == outcome.state,
+        "the changes do not lead to the new state"
+    );
+    Ok(outcome)
+}
+
+pub fn run(
+    definition: &Definition,
+    state: InstanceState,
+    command: Command,
+) -> Result<Outcome, ExecutionError> {
+    run_with(definition, state, command, &CommandLimits::default())
+}
+
+/// What the store does with the changes.
+fn apply(mut state: InstanceState, changes: &Changes) -> InstanceState {
+    match &changes.instance {
+        Some(RowChange::Insert(row)) => {
+            assert_eq!(state, InstanceState::new(state.id), "already stored");
+            state.business_key.clone_from(&row.business_key);
+        }
+        Some(RowChange::Update(row)) => state.business_key.clone_from(&row.business_key),
+        Some(RowChange::Delete) => state.business_key = None,
+        None => {}
+    }
+    apply_rows(&mut state.elements, &changes.elements);
+    apply_rows(&mut state.variables, &changes.variables);
+    state
+}
+
+fn apply_rows<K: Ord + Clone, T: Clone>(
+    rows: &mut std::collections::BTreeMap<K, T>,
+    changes: &std::collections::BTreeMap<K, RowChange<T>>,
+) {
+    for (key, change) in changes {
+        let fits = match change {
+            RowChange::Insert(row) => rows.insert(key.clone(), row.clone()).is_none(),
+            RowChange::Update(row) => rows.insert(key.clone(), row.clone()).is_some(),
+            RowChange::Delete => rows.remove(key).is_some(),
+        };
+        assert!(fits, "a change does not fit the old state");
+    }
+}
+
+/// The history in short: `+A` and `-A` for the start and end of element `A`,
+/// `name=` for a variable, `start` and `end` for the instance.
+pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
+    let mut open = std::collections::HashMap::new();
+    let steps: Vec<String> = outcome
+        .history
+        .iter()
+        .map(|event| match event {
+            HistoryEvent::InstanceStarted { .. } => "start".into(),
+            HistoryEvent::VariableSet { name, .. } => format!("{name}="),
+            HistoryEvent::ElementStarted { id, element, .. } => {
+                let name = &definition.process().element(*element).id;
+                assert!(open.insert(*id, name).is_none(), "an ID is used twice");
+                format!("+{name}")
+            }
+            HistoryEvent::ElementEnded { id } => {
+                format!("-{}", open[id])
+            }
+            HistoryEvent::InstanceEnded => "end".into(),
+        })
+        .collect();
+    steps.join(" ")
+}
