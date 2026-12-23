@@ -235,9 +235,11 @@ enum Slot {
 /// `BpmnParse.parseConditionExpression`): line breaks around `${x}` would
 /// otherwise turn its value into text. Camunda 7 leaves the text of a
 /// `humanPerformer` and a retry cycle as it is, but white space around a name or
-/// a cycle has no use, so all element texts follow one rule here. With it comes the offset to which a
-/// position inside that text is added, so that its first non-blank character is
-/// where the document has it. `None` if the node has no text.
+/// a cycle has no use, so all element texts follow one rule here (ADR-0054).
+///
+/// With it comes the offset to which a position inside that text is added, so
+/// that its first non-blank character is where the document has it. `None` if
+/// the node has no text.
 fn text_of(node: roxmltree::Node<'_, '_>) -> (String, Option<usize>) {
     let mut text = String::new();
     let mut start = None;
