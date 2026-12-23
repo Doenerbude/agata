@@ -624,9 +624,9 @@ fn cases(group: &str) -> Vec<Case> {
                 "is(largest, largest2)",
                 "[largest] = [largest2]",
                 "{a: largest} = {a: largest2}",
-                "min(largest, largest2)",
+                "min(text, text2)",
                 "before(largest, largest2)",
-                "includes([largest..largest], largest2)",
+                "includes([text..text], text2)",
                 "list contains([largest], largest2)",
             ]);
             for operation in [
@@ -754,9 +754,11 @@ fn list(items: impl IntoIterator<Item = Value>) -> Value {
 /// Enough texts not to fit into the caches.
 const MANY: usize = 200_000;
 
-/// The numbers below `MANY`, each once, far from its neighbors.
-fn scattered() -> impl Iterator<Item = usize> {
-    (0..MANY).map(|i| i * 7_919 % MANY)
+/// `MANY` values in another order than they were created in, so that neighbors
+/// in the list are far apart in memory.
+fn scattered(value: fn(usize) -> Value) -> Value {
+    let values: Vec<_> = (0..MANY).map(value).collect();
+    list((0..MANY).map(|i| values[i * 7_919 % MANY].clone()))
 }
 
 /// A UUID that differs from others only at its end.
@@ -854,10 +856,10 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now, wide: bool) -> Conte
         ("ids2".into(), list((0..1_000).map(id))),
         ("blocks".into(), list((0..1_000).map(block))),
         ("blocks2".into(), list((0..1_000).map(block))),
-        ("many ids".into(), list(scattered().map(id))),
-        ("many ids2".into(), list(scattered().map(id))),
-        ("id records".into(), list(scattered().map(id_record))),
-        ("id records2".into(), list(scattered().map(id_record))),
+        ("many ids".into(), scattered(id)),
+        ("many ids2".into(), scattered(id)),
+        ("id records".into(), scattered(id_record)),
+        ("id records2".into(), scattered(id_record)),
         (
             "people".into(),
             list((0..1_000).map(|i| {
