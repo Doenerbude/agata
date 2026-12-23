@@ -351,7 +351,10 @@ impl<'a> Run<'a> {
         let Some(condition) = sequence_flow.condition else {
             return Ok(true);
         };
-        let Condition { holds, warnings } = self
+        let Condition {
+            holds,
+            mut warnings,
+        } = self
             .definition
             .expressions()
             .condition(condition, &self.state.visible(), &mut self.evaluation)
@@ -360,6 +363,8 @@ impl<'a> Run<'a> {
                 error,
             })?;
         if !warnings.is_empty() {
+            // A loop can keep hundreds of thousands of these lists.
+            warnings.shrink_to_fit();
             let size = warnings
                 .iter()
                 .map(|warning| MIN_WRITTEN + warning.message.len())
