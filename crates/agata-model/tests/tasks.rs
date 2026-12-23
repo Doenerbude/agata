@@ -1058,3 +1058,61 @@ fn potential_owner_rejects_unclosed_feel_wrapper() {
         [(Dialect::Literal, "user(x".to_owned())]
     );
 }
+
+/// DEP-3: a performer has one expression, and nothing in it is skipped.
+#[test]
+fn unexpected_content_of_a_performer_is_an_error() {
+    const FE: &str = "<bpmn:formalExpression>a</bpmn:formalExpression>";
+    let rae = |inner: &str| {
+        format!("<bpmn:resourceAssignmentExpression>{inner}</bpmn:resourceAssignmentExpression>")
+    };
+    let second = r#"<bpmn:formalExpression id="FE2">b</bpmn:formalExpression>"#;
+    for tag in ["humanPerformer", "potentialOwner"] {
+        for (inner, at) in [
+            (
+                rae("<bpmn:formalExpression>a<b/></bpmn:formalExpression>"),
+                "<b/>",
+            ),
+            (rae("<formalExpression>a</formalExpression>"), "<formalE"),
+            (
+                rae(r#"<x:formalExpression xmlns:x="urn:x">a</x:formalExpression>"#),
+                "<x:formalE",
+            ),
+            (
+                rae("<bpmn:formalExpresion>a</bpmn:formalExpresion>"),
+                "<bpmn:formalE",
+            ),
+            (
+                rae(&format!("{FE}{second}")),
+                r#"<bpmn:formalExpression id="FE2""#,
+            ),
+            (
+                format!("{}{}", rae(FE), rae(second)),
+                r#"<bpmn:formalExpression id="FE2""#,
+            ),
+            (rae("kermit"), "kermit"),
+            ("kermit".to_owned(), "kermit"),
+            ("<resourceAssignmentExpression/>".to_owned(), "<resourceA"),
+        ] {
+            let xml = process(&format!(
+                r#"<bpmn:startEvent id="S"/>
+<bpmn:userTask id="T"><bpmn:{tag}>{inner}</bpmn:{tag}></bpmn:userTask>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#
+            ));
+            assert_only_error_at(&xml, Code::UnsupportedElement, "T", at);
+        }
+        let (_, warnings) = ok_task(
+            "userTask",
+            "",
+            &format!(
+                r#"<bpmn:{tag}><bpmn:documentation>d</bpmn:documentation><bpmn:extensionElements><m:x xmlns:m="urn:m"/></bpmn:extensionElements>{}</bpmn:{tag}><bpmn:{tag}><bpmn:resourceRef>R</bpmn:resourceRef></bpmn:{tag}>"#,
+                rae(&format!("<bpmn:documentation>d</bpmn:documentation>{FE}"))
+            )
+            .replace(
+                "<bpmn:humanPerformer><bpmn:resourceRef>R</bpmn:resourceRef></bpmn:humanPerformer>",
+                "",
+            ),
+        );
+        assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+}

@@ -6,9 +6,10 @@
 
 use roxmltree::{Attribute, Node};
 
+use super::content::{expression_text, is_bpmn, is_foreign, reject_child, reject_text};
 use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
-use super::{Sink, check_identifier, text_of};
+use super::{Sink, check_identifier};
 use crate::diagnostics::{Code, quote};
 use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list, split_owner_list};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
@@ -16,7 +17,6 @@ use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
     FormDef, MapDecisionResult, StartEventDef, TopicOrigin, UserTaskDef,
 };
-use crate::ns;
 use crate::options::JavaDelegatePolicy;
 
 const SERVICE_ATTRS: &[&str] = &[
@@ -413,13 +413,50 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         }
     }
 
-    /// The text of the first `formalExpression` below a `humanPerformer` or
-    /// `potentialOwner`, with the offset where it starts.
-    fn performer_text(performer: Node<'a, 'i>) -> (String, usize) {
-        let expression = performer
-            .descendants()
-            .find(|n| n.is_element() && is_bpmn(*n, "formalExpression"));
-        let (text, start) = expression.map(text_of).unwrap_or_default();
+    /// The text of the `formalExpression` below a `humanPerformer` or
+    /// `potentialOwner`, with the offset where it starts. Other content that
+    /// BPMN does not allow there is an error.
+    fn performer_text(&mut self, performer: Node<'a, 'i>) -> (String, usize) {
+        const SKIPPED: &[&str] = &[
+            "documentation",
+            "extensionElements",
+            "resourceRef",
+            "resourceParameterBinding",
+            "expression",
+        ];
+        const READ: &[&str] = &["resourceAssignmentExpression", "formalExpression"];
+
+        let id = self.node.attribute("id");
+        let mut expression: Option<Node<'a, 'i>> = None;
+        let mut parents = vec![performer];
+        let mut next = 0;
+        while let Some(&node) = parents.get(next) {
+            next += 1;
+            reject_text(self.sink, id, node);
+            for child in node.children().filter(|n| n.is_element()) {
+                if is_bpmn(child, "formalExpression") {
+                    if let Some(first) = expression {
+                        self.sink.error_related(
+                            Code::UnsupportedElement,
+                            "a performer has more than one <formalExpression>".into(),
+                            id,
+                            child.range().start,
+                            first.range().start,
+                        );
+                    }
+                    expression.get_or_insert(child);
+                } else if node == performer && is_bpmn(child, "resourceAssignmentExpression") {
+                    parents.push(child);
+                } else if !SKIPPED.iter().any(|name| is_bpmn(child, name))
+                    && !is_foreign(child, READ)
+                {
+                    reject_child(self.sink, id, child);
+                }
+            }
+        }
+        let (text, start) = expression
+            .map(|node| expression_text(self.sink, id, node))
+            .unwrap_or_default();
         (text, start.unwrap_or_else(|| performer.range().start))
     }
 
@@ -451,7 +488,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                     continue;
                 }
                 assignee_set = true;
-                let (text, base) = Self::performer_text(child);
+                let (text, base) = self.performer_text(child);
                 def.assignee =
                     self.classify(Content::Identifier, "humanPerformer", &text, base, None);
             } else if is_bpmn(child, "potentialOwner") {
@@ -459,7 +496,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 if users.count > max && groups.count > max {
                     continue;
                 }
-                let (text, base) = Self::performer_text(child);
+                let (text, base) = self.performer_text(child);
                 for (item, at) in split_owner_list(&text) {
                     let (is_user, inner) = owner_item(item);
                     let list = if is_user { &mut users } else { &mut groups };
@@ -602,10 +639,6 @@ fn delegate_topic<'t>(attribute: &str, value: &'t str) -> (TopicOrigin, &'t str)
         }
         _ => (TopicOrigin::Expression, value),
     }
-}
-
-fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
-    node.tag_name().namespace() == Some(ns::BPMN) && node.tag_name().name() == local
 }
 
 pub(super) fn compile_start_event(

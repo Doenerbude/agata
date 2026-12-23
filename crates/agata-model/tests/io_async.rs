@@ -682,3 +682,88 @@ fn names_and_keys_with_unsafe_characters_are_rejected() {
         ),
     ]);
 }
+
+/// DEP-3: a value has text or one `list`, `map` or `script`, nothing else.
+#[test]
+fn unexpected_content_of_a_value_is_an_error() {
+    let list = |inner: &str| format!("<camunda:list>{inner}</camunda:list>");
+    let value = |inner: &str| format!("<camunda:value>{inner}</camunda:value>");
+    let map = |inner: &str| format!("<camunda:map>{inner}</camunda:map>");
+    let entry = |inner: &str| {
+        map(&format!(
+            r#"<camunda:entry key="k">{inner}</camunda:entry>"#
+        ))
+    };
+    for child in [
+        "<list/>",
+        r#"<x:b xmlns:x="urn:x">b</x:b>"#,
+        "<bpmn:text>b</bpmn:text>",
+    ] {
+        for inner in [
+            child.to_owned(),
+            list(child),
+            list(&value(child)),
+            map(child),
+            entry(child),
+        ] {
+            let xml = task_xml(
+                "userTask",
+                "",
+                &io(&format!(
+                    r#"<camunda:inputParameter name="p">{inner}</camunda:inputParameter>"#
+                )),
+            );
+            common::assert_only_error_at(&xml, Code::InvalidIoMapping, "T", child);
+        }
+    }
+    let both = task_xml(
+        "userTask",
+        "",
+        &io(r#"<camunda:inputParameter name="p">a<b/></camunda:inputParameter>"#),
+    );
+    assert!(count(&parse(both), Code::InvalidIoMapping) > 0);
+}
+
+/// DEP-3: extensions and parameters that are skipped are reported.
+#[test]
+fn misplaced_extensions_are_reported() {
+    let cycle = |n: u32| {
+        format!("<camunda:failedJobRetryTimeCycle>R{n}/PT1M</camunda:failedJobRetryTimeCycle>")
+    };
+    let agata = r#"<a:failedJobRetryTimeCycle xmlns:a="http://agata.dev/schema/1.0/bpmn">R2/PT1M</a:failedJobRetryTimeCycle>"#;
+    for (inner, code, at) in [
+        (ext("<inputOutput/>"), Code::UnsupportedElement, "<inputO"),
+        (
+            ext("<bpmn:inputOutput/>"),
+            Code::UnsupportedElement,
+            "<bpmn:inputO",
+        ),
+        (
+            ext("<camunda:failedJobRetryTimeCycle>R3/PT1M<b/></camunda:failedJobRetryTimeCycle>"),
+            Code::UnsupportedElement,
+            "<b/>",
+        ),
+        (
+            ext(&format!("{}{}", cycle(1), cycle(2))),
+            Code::ConflictingExtension,
+            "<camunda:failedJobRetryTimeCycle>R2",
+        ),
+        (
+            ext(&format!("{}{agata}", cycle(1))),
+            Code::ConflictingExtension,
+            "<a:failed",
+        ),
+    ] {
+        common::assert_only_error_at(&task_xml("userTask", "", &inner), code, "T", at);
+    }
+    // Camunda 7 deploys this and skips the parameter as well.
+    let res = parse(task_xml(
+        "userTask",
+        "",
+        &io(r#"<inputParameter name="p">a</inputParameter><x:y xmlns:x="urn:x"/>"#),
+    ));
+    let (p, warnings) = ok(res);
+    assert!(element(&p, "T").io.inputs.is_empty());
+    let codes: Vec<_> = warnings.iter().map(|d| d.code).collect();
+    assert_eq!(codes, [Code::UnknownExtension]);
+}

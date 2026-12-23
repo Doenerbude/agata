@@ -702,3 +702,58 @@ fn warning_for_a_gateway_flow_without_condition_says_what_happens() {
         assert!(d.message.contains(part), "{d}");
     }
 }
+
+/// DEP-3: unknown children of a flow node.
+#[test]
+fn unexpected_content_of_a_flow_node_is_an_error() {
+    for child in [
+        "<bpmn:terminateEventDefiniton/>",
+        "<terminateEventDefinition/>",
+        r#"<x:terminateEventDefinition xmlns:x="urn:x"/>"#,
+        "<bpmn:conditionExpression>a</bpmn:conditionExpression>",
+        "<camunda:inputOutput/>",
+    ] {
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/>
+<bpmn:endEvent id="E">{child}</bpmn:endEvent>
+{}"#,
+            flow("F", "S", "E")
+        ));
+        assert_only_error_at(&xml, Code::UnsupportedElement, "E", child);
+    }
+}
+
+/// DEP-3: the children that the BPMN schema allows give no error.
+#[test]
+fn schema_content_of_flow_nodes_is_accepted() {
+    let common = r#"<bpmn:documentation>d</bpmn:documentation><bpmn:extensionElements><m:x xmlns:m="urn:m"/></bpmn:extensionElements><bpmn:auditing/><bpmn:monitoring/><bpmn:categoryValueRef>C</bpmn:categoryValueRef><bpmn:incoming>F</bpmn:incoming><bpmn:outgoing>F</bpmn:outgoing><m:note xmlns:m="urn:m"/>"#;
+    let event = "<bpmn:property/><bpmn:eventDefinitionRef>D</bpmn:eventDefinitionRef>";
+    let p = ok(process(&format!(
+        r#"<bpmn:startEvent id="S">{common}{event}<bpmn:dataOutput/><bpmn:outputSet/></bpmn:startEvent>
+<bpmn:userTask id="T">{common}<bpmn:property/><bpmn:resourceRole/><bpmn:performer/><bpmn:rendering/></bpmn:userTask>
+<bpmn:exclusiveGateway id="X">{common}</bpmn:exclusiveGateway>
+<bpmn:endEvent id="E">{common}{event}<bpmn:dataInput/><bpmn:inputSet/></bpmn:endEvent>{}{}{}"#,
+        flow("F1", "S", "T"),
+        flow("F2", "T", "X"),
+        flow("F3", "X", "E"),
+    )));
+    assert!(p.warnings.is_empty(), "{:#?}", p.warnings);
+}
+
+/// DEP-3: elements of a process with a wrong namespace.
+#[test]
+fn unexpected_content_of_a_process_is_an_error() {
+    for (child, id) in [
+        (r#"<sequenceFlow id="G" sourceRef="S" targetRef="E"/>"#, "G"),
+        (r#"<x:task id="G" xmlns:x="urn:x"/>"#, "G"),
+        (r#"<camunda:properties id="G"/>"#, "G"),
+        (r#"<other id="G"/>"#, "G"),
+    ] {
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>
+{}{child}<m:note xmlns:m="urn:m"/>"#,
+            flow("F", "S", "E")
+        ));
+        assert_only_error_at(&xml, Code::UnsupportedElement, id, child);
+    }
+}

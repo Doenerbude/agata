@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use roxmltree::Node;
 
+use super::content::{is_foreign, reject_child};
 use super::extensions;
 use super::process::{Context, count_flow_element, required_id};
 use super::tasks;
@@ -57,6 +58,38 @@ const IGNORED: &[&str] = &[
     "monitoring",
 ];
 
+/// Children of a flow node that this module or [`tasks`] reads or reports,
+/// besides the event definitions.
+const NODE_CONTENT: &[&str] = &[
+    "humanPerformer",
+    "potentialOwner",
+    "dataInputAssociation",
+    "dataOutputAssociation",
+    "multiInstanceLoopCharacteristics",
+    "standardLoopCharacteristics",
+    "ioSpecification",
+];
+
+/// Children of a flow node that have no effect, also not in Camunda 7.
+const NODE_NO_EFFECT: &[&str] = &[
+    "documentation",
+    "extensionElements",
+    "auditing",
+    "monitoring",
+    "categoryValueRef",
+    "incoming",
+    "outgoing",
+    "property",
+    "resourceRole",
+    "performer",
+    "rendering",
+    "dataInput",
+    "dataOutput",
+    "inputSet",
+    "outputSet",
+    "eventDefinitionRef",
+];
+
 const PLANNED_M1B: &str = "planned: M1b";
 const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
 
@@ -100,10 +133,14 @@ pub(super) fn compile_nodes<'a, 'i>(
         dropped: false,
     };
     for child in process_node.children().filter(|n| n.is_element()) {
+        let local = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
+            if !is_foreign(child, FLOW_ELEMENTS) {
+                reject_child(sink, child.attribute("id"), child);
+                graph.dropped |= FLOW_ELEMENTS.contains(&local);
+            }
             continue;
         }
-        let local = child.tag_name().name();
         if !FLOW_ELEMENTS.contains(&local) {
             if !IGNORED.contains(&local) {
                 sink.error(
@@ -226,10 +263,13 @@ fn classify<'a>(
         }
     });
     for child in node.children().filter(|n| n.is_element()) {
+        let name = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
+            if name.ends_with("EventDefinition") || !is_foreign(child, NODE_CONTENT) {
+                reject_child(sink, node.attribute("id"), child);
+            }
             continue;
         }
-        let name = child.tag_name().name();
         match name {
             "dataInputAssociation" | "dataOutputAssociation" => sink.warning(
                 Code::DataAssociationIgnored,
@@ -273,7 +313,8 @@ fn classify<'a>(
                     *r = EndResult::Terminate;
                 }
             }
-            _ => {}
+            _ if NODE_CONTENT.contains(&name) || NODE_NO_EFFECT.contains(&name) => {}
+            _ => reject_child(sink, node.attribute("id"), child),
         }
     }
     result
