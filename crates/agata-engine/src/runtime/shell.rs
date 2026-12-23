@@ -16,17 +16,16 @@
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 
 use agata_model::diagnostics::quote;
 use agata_store_pg::instance::{self as rows, Target};
 use agata_store_pg::{Pool, StoreError, sqlstate};
-use sqlx::pool::PoolConnection;
-use sqlx::{Connection, PgConnection, PgTransaction, Postgres};
-use std::collections::BTreeMap;
+use sqlx::{Connection, PgConnection, PgTransaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -99,7 +98,9 @@ impl Default for CommandOptions {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CommandOptionsError {
-    #[error("{slots} database slots need at least as many connections, but there are {connections}")]
+    #[error(
+        "{slots} database slots need at least as many connections, but there are {connections}"
+    )]
     Slots { slots: u32, connections: u32 },
     #[error("commands need at least one database slot")]
     NoSlots,
@@ -139,11 +140,11 @@ pub enum CommandError {
     Definition(#[from] LoadError),
     /// The model or its data does not allow the command.
     #[error(transparent)]
-    Execution(ExecutionError),
+    Execution(Box<ExecutionError>),
     /// This node cannot evaluate an expression, but another one can
     /// (ADR-0063). The model is not wrong.
     #[error("this node cannot run the process: {0}")]
-    NotCompiled(ExecutionError),
+    NotCompiled(Box<ExecutionError>),
     /// See [`CommandOptions::memory`].
     #[error("loading the variables of the process instance would need more than {max} bytes")]
     TooLarge { max: usize },
@@ -177,17 +178,21 @@ impl From<ExecutionError> for CommandError {
     fn from(error: ExecutionError) -> Self {
         let not_compiled = matches!(
             &error.cause,
-            Cause::Condition { error: ExprError::NotCompiled, .. }
-                | Cause::Field { error: ExprError::NotCompiled, .. }
-                | Cause::Mapping {
-                    error: MappingError::Expression(ExprError::NotCompiled),
-                    ..
-                }
+            Cause::Condition {
+                error: ExprError::NotCompiled,
+                ..
+            } | Cause::Field {
+                error: ExprError::NotCompiled,
+                ..
+            } | Cause::Mapping {
+                error: MappingError::Expression(ExprError::NotCompiled),
+                ..
+            }
         );
         if not_compiled {
-            Self::NotCompiled(error)
+            Self::NotCompiled(Box::new(error))
         } else {
-            Self::Execution(error)
+            Self::Execution(Box::new(error))
         }
     }
 }
@@ -196,9 +201,9 @@ impl CommandError {
     /// The error of the database, if there is one.
     fn database(&self) -> Option<&sqlx::Error> {
         match self {
-            Self::Runtime(
-                RuntimeError::Db(error) | RuntimeError::Store(StoreError::Db(error)),
-            ) => Some(error),
+            Self::Runtime(RuntimeError::Db(error) | RuntimeError::Store(StoreError::Db(error))) => {
+                Some(error)
+            }
             _ => None,
         }
     }
@@ -372,8 +377,7 @@ impl Commands {
     ///
     /// A [`CommandError`].
     pub async fn start(&self, definition: Uuid, start: Start) -> Result<Completed, CommandError> {
-        let _ = (definition, start);
-        Err(CommandError::Lost)
+        self.0.clone().start(definition, start).await
     }
 
     /// Completes an external task. Nothing checks yet who has locked it: that comes
@@ -425,12 +429,461 @@ impl Commands {
 
     /// Stops commands that wait, and waits for those that run. Later ones are
     /// [`CommandError::ShuttingDown`].
-    pub async fn shutdown(&self) {}
+    pub async fn shutdown(&self) {
+        self.0.closing.send_replace(true);
+        // Whoever waits for a place gives up now, so this gets all of them as soon
+        // as the running commands have ended.
+        let all = self.0.places.acquire_many(self.0.all_places).await;
+        drop(all);
+    }
 }
 
 impl Node {
     async fn run(self: Arc<Self>, work: Work) -> Result<Completed, CommandError> {
-        let _ = work;
-        Err(CommandError::Lost)
+        let deadline = Instant::now() + self.options.max_wait;
+        let work = Arc::new(work);
+        let mut known = None;
+        let mut room = Room::default();
+        let mut repeats = 0;
+        let mut pauses = 0;
+        loop {
+            let (place, slot) = self.slots(deadline).await?;
+            let held = Held {
+                _place: place,
+                slot: Some(slot),
+                room: std::mem::take(&mut room),
+            };
+            let attempt = self
+                .clone()
+                .attempt(work.clone(), known.clone(), held, deadline);
+            match tokio::spawn(attempt)
+                .await
+                .unwrap_or(Err(CommandError::Lost))
+            {
+                Ok(Step::Done(completed)) => return Ok(completed),
+                Ok(Step::Definition(id)) => {
+                    known = Some(self.definition(id, &work, deadline).await?);
+                }
+                Ok(Step::NoRoom(bytes)) => {
+                    tracing::debug!(target = ?work.target(), bytes, "no room for the variables");
+                    room = self.wait(deadline, self.loading.wait(bytes)).await?;
+                }
+                Ok(Step::Locked) => {
+                    tracing::debug!(target = ?work.target(), "the process instance is locked");
+                    self.pause(&mut pauses, deadline).await?;
+                }
+                Err(error) if error.is_repeatable() && repeats < REPEATS => {
+                    repeats += 1;
+                    self.pause(&mut pauses, deadline).await?;
+                }
+                Err(error) => {
+                    log(&error, Some(work.target()), None);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    async fn start(self: Arc<Self>, id: Uuid, start: Start) -> Result<Completed, CommandError> {
+        let deadline = Instant::now() + self.options.max_wait;
+        let definition = self.wait(deadline, self.definitions.get(id)).await??;
+        let (place, slot) = self.slots(deadline).await?;
+        let node = self.clone();
+        let attempt = async move {
+            let _place = place;
+            let state = Loaded::Go(InstanceState::new(new_id()));
+            let command = Command::Start(start);
+            let (outcome, sizes) = node.compute(&definition, state, command, 0, slot).await?;
+            if !outcome.state.is_running() {
+                // It has no row, so there is nothing to store.
+                return Ok(completed(&outcome));
+            }
+            let room = timeout_of(
+                node.options.max_store,
+                node.writing.wait(sizes.writing_memory()),
+            )
+            .await?;
+            let mut repeats = 0;
+            loop {
+                let stored = node.insert(id, &definition, &outcome, sizes).await;
+                match stored {
+                    Err(error) if error.is_repeatable() && repeats < REPEATS => repeats += 1,
+                    Err(error) => return Err(error),
+                    Ok(()) => break,
+                }
+            }
+            drop(room);
+            Ok(completed(&outcome))
+        };
+        let result = tokio::spawn(attempt)
+            .await
+            .unwrap_or(Err(CommandError::Lost));
+        if let Err(error) = &result {
+            log_not_compiled(error, id);
+            log(error, None, Some(id));
+        }
+        result
+    }
+
+    /// Waits until the deadline or until the node shuts down.
+    async fn wait<T>(
+        &self,
+        deadline: Instant,
+        future: impl Future<Output = T>,
+    ) -> Result<T, CommandError> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(CommandError::ShuttingDown),
+            result = timeout_at(deadline, future) => result.map_err(|_| CommandError::Busy),
+        }
+    }
+
+    async fn slots(
+        &self,
+        deadline: Instant,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), CommandError> {
+        self.wait(deadline, async {
+            let place = self.places.clone().acquire_owned().await.ok()?;
+            Some((place, self.computing.acquire().await?))
+        })
+        .await?
+        .ok_or(CommandError::Lost)
+    }
+
+    async fn pause(&self, pauses: &mut u32, deadline: Instant) -> Result<(), CommandError> {
+        let (least, most) = PAUSE;
+        let longest = (least * 2_u32.saturating_pow(*pauses + 1)).min(most);
+        *pauses = pauses.saturating_add(1).min(10);
+        // Its keys are random, which is good enough to spread the attempts.
+        let random = RandomState::new().build_hasher().finish() % 1_000;
+        let part = f64::from(u32::try_from(random).unwrap_or(0)) / 1_000.0;
+        let pause = least + (longest - least).mul_f64(part);
+        self.wait(deadline, tokio::time::sleep(pause)).await
+    }
+
+    /// Loads a definition. A `Cancel` does without one that cannot be used.
+    async fn definition(
+        &self,
+        id: Uuid,
+        work: &Work,
+        deadline: Instant,
+    ) -> Result<Known, CommandError> {
+        let definition = match self.wait(deadline, self.definitions.get(id)).await? {
+            Ok(definition) => Some(definition),
+            Err(error @ (LoadError::Unusable { .. } | LoadError::Tenant(_)))
+                if matches!(work, Work::Cancel(_)) =>
+            {
+                tracing::warn!(target = ?work.target(), %error, "canceling a process instance without its definition");
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Known { id, definition })
+    }
+
+    /// One try with everything that it needs. It gives back everything, however it
+    /// ends.
+    async fn attempt(
+        self: Arc<Self>,
+        work: Arc<Work>,
+        known: Option<Known>,
+        mut held: Held,
+        deadline: Instant,
+    ) -> Result<Step, CommandError> {
+        let mut connection = match timeout_at(deadline, self.pool.acquire()).await {
+            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(CommandError::Busy),
+            Ok(connection) => connection?,
+        };
+        let (reusable, result) = self
+            .attempt_on(&mut connection, &work, known, &mut held, deadline)
+            .await;
+        if !reusable {
+            // Closing it frees the lock.
+            drop(connection.detach());
+        }
+        result
+    }
+
+    /// Also says whether the state of the connection is known.
+    async fn attempt_on(
+        &self,
+        connection: &mut PgConnection,
+        work: &Work,
+        known: Option<Known>,
+        held: &mut Held,
+        deadline: Instant,
+    ) -> (bool, Result<Step, CommandError>) {
+        let prepared = async {
+            let mut transaction = connection.begin().await?;
+            match self.prepare(&mut transaction, work, known, held).await {
+                Ok(Ok(ready)) => Ok(Ok((transaction, ready))),
+                Ok(Err(step)) => {
+                    transaction.rollback().await?;
+                    Ok(Err(step))
+                }
+                Err(error) => {
+                    // Frees the lock now, and not when the connection is used
+                    // again.
+                    let _ = transaction.rollback().await;
+                    Err(error)
+                }
+            }
+        };
+        let (mut transaction, ready) = match timeout_at(deadline, prepared).await {
+            Ok(Ok(Ok(prepared))) => prepared,
+            Ok(Ok(Err(step))) => return (true, Ok(step)),
+            Ok(Err(error)) => return (true, Err(error)),
+            Err(_) => return (false, Err(CommandError::Busy)),
+        };
+        // From here on, nothing stops it but a failure.
+        let changed = self.change(&mut transaction, work, ready, held).await;
+        let limit = self.options.max_store;
+        match changed {
+            Ok(completed) => {
+                let (reusable, result) = commit(transaction, limit).await;
+                (reusable, result.map(|()| Step::Done(completed)))
+            }
+            Err(CommandError::Timeout) => (false, Err(CommandError::Timeout)),
+            Err(error) => {
+                let rolled_back = timeout(limit, transaction.rollback()).await;
+                (rolled_back.is_ok(), Err(error))
+            }
+        }
+    }
+
+    /// Locks and loads the instance, or says why this has to wait.
+    async fn prepare(
+        &self,
+        transaction: &mut PgTransaction<'_>,
+        work: &Work,
+        known: Option<Known>,
+        held: &mut Held,
+    ) -> Result<Result<Ready, Step>, CommandError> {
+        let Some(instance) = lock_target(transaction, work.target()).await? else {
+            return if rows::exists(transaction, work.target()).await? {
+                Ok(Err(Step::Locked))
+            } else {
+                Err(work.not_found())
+            };
+        };
+        let id = instance.definition();
+        let definition = match known.filter(|known| known.id == id) {
+            Some(known) => known.definition,
+            None => match self.definitions.cached(id) {
+                Some(definition) => Some(definition),
+                None => return Ok(Err(Step::Definition(id))),
+            },
+        };
+        let Some(definition) = definition else {
+            let work = None;
+            return Ok(Ok(Ready { instance, work }));
+        };
+        // Feature 9 locks the external task here and checks its worker, and
+        // feature 10 the job.
+        let loaded = if matches!(work, Work::Cancel(_)) {
+            Loaded::Cancel(load_to_cancel(transaction, &instance, &definition).await?)
+        } else {
+            let bytes = instance.loading_memory()?.max(LEAST_ROOM);
+            if !self.loading.try_grow(&mut held.room, bytes) {
+                return Ok(Err(Step::NoRoom(bytes)));
+            }
+            let state = load(transaction, &instance, &definition).await?;
+            // What has received the variables is not needed any more.
+            transaction.shrink_buffers();
+            Loaded::Go(state)
+        };
+        let work = Some((definition, loaded));
+        Ok(Ok(Ready { instance, work }))
+    }
+
+    /// Runs the core and writes what it has changed.
+    async fn change(
+        &self,
+        transaction: &mut PgTransaction<'_>,
+        work: &Work,
+        ready: Ready,
+        held: &mut Held,
+    ) -> Result<Completed, CommandError> {
+        let Ready { instance, work: go } = ready;
+        let limit = self.options.max_store;
+        let Some((definition, loaded)) = go else {
+            timeout_of(limit, rows::delete(transaction, instance.id))
+                .await?
+                .map_err(RuntimeError::from)?;
+            return Ok(Completed {
+                instance: instance.id,
+                ended: true,
+                stuck: false,
+            });
+        };
+        let before = match loaded {
+            Loaded::Go(_) => instance.loading_memory()?,
+            Loaded::Cancel(_) => 0,
+        };
+        let slot = held.slot.take().ok_or(CommandError::Lost)?;
+        let computed = self
+            .compute(&definition, loaded, work.command(), before, slot)
+            .await;
+        let (outcome, sizes) = match computed {
+            Err(CommandError::Execution(error)) if is_gone(&error) => return Err(work.not_found()),
+            Err(error) => {
+                log_not_compiled(&error, instance.definition());
+                return Err(error);
+            }
+            Ok(computed) => computed,
+        };
+        // Whoever has this room waits only for the database, so it comes.
+        let more = sizes.writing_memory().saturating_sub(held.room.bytes());
+        let _more = if more > 0 {
+            Some(timeout_of(limit, self.writing.wait(more)).await?)
+        } else {
+            None
+        };
+        // Feature 7 writes the history with the same statement.
+        let stored = store_sized(
+            transaction,
+            instance.definition(),
+            &definition,
+            &outcome,
+            sizes,
+        );
+        timeout_of(limit, stored).await??;
+        Ok(completed(&outcome))
+    }
+
+    /// Runs the core on a thread of its own, and gives back the slot. `before` is
+    /// what loading the instance has needed.
+    async fn compute(
+        &self,
+        definition: &Arc<Definition>,
+        loaded: Loaded,
+        command: Command,
+        before: usize,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<(Outcome, Sizes), CommandError> {
+        let definition = definition.clone();
+        let clock = self.clock.clone();
+        let limits = self.options.limits.clone();
+        let max = self.options.memory;
+        let computed = spawn_blocking(move || {
+            let _slot = slot;
+            let ctx = Ctx {
+                clock: &*clock,
+                new_id: &new_id,
+                limits: &limits,
+            };
+            let outcome = match loaded {
+                Loaded::Go(state) => execute(&definition, state, command, &ctx)?,
+                Loaded::Cancel(instance) => instance.cancel(&definition, &ctx)?,
+            };
+            let sizes = Sizes::new(&outcome);
+            let after = sizes.loading_memory();
+            if after > max && after > before {
+                return Err(CommandError::TooLarge { max });
+            }
+            Ok((outcome, sizes))
+        });
+        computed.await.unwrap_or(Err(CommandError::Lost))
+    }
+
+    /// Stores a new instance.
+    async fn insert(
+        &self,
+        id: Uuid,
+        definition: &Definition,
+        outcome: &Outcome,
+        sizes: Sizes,
+    ) -> Result<(), CommandError> {
+        let limit = self.options.max_store;
+        let mut connection = match timeout(limit, self.pool.acquire()).await {
+            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(CommandError::Busy),
+            Ok(connection) => connection?,
+        };
+        let written = async {
+            let mut transaction = connection.begin().await?;
+            match store_sized(&mut transaction, id, definition, outcome, sizes).await {
+                Ok(()) => Ok(transaction),
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    Err(CommandError::from(error))
+                }
+            }
+        };
+        let (reusable, result) = match timeout(limit, written).await {
+            Ok(Ok(transaction)) => commit(transaction, limit).await,
+            Ok(Err(error)) => (true, Err(error)),
+            Err(_) => (false, Err(CommandError::Timeout)),
+        };
+        if !reusable {
+            drop(connection.detach());
+        }
+        result
+    }
+}
+
+/// Also says whether the state of the connection is known. Only an error that the
+/// server gives for a transaction that it has rolled back is a sure one.
+async fn commit(
+    transaction: PgTransaction<'_>,
+    limit: Duration,
+) -> (bool, Result<(), CommandError>) {
+    match timeout(limit, transaction.commit()).await {
+        Ok(Ok(())) => (true, Ok(())),
+        Ok(Err(error)) if is_repeatable(&error) => (true, Err(error.into())),
+        Ok(Err(error)) => {
+            tracing::error!(sqlstate = sqlstate(&error), %error, "the result of a commit is unknown");
+            (false, Err(CommandError::UnknownResult))
+        }
+        Err(_) => (false, Err(CommandError::UnknownResult)),
+    }
+}
+
+async fn timeout_of<T>(
+    limit: Duration,
+    future: impl Future<Output = T>,
+) -> Result<T, CommandError> {
+    timeout(limit, future)
+        .await
+        .map_err(|_| CommandError::Timeout)
+}
+
+fn completed(outcome: &Outcome) -> Completed {
+    Completed {
+        instance: outcome.state.id,
+        ended: !outcome.state.is_running(),
+        stuck: outcome.stuck.is_some(),
+    }
+}
+
+/// Somebody else has completed the task before the instance was locked.
+fn is_gone(error: &ExecutionError) -> bool {
+    matches!(
+        error.cause,
+        Cause::NoSuchElementInstance(_) | Cause::NotRunning
+    )
+}
+
+/// Logs what somebody has to look at. The caller gets every error, too. Nothing
+/// here has values of rows.
+fn log(error: &CommandError, target: Option<Target>, definition: Option<Uuid>) {
+    if matches!(
+        error,
+        CommandError::Runtime(_)
+            | CommandError::Timeout
+            | CommandError::UnknownResult
+            | CommandError::Lost
+    ) {
+        let definition = definition.map(tracing::field::display);
+        let sqlstate = error.database().and_then(sqlstate);
+        tracing::error!(?target, definition, sqlstate, %error, "a command has failed");
+    }
+}
+
+/// Names the element, so that somebody can see what this node lacks.
+fn log_not_compiled(error: &CommandError, definition: Uuid) {
+    if let CommandError::NotCompiled(cause) = error {
+        let element = cause.element.as_deref().map(quote);
+        tracing::error!(%definition, element, "this node cannot run a process");
     }
 }
