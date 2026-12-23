@@ -13,6 +13,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`topic = ANY($1) … ORDER BY priority DESC, created_at LIMIT n` sorts all matching rows** although `(topic, priority DESC, created_at)` is indexed (PostgreSQL 17). `unnest($1) CROSS JOIN LATERAL (… LIMIT n)` reads only `n` entries per topic.
 - **One statement that locks a row (`FOR UPDATE`) and joins others can return the new row with old joined rows** if it had to wait: it sees the data from its start. Lock first, load in a second statement (`READ COMMITTED`).
 - **`UNNEST` flattens arrays of arrays.** Pass `jsonb[]` for array columns and convert each row, with `ORDINALITY` if the order matters. **`jsonb` has no `-0.0`**, it becomes `0.0`.
+- **`jsonb` writes numbers out:** `1e300` comes back with 301 digits and `1e16` looks like an integer, but `5.0` keeps its zero. Write a whole `f64` with `.0` if the reader has to tell it from an integer.
 - **`CREATE SCHEMA IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` fail if two sessions run them at once** (`duplicate key value violates unique constraint "pg_namespace_nspname_index"`). Take an advisory lock first.
 - **Settings in the connection options (`-c name=value`) win over `ALTER DATABASE … SET` and `ALTER ROLE … SET`.** An unknown name ends the connection, such as `transaction_timeout` before PostgreSQL 17.
 

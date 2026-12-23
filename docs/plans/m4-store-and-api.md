@@ -75,7 +75,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `external_task`, `user_task` | `id` is the ID of the element instance, `element_instance_id` goes; new `not_set` |
 | `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
-| `variable` | new `size`, to add up without loading |
+| `variable` | new `size` (`Variable::written`), to add up without loading |
 | `job` | new `compiled_format`, `lost_leases` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`) |
@@ -121,7 +121,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 
 | Other limit | Default | Exceeded |
 |---|---|---|
-| Variables of one instance, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
+| Variables of one instance when a command ends, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
 | One request | 16 MiB | `413` |
 | One answer with variables | 16 MiB | fewer entries |
 | Entries per page, tasks per fetch | 100 | `400` |
@@ -146,6 +146,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, one, its XML |
 
 - **What does it wait for?** Each waiting element is listed with its reason: a worker or user, a job with its last error and next attempt, or a join with the flows that are missing. `stuck` is true if only joins wait. The missing flows are computed, not stored. `failed=true` lists instances with failed jobs or tasks, and `stuck=true` stuck ones.
+- **Variables in requests:** an unknown field next to `type` and `value` is an error, so a misspelled `type` is not ignored. `converted` is accepted without effect, so an answer can be sent back. A number sent as text with the type `number` is an error.
 - `notSet` names the fields that the model has, but whose expression gave nothing.
 - **Forms:** a user task returns its form key, or its form reference as evaluated. As in Camunda 7, a reference is resolved when somebody opens the form (M6). The IDs of definition and deployment are there, so every binding can still be resolved.
 - No start user before M7: the API does not accept one, because nobody could check it. `camunda:initiator` is then `null`.
