@@ -16,6 +16,7 @@ ADR-0039 makes `juel-untranslatable` a warning, or an error with `strict_express
 4. **Values in text**, such as `order-${id}`: `juel-text-format`, always a warning. A single `${price}` gives none: Agata never turns a number into an identifier (ADR-0047), so the difference between `5` and `5.0` ends in an error.
 5. `max_total_source` counts JUEL sources and the FEEL texts made from them, together with FEEL. A FEEL text that is rejected, for example because it is too long, counts too. Expressions behind the limit are not checked, and evaluating them is an error of its own (`ExprError::Skipped`).
 6. `max_diagnostics` counts warnings too. If there are more, errors are kept before warnings.
+7. **White space around an expression** in the text of an element is removed, as Camunda 7 does for parameters and conditions. Agata also does this for `humanPerformer` and the retry cycle, where Camunda 7 keeps it: an expression on a line of its own gives the value itself, not a text with line breaks.
 
 ## Consequences
 
