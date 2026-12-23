@@ -7,6 +7,11 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`TCK_UPDATE=1` ends in a failed assertion** although it has rewritten `tck-expected-failures.txt`. Run the TCK test again without the variable to see the real result.
 - **`cargo` is not found in Git Bash on Windows:** `export PATH="$HOME/.cargo/bin:$PATH"`.
 
+## PostgreSQL
+
+- **Transactions with `NOTIFY` commit one after another**, across the whole server: 30 to 50 % fewer commits in a small measurement. Send it after the commit (ADR-0066). Channels belong to the database, not to a schema.
+- **`topic = ANY($1) … ORDER BY priority DESC, created_at LIMIT n` sorts all matching rows** although `(topic, priority DESC, created_at)` is indexed (PostgreSQL 17). `unnest($1) CROSS JOIN LATERAL (… LIMIT n)` reads only `n` entries per topic.
+
 ## Libraries
 
 - **jiff: many constructors and operators panic outside their range**, for example `Span::months`, `SignedDuration::from_hours` and `+`. For input from outside, use the `try_*` and `checked_*` variants.

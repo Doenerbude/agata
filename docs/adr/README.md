@@ -65,5 +65,13 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0060 | [An unknown variable in a condition is an error](0060-unknown-variable-in-conditions.md) | Accepted |
 | 0061 | [A task field that is `null` is not set](0061-null-in-task-fields.md) | Accepted |
 | 0062 | [The task priority of a process is used, and names of tasks stay text](0062-process-task-priority-and-names.md) | Accepted |
+| 0063 | [The compiled process is stored as versioned JSON and is authoritative](0063-stored-process-definitions.md) | Proposed |
+| 0064 | [A command runs in one transaction and never waits for a lock](0064-command-shell.md) | Proposed |
+| 0065 | [How variables are stored and how clients see them](0065-variables-in-the-database-and-in-json.md) | Proposed |
+| 0066 | [Jobs: clock, attempts and waking up](0066-job-execution.md) | Proposed |
+| 0067 | [External tasks follow the lock rules of Camunda 7](0067-external-task-broker.md) | Proposed |
+| 0068 | [Conventions of the REST API](0068-rest-api-conventions.md) | Proposed |
+| 0069 | [Without sign-in, the server only listens on this computer](0069-server-without-sign-in.md) | Proposed |
+| 0070 | [M4 stores the history of instances, elements and warnings](0070-history-before-m6.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
