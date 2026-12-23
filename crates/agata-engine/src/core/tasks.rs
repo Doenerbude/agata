@@ -29,15 +29,26 @@ const USER_TASK_PRIORITY: i32 = 50;
 
 /// A new external task. Its key is the ID of the element instance, and it was
 /// created at [`Outcome::at`](super::Outcome::at).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` does not show the topic: it can come from a variable.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExternalTaskRow {
     pub topic: String,
     pub priority: i32,
 }
 
+impl fmt::Debug for ExternalTaskRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalTaskRow")
+            .field("topic", &"hidden")
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
 /// A new user task, with the same key and time as an [`ExternalTaskRow`].
 ///
-/// `Debug` does not show the people and the form, which can be personal data.
+/// `Debug` does not show the people, which are personal data.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserTaskRow {
     pub assignee: Option<String>,
@@ -58,13 +69,15 @@ impl fmt::Debug for UserTaskRow {
             .field("due_at", &self.due_at)
             .field("follow_up_at", &self.follow_up_at)
             .field("priority", &self.priority)
-            .field("form", &self.form.as_ref().map(|_| "hidden"))
+            .field("form", &self.form)
             .finish()
     }
 }
 
 /// The form of a user task. Whether it exists is not checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows only the variants: the texts can come from variables.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Form {
     /// `camunda:formKey`
     Key(String),
@@ -72,8 +85,17 @@ pub enum Form {
     Ref { id: String, binding: FormBinding },
 }
 
-/// Which version of a form a user task shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Form {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(_) => f.write_str("Key"),
+            Self::Ref { binding, .. } => write!(f, "Ref({binding:?})"),
+        }
+    }
+}
+
+/// Which version of a form a user task shows. `Debug` shows only the variant.
+#[derive(Clone, PartialEq, Eq)]
 pub enum FormBinding {
     Latest,
     /// The one that was deployed together with the process.
@@ -81,6 +103,17 @@ pub enum FormBinding {
     /// From 1 on.
     Version(i32),
     VersionTag(String),
+}
+
+impl fmt::Debug for FormBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Latest => "Latest",
+            Self::Deployment => "Deployment",
+            Self::Version(_) => "Version",
+            Self::VersionTag(_) => "VersionTag",
+        })
+    }
 }
 
 /// A field of a task that is evaluated when the task is created.

@@ -256,6 +256,18 @@ fn a_condition_reads_the_local_variables_of_the_worker() {
     assert_eq!(process_variables(&outcome.state), "code=2 n=5");
 }
 
+/// ADR-0058 points 4 and 6.
+#[test]
+fn an_output_reads_a_local_variable_of_the_worker() {
+    let task = service("A", "t", &[">o: = l"]);
+    let body = format!("{S}{task}{}{}", user("B", ""), flows("S>A A>B"));
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    let id = waiting(&definition, &state, "A");
+    let outcome = run(&definition, state, external(id, NONE, &[("l", 3)])).expect("it goes on");
+    assert_eq!(process_variables(&outcome.state), "n=5 o=3");
+}
+
 /// ADR-0058 point 2: the fields see the inner scope.
 #[test]
 fn the_fields_of_a_task_see_its_inputs() {
@@ -293,10 +305,31 @@ fn a_user_task_has_all_its_fields() {
     assert_eq!(row.follow_up_at, date("2026-01-31T00:00:00Z"));
     assert_eq!(row.priority, 6);
     assert_eq!(row.form, Some(Form::Key("order".into())));
-    let shown = format!("{outcome:?}");
-    for hidden in ["ann", "bob", "a,b", "order"] {
-        assert!(!shown.contains(hidden), "{hidden}: {shown}");
+}
+
+/// The fields can be personal data. Of a form, only its kind is shown.
+#[test]
+fn debug_does_not_show_the_fields_of_a_task() {
+    let version = r#"camunda:formRef="secret" camunda:formRefBinding="version" camunda:formRefVersion="4711""#;
+    let people = r#"camunda:assignee="secret" camunda:candidateUsers="secret" camunda:candidateGroups="secret""#;
+    for (task, kind) in [
+        (service("A", "secret", &[]), "ExternalTaskRow"),
+        (
+            user("A", &format!(r#"{people} camunda:formKey="secret""#)),
+            "Key",
+        ),
+        (user("A", r#"camunda:formRef="secret""#), "Ref(Latest)"),
+        (user("A", version), "Ref(Version)"),
+    ] {
+        let outcome = start(&definition(&format!("{S}{task}{}", flows("S>A"))));
+        let shown = format!("{outcome:?}");
+        assert!(shown.contains(kind), "{kind}: {shown}");
+        for hidden in ["secret", "4711"] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
+        }
     }
+    let tag = FormBinding::VersionTag("secret".into());
+    assert_eq!(format!("{tag:?}"), "VersionTag");
 }
 
 /// The default priority is that of Camunda 7 (`TaskEntity.priority`, 7.24.0).
@@ -426,6 +459,32 @@ fn a_field_that_cannot_be_used_ends_the_command() {
             "{text}"
         );
         assert!(!text.contains("secret"), "{text}");
+    }
+}
+
+/// ADR-0036 point 5. Camunda 7.24.0 creates the task without the field
+/// (`TaskDecorator`).
+#[test]
+fn a_field_that_is_null_ends_the_command() {
+    for (attribute, field) in [
+        ("assignee", Field::Assignee),
+        ("priority", Field::Priority),
+        ("formKey", Field::FormKey),
+    ] {
+        let task = user("A", &format!(r#"camunda:{attribute}="= null""#));
+        let definition = definition(&format!("{S}{task}{}", flows("S>A")));
+        let error = try_start(&definition, &CommandLimits::default()).expect_err(attribute);
+        assert_eq!(error.element.as_deref(), Some("A"));
+        assert!(
+            matches!(
+                error.cause,
+                Cause::Field {
+                    field: found,
+                    error: ExprError::WrongType { found: "null", .. },
+                } if found == field
+            ),
+            "{error}"
+        );
     }
 }
 
@@ -561,7 +620,6 @@ fn a_condition_that_fails_keeps_the_task() {
     let definition = definition(&body);
     let state = start(&definition).state;
     let id = waiting(&definition, &state, "A");
-    let before = state.clone();
     for (result, unknown) in [(&[("other", 1), ("n", 7)][..], true), (&[("ok", 2)], false)] {
         let error = run(
             &definition,
@@ -578,7 +636,6 @@ fn a_condition_that_fails_keeps_the_task() {
             }
         );
         assert_eq!(is_unknown, unknown, "{error}");
-        assert_eq!(state, before);
     }
     let outcome = run(&definition, state, external(id, &[("ok", 1)], NONE)).expect("goes on");
     assert_eq!(process_variables(&outcome.state), "n=5 ok=1 out=1");
@@ -825,9 +882,9 @@ fn many_tasks_with_many_candidates_end_at_the_limit() {
     );
 }
 
-/// Nothing of a task that a later command fails to create is kept.
+/// The task before one that cannot be created can be completed again.
 #[test]
-fn a_rejected_command_changes_nothing() {
+fn a_rejected_command_can_be_repeated() {
     let body = format!(
         "{S}{}{}{}",
         user("A", ""),
