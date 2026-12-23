@@ -328,7 +328,7 @@ fn candidates_and_priorities_convert_as_in_feel() {
     assert_eq!(candidates(Value::List(list)), ["a", "b"]);
     assert_eq!(candidates(Value::from("a, b")), ["a", "b"]);
     let priority = |value| table("${x + 1}").priority(FIRST, &x(value), &mut on(&clock()));
-    assert_eq!(priority(number("7")).unwrap().value, 8);
+    assert_eq!(priority(number("7")).unwrap().value, Some(8));
     assert!(matches!(
         priority(number("7.5")),
         Err(ExprError::InvalidPriority { .. })
@@ -352,7 +352,7 @@ fn dates_name_the_same_instant_or_fail() {
         ("2026-07-01T10:00:00", "2026-07-01T08:00:00Z"),
         ("2026-07-01", "2026-06-30T22:00:00Z"),
     ] {
-        assert_eq!(date(text).unwrap().value, at(instant), "{text}");
+        assert_eq!(date(text).unwrap().value, Some(at(instant)), "{text}");
     }
     for text in [
         "P2D",
@@ -375,7 +375,7 @@ fn dates_name_the_same_instant_or_fail() {
         .timestamp(FIRST, &x(0), &mut on(&clock()))
         .unwrap()
         .value;
-    assert_eq!(now, at("2026-01-15T12:00:00Z"));
+    assert_eq!(now, Some(at("2026-01-15T12:00:00Z")));
 }
 
 /// NFR-15: sources and translations count, together with FEEL.

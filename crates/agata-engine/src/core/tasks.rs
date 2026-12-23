@@ -207,7 +207,7 @@ impl Run<'_> {
         let follow_up_at = self.date(task, Field::FollowUpDate, def.follow_up_date)?;
         let priority = self.priority(task, def.priority)?;
         let assignee = match def.assignee {
-            Some(assignee) => Some(self.identifier(task, Field::Assignee, assignee)?),
+            Some(assignee) => self.optional_identifier(task, Field::Assignee, assignee)?,
             None => None,
         };
         let row = UserTaskRow {
@@ -222,7 +222,7 @@ impl Run<'_> {
             follow_up_at,
             priority: priority.unwrap_or(USER_TASK_PRIORITY),
             form: match &def.form {
-                Some(form) => Some(self.form(task, form)?),
+                Some(form) => self.form(task, form)?,
                 None => None,
             },
         };
@@ -374,14 +374,30 @@ impl Run<'_> {
         Ok(text)
     }
 
+    /// `None` for `null` (ADR-0061), as for [`Self::priority`] and [`Self::date`].
+    fn optional_identifier(
+        &mut self,
+        task: Task<'_>,
+        field: Field,
+        expression: ExprId,
+    ) -> Result<Option<String>, Cause> {
+        let evaluate = CompiledExpressions::optional_identifier;
+        let text = self.single(task, field, expression, evaluate)?;
+        if let Some(text) = &text {
+            self.charge_text(text)?;
+        }
+        Ok(text)
+    }
+
     fn priority(
         &mut self,
         task: Task<'_>,
         expression: Option<ExprId>,
     ) -> Result<Option<i32>, Cause> {
-        expression
-            .map(|id| self.single(task, Field::Priority, id, CompiledExpressions::priority))
-            .transpose()
+        match expression {
+            Some(id) => self.single(task, Field::Priority, id, CompiledExpressions::priority),
+            None => Ok(None),
+        }
     }
 
     fn date(
@@ -390,9 +406,10 @@ impl Run<'_> {
         field: Field,
         expression: Option<ExprId>,
     ) -> Result<Option<Timestamp>, Cause> {
-        expression
-            .map(|id| self.single(task, field, id, CompiledExpressions::timestamp))
-            .transpose()
+        match expression {
+            Some(id) => self.single(task, field, id, CompiledExpressions::timestamp),
+            None => Ok(None),
+        }
     }
 
     /// The candidates of one field. They are limited together
@@ -417,14 +434,19 @@ impl Run<'_> {
         Ok(names)
     }
 
-    fn form(&mut self, task: Task<'_>, form: &FormDef) -> Result<Form, Cause> {
+    /// `None` if the key or the reference is `null`. The version of a reference
+    /// is not evaluated then, as in Camunda 7.
+    fn form(&mut self, task: Task<'_>, form: &FormDef) -> Result<Option<Form>, Cause> {
         let (form_id, binding) = match form {
             FormDef::Key(key) => {
-                return Ok(Form::Key(self.identifier(task, Field::FormKey, *key)?));
+                let key = self.optional_identifier(task, Field::FormKey, *key)?;
+                return Ok(key.map(Form::Key));
             }
             FormDef::Ref { form_id, binding } => (form_id, binding),
         };
-        let id = self.identifier(task, Field::FormRef, *form_id)?;
+        let Some(id) = self.optional_identifier(task, Field::FormRef, *form_id)? else {
+            return Ok(None);
+        };
         let version = Field::FormVersion;
         let binding = match binding {
             Binding::Latest => FormBinding::Latest,
@@ -439,6 +461,6 @@ impl Run<'_> {
                 FormBinding::VersionTag(self.identifier(task, version, *tag)?)
             }
         };
-        Ok(Form::Ref { id, binding })
+        Ok(Some(Form::Ref { id, binding }))
     }
 }
