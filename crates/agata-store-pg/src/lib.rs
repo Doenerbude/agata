@@ -3,6 +3,8 @@
 //! All tables live in a dedicated schema (default `agata`, ADO-9). It is set as
 //! the connection's `search_path`, so SQL in this crate is written unqualified.
 
+pub mod instance;
+
 use std::fmt;
 use std::pin::pin;
 use std::str::FromStr;
@@ -21,7 +23,7 @@ pub fn migrations() -> Migrator {
     sqlx::migrate!("../../migrations")
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum StoreError {
     #[error("invalid schema name {0:?}: use lowercase letters, digits and '_'")]
     InvalidSchema(String),
@@ -29,10 +31,21 @@ pub enum StoreError {
         "the connection does not use the schema {0:?}: a pooler in between must pass on the startup parameter `options`"
     )]
     SettingsLost(String),
+    /// Something has changed the instance without locking it.
+    #[error("rows of the process instance {0} that a command changes do not exist")]
+    RowsMissing(sqlx::types::Uuid),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
     #[error(transparent)]
     Migrate(#[from] sqlx::migrate::MigrateError),
+}
+
+/// Only the message: the details of an error of PostgreSQL can have the values of
+/// a row.
+impl fmt::Debug for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StoreError({self})")
+    }
 }
 
 #[derive(Clone)]
@@ -89,6 +102,11 @@ pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
     let opts = options(cfg)?.options([("statement_timeout", "30s")]);
     let pool = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
+        // Its buffers have grown with the largest value, and never shrink alone.
+        .after_release(|connection, _| {
+            connection.shrink_buffers();
+            Box::pin(async { Ok(true) })
+        })
         .connect_with(opts)
         .await?;
     check_settings(&mut *pool.acquire().await?, &cfg.schema).await?;

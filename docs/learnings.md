@@ -16,9 +16,14 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`jsonb` writes numbers out:** `1e300` comes back with 301 digits and `1e16` looks like an integer, but `5.0` keeps its zero. Write a whole `f64` with `.0` if the reader has to tell it from an integer.
 - **`CREATE SCHEMA IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` fail if two sessions run them at once** (`duplicate key value violates unique constraint "pg_namespace_nspname_index"`). Take an advisory lock first.
 - **Settings in the connection options (`-c name=value`) win over `ALTER DATABASE … SET` and `ALTER ROLE … SET`.** An unknown name ends the connection, such as `transaction_timeout` before PostgreSQL 17.
+- **`EXPLAIN` does not show the plans of foreign keys** (`ON DELETE CASCADE`), which run once for each deleted row. `pg_stat_xact_user_tables` counts the sequential scans of the current transaction, also those.
 
 ## Libraries
 
+- **sqlx: a dropped `Transaction` is rolled back only when its connection is used again or returns to the pool in the background.** Until then its locks stay, and `SKIP LOCKED` skips the row. Call `rollback().await`.
+- **sqlx: while it receives one large value, its buffers take several times the size of the value.** Measure memory with an allocator that counts (`tests/pg_memory.rs`), not from the length of the value.
+- **sqlx: a connection of a pool keeps its largest buffers.** `connect` calls `shrink_buffers()` in `after_release`; a pool built in another way has to do the same. A transaction that was dropped is rolled back only after that, so its unread rows can fill the buffers again.
+- **PostgreSQL: a check that is not meant to find rows can still ruin a plan.** With `process_instance_id = $1` or `IS NOT DISTINCT FROM $1`, it estimates one row and compares every row of a large instance with the whole `UNNEST` list. In `coalesce(… = $1, false)` it estimates half of the table. Test with `plan_cache_mode = force_generic_plan` and the `loops` of `EXPLAIN ANALYZE`, for small and large tables.
 - **jiff-sqlx: nanoseconds are cut off towards the year 2000**, so earlier times move forward by up to 1 µs. Bind `agata_store_pg::timestamptz(…)`, which always rounds down.
 - **jiff: many constructors and operators panic outside their range**, for example `Span::months`, `SignedDuration::from_hours` and `+`. For input from outside, use the `try_*` and `checked_*` variants.
 - **jiff: two `TimeZone` operations are slow in a loop.** Looking for transitions (`preceding`) and `==` between different zones read the zone data. Compute the first once, and compare the names before using `==`.

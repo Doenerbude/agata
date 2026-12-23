@@ -95,12 +95,16 @@ const MAX_DECIMAL_LEN: usize = 6200;
 pub const MAX_STORED_DEPTH: u32 = 256;
 const _: () = assert!(MAX_STORED_DEPTH >= 256, "rows with 256 levels exist");
 
-/// The size of a value without its contents, as in `agata-feel`.
+/// The size of a value without its contents, as in `agata-feel`. Rows record the
+/// sizes, and loading refuses larger ones, so this may shrink, but never grow.
 const BASE_SIZE: usize = 16;
+const _: () = assert!(BASE_SIZE <= 16, "rows with this size exist");
 
 /// What a row, a step, and every value and key in a variable count at least
-/// towards the bytes that a command writes (ADR-0059).
+/// towards the bytes that a command writes (ADR-0059). It may shrink, but never
+/// grow, as `BASE_SIZE`.
 pub(crate) const MIN_WRITTEN: usize = 64;
+const _: () = assert!(MIN_WRITTEN <= 64, "rows with this size exist");
 
 impl fmt::Debug for VariableValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -196,6 +200,8 @@ pub struct Variable {
     /// [`VariableValue::size`] and [`VariableValue::written`], counted once.
     size: usize,
     written: usize,
+    /// See [`Variable::json_len`].
+    json_len: usize,
 }
 
 impl fmt::Debug for Variable {
@@ -222,6 +228,7 @@ impl Variable {
         Ok(Self {
             size: stored.size(),
             written: stored.written(),
+            json_len: stored::json_len(&stored),
             stored,
             value,
         })
@@ -237,6 +244,16 @@ impl Variable {
     /// The column `size` has this number.
     pub fn written(&self, name: &str) -> usize {
         self.written.saturating_add(name.len())
+    }
+
+    /// The bytes of the column `value` when PostgreSQL returns it as text, which
+    /// is not what [`to_stored`](Self::to_stored) has written: `jsonb` writes
+    /// numbers out and adds blanks. It can be far more than
+    /// [`written`](Self::written), as a control character takes 6 bytes. The
+    /// column `json_size` has this number, so that the memory for loading is known
+    /// before.
+    pub fn json_len(&self) -> usize {
+        self.json_len
     }
 
     pub fn stored(&self) -> &Arc<VariableValue> {

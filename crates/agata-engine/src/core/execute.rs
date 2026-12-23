@@ -255,6 +255,23 @@ pub fn execute(
             Ok(())
         }
     };
+    finish(run, result)
+}
+
+/// [`Command::Cancel`] for a state that can lack elements, also all of them.
+pub(crate) fn cancel(
+    definition: &Definition,
+    state: InstanceState,
+    ctx: &Ctx<'_>,
+) -> Result<Outcome, ExecutionError> {
+    let now = ctx.clock.now();
+    let mut run = Run::new(definition, state, ctx, &now);
+    run.cancel_all();
+    finish(run, Ok(()))
+}
+
+/// Follows what the command has begun, and checks the end.
+fn finish(mut run: Run<'_>, result: Result<(), Cause>) -> Result<Outcome, ExecutionError> {
     let result = result.and_then(|()| run.follow_flows());
     match result.and_then(|stuck| run.check_size().map(|()| stuck)) {
         Ok(stuck) => Ok(Outcome {
@@ -267,7 +284,7 @@ pub fn execute(
         Err(cause) => Err(ExecutionError {
             element: run
                 .current
-                .map(|idx| definition.process().element(idx).id.clone()),
+                .map(|idx| run.definition.process().element(idx).id.clone()),
             cause,
         }),
     }
