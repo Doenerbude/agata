@@ -42,6 +42,9 @@ impl Default for Limits {
 pub enum LimitExceeded {
     #[error("the expression needs too many evaluation steps")]
     Steps,
+    /// A [`StepBudget`](crate::StepBudget) is used up.
+    #[error("the expressions need too many evaluation steps in total")]
+    Budget,
     #[error("a value is nested too deeply")]
     ValueDepth,
     #[error("the expression builds a value that is too large")]

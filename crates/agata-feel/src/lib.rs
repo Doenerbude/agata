@@ -50,6 +50,7 @@ pub use limits::{LimitExceeded, Limits};
 pub use names::Names;
 pub use number::Number;
 pub use parser::{CompileError, CompileErrorKind, compile};
+pub use steps::StepBudget;
 pub use temporal::{
     Date, DateTime, DaysTimeDuration, DefaultZone, Now, TemporalError, Time, YearsMonthsDuration,
 };
