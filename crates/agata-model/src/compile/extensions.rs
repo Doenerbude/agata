@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 
 use roxmltree::{Children, Node};
 
-use super::content::{is_foreign, reject_child};
+use super::content::{expression_text, is_foreign, reject_child};
 use super::process::Context;
 use super::tasks::{Content, Tc};
 use super::{Sink, text_of};
@@ -62,6 +62,7 @@ pub(super) fn compile(
         properties: Vec::new(),
     };
     let (inputs, outputs) = io_allowed(behavior);
+    let mut retry_seen = false;
     let containers: Vec<_> = node
         .children()
         .filter(|n| n.is_element() && n.tag_name().namespace() == Some(crate::ns::BPMN))
@@ -71,14 +72,27 @@ pub(super) fn compile(
         .iter()
         .flat_map(|c| c.children().filter(|n| n.is_element()))
     {
+        let id = tc.node.attribute("id");
         if vendor_of(child).is_none() {
+            if !is_foreign(child, &[]) {
+                reject_child(tc.sink, id, child);
+            }
             continue;
         }
         match child.tag_name().name() {
             "inputOutput" => tc.input_output(child, inputs, outputs, &mut out.io),
             "properties" => tc.properties(child, &mut out.properties),
             "failedJobRetryTimeCycle" => {
-                let (text, base) = text_of(child);
+                if retry_seen {
+                    tc.error_at(
+                        Code::ConflictingExtension,
+                        "<failedJobRetryTimeCycle> is set more than once".into(),
+                        child.range().start,
+                    );
+                    continue;
+                }
+                retry_seen = true;
+                let (text, base) = expression_text(tc.sink, id, child);
                 let base = base.unwrap_or_else(|| child.range().start);
                 let vendor = vendor_of(child);
                 out.retry_time_cycle = tc.classify(
@@ -89,7 +103,7 @@ pub(super) fn compile(
                     vendor,
                 );
             }
-            _ => report_extension(tc.sink, tc.node.attribute("id"), child),
+            _ => report_extension(tc.sink, id, child),
         }
     }
     out
@@ -206,8 +220,7 @@ impl<'a, 'i> Frame<'a, 'i> {
     }
 
     fn next_child(&mut self) -> Option<Node<'a, 'i>> {
-        self.children
-            .find(|n| n.is_element() && vendor_of(*n).is_some())
+        self.children.find(|n| n.is_element())
     }
 }
 
@@ -279,12 +292,14 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         out: &mut IoMapping,
     ) {
         let mut reported = (false, false);
-        for param in node
-            .children()
-            .filter(|n| n.is_element() && vendor_of(*n).is_some())
-        {
+        for param in node.children().filter(|n| n.is_element()) {
+            if is_foreign(param, &[]) {
+                continue;
+            }
+            // Without the vendor namespace, Camunda 7 skips a parameter too.
             let name = param.tag_name().name();
-            let (allowed, reported, kind) = match name {
+            let known = if vendor_of(param).is_some() { name } else { "" };
+            let (allowed, reported, kind) = match known {
                 "inputParameter" => (inputs, &mut reported.0, "input"),
                 "outputParameter" => (outputs, &mut reported.1, "output"),
                 _ => {
@@ -394,7 +409,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 return Some(self.item(child));
             }
             let name = child.tag_name().name();
-            if name != "entry" {
+            if name != "entry" || vendor_of(child).is_none() {
                 self.error_at(
                     Code::InvalidIoMapping,
                     format!("<{}> is not allowed in a map", quote(name)),
@@ -464,7 +479,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     /// An item of a list: `value`, or a nested `list`, `map` or `script`.
     fn item(&mut self, item: Node<'a, 'i>) -> Step<'a, 'i> {
         match item.tag_name().name() {
-            "value" => self.content(item),
+            "value" if vendor_of(item).is_some() => self.content(item),
             _ => self.container(item),
         }
     }
@@ -472,9 +487,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     /// The content of a parameter, `value` or `entry`: text, or one nested
     /// `list`, `map` or `script`.
     fn content(&mut self, node: Node<'a, 'i>) -> Step<'a, 'i> {
-        let mut nested = node
-            .children()
-            .filter(|n| n.is_element() && vendor_of(*n).is_some());
+        let mut nested = node.children().filter(|n| n.is_element());
         let Some(first) = nested.next() else {
             let (text, base) = text_of(node);
             let base = base.unwrap_or_else(|| node.range().start);
@@ -508,7 +521,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
 
     /// Opens a `list` or `map`; anything else is an error.
     fn container(&mut self, node: Node<'a, 'i>) -> Step<'a, 'i> {
-        match node.tag_name().name() {
+        let name = node.tag_name().name();
+        // Every other element is an error, also one of another tool.
+        let known = if vendor_of(node).is_some() { name } else { "" };
+        match known {
             "list" => Step::Open(Frame::new(node, true)),
             "map" => Step::Open(Frame::new(node, false)),
             "script" => {
@@ -519,10 +535,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 Step::Value(MappingValue::Null)
             }
-            other => {
+            _ => {
                 self.error_at(
                     Code::InvalidIoMapping,
-                    format!("<{}> is not allowed here", quote(other)),
+                    format!("<{}> is not allowed here", quote(name)),
                     node.range().start,
                 );
                 Step::Value(MappingValue::Null)
