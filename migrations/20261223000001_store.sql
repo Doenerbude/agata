@@ -7,8 +7,8 @@
 ALTER TABLE process_instance
     ADD COLUMN stuck               boolean NOT NULL,  -- only joins wait that nothing can reach (ADR-0057)
     -- The sums of all its variables, known before any of them is loaded (ADR-0064).
-    ADD COLUMN variables_size      bigint NOT NULL,
-    ADD COLUMN variables_json_size bigint NOT NULL;
+    ADD COLUMN variables_size      bigint NOT NULL CHECK (variables_size >= 0),
+    ADD COLUMN variables_json_size bigint NOT NULL CHECK (variables_json_size >= 0);
 
 ALTER TABLE element_instance
     DROP COLUMN state,
@@ -17,8 +17,10 @@ ALTER TABLE element_instance
 CREATE INDEX element_instance_parent ON element_instance (parent_id) WHERE parent_id IS NOT NULL;
 
 ALTER TABLE variable
-    ADD COLUMN size      bigint NOT NULL,   -- counts towards the limit of the instance (ADR-0059)
-    ADD COLUMN json_size bigint NOT NULL;   -- bytes of value::text, which can be far more
+    -- What it counts towards the limit of the instance (ADR-0059).
+    ADD COLUMN size      bigint NOT NULL CHECK (size >= 0),
+    -- The bytes of value::text, which can be far more.
+    ADD COLUMN json_size bigint NOT NULL CHECK (json_size >= 0);
 
 -- A task has the ID of its element instance (ADR-0067).
 ALTER TABLE external_task

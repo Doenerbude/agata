@@ -5,6 +5,9 @@
 //! statement that waits for the lock and joins other rows can return the new
 //! instance with old rows.
 //!
+//! The functions need a transaction that the caller has begun: without one, a
+//! lock ends with its statement.
+//!
 //! The types here are those of the tables. What they mean, and whether loaded
 //! rows make sense, is up to the engine.
 
@@ -111,7 +114,11 @@ fn loaded(row: &PgRow) -> Result<LoadedRow<'_>, sqlx::Error> {
             element_type: row.try_get("type")?,
             kind: row.try_get("kind")?,
             flow: row.try_get("flow_id")?,
-            arrivals: row.try_get("join_arrivals")?,
+            // One dimension that starts at 1, or no path fits.
+            arrivals: match row.try_get("join_arrivals") {
+                Err(sqlx::Error::ColumnDecode { .. }) => Some(vec![None]),
+                arrivals => arrivals?,
+            },
         })
     })
 }
@@ -208,7 +215,13 @@ macro_rules! texts {
 /// Every part sees the rows as they were before the statement, and the parts have
 /// no fixed order. So no row may be in two of them. Foreign keys are checked when
 /// all parts are done.
-const WRITE: &str = concat!(
+///
+/// Rows are found by their own key, and the instance is only a check. In
+/// `coalesce`, no index can serve it, and PostgreSQL does not estimate that one
+/// row passes. Otherwise a plan for instances of usual size compares each row of
+/// a large one with the whole list of changes.
+#[doc(hidden)]
+pub const WRITE: &str = concat!(
     "WITH new_instance AS (
         INSERT INTO process_instance
             (id, definition_id, business_key, root_instance_id, state, start_user, started_at,
@@ -239,10 +252,11 @@ const WRITE: &str = concat!(
     " END
         FROM UNNEST($18::uuid[], $19::text[], $20::text[], $21::jsonb[])
             AS n (id, kind, flow_id, arrivals)
-        WHERE e.id = n.id AND e.process_instance_id = $1
+        WHERE e.id = n.id AND coalesce(e.process_instance_id = $1, false)
         RETURNING 1
     ), deleted_elements AS (
-        DELETE FROM element_instance WHERE id = ANY($22) AND process_instance_id = $1
+        DELETE FROM element_instance
+        WHERE id = ANY($22) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
     ), new_external_tasks AS (
         INSERT INTO external_task
@@ -254,7 +268,7 @@ const WRITE: &str = concat!(
         FROM UNNEST($23::uuid[], $24::text[], $25::text[], $26::integer[], $27::jsonb[])
             AS n (id, element_id, topic, priority, not_set)
     ), deleted_external_tasks AS (
-        DELETE FROM external_task WHERE id = ANY($28) AND process_instance_id = $1
+        DELETE FROM external_task WHERE id = ANY($28) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
     ), new_user_tasks AS (
         INSERT INTO user_task
@@ -275,7 +289,7 @@ const WRITE: &str = concat!(
             AS n (id, element_id, assignee, users, groups, due_at, follow_up_at, priority,
                   form_key, form_ref, form_binding, form_version, form_version_tag, not_set)
     ), deleted_user_tasks AS (
-        DELETE FROM user_task WHERE id = ANY($43) AND process_instance_id = $1
+        DELETE FROM user_task WHERE id = ANY($43) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
     ), new_variables AS (
         INSERT INTO variable
@@ -291,12 +305,14 @@ const WRITE: &str = concat!(
         FROM UNNEST($51::uuid[], $52::text[], $53::text[], $54::text[], $55::bigint[],
                     $56::bigint[])
             AS n (scope_id, name, type, value, size, json_size)
-        WHERE v.scope_id = n.scope_id AND v.name = n.name AND v.process_instance_id = $1
+        WHERE v.scope_id = n.scope_id AND v.name = n.name
+            AND coalesce(v.process_instance_id = $1, false)
         RETURNING 1
     ), deleted_variables AS (
         DELETE FROM variable v
         USING UNNEST($57::uuid[], $58::text[]) AS n (scope_id, name)
-        WHERE v.scope_id = n.scope_id AND v.name = n.name AND v.process_instance_id = $1
+        WHERE v.scope_id = n.scope_id AND v.name = n.name
+            AND coalesce(v.process_instance_id = $1, false)
         RETURNING 1
     )
     SELECT (SELECT count(*) FROM new_instance) + (SELECT count(*) FROM old_instance)

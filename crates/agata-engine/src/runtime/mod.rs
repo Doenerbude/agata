@@ -6,4 +6,6 @@
 
 mod instance;
 
-pub use instance::{Damage, LockedInstance, RuntimeError, load, load_to_cancel, lock, store};
+pub use instance::{
+    Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
+};
