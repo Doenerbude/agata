@@ -5,9 +5,11 @@
 //! (`common::run_with_ids`), and the history of the instance is followed step by
 //! step in [`Checker`]. Both must agree with the new state.
 //!
-//! `PROPTEST_CASES=50000 cargo test -p agata-engine --test core_random` runs
-//! longer. A case that fails is printed; make it a normal test. Nothing is
-//! written to a file.
+//! Every run has the same cases. `PROPTEST_CASES=50000 PROPTEST_RNG_SEED=1 cargo
+//! test -p agata-engine --test core_random` runs more and other ones. A failure
+//! prints both numbers, which give the same cases again, and the smallest case
+//! that fails. It has only plain values: make it a normal test with `check_case`
+//! or `check_structured`. Nothing is written to a file.
 
 mod common;
 
@@ -15,17 +17,26 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use agata_engine::core::{
-    Cause, Command, CommandLimits, Definition, HistoryEvent, InstanceState, Kind, Outcome,
-    RowChange, Start,
+    Cause, Command, CommandLimits, Definition, ElementInstance, HistoryEvent, InstanceState, Kind,
+    Outcome, RowChange, Start,
 };
 use agata_engine::variable::{Variable, VariableValue};
 use agata_model::model::{Behavior, ElementIdx, EndResult, FlowIdx, GatewayKind};
 use common::{INSTANCE, definition, run_with_ids};
 use proptest::prelude::*;
-use proptest::sample::Index;
 use proptest::strategy::ValueTree;
-use proptest::test_runner::TestRunner;
+use proptest::test_runner::{RngSeed, TestRunner};
 use uuid::Uuid;
+
+/// A place in a list whose length is not known yet, see [`pick`]. A plain number,
+/// so that a printed case can become a normal test.
+fn any_index() -> impl Strategy<Value = usize> {
+    0..1_000_usize
+}
+
+fn pick<T>(index: usize, items: &[T]) -> &T {
+    &items[index % items.len()]
+}
 
 // ---- Processes ----
 
@@ -62,6 +73,8 @@ struct Flow {
 /// Node 0 is the start event, node `n` the one after it in `nodes`.
 #[derive(Debug, Clone)]
 struct Model {
+    /// Whether the start event has `asyncBefore` and `asyncAfter`.
+    start: (bool, bool),
     nodes: Vec<Node>,
     flows: Vec<Flow>,
     /// Flows, by index. At most one for each node.
@@ -86,6 +99,7 @@ const PARAMETERS: &[&str] = &[
     "x: <camunda:list><camunda:value>1</camunda:value><camunda:value>= b</camunda:value></camunda:list>",
     "x: <camunda:map><camunda:entry key=\"k\">= a</camunda:entry></camunda:map>",
     ">a: = b",
+    "x: ${c + 1}",
     ">b: = a + 1",
     ">a: 1",
     ">c: = x",
@@ -150,7 +164,10 @@ impl Model {
             let leaves = |flow: &usize| self.flows[*flow].from == node;
             self.defaults.iter().copied().find(leaves)
         };
-        let mut body = r#"<bpmn:startEvent id="N0"/>"#.to_owned();
+        let (before, after) = self.start;
+        let mut body = format!(
+            r#"<bpmn:startEvent id="N0" camunda:asyncBefore="{before}" camunda:asyncAfter="{after}"/>"#
+        );
         for (i, node) in self.nodes.iter().enumerate() {
             body += &node.xml(i + 1, default(i + 1));
         }
@@ -167,15 +184,18 @@ impl Model {
     }
 }
 
+fn boundaries() -> impl Strategy<Value = (bool, bool)> {
+    (prop::bool::weighted(0.15), prop::bool::weighted(0.15))
+}
+
 fn node(kind: impl Strategy<Value = NodeKind>) -> impl Strategy<Value = Node> {
     let parameters = prop::collection::vec(prop::sample::select(PARAMETERS), 0..3);
     (
         kind,
-        prop::bool::weighted(0.15),
-        prop::bool::weighted(0.15),
+        boundaries(),
         prop_oneof![3 => Just(Vec::new()), 1 => parameters],
     )
-        .prop_map(|(kind, before, after, parameters)| {
+        .prop_map(|(kind, (before, after), parameters)| {
             use NodeKind::{External, Manual, Task, User};
             let is_task = matches!(kind, Task | Manual | User | External);
             Node {
@@ -204,17 +224,18 @@ fn any_model() -> impl Strategy<Value = Model> {
     let condition = || prop::option::weighted(0.15, prop::sample::select(CONDITIONS));
     // The flow to a node, one that leaves it if it needs one, and its default.
     let links = (
-        any::<Index>(),
+        any_index(),
         condition(),
-        any::<Index>(),
+        any_index(),
         prop::bool::weighted(0.9),
     );
-    let extra = (any::<Index>(), any::<Index>(), condition());
+    let extra = (any_index(), any_index(), condition());
     (
         prop::collection::vec((node(kind), links), 1..12),
         prop::collection::vec(extra, 0..12),
+        boundaries(),
     )
-        .prop_map(|(linked, extra)| {
+        .prop_map(|(linked, extra, start)| {
             let nodes: Vec<Node> = linked.iter().map(|(node, _)| node.clone()).collect();
             let is_end = |n: &usize| {
                 *n > 0 && matches!(nodes[n - 1].kind, NodeKind::End | NodeKind::Terminate)
@@ -223,7 +244,7 @@ fn any_model() -> impl Strategy<Value = Model> {
             for (i, (_, (from, condition, ..))) in linked.iter().enumerate() {
                 let sources: Vec<usize> = (0..=i).filter(|n| !is_end(n)).collect();
                 flows.push(Flow {
-                    from: *from.get(&sources),
+                    from: *pick(*from, &sources),
                     to: i + 1,
                     condition: *condition,
                 });
@@ -231,8 +252,8 @@ fn any_model() -> impl Strategy<Value = Model> {
             let sources: Vec<usize> = (0..=nodes.len()).filter(|n| !is_end(n)).collect();
             for (from, to, condition) in extra {
                 flows.push(Flow {
-                    from: *from.get(&sources),
-                    to: to.index(nodes.len()) + 1,
+                    from: *pick(from, &sources),
+                    to: to % nodes.len() + 1,
                     condition,
                 });
             }
@@ -240,7 +261,7 @@ fn any_model() -> impl Strategy<Value = Model> {
             for n in 0..=nodes.len() {
                 let kind = n.checked_sub(1).map(|i| nodes[i].kind);
                 let is_gateway = matches!(kind, Some(NodeKind::Parallel | NodeKind::Exclusive));
-                let next = |n: usize| linked[n.saturating_sub(1)].1.2.index(nodes.len()) + 1;
+                let next = |n: usize| linked[n.saturating_sub(1)].1.2 % nodes.len() + 1;
                 if is_gateway && flows.iter().all(|flow| flow.from != n) {
                     flows.push(Flow {
                         from: n,
@@ -270,6 +291,7 @@ fn any_model() -> impl Strategy<Value = Model> {
                 }
             }
             Model {
+                start,
                 nodes,
                 flows,
                 defaults,
@@ -287,6 +309,17 @@ enum Block {
 }
 
 impl Block {
+    fn parallel_depth(&self) -> usize {
+        let deepest = |parts: &[Self]| parts.iter().map(Self::parallel_depth).max();
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Sequence(parts) => deepest(parts).unwrap_or(0),
+            Self::Split(split, parts, _) => {
+                usize::from(split.kind == NodeKind::Parallel) + deepest(parts).unwrap_or(0)
+            }
+        }
+    }
+
     /// Adds the block behind the node `from` and returns its last node. The flow
     /// into it gets the condition.
     fn add(&self, model: &mut Model, from: usize, condition: Option<&'static str>) -> usize {
@@ -341,8 +374,10 @@ impl Block {
     }
 }
 
-/// A process of nested blocks without loops, in which nothing can fail.
-fn structured_model() -> impl Strategy<Value = Model> {
+/// A process of nested blocks without loops, in which nothing can fail if it has
+/// no parameters, and how
+/// deep its parallel splits are nested.
+fn structured_model(with_parameters: bool) -> impl Strategy<Value = (Model, usize)> {
     let leaf = prop::sample::select(vec![
         NodeKind::Task,
         NodeKind::User,
@@ -351,11 +386,11 @@ fn structured_model() -> impl Strategy<Value = Model> {
         NodeKind::External,
     ]);
     // Parameters could change `a` and `b` to something that fails.
-    let leaf = node(leaf).prop_map(|node| {
-        Block::Leaf(Node {
-            parameters: Vec::new(),
-            ..node
-        })
+    let leaf = node(leaf).prop_map(move |mut node| {
+        if !with_parameters {
+            node.parameters.clear();
+        }
+        Block::Leaf(node)
     });
     let block = leaf.prop_recursive(4, 24, 4, |inner| {
         let kind = prop::sample::select(vec![
@@ -381,8 +416,9 @@ fn structured_model() -> impl Strategy<Value = Model> {
             2 => split,
         ]
     });
-    block.prop_map(|block| {
+    (block, boundaries()).prop_map(|(block, start)| {
         let mut model = Model {
+            start,
             nodes: Vec::new(),
             flows: Vec::new(),
             defaults: Vec::new(),
@@ -395,8 +431,56 @@ fn structured_model() -> impl Strategy<Value = Model> {
             parameters: Vec::new(),
         });
         end.add(&mut model, last, None);
-        model
+        (model, block.parallel_depth())
     })
+}
+
+/// A structured process with some flows and terminate end events more. Unlike in
+/// [`any_model`], its joins often get all their paths, also again in a loop.
+fn tangled_model() -> impl Strategy<Value = Model> {
+    let condition = prop::option::weighted(0.4, prop::sample::select(CONDITIONS));
+    let extra = (any_index(), any_index(), condition);
+    (
+        structured_model(true),
+        prop::collection::vec(extra, 0..4),
+        prop::collection::vec((any_index(), boundaries()), 0..3),
+    )
+        .prop_map(|((mut model, _), extra, terminates)| {
+            // The last node is the end event.
+            let nodes = model.nodes.len() - 1;
+            let add = |model: &mut Model, from: usize, to: usize, condition: Option<_>| {
+                let condition = match model.nodes[from - 1].kind {
+                    NodeKind::Parallel => None,
+                    // A gateway that has joined only: its flow has no condition.
+                    NodeKind::Exclusive
+                        if model.defaults.iter().all(|f| model.flows[*f].from != from) =>
+                    {
+                        return;
+                    }
+                    NodeKind::Exclusive => condition.or(Some(CONDITIONS[0])),
+                    _ => condition,
+                };
+                model.flows.push(Flow {
+                    from,
+                    to,
+                    condition,
+                });
+            };
+            for (from, to, condition) in extra {
+                add(&mut model, from % nodes + 1, to % nodes + 1, condition);
+            }
+            for (from, (before, after)) in terminates {
+                model.nodes.push(Node {
+                    kind: NodeKind::Terminate,
+                    before,
+                    after,
+                    parameters: Vec::new(),
+                });
+                let to = model.nodes.len();
+                add(&mut model, from % nodes + 1, to, None);
+            }
+            model
+        })
 }
 
 // ---- Commands ----
@@ -405,12 +489,12 @@ fn structured_model() -> impl Strategy<Value = Model> {
 #[derive(Debug, Clone)]
 enum Try {
     /// Something that can go on.
-    GoOn(Index),
+    GoOn(usize),
     /// The wrong command for something that waits.
-    WrongKind(Index),
+    WrongKind(usize),
     UnknownId(u8),
     /// An ID of an element or boundary that has gone on.
-    UsedId(Index, u8),
+    UsedId(usize, u8),
     StartAgain,
     Cancel,
 }
@@ -479,10 +563,10 @@ fn limits() -> impl Strategy<Value = CommandLimits> {
 
 fn attempt() -> impl Strategy<Value = Attempt> {
     let what = prop_oneof![
-        24 => any::<Index>().prop_map(Try::GoOn),
-        2 => any::<Index>().prop_map(Try::WrongKind),
+        24 => any_index().prop_map(Try::GoOn),
+        2 => any_index().prop_map(Try::WrongKind),
         1 => any::<u8>().prop_map(Try::UnknownId),
-        2 => any::<(Index, u8)>().prop_map(|(index, kind)| Try::UsedId(index, kind)),
+        2 => (any_index(), any::<u8>()).prop_map(|(index, kind)| Try::UsedId(index, kind)),
         1 => Just(Try::StartAgain),
         1 => Just(Try::Cancel),
     ];
@@ -567,6 +651,10 @@ struct Checker {
     variables: BTreeMap<(Uuid, String), Variable>,
     /// Paths were dropped, so [`check_paths`](Self::check_paths) cannot count.
     interrupted: bool,
+    /// No more paths than this can go through the process, if it has no loops.
+    most_paths: Option<usize>,
+    /// The flows from outside into each group of elements that is a loop.
+    loops: Vec<(BTreeSet<ElementIdx>, Vec<FlowIdx>)>,
     reached: Reached,
 }
 
@@ -574,6 +662,62 @@ fn is_join(definition: &Definition, idx: ElementIdx) -> bool {
     let element = definition.process().element(idx);
     matches!(element.behavior, Behavior::Gateway(GatewayKind::Parallel))
         && element.incoming.len() > 1
+}
+
+/// The elements behind `from`.
+fn reachable(definition: &Definition, from: ElementIdx) -> BTreeSet<ElementIdx> {
+    let process = definition.process();
+    let mut found = BTreeSet::new();
+    let mut next = vec![from];
+    while let Some(idx) = next.pop() {
+        for flow in &process.element(idx).outgoing {
+            let target = process.flow(*flow).target;
+            if found.insert(target) {
+                next.push(target);
+            }
+        }
+    }
+    found
+}
+
+/// Groups of elements that a path can go through again and again.
+fn loops(definition: &Definition) -> Vec<(BTreeSet<ElementIdx>, Vec<FlowIdx>)> {
+    let process = definition.process();
+    let all = (0..).map(ElementIdx).take(process.elements.len());
+    let behind: BTreeMap<_, _> = all.map(|idx| (idx, reachable(definition, idx))).collect();
+    let mut loops: Vec<(BTreeSet<ElementIdx>, Vec<FlowIdx>)> = Vec::new();
+    for (idx, reached) in &behind {
+        if !reached.contains(idx) || loops.iter().any(|(group, _)| group.contains(idx)) {
+            continue;
+        }
+        let back = reached.iter().filter(|other| behind[*other].contains(idx));
+        let group: BTreeSet<_> = back.copied().collect();
+        let incoming = group.iter().flat_map(|idx| &process.element(*idx).incoming);
+        let outside = incoming.filter(|flow| !group.contains(&process.flow(**flow).source));
+        let outside = outside.copied().collect();
+        loops.push((group, outside));
+    }
+    loops
+}
+
+/// How many paths take a flow, all flows together, if every element is left on
+/// all its flows and no join waits. `None` if there is a loop.
+fn most_paths(definition: &Definition) -> Option<usize> {
+    if !loops(definition).is_empty() {
+        return None;
+    }
+    fn into(definition: &Definition, idx: ElementIdx) -> usize {
+        let process = definition.process();
+        if idx == definition.start() {
+            return 1;
+        }
+        let incoming = process.element(idx).incoming.iter();
+        let paths = incoming.map(|flow| into(definition, process.flow(*flow).source));
+        paths.fold(0, usize::saturating_add)
+    }
+    let flows = definition.process().flows.iter();
+    let paths = flows.map(|flow| into(definition, flow.source));
+    Some(paths.fold(1, usize::saturating_add))
 }
 
 fn paths(state: &InstanceState) -> usize {
@@ -594,6 +738,8 @@ fn is_limit(cause: &Cause) -> bool {
 impl Checker {
     fn new(definition: Definition, mix: u64) -> Self {
         Self {
+            most_paths: most_paths(&definition),
+            loops: loops(&definition),
             definition,
             state: InstanceState::new(INSTANCE),
             ids: 0,
@@ -636,7 +782,8 @@ impl Checker {
                 (Err(cause), Ok(enough)) if is_limit(cause) => {
                     self.check_limit_error(cause, enough);
                 }
-                (Err(cause), Err(_)) if is_limit(cause) => {}
+                // The other error comes later, so there is nothing to compare.
+                (Err(cause), Err(_)) if is_limit(cause) => self.reached.add("limit not checked"),
                 _ => assert_same(&result, &enough, "limits that are not exceeded matter"),
             }
         }
@@ -651,6 +798,14 @@ impl Checker {
                 let name = format!("{cause:?}");
                 let name = name.split([' ', '(']).next().unwrap_or_default();
                 self.reached.add(format!("error {name}"));
+                if is_limit(&cause) && limits == &ENOUGH {
+                    let enough = |most| most <= ENOUGH.max_elements.min(ENOUGH.max_waiting);
+                    assert!(
+                        !self.most_paths.is_some_and(enough),
+                        "{cause}, without a loop"
+                    );
+                    self.reached.add("limit in a loop");
+                }
                 assert!(
                     !matches!(cause, Cause::NotSupported(_) | Cause::DamagedJoin),
                     "{cause}"
@@ -660,53 +815,130 @@ impl Checker {
         }
     }
 
-    /// `outcome` is that of the same command with more room.
-    fn check_limit_error(&self, cause: &Cause, outcome: &Outcome) {
+    /// Whether the command needs more than the limit in `cause`. `outcome` is that
+    /// of the same command with more room.
+    ///
+    /// What it needs on the way is not always known exactly, but never more than
+    /// what is counted here. Without joins, choices, variables and tasks, it is
+    /// exact.
+    fn check_limit_error(&mut self, cause: &Cause, outcome: &Outcome) {
         let process = self.definition.process();
-        let started = |event: &HistoryEvent| match event {
-            HistoryEvent::ElementStarted { element, .. } => Some(*element),
-            _ => None,
-        };
-        let started: Vec<_> = outcome.history.iter().filter_map(started).collect();
+        let mut elements = self.open.clone();
+        let (mut started, mut chosen, mut steps, mut texts) = (0, 0, 0, 0);
+        // Paths that begin to wait. At a join, all but the last one.
+        let mut begin = 0;
+        let mut joins = BTreeSet::new();
+        for event in &outcome.history {
+            steps += 1;
+            match event {
+                HistoryEvent::ElementStarted { id, element, .. } => {
+                    elements.insert(*id, *element);
+                    started += 1;
+                    if is_join(&self.definition, *element) {
+                        joins.insert(*id);
+                    }
+                }
+                HistoryEvent::ElementEnded { id } => {
+                    let element = process.element(elements[id]);
+                    if is_join(&self.definition, elements[id]) {
+                        joins.insert(*id);
+                    }
+                    // Chosen flows that wait to be followed, if not all are chosen.
+                    let has_condition = |f: &FlowIdx| process.flow(*f).condition.is_some();
+                    let has_choice = element.default_flow.is_some()
+                        || element.outgoing.iter().any(has_condition);
+                    if has_choice && !matches!(element.behavior, Behavior::Gateway(_)) {
+                        chosen += element.outgoing.len() - 1;
+                    }
+                }
+                HistoryEvent::ExternalTaskCreated { .. } | HistoryEvent::UserTaskCreated { .. } => {
+                    begin += 1;
+                    // Its row, and at most four short texts, twice.
+                    texts += 9;
+                }
+                // The row, and at most four values and keys, twice.
+                HistoryEvent::VariableSet { .. } => texts += 10,
+                HistoryEvent::ConditionWarnings { warnings, .. }
+                | HistoryEvent::MappingWarnings { warnings, .. }
+                | HistoryEvent::FieldWarnings { warnings, .. } => {
+                    let sizes = warnings
+                        .iter()
+                        .map(|warning| 2 + warning.message.len() / 64);
+                    texts += sizes.sum::<usize>();
+                }
+                HistoryEvent::InstanceStarted(_) => texts += 1,
+                HistoryEvent::ElementCanceled { id } => {
+                    steps -= 1;
+                    // Paths can have arrived there before.
+                    if is_join(&self.definition, elements[id]) {
+                        joins.insert(*id);
+                    }
+                }
+                HistoryEvent::BoundaryCanceled { id, .. } => {
+                    steps -= 1;
+                    begin += usize::from(!self.state.elements.contains_key(id));
+                }
+                HistoryEvent::InstanceEnded | HistoryEvent::FieldNotSet { .. } => {}
+            }
+        }
+        for (id, change) in &outcome.changes.elements {
+            match change {
+                RowChange::Insert(row) if command_kind(&row.kind) == Some(2) => begin += 1,
+                RowChange::Update(_) => {
+                    joins.insert(*id);
+                }
+                _ => {}
+            }
+        }
+        for id in &joins {
+            let arrivals = |state: &InstanceState| match state.elements.get(id).map(|e| &e.kind) {
+                Some(Kind::Join { arrivals }) => Some(arrivals.len()),
+                _ => None,
+            };
+            let idx = elements[id];
+            let all = process.element(idx).incoming.len() - 1;
+            let now = arrivals(&outcome.state).unwrap_or(all);
+            begin += now - arrivals(&self.state).unwrap_or(0);
+        }
         match cause {
-            // This limit also counts chosen flows that wait to be followed, if an
-            // element has a choice.
-            Cause::TooManyElements { max }
-                if process.flows.iter().all(|flow| flow.condition.is_none())
-                    && process.elements.iter().all(|e| e.default_flow.is_none()) =>
-            {
-                assert!(started.len() > *max, "{} are not too many", started.len());
+            Cause::TooManyElements { max } => {
+                assert!(
+                    started > *max || chosen > *max,
+                    "{started} are not too many"
+                );
+                self.reached.add("checked TooManyElements");
             }
-            // The room that was needed on the way is that of the new state, if
-            // no paths were joined or canceled.
-            Cause::TooManyWaiting { max }
-                if !process.elements.iter().any(|element| {
-                    matches!(
-                        element.behavior,
-                        Behavior::Gateway(GatewayKind::Parallel)
-                            | Behavior::EndEvent(EndResult::Terminate)
-                    )
-                }) =>
-            {
-                let waiting = paths(&outcome.state);
-                assert!(waiting > *max, "{waiting} are not too many");
+            Cause::TooManyWaiting { max } => {
+                // Whatever goes on makes room for one path.
+                let most = paths(&self.state).saturating_sub(1) + begin;
+                assert!(begin > 0 && most > *max, "{most} are not too many");
+                self.reached.add("checked TooManyWaiting");
             }
-            _ => {}
+            Cause::TooMuchWritten { max } => {
+                let most = 64 * (steps + begin + texts);
+                assert!(most > *max, "{most} bytes are not too many");
+                self.reached.add("checked TooMuchWritten");
+            }
+            _ => unreachable!("not a limit"),
         }
     }
 
     fn check(&mut self, command: &Command, outcome: &Outcome, limits: &CommandLimits) {
         self.check_limits(command, outcome, limits);
+        self.check_canceled(command, outcome);
         self.follow_history(command, outcome);
         self.check_rows(outcome);
         self.check_joins(outcome);
         if !self.interrupted {
             self.check_paths(&outcome.state);
+            self.reached.add("checked paths");
         }
         if outcome.state.is_running() {
             assert_eq!(outcome.state.business_key.as_deref(), Some("key"));
         } else {
-            self.reached.add("ended");
+            if !matches!(command, Command::Cancel) {
+                self.reached.add("ended by itself");
+            }
             assert!(
                 outcome.state == InstanceState::new(INSTANCE),
                 "rows are left"
@@ -740,6 +972,81 @@ impl Checker {
         }
     }
 
+    /// Only `Cancel` and a terminate end event cancel, and then everything: each
+    /// row of the old state is named once, except the one that goes on and the
+    /// joins that were completed before.
+    fn check_canceled(&mut self, command: &Command, outcome: &Outcome) {
+        let process = self.definition.process();
+        let is_terminate = |idx: ElementIdx| {
+            let behavior = &process.element(idx).behavior;
+            matches!(behavior, Behavior::EndEvent(EndResult::Terminate))
+        };
+        let mut terminates = false;
+        let mut canceled_elements = Vec::new();
+        let mut canceled_boundaries = Vec::new();
+        let mut ended = HashSet::new();
+        for event in &outcome.history {
+            match event {
+                HistoryEvent::ElementStarted { element, .. } => {
+                    terminates |= is_terminate(*element)
+                }
+                HistoryEvent::ElementEnded { id } => {
+                    ended.insert(*id);
+                }
+                HistoryEvent::ElementCanceled { id } => canceled_elements.push(*id),
+                HistoryEvent::BoundaryCanceled { id, .. } => canceled_boundaries.push(*id),
+                _ => {}
+            }
+        }
+        // Or it waits before it.
+        let mut rows = outcome.state.elements.iter();
+        terminates |= rows
+            .any(|(id, row)| is_terminate(row.element) && !self.state.elements.contains_key(id));
+        let is_cancel = matches!(command, Command::Cancel);
+        if !is_cancel && !terminates {
+            assert!(
+                canceled_elements.is_empty() && canceled_boundaries.is_empty(),
+                "something is canceled without a reason"
+            );
+            return;
+        }
+        let goes_on = match command {
+            Command::CompleteExternalTask {
+                element_instance, ..
+            }
+            | Command::CompleteUserTask {
+                element_instance, ..
+            }
+            | Command::ContinueAsync { element_instance } => Some(*element_instance),
+            Command::Start(_) | Command::Cancel => None,
+        };
+        let times = |canceled: &[Uuid], id| canceled.iter().filter(|other| *other == id).count();
+        for (id, row) in &self.state.elements {
+            let is_boundary = command_kind(&row.kind) == Some(2);
+            let (here, there) = if is_boundary {
+                (&canceled_boundaries, &canceled_elements)
+            } else {
+                (&canceled_elements, &canceled_boundaries)
+            };
+            assert_eq!(times(there, id), 0, "canceled as something else");
+            let is_done =
+                goes_on == Some(*id) || matches!(row.kind, Kind::Join { .. }) && ended.contains(id);
+            assert_eq!(times(here, id), usize::from(!is_done), "not canceled once");
+        }
+        if !is_cancel {
+            for id in &canceled_elements {
+                let row = self.state.elements.get(id);
+                let is_join = row.is_some_and(|row| matches!(row.kind, Kind::Join { .. }));
+                let what = if is_join { "join" } else { "element" };
+                self.reached
+                    .add(format!("terminate cancels an open {what}"));
+            }
+            for _ in &canceled_boundaries {
+                self.reached.add("terminate cancels an open boundary");
+            }
+        }
+    }
+
     /// Follows the steps: every element starts once, then ends once or is
     /// canceled once, and nothing happens to it before or after.
     fn follow_history(&mut self, command: &Command, outcome: &Outcome) {
@@ -769,21 +1076,40 @@ impl Checker {
                     }
                 }
                 HistoryEvent::ElementEnded { id } => {
-                    let element = self.close(*id);
-                    *self.ended.entry(element).or_default() += 1;
+                    let idx = self.close(*id);
+                    let ended = self.ended.entry(idx).or_default();
+                    *ended += 1;
+                    let process = self.definition.process();
+                    let element = process.element(idx);
+                    if is_join(&self.definition, idx) {
+                        self.reached.add("join completed");
+                        if *ended > 1 {
+                            self.reached.add("join completed again");
+                        }
+                    }
+                    let has_condition = |f: &FlowIdx| process.flow(*f).condition.is_some();
+                    if element.outgoing.iter().any(has_condition) {
+                        self.reached.add("conditions");
+                    }
+                    if !element.io.inputs.is_empty() {
+                        self.reached.add("inputs");
+                    }
+                    if !element.io.outputs.is_empty() {
+                        self.reached.add("outputs");
+                    }
                 }
                 HistoryEvent::ElementCanceled { id } => {
                     self.close(*id);
                     self.interrupted = true;
-                    self.reached.add("canceled element");
                 }
                 HistoryEvent::BoundaryCanceled { id, element } => {
                     assert!(!self.elements.contains(id), "a boundary with a used ID");
-                    if let Some(row) = self.state.elements.get(id) {
-                        assert_eq!(row.element, *element);
+                    match self.state.elements.get(id) {
+                        Some(row) => assert_eq!(row.element, *element),
+                        // It came and went within the command.
+                        None => assert!(self.boundaries.insert(*id), "an ID is used twice"),
                     }
                     self.interrupted = true;
-                    self.reached.add("canceled boundary");
                 }
                 HistoryEvent::ConditionWarnings { id, .. }
                 | HistoryEvent::MappingWarnings { id, .. }
@@ -858,6 +1184,14 @@ impl Checker {
                 (_, Kind::Join { .. }) => assert!(is_join(&self.definition, row.element)),
                 (_, kind) => panic!("{} waits as {kind:?}", element.id),
             }
+            if !self.state.elements.contains_key(id) && command_kind(&row.kind) == Some(2) {
+                if is_join(&self.definition, row.element) {
+                    self.reached.add("boundary at a join");
+                }
+                if row.kind == (Kind::AsyncBefore { arrived_by: None }) {
+                    self.reached.add("boundary before the start");
+                }
+            }
             // A terminate end event is alone, also when it waits before it.
             if matches!(element.behavior, Behavior::EndEvent(EndResult::Terminate)) {
                 assert_eq!(state.elements.len(), 1, "terminate is not alone");
@@ -917,7 +1251,7 @@ impl Checker {
 
     /// No path is lost or made up: the paths that leave the elements are those
     /// that have arrived somewhere, and those that wait on the way.
-    fn check_paths(&self, state: &InstanceState) {
+    fn check_paths(&mut self, state: &InstanceState) {
         let process = self.definition.process();
         let count = |of: &HashMap<_, usize>, idx| of.get(&idx).copied().unwrap_or(0);
         // The rows that wait before or after an element, or at a join, by flow.
@@ -938,6 +1272,11 @@ impl Checker {
                 _ => {}
             }
         }
+        // The first path has started the process, or waits before it.
+        let at_start = |row: &ElementInstance| row.kind == Kind::AsyncBefore { arrived_by: None };
+        let waits = state.elements.values().filter(|row| at_start(row)).count();
+        let started = count(&self.started, self.definition.start());
+        assert_eq!(started + waits, 1, "the first path is lost");
         let get = |of: &HashMap<_, usize>, flow: &FlowIdx| of.get(flow).copied().unwrap_or(0);
         // Whether every path that leaves the source takes the flow.
         let always = |flow: &FlowIdx| {
@@ -949,57 +1288,130 @@ impl Checker {
                 _ => sequence_flow.condition.is_none() && source.default_flow != Some(*flow),
             }
         };
-        // How many paths have taken a flow, as its target shows it, if it does.
-        let mut taken: HashMap<FlowIdx, usize> = HashMap::new();
-        for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-            let sent = |flow: &FlowIdx| {
-                let ended = count(&self.ended, process.flow(*flow).source);
-                always(flow).then(|| ended - get(&after, flow))
-            };
+        // How many paths have arrived by a flow, or taken it, if that is known: from
+        // its target, or else from its source.
+        let mut observed: HashMap<FlowIdx, usize> = HashMap::new();
+        let mut arrived_at: HashMap<ElementIdx, usize> = HashMap::new();
+        let all = || (0..).map(ElementIdx).zip(&process.elements);
+        for (idx, element) in all().filter(|(_, element)| !element.incoming.is_empty()) {
             if is_join(&self.definition, idx) {
                 for flow in &element.incoming {
                     let arrived = count(&self.ended, idx) + get(&joined, flow) + get(&before, flow);
-                    if let Some(sent) = sent(flow) {
-                        assert_eq!(arrived, sent, "paths on {}", process.flow(*flow).id);
-                    }
-                    taken.insert(*flow, arrived + get(&after, flow));
+                    observed.insert(*flow, arrived + get(&after, flow));
                 }
-                continue;
-            }
-            if element.incoming.is_empty() {
                 continue;
             }
             let waiting: usize = element.incoming.iter().map(|f| get(&before, f)).sum();
             let arrived = count(&self.started, idx) + waiting;
-            if let Some(sent) = element.incoming.iter().map(sent).sum::<Option<usize>>() {
-                assert_eq!(arrived, sent, "paths into {}", element.id);
-            }
+            arrived_at.insert(idx, arrived);
             if let [flow] = element.incoming[..] {
-                taken.insert(flow, arrived + get(&after, &flow));
+                observed.insert(flow, arrived + get(&after, &flow));
             }
         }
-        for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-            let flows = element.outgoing.iter();
-            let flows: Option<Vec<usize>> = flows.map(|f| taken.get(f).copied()).collect();
-            let Some(flows) = flows.filter(|flows| !flows.is_empty()) else {
-                continue;
-            };
+        let ended = |flow: &FlowIdx| count(&self.ended, process.flow(*flow).source);
+        let known = |flow: &FlowIdx| match always(flow) {
+            true => Some(ended(flow)),
+            false => observed.get(flow).copied(),
+        };
+        for (flow, taken) in &observed {
+            let id = &process.flow(*flow).id;
+            if always(flow) {
+                assert_eq!(*taken, ended(flow), "paths on {id}");
+            }
+            assert!(*taken <= ended(flow), "too many paths on {id}");
+        }
+
+        // Where several flows meet without a join, only their sum is known. If one
+        // of them is a choice, this gives bounds.
+        let mut met = 0;
+        for (idx, arrived) in &arrived_at {
+            let element = process.element(*idx);
+            let (mut least, mut most) = (0, 0);
+            for flow in &element.incoming {
+                let waiting = get(&after, flow);
+                assert!(waiting <= ended(flow), "too many paths after an element");
+                least += known(flow).map_or(0, |taken| taken - waiting);
+                most += known(flow).unwrap_or_else(|| ended(flow)) - waiting;
+            }
+            assert!(
+                (least..=most).contains(arrived),
+                "{arrived} paths into {}, not {least} to {most}",
+                element.id
+            );
+            // By flows whose number of paths is not known, and so is the target.
+            met += arrived - least;
+        }
+
+        // The same from the sources: what a choice has sent to such places.
+        let (mut least, mut most) = (0, 0);
+        let mut has_unknown = false;
+        for (idx, element) in all().filter(|(_, element)| !element.outgoing.is_empty()) {
             let ended = count(&self.ended, idx);
-            let sum: usize = flows.iter().sum();
-            if matches!(element.behavior, Behavior::Gateway(GatewayKind::Exclusive)) {
-                assert_eq!(sum, ended, "an exclusive gateway takes one flow");
-            } else {
+            let is_known = |flow: &&FlowIdx| known(flow).is_some();
+            let (seen, unseen): (Vec<_>, Vec<_>) = element.outgoing.iter().partition(is_known);
+            let sum: usize = seen.iter().filter_map(&known).sum();
+            let waiting: usize = unseen.iter().map(|flow| get(&after, flow)).sum();
+            let is_exclusive =
+                matches!(element.behavior, Behavior::Gateway(GatewayKind::Exclusive));
+            if unseen.is_empty() {
+                if is_exclusive {
+                    assert_eq!(sum, ended, "an exclusive gateway takes one flow");
+                    continue;
+                }
                 assert!(sum >= ended, "{} loses a path", element.id);
                 // A path takes the default flow or others, never both.
-                let default = element.default_flow.map_or(0, |flow| taken[&flow]);
+                let default = element.default_flow.and_then(|flow| known(&flow));
                 let others = element.outgoing.iter();
                 let others = others.filter(|flow| element.default_flow != Some(**flow));
-                let most = others.map(|flow| taken[flow]).max().unwrap_or(0);
+                let most = others.filter_map(known).max().unwrap_or(0);
                 assert!(
-                    default + most <= ended,
+                    default.unwrap_or(0) + most <= ended,
                     "{} takes too many flows",
                     element.id
                 );
+                continue;
+            }
+            has_unknown = true;
+            // Every path takes at least one flow.
+            least += ended.saturating_sub(sum).saturating_sub(waiting);
+            if is_exclusive {
+                assert!(
+                    sum + waiting <= ended,
+                    "an exclusive gateway takes one flow"
+                );
+                most += ended - sum - waiting;
+            } else {
+                most += unseen.len() * ended - waiting;
+            }
+        }
+        assert!(
+            (least..=most).contains(&met),
+            "{met} paths meet behind a choice, not {least} to {most}"
+        );
+        if has_unknown && most > 0 {
+            let what = if least == most {
+                "exactly"
+            } else {
+                "with bounds"
+            };
+            self.reached
+                .add(format!("checked paths behind a choice {what}"));
+        }
+    }
+
+    /// Counts a loop once if a path has come back in it: some element has started
+    /// more often than paths can have come from outside.
+    fn count_loops(&mut self) {
+        let process = self.definition.process();
+        let count = |of: &HashMap<_, usize>, idx| of.get(&idx).copied().unwrap_or(0);
+        for (group, outside) in &self.loops {
+            let sources = outside.iter().map(|flow| process.flow(*flow).source);
+            let from_outside: usize = sources.map(|idx| count(&self.ended, idx)).sum();
+            if group
+                .iter()
+                .any(|idx| count(&self.started, *idx) > from_outside)
+            {
+                self.reached.add("loop");
             }
         }
     }
@@ -1025,7 +1437,7 @@ impl Checker {
                 if waiting.is_empty() {
                     return;
                 }
-                let (id, kind) = *index.get(&waiting);
+                let (id, kind) = *pick(*index, &waiting);
                 if let Err(cause) = self.run(&command(kind, id), limits) {
                     let possible = matches!(
                         cause,
@@ -1044,7 +1456,7 @@ impl Checker {
                 if waiting.is_empty() {
                     return;
                 }
-                let (id, kind) = *index.get(&waiting);
+                let (id, kind) = *pick(*index, &waiting);
                 let result = self.run(&command(kind.unwrap_or(0) + 1, id), limits);
                 assert!(matches!(result, Err(Cause::WrongKind { .. })), "{result:?}");
             }
@@ -1062,7 +1474,7 @@ impl Checker {
                 if used.is_empty() {
                     return;
                 }
-                let id = *index.get(&used);
+                let id = *pick(*index, &used);
                 let result = self.run(&command(usize::from(*kind), id), limits);
                 self.assert_not_found(&result, id, is_running);
             }
@@ -1127,10 +1539,10 @@ struct Case {
 
 fn case() -> impl Strategy<Value = Case> {
     (
-        any_model(),
+        prop_oneof![any_model(), tangled_model()],
         value(),
         value(),
-        prop::collection::vec(attempt(), 0..25),
+        prop::collection::vec(attempt(), 0..40),
         any::<u64>(),
     )
         .prop_map(|(model, a, b, attempts, mix)| Case {
@@ -1155,25 +1567,106 @@ fn check_case(case: &Case) -> Reached {
         assert!(!checker.state.is_running());
         return checker.reached;
     }
+    checker.reached.add("started");
+    if checker.most_paths.is_some() {
+        checker.reached.add("without loops");
+    }
     for attempt in &case.attempts {
         checker.attempt(attempt);
     }
     // Canceling needs no room.
+    checker.count_loops();
     checker.cancel(Some(&NOTHING));
     checker.reached
 }
 
-/// `PROPTEST_CASES`, or `cases`. A failing case is printed and not kept in a
-/// file.
+/// An order of commands for a process that must end.
+#[derive(Debug, Clone)]
+struct Structured {
+    model: Model,
+    parallel_depth: usize,
+    a: Small,
+    b: Small,
+    /// What goes on next, and with which variables; again from the first one if
+    /// there are too few.
+    order: Vec<(usize, Values)>,
+    mix: u64,
+}
+
+fn structured() -> impl Strategy<Value = Structured> {
+    (
+        structured_model(false),
+        number(),
+        number(),
+        prop::collection::vec((any_index(), some_values(number())), 1..30),
+        any::<u64>(),
+    )
+        .prop_map(|((model, parallel_depth), a, b, order, mix)| Structured {
+            model,
+            parallel_depth,
+            a,
+            b,
+            order,
+            mix,
+        })
+}
+
+fn check_structured(case: &Structured) -> Reached {
+    let model = &case.model;
+    let mut checker = Checker::new(model.definition(), case.mix);
+    checker
+        .run(&start(case.a, case.b), None)
+        .expect("it starts");
+    // Every node waits at most once before it and once in it, and after it once
+    // for each flow. The start event is one more.
+    let most = 2 * (model.nodes.len() + 1) + model.flows.len();
+    for (index, values) in case.order.iter().cycle().take(most) {
+        if !checker.state.is_running() {
+            break;
+        }
+        let rows = checker.state.elements.iter();
+        let waiting: Vec<_> = rows
+            .filter_map(|(id, row)| Some((*id, command_kind(&row.kind)?)))
+            .collect();
+        assert!(!waiting.is_empty(), "it is stuck");
+        if waiting.len() > 2 {
+            checker.reached.add("three wait");
+        }
+        let (id, kind) = *pick(*index, &waiting);
+        let command = command(kind, id, values, &Values::new());
+        checker.run(&command, None).expect("it goes on");
+    }
+    assert!(!checker.state.is_running(), "its work is done, but it runs");
+    match case.parallel_depth {
+        0 => {}
+        1 => checker.reached.add("parallel split"),
+        _ => checker.reached.add("nested parallel splits"),
+    }
+    checker.reached
+}
+
+/// The seed of the default run, so that every run has the same cases.
+const SEED: u64 = 88;
+
+/// `cases` with [`SEED`], or `PROPTEST_CASES` and `PROPTEST_RNG_SEED`. Prints
+/// both, as they give the same cases again; a test that passes hides it.
 fn config(cases: u32) -> ProptestConfig {
-    let config = ProptestConfig {
+    let is_set = |name| std::env::var_os(name).is_some();
+    let mut config = ProptestConfig {
         failure_persistence: None,
         ..ProptestConfig::default()
     };
-    match std::env::var_os("PROPTEST_CASES") {
-        Some(_) => config,
-        None => ProptestConfig { cases, ..config },
+    if !is_set("PROPTEST_CASES") {
+        config.cases = cases;
     }
+    if !is_set("PROPTEST_RNG_SEED") {
+        config.rng_seed = RngSeed::Fixed(SEED);
+    }
+    if let RngSeed::Fixed(seed) = config.rng_seed {
+        let cases = config.cases;
+        println!("Again: PROPTEST_RNG_SEED={seed} PROPTEST_CASES={cases}");
+    }
+    config
 }
 
 proptest! {
@@ -1186,66 +1679,85 @@ proptest! {
 
     /// Whatever the order, such a process has no error, is never stuck and ends.
     #[test]
-    fn a_structured_process_ends_when_its_work_is_done(
-        model in structured_model(),
-        (a, b) in (number(), number()),
-        order in prop::collection::vec((any::<Index>(), some_values(number())), 1..30),
-        mix in any::<u64>(),
-    ) {
-        let mut checker = Checker::new(model.definition(), mix);
-        checker.run(&start(a, b), None).expect("it starts");
-        // Every node waits at most three times: before, in and after it, there
-        // once for each flow.
-        let most = 2 * model.nodes.len() + model.flows.len();
-        for (index, values) in order.iter().cycle().take(most) {
-            if !checker.state.is_running() {
-                break;
-            }
-            let rows = checker.state.elements.iter();
-            let waiting: Vec<_> = rows
-                .filter_map(|(id, row)| Some((*id, command_kind(&row.kind)?)))
-                .collect();
-            prop_assert!(!waiting.is_empty(), "it is stuck");
-            let (id, kind) = *index.get(&waiting);
-            let command = command(kind, id, values, &Values::new());
-            checker.run(&command, None).expect("it goes on");
-        }
-        prop_assert!(!checker.state.is_running(), "its work is done, but it runs");
+    fn a_structured_process_ends_when_its_work_is_done(case in structured()) {
+        check_structured(&case);
     }
 }
 
-/// The random cases are worth something only if they get everywhere. These are
-/// always the same.
-#[test]
-fn the_random_cases_reach_everything() {
+const REACH_CASES: usize = 1_000;
+
+/// What [`REACH_CASES`] cases reach. They are always the same.
+fn reach<S: Strategy>(strategy: S, check: impl Fn(&S::Value) -> Reached) -> Reached {
     let mut runner = TestRunner::deterministic();
     let mut reached = Reached::default();
-    for _ in 0..400 {
-        let tree = case().new_tree(&mut runner).expect("a case");
-        for (what, count) in check_case(&tree.current()).0 {
+    for _ in 0..REACH_CASES {
+        let tree = strategy.new_tree(&mut runner).expect("a case");
+        for (what, count) in check(&tree.current()).0 {
             *reached.0.entry(what).or_default() += count;
         }
     }
-    for what in [
-        "went on",
-        "ended",
-        "stuck",
-        "several rounds",
-        "terminate",
-        "canceled element",
-        "canceled boundary",
-        "error AlreadyStarted",
-        "error Condition",
-        "error Mapping",
-        "error NoMatchingFlow",
-        "error NoSuchElementInstance",
-        "error NotRunning",
-        "error TooManyElements",
-        "error TooManyWaiting",
-        "error TooMuchWritten",
-        "error WrongKind",
-    ] {
-        let count = reached.0.get(what).copied().unwrap_or_default();
-        assert!(count >= 5, "{what}: {count} in {reached:?}");
+    println!("{reached:#?}");
+    reached
+}
+
+fn assert_reached(reached: &Reached, least: &[(&str, usize)]) {
+    for (what, least) in least {
+        let count = reached.0.get(*what).copied().unwrap_or_default();
+        assert!(count >= *least, "{what}: {count}, not {least}");
     }
+}
+
+/// The random cases are worth something only if they get everywhere. The numbers
+/// are about half of what they reach.
+#[test]
+fn the_random_cases_reach_everything() {
+    let least = [
+        ("started", 500),
+        ("went on", 1_500),
+        ("ended by itself", 180),
+        ("without loops", 150),
+        ("loop", 60),
+        ("boundary before the start", 70),
+        ("boundary at a join", 150),
+        ("join completed", 60),
+        ("join completed again", 12),
+        ("several rounds", 400),
+        ("stuck", 70),
+        ("terminate", 120),
+        ("terminate cancels an open boundary", 90),
+        ("terminate cancels an open element", 120),
+        ("terminate cancels an open join", 17),
+        ("conditions", 340),
+        ("inputs", 80),
+        ("outputs", 60),
+        ("checked paths", 1_800),
+        ("checked paths behind a choice exactly", 80),
+        ("checked paths behind a choice with bounds", 500),
+        ("checked TooManyElements", 40),
+        ("checked TooManyWaiting", 110),
+        ("checked TooMuchWritten", 35),
+        ("error AlreadyStarted", 110),
+        ("error Condition", 150),
+        ("error Mapping", 30),
+        ("error NoMatchingFlow", 50),
+        ("error NoSuchElementInstance", 300),
+        ("error NotRunning", 1_000),
+        ("error WrongKind", 180),
+    ];
+    assert_reached(&reach(case(), check_case), &least);
+}
+
+#[test]
+fn the_structured_cases_reach_everything() {
+    let least = [
+        ("ended by itself", REACH_CASES),
+        ("parallel split", 200),
+        ("nested parallel splits", 90),
+        ("three wait", 1_000),
+        ("join completed", 400),
+        ("boundary at a join", 700),
+        ("boundary before the start", 80),
+        ("conditions", 180),
+    ];
+    assert_reached(&reach(structured(), check_structured), &least);
 }
