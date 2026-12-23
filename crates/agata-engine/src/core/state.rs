@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use agata_feel::{Value, Variables};
 use agata_model::model::{ElementIdx, FlowIdx};
 use uuid::Uuid;
 
@@ -56,6 +57,30 @@ impl InstanceState {
     /// Whether the instance has started and not ended.
     pub fn is_running(&self) -> bool {
         !self.elements.is_empty()
+    }
+
+    /// The variables that an expression sees: those of the process instance.
+    pub(super) fn visible(&self) -> Visible<'_> {
+        Visible { state: self }
+    }
+}
+
+/// Looks up the variables of expressions, see [`InstanceState::visible`].
+pub(super) struct Visible<'a> {
+    state: &'a InstanceState,
+}
+
+impl Variables for Visible<'_> {
+    fn get(&self, name: &str) -> Option<Value> {
+        let variable = self
+            .state
+            .variables
+            .get(&(self.state.id, name.to_owned()))?;
+        Some(variable.value().clone())
+    }
+
+    fn count(&self) -> usize {
+        self.state.variables.len()
     }
 }
 

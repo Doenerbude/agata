@@ -6,7 +6,9 @@ use std::fmt;
 
 use agata_model::diagnostics::quote;
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{Behavior, BusinessRule, Element, ElementIdx, EndResult, FlowIdx};
+use agata_model::model::{
+    Behavior, BusinessRule, Element, ElementIdx, EndResult, FlowIdx, GatewayKind,
+};
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -15,7 +17,7 @@ use super::definition::Definition;
 use super::paths::Paths;
 use super::state::{InstanceState, hidden};
 use crate::Clock;
-use crate::expr::Evaluation;
+use crate::expr::{Condition, Evaluation, ExprError};
 use crate::variable::{Variable, VariableError};
 
 /// What a row or a step counts at least (ADR-0059).
@@ -121,6 +123,15 @@ pub enum Cause {
     TooManyElements { max: usize },
     #[error("the command writes more than {max} bytes")]
     TooMuchWritten { max: usize },
+    /// Only `true` and `false` are answers. The default flow is not taken.
+    #[error("the condition of the flow '{flow}' cannot be used: {error}")]
+    Condition {
+        /// The BPMN ID of the sequence flow.
+        flow: String,
+        error: ExprError,
+    },
+    #[error("no outgoing flow matches, and there is no default flow")]
+    NoMatchingFlow,
     #[error("the business key cannot be used: {0}")]
     BusinessKey(IdentifierError),
     #[error("the start user cannot be used: {0}")]
@@ -289,7 +300,7 @@ impl<'a> Run<'a> {
 
     /// Ends the element instance `id` and chooses the flows that go on.
     fn leave(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
-        let flows = self.choose_flows(idx)?;
+        let flows = self.choose_flows(idx, id)?;
         self.record(0, HistoryEvent::ElementEnded { id })?;
         let max = self.ctx.limits.max_elements;
         if !self.not_started.add(flows, max) {
@@ -298,16 +309,69 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// All flows, as long as there are no conditions.
-    fn choose_flows(&self, idx: ElementIdx) -> Result<Cow<'a, [FlowIdx]>, Cause> {
+    /// The flows to follow after the element instance `id`, as in Camunda 7
+    /// (`BpmnActivityBehavior`, `ExclusiveGatewayActivityBehavior`, 7.24.0).
+    /// The default flow is only taken if no other one matches.
+    fn choose_flows(&mut self, idx: ElementIdx, id: Uuid) -> Result<Cow<'a, [FlowIdx]>, Cause> {
         let element = self.definition.process().element(idx);
-        if element.default_flow.is_some() {
-            return Err(Cause::NotSupported("a default flow"));
+        let outgoing = element.outgoing.as_slice();
+        let default = element.default_flow;
+        let only_first = matches!(element.behavior, Behavior::Gateway(GatewayKind::Exclusive));
+        if !only_first && default.is_none() && !self.definition.has_conditions(idx) {
+            return Ok(Cow::Borrowed(outgoing));
         }
-        if self.definition.has_conditions(idx) {
-            return Err(Cause::NotSupported("a condition"));
+        let mut chosen = Vec::new();
+        for flow in outgoing {
+            if default == Some(*flow) || !self.matches(*flow, id)? {
+                continue;
+            }
+            if only_first {
+                return Ok(Cow::Borrowed(std::slice::from_ref(flow)));
+            }
+            chosen.push(*flow);
         }
-        Ok(Cow::Borrowed(&element.outgoing))
+        if chosen.is_empty() {
+            // An element without outgoing flows is done above, unless it is a
+            // gateway, which must go on.
+            return match &element.default_flow {
+                Some(flow) => Ok(Cow::Borrowed(std::slice::from_ref(flow))),
+                None => Err(Cause::NoMatchingFlow),
+            };
+        }
+        if chosen.len() == outgoing.len() {
+            return Ok(Cow::Borrowed(outgoing));
+        }
+        Ok(Cow::Owned(chosen))
+    }
+
+    /// Whether the flow has no condition or a true one, when the element
+    /// instance `id` is left.
+    fn matches(&mut self, flow: FlowIdx, id: Uuid) -> Result<bool, Cause> {
+        let sequence_flow = self.definition.process().flow(flow);
+        let Some(condition) = sequence_flow.condition else {
+            return Ok(true);
+        };
+        let Condition {
+            holds,
+            mut warnings,
+        } = self
+            .definition
+            .expressions()
+            .condition(condition, &self.state.visible(), &mut self.evaluation)
+            .map_err(|error| Cause::Condition {
+                flow: sequence_flow.id.clone(),
+                error,
+            })?;
+        if !warnings.is_empty() {
+            // A loop can keep hundreds of thousands of these lists.
+            warnings.shrink_to_fit();
+            let size = warnings
+                .iter()
+                .map(|warning| MIN_WRITTEN + warning.message.len())
+                .sum();
+            self.record(size, HistoryEvent::ConditionWarnings { id, flow, warnings })?;
+        }
+        Ok(holds)
     }
 
     /// Only for an instance that runs.
@@ -354,12 +418,16 @@ fn check_business_key(key: &str, max_len: usize) -> Result<(), IdentifierError> 
 }
 
 /// The part of `element` that cannot be executed yet, if there is one.
-/// `choose_flows` looks at its flows.
 fn unsupported(element: &Element) -> Option<&'static str> {
     let behavior = match &element.behavior {
         Behavior::StartEvent(event) => event.initiator.as_ref().map(|_| "an initiator"),
         Behavior::EndEvent(EndResult::Terminate) => Some("a terminate end event"),
-        Behavior::Gateway(_) => Some("a gateway"),
+        Behavior::Gateway(GatewayKind::Exclusive) => None,
+        Behavior::Gateway(GatewayKind::Parallel) => Some("a parallel gateway"),
+        // The parser refuses them.
+        Behavior::Gateway(GatewayKind::Inclusive | GatewayKind::EventBased) => {
+            Some("this kind of gateway")
+        }
         Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(BusinessRule::External(_)) => {
             Some("an external task")
         }
