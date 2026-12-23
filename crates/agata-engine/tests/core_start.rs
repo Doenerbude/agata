@@ -303,18 +303,6 @@ fn what_is_not_supported_yet_fails_with_its_element() {
             r#"<bpmn:endEvent id="X"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#,
             "a terminate end event",
         ),
-        (
-            r#"<bpmn:task id="X" camunda:asyncBefore="true"/>"#,
-            "an async boundary",
-        ),
-        (
-            r#"<bpmn:task id="X" camunda:asyncAfter="true"/>"#,
-            "an async boundary",
-        ),
-        (
-            r#"<bpmn:userTask id="X" camunda:asyncBefore="true"/>"#,
-            "an async boundary",
-        ),
     ] {
         let definition = definition(&format!("{S}{element}{}", flows("S>X")));
         let error = start(&definition).expect_err(element);
