@@ -4,8 +4,32 @@ mod common;
 
 use std::panic::AssertUnwindSafe;
 
-use common::{plain_connection, register, remove, schema_exists, with_schema};
+use common::{
+    is_test_database, is_test_schema, plain_connection, register, remove, schema_exists,
+    with_schema,
+};
 use sqlx::{AssertSqlSafe, Connection, Executor};
+
+#[test]
+fn only_names_of_tests_are_accepted() {
+    for name in ["agata_test", "agata_test_107", "test", "my-test"] {
+        assert!(is_test_database(name), "{name}");
+    }
+    for name in ["agata", "contest", "latest", "agata_testing", ""] {
+        assert!(!is_test_database(name), "{name}");
+    }
+    assert!(is_test_schema("test_01a2"));
+    for name in [
+        "agata",
+        "public",
+        "test_",
+        "test",
+        "test_a\"; DROP",
+        "test_A",
+    ] {
+        assert!(!is_test_schema(name), "{name}");
+    }
+}
 
 async fn create(schema: &str) {
     let mut connection = plain_connection().await;

@@ -61,7 +61,7 @@ One problem = one issue = one pull request. Create the issue first, unless it ex
 4. **Open a pull request**: `git push -u origin HEAD && gh pr create --base dev`, with `Closes #<n>` in the body. GitHub then closes the issue on merge.
 5. **Merge** when CI is green: `gh pr merge --squash --delete-branch`. Only squash merges are allowed: one pull request becomes one commit, so its title must describe the whole change.
 
-**Tests with PostgreSQL** are in files `pg_*.rs` and marked `#[ignore]`, so `cargo test` needs no database. `scripts/test-pg.sh` runs them in the database that `AGATA_TEST_DATABASE_URL` names. There is no default, and the database `agata` is refused. Use a database that is only for tests: each test creates a schema of its own and drops it, and one test changes defaults of the database for a moment. CI uses PostgreSQL 15 and 17.
+**Tests with PostgreSQL** are in files `pg_*.rs` and marked `#[ignore]`, so `cargo test` needs no database. `scripts/test-pg.sh` runs them in the database that `AGATA_TEST_DATABASE_URL` names. There is no default, and the name of the database must contain the word `test`. Use a database that is only for tests: each test creates a schema of its own and drops it, and one test changes defaults of the database (`ALTER DATABASE … SET`). It resets them at the end but does not restore them, so values of your own are lost. CI uses PostgreSQL 15 and 17.
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --wait postgres
