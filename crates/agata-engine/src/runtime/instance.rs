@@ -493,6 +493,12 @@ impl Sizes {
     }
 }
 
+/// What a command reserves before it writes; public only for tests.
+#[doc(hidden)]
+pub fn writing_memory(outcome: &Outcome) -> usize {
+    Sizes::new(outcome).writing_memory()
+}
+
 /// The bytes of all rows that [`store`] sends, with [`ROW`] for each.
 fn written(changes: &Changes) -> usize {
     /// More than the columns and lists of a row without its texts and JSON.

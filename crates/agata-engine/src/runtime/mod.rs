@@ -21,6 +21,8 @@ pub use deployment::{
     DeployError, Deployed, DeployedDefinition, DeploymentOptions, Deployments, FileDiagnostics,
     ModelFile, NewDeployment,
 };
+#[doc(hidden)]
+pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };

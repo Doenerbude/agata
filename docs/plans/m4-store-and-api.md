@@ -81,7 +81,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`) |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition |
 
-- **Hot tables** (`process_instance`, `job`, `external_task`) get, in a migration of feature 6, a lower `fillfactor` and an earlier autovacuum; the values are measured in feature 6. `lock_expires_at` gets no index, so changing a lock stays cheap.
+- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so they keep the defaults until feature 12 has measured longer ones. `lock_expires_at` gets no index, so changing a lock stays cheap.
 - Each list of the API has an index for the filters that it offers, and for no others.
 - The core counts the length of the ID of the flow for each token at a join, and at least 64 bytes, because the row has these IDs.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
@@ -115,6 +115,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Database slots for commands | 12, of these 8 for jobs | wait, within the deadline |
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
 | Loaded variables, answers with variables included | 64 MiB | wait, within the deadline |
+| Writing variables | 64 MiB, the same setting | wait, up to 40 s |
 | Requests being read | 32 MiB | `503` |
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls | 1,000 | `503` with `Retry-After` |
@@ -122,13 +123,14 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Other limit | Default | Exceeded |
 |---|---|---|
 | Variables of one instance when a command ends, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
+| Memory for loading one instance afterwards | the budget for loaded variables | the same. With 64 MiB, this is the limit that is reached first, at about 6 MiB of plain text |
 | One request | 16 MiB | `413` |
 | One answer with variables, counted as the bytes that are written | 16 MiB | fewer entries |
 | Entries per page, tasks per fetch | 100 | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 
 - The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).
-- The other 8 connections serve reads, fetching and acquiring. All limits can be changed; more slots than connections, or a budget below the limit for one instance, is an error at startup.
+- The other 8 connections serve reads, fetching and acquiring. All limits can be changed; more slots than connections is an error at startup.
 - `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
 - `statement_timeout` counts for each statement, so the command shell (feature 6) needs a total time limit of its own.
 - `LISTEN` and these settings need a direct connection or a pooler in session mode, not PgBouncer in transaction mode. After `LISTEN` has reconnected, the node polls once.
@@ -260,6 +262,29 @@ Start, complete both kinds of tasks, cancel.
 - a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
 - **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
 - compiling a deployment and loading a definition count in the computing slots
+
+Done in #112. `Engine::commands` starts, completes and cancels; the server has no endpoint and no settings for it yet. For later features:
+- Feature 7 writes the history in the statement of `store_sized`, and counts it in `Sizes::written`.
+- Feature 8 has to count the variables of a request: a command shares them, but does not reserve memory for them.
+- Feature 9 locks the external task in `Node::prepare`, right after the instance, and checks its worker. Until then, `complete_external_task` checks nobody. Feature 10 does the same for a job, and gives `ContinueAsync` a method.
+- `CommandError::Busy` and `NotCompiled` put a job back without an attempt.
+- While it computes, a command can use more memory than it has reserved. The limit for that is `max_written` in each computing slot.
+- **A machine with 256 MB:** loading and writing can take 64 MiB each at the worst moment, and the cached definitions 64 MiB. That fits only without the 32 MiB for requests of feature 8, so such a machine should set the memory for commands to 32 MiB, which allows about 3 MiB of plain text in each instance.
+
+**Measured** with `examples/measure.rs`, release build, a small machine with 2 cores and PostgreSQL 17 on the same one, 5 small variables, 15 s for each number. This says nothing about NFR-1, which has 8 cores and PostgreSQL on another machine; the program says how to run it there.
+
+| 32 callers | instances/s | commands/s | median, p99 |
+|---|---|---|---|
+| only starts | 320 to 334 | the same | 90 ms, 200 to 230 ms |
+| three external tasks each | 73 to 79 | 293 to 316 | 90 ms, 210 to 270 ms |
+| three tasks, `plan_cache_mode = force_generic_plan`, one run | 101 | 402 | 72 ms, 161 ms |
+
+One completion alone: connection 0.3 to 0.4 ms, `BEGIN` 0.2 to 0.3, lock 0.3 to 0.4, load 0.4 to 0.5, core 0.02, write 2.0 to 3.1, `COMMIT` 0.5 to 0.8. The three tasks include one query for each task, in place of the worker that fetches it.
+
+- **What limits it is the statement that writes**, not the disk: `synchronous_commit = off` changes nothing. At this cost, 4,000 commands per second are out of reach.
+- **Proposal, not done here:** generic plans for this statement (a third more commands in the run above); leave out the parts of it that have no rows; measure again on two machines before feature 8. `sqlx` also sends a `ping` whenever a connection is taken and given back, which can go for commands.
+- A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them. Longer runs belong to feature 12.
+- Not measured: `lz4` for large values.
 
 ### Feature 7: history (ADR-0070, HIS-2)
 - the history of the random processes gives the same elements and end states as `Outcome::history`
