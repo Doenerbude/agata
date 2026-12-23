@@ -89,13 +89,12 @@ async fn run_server(config: &Path, serving: bool) -> anyhow::Result<ExitCode> {
 
 async fn migrate(cfg: &Config) -> anyhow::Result<()> {
     let engine_cfg = cfg.engine();
-    let pool = agata_store_pg::connect(&agata_store_pg::StoreConfig {
+    agata_store_pg::migrate(&agata_store_pg::StoreConfig {
         database_url: engine_cfg.database_url,
-        schema: engine_cfg.schema.clone(),
-        max_connections: 2,
+        schema: engine_cfg.schema,
+        max_connections: engine_cfg.max_connections,
     })
     .await?;
-    agata_store_pg::migrate(&pool, &engine_cfg.schema).await?;
     Ok(())
 }
 

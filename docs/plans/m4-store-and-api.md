@@ -79,6 +79,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 - The core counts at least 64 bytes for each token at a join, but an ID can be 255 bytes long. It will count the length of the ID.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
 - **Migrations** run on a connection of their own without `statement_timeout`. Creating the schema happens under the same lock.
+- Before the first migration that changes a table with data: a short `lock_timeout` for its DDL, with repetition, so that waiting for the table does not block others.
 - `jiff-sqlx` maps `timestamptz`. PostgreSQL keeps microseconds; nanoseconds are cut off.
 
 ### 2.5 Jobs (ADR-0066)
@@ -120,6 +121,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 
 - The other 8 connections serve reads, fetching and acquiring. All limits can be changed; more slots than connections, or a budget below the limit for one instance, is an error at startup.
 - `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
+- `statement_timeout` counts for each statement, so the command shell (feature 6) needs a total time limit of its own.
 - `LISTEN` and these settings need a direct connection or a pooler in session mode, not PgBouncer in transaction mode. After `LISTEN` has reconnected, the node polls once.
 
 ### 2.8 REST API (ADR-0068)

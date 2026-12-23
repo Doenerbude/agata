@@ -53,12 +53,23 @@ One problem = one issue = one pull request. Create the issue first, unless it ex
    cargo fmt --all --check
    cargo clippy --workspace --all-targets --locked -- -D warnings
    cargo test --workspace --locked
+   scripts/test-pg.sh                       # if SQL, migrations or locking changed, see below
    cargo deny check && cargo audit          # if dependencies changed
    cd web && npm run lint && npm run build  # if web/ changed
    ```
 
 4. **Open a pull request**: `git push -u origin HEAD && gh pr create --base dev`, with `Closes #<n>` in the body. GitHub then closes the issue on merge.
 5. **Merge** when CI is green: `gh pr merge --squash --delete-branch`. Only squash merges are allowed: one pull request becomes one commit, so its title must describe the whole change.
+
+**Tests with PostgreSQL** are in files `pg_*.rs` and marked `#[ignore]`, so `cargo test` needs no database. `scripts/test-pg.sh` runs them in the database that `AGATA_TEST_DATABASE_URL` names. There is no default, and the name of the database must contain the word `test`. Use a database that is only for tests: each test creates a schema of its own and drops it, and one test changes defaults of the database (`ALTER DATABASE … SET`). It resets them at the end but does not restore them, so values of your own are lost. CI uses PostgreSQL 15 and 17.
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --wait postgres
+docker compose -f deploy/docker-compose.yml exec postgres createdb -U agata agata_test   # once
+export AGATA_TEST_DATABASE_URL=postgres://agata:agata@localhost:5432/agata_test
+scripts/test-pg.sh             # all of them
+scripts/test-pg.sh migration   # only tests with this in their name
+```
 
 If `dev` moved in the meantime, run `git fetch && git merge origin/dev` on your branch and push again.
 
