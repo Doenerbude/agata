@@ -8,6 +8,7 @@
 //!
 //! Time and IDs come from [`Ctx`], so the same input gives the same result.
 
+mod boundaries;
 mod changes;
 mod definition;
 mod execute;

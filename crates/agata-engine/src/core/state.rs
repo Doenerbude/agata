@@ -108,15 +108,17 @@ pub struct ElementInstance {
 /// What an element waits for, with what it needs to go on. For a task that is
 /// nothing: its fields are only in the [`Changes`](super::Changes).
 ///
-/// The core creates only tasks so far.
+/// The core creates no joins so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
-    /// The boundary of `asyncBefore`.
+    /// The boundary of `asyncBefore`. The element has not started: it gets an ID
+    /// of its own when it does.
     AsyncBefore {
         /// The flow the path came by; `None` at the start of the process.
         arrived_by: Option<FlowIdx>,
     },
-    /// The boundary of `asyncAfter`, once for each chosen flow.
+    /// The boundary of `asyncAfter`, once for each chosen flow. The element has
+    /// ended.
     AsyncAfter {
         /// The flow to take; `None` if the element has no outgoing flow.
         flow: Option<FlowIdx>,
