@@ -179,7 +179,8 @@ Measured limits (#42), with `cargo run --release -p agata-feel --example bench -
 - Patterns take up to about 0.45 s, mostly for compiling them again and again.
 - Compiling: of the longest allowed expressions that were measured, the slowest takes about 45 ms, also one that reaches the limit for names.
 - Memory: among the measured cases, a value of the greatest weight takes up to about 36 MiB, and an evaluation that keeps as many of them as its steps allow up to about 150 MiB.
-- `distinct values` and `union` reach the step limit at about 1,410 different numbers, or 230 different texts of 36 characters. That is enough for the lists of a form or an order, not for bulk data; `max_steps` can be raised.
+- Comparing two texts costs its step and one per 64 bytes of the shorter one (#70, one per byte before). `=` of texts with different lengths reads no bytes and costs only its step. The slowest measured case with texts takes 0.17 s: comparing two lists of 200,000 contexts with a UUID each, scattered in memory (group `texts`).
+- `distinct values` and `union` reach the step limit at about 1,410 different numbers or texts of up to 63 bytes, such as UUIDs, and at about 700 texts of 200 bytes. `union` of a list with itself takes 999 of them, because every value is searched twice. That is enough for lists of IDs in a form or an order, not for bulk data; `max_steps` can be raised.
 
 Tests:
 - TCK 0001, 0012, 0013 (expected failure), 0050–0063, 0067–0070, 0080–0084, 0094–0098, 1100–1111, 1140–1147, 1155, 1156

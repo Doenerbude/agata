@@ -54,3 +54,7 @@ How the pattern functions apply the decision above:
 ## Note (2026-12-23, #42)
 
 The defaults are measured, and none changed. On a virtual server with 2 cores, none of almost 600 measured cases took more than about 0.75 s at `max_steps` in a release build. These are samples, not a proof. To get there, the prices of the number operators follow their measured cost: `+`, `-` and `*` of two numbers cost one step more than other operators, `/` 10 more (30 before, because quotients are computed faster now) and `**` 6 for each bit of a whole exponent (4 before). Finding a key or a variable depends on the size of the context and costs the same everywhere: a step per 4 comparisons of the search, and in each comparison one per 64 bytes of the key. An expression close to the limit can therefore reach it earlier. Numbers and method: `docs/plans/m2-feel.md`, "Measured limits".
+
+## Note (2026-12-23, #70)
+
+Comparing two texts costs its step and one more per 64 bytes of the shorter text, as for names and keys, instead of one per byte. Two texts of different lengths are different without being read, so `=` costs only its step for them. The price of a byte was far above its measured cost, and it stopped `distinct values` at about 230 UUIDs; now it takes about 1,410. The measured cases stay below 1 s at `max_steps`. Functions that search or build texts still pay per byte.
