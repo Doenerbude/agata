@@ -41,7 +41,7 @@ pub enum DefinitionError {
     #[error("the process has expressions with mistakes")]
     Expressions(Vec<Diagnostic>),
     /// [`MAX_STORED_DEPTH`] is the most: other nodes could not load such a
-    /// variable.
+    /// variable. Only for a new process; a deployed one still loads.
     #[error("the limit max_value_depth is {0}, but at most {MAX_STORED_DEPTH} is possible")]
     MaxValueDepth(u32),
     /// Not possible for a process that comes from the parser.
@@ -76,13 +76,13 @@ impl Definition {
     }
 
     /// A process that was deployed earlier, with the translation of each
-    /// expression from JUEL. Mistakes in expressions are only reported.
+    /// expression from JUEL. Mistakes in expressions are only reported, and a
+    /// `max_value_depth` that is too high counts as the highest possible one.
     pub(super) fn load(
         process: CompiledProcess,
         translations: &[Option<String>],
         options: ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
-        check_depth(&options)?;
         let start = check(&process)?;
         let (expressions, diagnostics) = load_expressions(&process, translations, &options);
         let definition = Self::with(process, expressions, options, start);
