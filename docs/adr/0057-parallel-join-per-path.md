@@ -13,7 +13,7 @@ A second problem is common: an exclusive gateway splits and a parallel gateway j
 ## Decision
 
 1. A parallel join needs one token on each incoming flow, as BPMN defines it. Further tokens on the same flow wait for the next round.
-2. If nothing but waiting joins is left in an instance, nothing can ever move it. The core reports this with the effect `Stuck`, naming the joins and the missing flows. It becomes an incident in M6.
+2. If nothing but waiting joins is left in an instance, nothing can ever move it. The core reports this as `Stuck`, naming the joins and the missing flows. It becomes an incident in M6. With subprocesses (M5), the same rule applies to each scope.
 
 ## Consequences
 
