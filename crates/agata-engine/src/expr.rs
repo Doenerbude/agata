@@ -54,7 +54,7 @@ pub struct ExprOptions {
     /// [`Limits::max_value_weight`] with numbers written out; 16 MiB by
     /// default (ADR-0048). Shared parts count every time.
     pub max_variable_size: usize,
-    /// Whether JUEL that has no safe translation to FEEL is an error instead of
+    /// Whether JUEL without a safe translation to FEEL is an error instead of
     /// a warning; off by default (ADR-0039).
     pub strict_expressions: bool,
 }
@@ -84,9 +84,11 @@ pub enum CompiledExpression {
     /// JUEL as FEEL (ADR-0039). Its text is for people, such as in a migration
     /// report. It contains strings of the model, so escape it where it is shown.
     Juel(juel::Translation),
-    /// JUEL without a translation: `juel-untranslatable` was reported, or
-    /// [`ExprOptions::max_total_source`] was reached.
+    /// JUEL without a safe translation; `juel-untranslatable` was reported.
     NotTranslated,
+    /// FEEL or JUEL that was not checked, because
+    /// [`ExprOptions::max_total_source`] was reached.
+    Skipped,
     /// An expression with a mistake; [`compile_expressions`] reported it.
     Failed,
 }
@@ -156,6 +158,9 @@ pub enum ExprError {
     /// JUEL without a translation to FEEL (ADR-0039).
     #[error("the JUEL expression has no translation to FEEL")]
     NotTranslated,
+    /// [`ExprOptions::max_total_source`] was reached before the expression.
+    #[error("the expression was not compiled, because the expressions are too long in total")]
+    Skipped,
     /// An operation of a JUEL expression has no result (ADR-0053). The kind is
     /// [`WarningKind::UnknownVariable`] for a variable that does not exist. The
     /// other warnings of the evaluation are not kept.
@@ -455,6 +460,7 @@ impl CompiledExpressions {
                 })
             }
             CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
+            CompiledExpression::Skipped => Err(ExprError::Skipped),
             CompiledExpression::Failed => Err(ExprError::NotCompiled),
         }
     }
@@ -604,7 +610,7 @@ impl<'a> Compiler<'a> {
 
     fn feel(&mut self, process: &CompiledProcess, expression: &Expression) -> CompiledExpression {
         if !self.charge(process, expression, expression.source.len()) {
-            return CompiledExpression::Failed;
+            return CompiledExpression::Skipped;
         }
         match agata_feel::compile(&expression.source, &self.names, &self.options.limits) {
             Ok(compiled) => CompiledExpression::Feel(compiled),
@@ -624,12 +630,12 @@ impl<'a> Compiler<'a> {
 
     fn juel(&mut self, process: &CompiledProcess, expression: &Expression) -> CompiledExpression {
         if !self.charge(process, expression, expression.source.len()) {
-            return CompiledExpression::NotTranslated;
+            return CompiledExpression::Skipped;
         }
         match juel::translate(&expression.source, &self.options.limits) {
             Ok(translation) => {
                 if !self.charge(process, expression, translation.feel.len()) {
-                    return CompiledExpression::NotTranslated;
+                    return CompiledExpression::Skipped;
                 }
                 if translation.formats_text {
                     self.report.add(
@@ -643,6 +649,10 @@ impl<'a> Compiler<'a> {
                 CompiledExpression::Juel(translation)
             }
             Err(error) => {
+                // This expression was checked, so the next one reports the limit.
+                self.source_left = self
+                    .source_left
+                    .map(|left| left.saturating_sub(error.written));
                 let (severity, code, entry) = self.untranslated(error.reason);
                 let message = match error.reason {
                     juel::Reason::Internal => format!("a mistake in Agata: {}", error.message),
@@ -659,9 +669,12 @@ impl<'a> Compiler<'a> {
     /// How to report JUEL without a translation, and its entry in the table.
     /// Syntax errors and limits do not depend on the options (ADR-0054).
     fn untranslated(&self, reason: juel::Reason) -> (Severity, Code, CompiledExpression) {
-        let untranslatable = Code::JuelUntranslatable;
         match reason {
-            juel::Reason::Syntax => (Severity::Error, untranslatable, CompiledExpression::Failed),
+            juel::Reason::Syntax => (
+                Severity::Error,
+                Code::JuelSyntax,
+                CompiledExpression::Failed,
+            ),
             juel::Reason::Limit => (Severity::Error, Code::FeelLimit, CompiledExpression::Failed),
             _ => {
                 let severity = if self.options.strict_expressions {
@@ -669,7 +682,11 @@ impl<'a> Compiler<'a> {
                 } else {
                     Severity::Warning
                 };
-                (severity, untranslatable, CompiledExpression::NotTranslated)
+                (
+                    severity,
+                    Code::JuelUntranslatable,
+                    CompiledExpression::NotTranslated,
+                )
             }
         }
     }
@@ -683,7 +700,7 @@ impl<'a> Compiler<'a> {
         self.source_left = left.checked_sub(bytes);
         if self.source_left.is_none() {
             let message = format!(
-                "the expressions, with JUEL also as FEEL, are longer than {} bytes in total",
+                "the expressions and their translations exceed {} bytes in total: this one and the rest are not checked",
                 self.options.max_total_source
             );
             let kind = (Severity::Error, Code::FeelLimit);

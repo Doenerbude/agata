@@ -190,8 +190,8 @@ fn total_source_of_a_process_is_limited() {
     assert_eq!(found[0].element_id.as_deref(), Some("C"));
     let entry = |i| table.get(agata_model::expr::ExprId(i));
     assert!(matches!(entry(1), Some(CompiledExpression::Feel(_))));
-    assert!(matches!(entry(2), Some(CompiledExpression::Failed)));
-    assert!(matches!(entry(3), Some(CompiledExpression::Failed)));
+    assert!(matches!(entry(2), Some(CompiledExpression::Skipped)));
+    assert!(matches!(entry(3), Some(CompiledExpression::Skipped)));
     assert!(matches!(entry(4), Some(CompiledExpression::Literal(_))));
 }
 

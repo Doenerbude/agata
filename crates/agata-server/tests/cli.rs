@@ -223,14 +223,14 @@ fn check_says_what_it_did_not_check() {
     assert_eq!((code, stderr), (0, ""));
     let first = "warning[juel-untranslatable] at 5:48 (element 'T0'): ";
     assert!(stdout.starts_with(first), "{stdout}");
-    let end = "checked mixed.bpmn: 0 errors, 2 warnings, 1 JUEL expression not checked\n";
+    let end = "checked mixed.bpmn: 0 errors, 2 warnings, 1 JUEL expression not translated\n";
     assert!(stdout.ends_with(&(rest.to_owned() + end)), "{stdout}");
 
     let output = check(&["mixed.bpmn", "--strict-expressions"]);
     let (code, stdout, _) = parts(&output);
     assert_eq!(code, 1);
     assert!(stdout.starts_with("error[juel-untranslatable]"), "{stdout}");
-    let end = "checked mixed.bpmn: 1 error, 1 warning, 1 JUEL expression not checked\n";
+    let end = "checked mixed.bpmn: 1 error, 1 warning, 1 JUEL expression not translated\n";
     assert!(stdout.ends_with(&(rest.to_owned() + end)), "{stdout}");
 
     let report = |args: &[&str]| -> (i32, Value) {
@@ -249,7 +249,51 @@ fn check_says_what_it_did_not_check() {
 
     let (code, json) = report(&["--json", "broken.bpmn"]);
     assert_eq!((code, &json["unchecked"]), (1, &json!(0)));
+    assert_eq!(json["problems"][0]["code"], "juel-syntax");
     assert_eq!(json["problems"][0]["severity"], "error");
+}
+
+/// NFR-15: `unchecked` keeps counting only JUEL (ADR-0050). The text names all
+/// expressions behind the limit.
+#[test]
+fn check_says_what_is_behind_the_limit() {
+    let feel = format!("=\"{}\"", "a".repeat(60_000)).replace('"', "&quot;");
+    let mut sources = vec!["${f()}"];
+    sources.extend(vec![feel.as_str(); 18]);
+    sources.push("${id}");
+    let tasks: String = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            format!(
+                "<bpmn:userTask id=\"T{i}\" agata:assignee=\"{source}\"/>\n\
+                 <bpmn:sequenceFlow id=\"F{i}\" sourceRef=\"S\" targetRef=\"T{i}\"/>\n"
+            )
+        })
+        .collect();
+    let content = model(&tasks).replace("targetRef=\"T\"", "targetRef=\"T0\"");
+    let path = file("behind", "behind.bpmn", content);
+    let output = agata()
+        .current_dir(dir("behind"))
+        .args(["check", "behind.bpmn"])
+        .output()
+        .unwrap();
+    let (code, stdout, _) = parts(&output);
+    assert_eq!(code, 1);
+    let end = "note: 1 JUEL expression has no translation to FEEL and fails when it is evaluated\n\
+         note: 2 expressions were not checked, because the model has too much text in expressions\n\
+         checked behind.bpmn: 1 error, 1 warning, \
+         1 JUEL expression not translated, 2 expressions not checked\n";
+    assert!(stdout.ends_with(end), "{stdout}");
+    let output = agata()
+        .args(["check", "--json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_str(parts(&output).1).unwrap();
+    // The call and `${id}`, but not the skipped FEEL.
+    assert_eq!(json["unchecked"], 2);
+    assert_eq!(json["problems"][1]["code"], "feel-limit");
 }
 
 #[test]
