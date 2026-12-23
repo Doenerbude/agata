@@ -219,14 +219,18 @@ The migration of section 2.4; loading, and the combined statement for changes. L
 - several rounds of one join, arrivals in order; boundaries with and without a flow; all fields of both tasks
 - a finished or canceled instance leaves no row in any runtime table
 - **a `Cancel` of 10,000 waiting elements among 100,000 other instances** uses an index for every table
-- damaged rows: unknown element, flow, kind, type, arrivals that do not fit
-- `Cancel` needs no variables, and works with a damaged variable and with one deeper than the limit of the node
+- damaged rows: unknown element, flow, kind, type, arrivals that do not fit, a value where the kind has none
+- `Cancel` needs no variables, and works with every damaged row and with a variable deeper than the limit of the node
+- one plan for all numbers of rows reads each list of changes once, also in a large instance
 - the memory for loading, with texts that JSON writes longer than they count
 
 Done in #110. Loading and writing are one statement each. A write also checks that it has changed as many rows as expected. For feature 6:
 - The budget counts `loading_memory`, which is several times the size of the variables. Its default and the one for the variables of an instance have to be chosen together.
 - Dropping a `Transaction` of `sqlx` frees the lock only when the connection is used again, so the shell has to roll back explicitly.
 - Names of tasks are not stored yet: the core does not evaluate them.
+- What can be stored can be loaded again: a command fails if `loading_memory` of the new sizes is above a maximum, which is not above the budget.
+- Writing needs a known amount of memory, too, reserved before `store`.
+- Each command computes the length of all its variables as JSON: measure it. Also measure `lz4` for large values, but do not require it.
 
 ### Feature 5: deployment and cache (DEP-1, DEP-2, DEP-3, DEP-6)
 - several files and processes; one with an error stores nothing and reports every diagnostic; limits for a whole document
@@ -235,6 +239,7 @@ Done in #110. Loading and writing are one statement each. A write also checks th
 - the cache: loaded once under load, its limit in estimated memory, a definition larger than the cache (used, but not kept)
 - an inclusive or event-based gateway, also from a parser that would accept it
 - a stored definition with an expression that this node cannot compile: it is loaded and cached, and the log names the definition and the element once
+- a definition with a tenant is refused until tenants exist, because nothing writes `tenant_id` before
 - a stored definition that cannot be loaded, also because of an unknown time zone: other definitions still work
 
 ### Feature 6: command shell and first measurement (ADR-0064, NFR-1, NFR-3)

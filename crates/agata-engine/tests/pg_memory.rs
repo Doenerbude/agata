@@ -13,9 +13,10 @@ use std::collections::BTreeMap;
 use agata_engine::core::{Command, InstanceState, Start};
 use agata_engine::runtime::{load, lock, store};
 use agata_engine::variable::{Variable, VariableValue as V};
-use agata_store_pg::{connect, migrate};
+use agata_store_pg::{StoreConfig, connect, migrate};
 use common::{INSTANCE, definition, run};
 use database::with_schema;
+use sqlx::Connection;
 use uuid::Uuid;
 
 struct Counting;
@@ -120,6 +121,10 @@ fn shapes() -> Vec<(&'static str, Vec<V>)> {
 async fn loading_takes_at_most_the_memory_that_is_known_before() {
     with_schema(async |config| {
         migrate(&config).await.expect("the tables");
+        let config = StoreConfig {
+            max_connections: 1,
+            ..config
+        };
         let pool = connect(&config).await.expect("a pool");
         sqlx::raw_sql(
             "INSERT INTO deployment (id, name) VALUES (gen_random_uuid(), 'd');
@@ -160,20 +165,21 @@ async fn loading_takes_at_most_the_memory_that_is_known_before() {
             transaction.commit().await.expect("a commit");
             drop(outcome);
 
-            // A new connection has no large buffers yet.
-            let mut connection = pool.acquire().await.expect("a connection").detach();
-            let instance = lock(&mut connection, INSTANCE)
+            // The only one, so its buffers are small again.
+            let mut connection = pool.acquire().await.expect("a connection");
+            let mut transaction = connection.begin().await.expect("a transaction");
+            let instance = lock(&mut transaction, INSTANCE)
                 .await
                 .expect("no error")
                 .expect("an instance");
             let known = instance.loading_memory().expect("known");
             let before = USED.get();
             MOST.set(before);
-            let state = load(&mut connection, &instance, &definition)
+            let state = load(&mut transaction, &instance, &definition)
                 .await
                 .expect("loaded");
             let most = usize::try_from(MOST.get() - before).expect("more than before");
-            let kept = usize::try_from(USED.get() - before).expect("more than before");
+            let kept = USED.get() - before;
             println!(
                 "{name}: counts {size}, known {known}, most {most} ({} %), kept {kept} ({:.2} times)",
                 most * 100 / known,
@@ -183,13 +189,50 @@ async fn loading_takes_at_most_the_memory_that_is_known_before() {
                 wrong.push(name);
             }
             drop(state);
+            transaction.rollback().await.expect("a rollback");
             sqlx::query("DELETE FROM process_instance")
-                .execute(&pool)
+                .execute(&mut *connection)
                 .await
                 .expect("deleted");
         }
         pool.close().await;
         assert_eq!(wrong, [""; 0]);
+    })
+    .await;
+}
+
+/// The buffers of a connection grow with the largest value and would keep that
+/// size for as long as the connection lives.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_connection_gives_its_buffers_back_with_itself() {
+    with_schema(async |config| {
+        let config = StoreConfig {
+            max_connections: 1,
+            ..config
+        };
+        let pool = connect(&config).await.expect("a pool");
+        let large = "x".repeat(4 << 20);
+        // The first time also fills the caches of the connection.
+        for _ in 0..2 {
+            let before = USED.get();
+            for (sent, wanted) in [(large.as_str(), 1), ("x", 4 << 20)] {
+                let mut connection = pool.acquire().await.expect("a connection");
+                let received: String = sqlx::query_scalar("SELECT repeat(left($1, 1), $2)")
+                    .bind(sent)
+                    .bind(wanted)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .expect("a text");
+                assert_eq!(received.len(), usize::try_from(wanted).expect("a length"));
+                drop((received, connection));
+                // It is the only one, so this waits until it is back.
+                drop(pool.acquire().await.expect("a connection"));
+                let kept = USED.get() - before;
+                assert!(kept < 256 * 1024, "{kept} bytes are kept");
+            }
+        }
+        pool.close().await;
     })
     .await;
 }

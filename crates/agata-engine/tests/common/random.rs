@@ -1536,7 +1536,7 @@ fn assert_same(one: &Result<Outcome, Cause>, other: &Result<Outcome, Cause>, mes
 
 // ---- Cases ----
 
-const NOTHING: CommandLimits = CommandLimits {
+pub const NOTHING: CommandLimits = CommandLimits {
     max_elements: 0,
     max_written: 0,
     max_waiting: 0,

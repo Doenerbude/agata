@@ -28,12 +28,19 @@ use agata_store_pg::{Pool, StoreConfig, StoreError};
 
 pub use clock::{Clock, SystemClock};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum EngineError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+/// Only the message, as for [`StoreError`].
+impl fmt::Debug for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EngineError({self})")
+    }
 }
 
 #[derive(Clone)]

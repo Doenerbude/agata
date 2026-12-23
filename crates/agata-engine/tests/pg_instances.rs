@@ -6,20 +6,29 @@ mod database;
 #[path = "common/random.rs"]
 mod random;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use agata_engine::core::{
-    Command, CommandLimits, Definition, ElementInstance, Field, HistoryEvent, InstanceState, Kind,
-    Outcome, RowChange, Start,
+    Changes, Command, Ctx, Definition, ElementInstance, Field, Form, FormBinding, HistoryEvent,
+    InstanceState, Kind, Outcome, RowChange, Start,
 };
-use agata_engine::runtime::{LockedInstance, RuntimeError, load, load_to_cancel, lock, store};
+use agata_engine::runtime::{
+    LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
+};
 use agata_engine::variable::{MAX_STORED_DEPTH, Variable, VariableValue};
-use agata_store_pg::{Pool, StoreConfig, connect, instance::DELETE, migrate};
-use common::{INSTANCE, definition, flows, run, run_with};
+use agata_store_pg::{
+    Pool, StoreConfig, StoreError, connect,
+    instance::{DELETE, WRITE},
+    migrate,
+};
+use common::{INSTANCE, OnceClock, definition, flows, run, run_with};
 use database::{with_options, with_schema};
 use proptest::strategy::Strategy;
-use random::{Checker, Reached, assert_reached, case, reach, run_case, run_structured, structured};
-use sqlx::{AssertSqlSafe, PgConnection};
+use random::{
+    Checker, NOTHING, Reached, assert_reached, case, reach, run_case, run_structured, structured,
+};
+use sqlx::{Acquire, AssertSqlSafe, PgConnection, PgTransaction};
 use uuid::Uuid;
 
 const DEFINITION: Uuid = Uuid::from_u128(7);
@@ -64,8 +73,8 @@ async fn with_store(test: impl AsyncFnOnce(Pool)) {
     .await;
 }
 
-async fn locked(connection: &mut PgConnection) -> LockedInstance {
-    let instance = lock(connection, INSTANCE).await.expect("no error");
+async fn locked(transaction: &mut PgTransaction<'_>) -> LockedInstance {
+    let instance = lock(transaction, INSTANCE).await.expect("no error");
     instance.expect("a free instance")
 }
 
@@ -79,11 +88,11 @@ async fn commit(pool: &Pool, definition: &Definition, outcome: &Outcome) {
 }
 
 async fn try_loaded(
-    connection: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
     definition: &Definition,
 ) -> Result<InstanceState, RuntimeError> {
-    let instance = locked(connection).await;
-    load(connection, &instance, definition).await
+    let instance = locked(transaction).await;
+    load(transaction, &instance, definition).await
 }
 
 /// What is stored, or the state after the end if there is no row.
@@ -101,6 +110,16 @@ async fn loaded(pool: &Pool, definition: &Definition) -> InstanceState {
     // Dropping it would free the lock only later.
     transaction.rollback().await.expect("a rollback");
     state
+}
+
+/// Cancels under limits that allow nothing.
+fn canceled(definition: &Definition, instance: ToCancel) -> Outcome {
+    let ctx = Ctx {
+        clock: &OnceClock::new(),
+        new_id: &|| panic!("nothing new"),
+        limits: &NOTHING,
+    };
+    instance.cancel(definition, &ctx).expect("it ends")
 }
 
 /// How many rows each table has.
@@ -205,18 +224,25 @@ fn variable(value: VariableValue) -> Variable {
 
 // ---- Random processes ----
 
-/// Stores each outcome and compares what is loaded then. `cancel` also tries a
-/// `Cancel` after each of them, and rolls it back.
-async fn replay(pool: &Pool, checker: &Checker, cancel: bool) -> Reached {
+/// Stores each outcome in one transaction, and compares what is loaded then.
+/// `cancel` also tries a `Cancel` after each of them, and rolls it back.
+async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reached) {
     let definition = &checker.definition;
-    let mut reached = checker.reached.clone();
+    let mut transaction = pool.begin().await.expect("a transaction");
     for outcome in &checker.outcomes {
-        commit(pool, definition, outcome).await;
-        let state = loaded(pool, definition).await;
-        assert!(state == outcome.state, "{state:?}, not {:?}", outcome.state);
-        if !state.is_running() {
+        store(&mut transaction, DEFINITION, definition, outcome)
+            .await
+            .expect("stored");
+        if !outcome.state.is_running() {
             continue;
         }
+        let instance = locked(&mut transaction).await;
+        assert_eq!(instance.definition(), DEFINITION);
+        let state = load(&mut transaction, &instance, definition)
+            .await
+            .expect("loaded");
+        assert!(state == outcome.state, "{state:?}, not {:?}", outcome.state);
+        check_other_rows(&mut transaction).await;
         for change in outcome.changes.elements.values() {
             if let RowChange::Update(_) = change {
                 reached.add("changed join");
@@ -228,86 +254,124 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool) -> Reached {
         if !cancel {
             continue;
         }
-        let mut transaction = pool.begin().await.expect("a transaction");
-        let instance = locked(&mut transaction).await;
-        let to_cancel = load_to_cancel(&mut transaction, &instance, definition)
+        let mut savepoint = transaction.begin().await.expect("a savepoint");
+        let to_cancel = load_to_cancel(&mut savepoint, &instance, definition)
             .await
             .expect("loaded");
-        let nothing = CommandLimits {
-            max_elements: 0,
-            max_written: 0,
-            max_waiting: 0,
-            max_instance_variables: 0,
-        };
-        let canceled_from = |state| run_with(definition, state, Command::Cancel, &nothing);
-        let canceled = canceled_from(to_cancel).expect("it ends");
-        assert_eq!(
-            canceled.history,
-            canceled_from(state).expect("it ends").history
-        );
-        store(&mut transaction, DEFINITION, definition, &canceled)
+        let ended = canceled(definition, to_cancel);
+        let expected = run_with(definition, state, Command::Cancel, &NOTHING);
+        assert_eq!(ended.history, expected.expect("it ends").history);
+        store(&mut savepoint, DEFINITION, definition, &ended)
             .await
             .expect("stored");
-        assert_eq!(rows(&mut transaction).await, [0; 8], "rows are left");
-        transaction.rollback().await.expect("a rollback");
+        assert_eq!(rows(&mut savepoint).await, [0; 8], "rows are left");
+        savepoint.rollback().await.expect("a rollback");
         reached.add("canceled");
     }
-    assert!(loaded(pool, definition).await == InstanceState::new(INSTANCE));
-    reached
+    assert_eq!(rows(&mut transaction).await, [0; 8], "rows are left");
+    transaction.rollback().await.expect("a rollback");
 }
 
+/// What is not loaded: each task has its row, and the instance has the sums of
+/// its variables.
+async fn check_other_rows(connection: &mut PgConnection) {
+    let wrong: Vec<String> = sqlx::query_scalar(
+        "SELECT 'external tasks' WHERE
+            (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind = 'external_task')
+            IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM external_task)
+         UNION ALL SELECT 'user tasks' WHERE
+            (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind = 'user_task')
+            IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM user_task)
+         UNION ALL SELECT 'sums' WHERE
+            (SELECT (variables_size, variables_json_size) FROM process_instance) IS DISTINCT FROM
+            (SELECT (coalesce(sum(size), 0)::bigint, coalesce(sum(octet_length(value::text)), 0)::bigint)
+             FROM variable)
+         UNION ALL SELECT 'json_size' FROM variable WHERE json_size <> octet_length(value::text)",
+    )
+    .fetch_all(connection)
+    .await
+    .expect("a check");
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// Runs all cases in memory, and then replays them in two schemas at once.
 async fn replay_all<S: Strategy>(
-    pool: &Pool,
     strategy: S,
     run: fn(&S::Value) -> Checker,
     cancel: bool,
 ) -> Reached {
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| {
-        reach(strategy, |case| {
-            handle.block_on(replay(pool, &run(case), cancel))
+    let checkers = RefCell::new(Vec::new());
+    let mut reached = reach(strategy, |case| {
+        let checker = run(case);
+        let reached = checker.reached.clone();
+        checkers.borrow_mut().push(checker);
+        reached
+    });
+    let checkers = checkers.into_inner();
+    let part = async |first: usize| {
+        let mut reached = Reached::default();
+        with_store(async |pool| {
+            for (number, checker) in checkers.iter().enumerate().skip(first).step_by(2) {
+                let print = PrintOnFailure(number);
+                replay(&pool, checker, cancel, &mut reached).await;
+                drop(print);
+            }
         })
-    })
+        .await;
+        reached
+    };
+    let parts = tokio::join!(part(0), part(1));
+    for part in [parts.0, parts.1] {
+        for (what, count) in part.0 {
+            *reached.0.entry(what).or_default() += count;
+        }
+    }
+    reached
+}
+
+/// Prints the number of the case if it fails.
+struct PrintOnFailure(usize);
+
+impl Drop for PrintOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("The case that fails: {}", self.0);
+        }
+    }
 }
 
 /// The cases of `core_random.rs`, which cancels each instance at the end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn random_instances_are_loaded_as_they_were_stored() {
-    with_store(async |pool| {
-        let least = [
-            ("started", 500),
-            ("went on", 1_500),
-            ("ended by itself", 180),
-            ("several rounds", 400),
-            ("changed join", 70),
-            ("variables of a task", 150),
-            ("canceled", 1_800),
-            ("boundary before the start", 70),
-            ("boundary at a join", 150),
-            ("stuck", 70),
-            ("terminate", 120),
-        ];
-        assert_reached(&replay_all(&pool, case(), run_case, true).await, &least);
-    })
-    .await;
+    let least = [
+        ("started", 500),
+        ("went on", 1_500),
+        ("ended by itself", 180),
+        ("several rounds", 400),
+        ("changed join", 70),
+        ("variables of a task", 150),
+        ("canceled", 1_800),
+        ("boundary before the start", 70),
+        ("boundary at a join", 150),
+        ("stuck", 70),
+        ("terminate", 120),
+    ];
+    assert_reached(&replay_all(case(), run_case, true).await, &least);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn structured_instances_are_loaded_as_they_were_stored() {
-    with_store(async |pool| {
-        let least = [
-            ("ended by itself", 1_000),
-            ("three wait", 1_000),
-            ("join completed", 400),
-        ];
-        assert_reached(
-            &replay_all(&pool, structured(), run_structured, false).await,
-            &least,
-        );
-    })
-    .await;
+    let least = [
+        ("ended by itself", 1_000),
+        ("three wait", 1_000),
+        ("join completed", 400),
+    ];
+    assert_reached(
+        &replay_all(structured(), run_structured, false).await,
+        &least,
+    );
 }
 
 // ---- Rows ----
@@ -499,6 +563,35 @@ async fn tasks_have_all_their_fields() {
     .await;
 }
 
+/// The parser does not know this binding for forms yet, but the core does.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_form_can_have_a_version_tag() {
+    with_store(async |pool| {
+        let definition = process(&user_task("A", ""), "S>A");
+        let start = Command::Start(Start::default());
+        let mut outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
+        for change in outcome.changes.user_tasks.values_mut() {
+            if let RowChange::Insert(task) = change {
+                task.form = Some(Form::Ref {
+                    id: "form".into(),
+                    binding: FormBinding::VersionTag("v1".into()),
+                });
+            }
+        }
+        commit(&pool, &definition, &outcome).await;
+        let row: (String, String, Option<i32>, String) = sqlx::query_as(
+            "SELECT form_ref, form_binding, form_version, form_version_tag FROM user_task",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the task");
+        let expected = ("form".into(), "version_tag".into(), None, "v1".into());
+        assert_eq!(row, expected);
+    })
+    .await;
+}
+
 /// The columns that the core does not read.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -626,6 +719,147 @@ async fn an_instance_that_ends_leaves_no_row() {
     .await;
 }
 
+/// Scopes come with subprocesses, but the rows can have them already.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_element_and_the_one_in_it_can_end_in_one_command() {
+    with_store(async |pool| {
+        let tasks = ["A", "B", "C"].map(|id| user_task(id, "")).concat();
+        let definition = process(&tasks, "S>A S>B S>C");
+        let start = Command::Start(Start::default());
+        let outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
+        let ids: Vec<Uuid> = outcome.state.elements.keys().copied().collect();
+        // Either one can be written first.
+        for (outer, inner) in [(ids[0], ids[1]), (ids[1], ids[0])] {
+            let mut transaction = pool.begin().await.expect("a transaction");
+            let mut nested = outcome.clone();
+            let element = nested.state.elements.get_mut(&inner).expect("it waits");
+            element.parent = Some(outer);
+            let row = RowChange::Insert(element.clone());
+            nested.changes.elements.insert(inner, row);
+            store(&mut transaction, DEFINITION, &definition, &nested)
+                .await
+                .expect("stored");
+            let state = try_loaded(&mut transaction, &definition).await;
+            assert_eq!(state.expect("loaded"), nested.state);
+
+            nested.changes = Changes::default();
+            for id in [outer, inner] {
+                nested.state.elements.remove(&id);
+                nested.changes.elements.insert(id, RowChange::Delete);
+                nested.changes.user_tasks.insert(id, RowChange::Delete);
+            }
+            store(&mut transaction, DEFINITION, &definition, &nested)
+                .await
+                .expect("stored");
+            let state = try_loaded(&mut transaction, &definition).await;
+            assert_eq!(state.expect("loaded"), nested.state);
+            assert_eq!(rows(&mut transaction).await, [1, 1, 0, 0, 0, 1, 0, 0]);
+            transaction.rollback().await.expect("a rollback");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_join_keeps_the_time_of_its_first_path() {
+    with_store(async |pool| {
+        let tasks = ["A", "B", "C"].map(|id| external_task(id, "")).concat();
+        let join = r#"<bpmn:parallelGateway id="J"/>"#;
+        let definition = process(&format!("{tasks}{join}"), "S>A S>B S>C A>J B>J C>J J>E");
+        let mut instance = Stored::start(&pool, definition, Start::default()).await;
+        instance.go_on("A").await;
+        let changed = sqlx::query("UPDATE element_instance SET started_at = '2020-01-01Z'")
+            .execute(&pool)
+            .await
+            .expect("changed");
+        assert_eq!(changed.rows_affected(), 3);
+        instance.go_on("B").await;
+        let kept: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT array_to_string(join_arrivals, ','), started_at = '2020-01-01Z'
+             FROM element_instance WHERE kind = 'join'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the join");
+        assert_eq!(kept, [("f3,f4".to_owned(), true)]);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn sizes_are_never_negative() {
+    with_store(async |pool| {
+        let start = Start {
+            variables: [("v".into(), variable(VariableValue::Null))].into(),
+            ..Start::default()
+        };
+        Stored::start(&pool, process(&external_task("A", ""), "S>A"), start).await;
+        for (table, column) in [
+            ("process_instance", "variables_size"),
+            ("process_instance", "variables_json_size"),
+            ("variable", "size"),
+            ("variable", "json_size"),
+        ] {
+            let update = format!("UPDATE {table} SET {column} = -1");
+            let error = sqlx::query(AssertSqlSafe(update)).execute(&pool).await;
+            let error = error
+                .expect_err(column)
+                .into_database_error()
+                .expect(column);
+            assert!(error.is_check_violation(), "{column}: {error}");
+        }
+    })
+    .await;
+}
+
+/// PostgreSQL names the values of a row in the details of an error.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn errors_show_no_names_of_variables() {
+    with_store(async |pool| {
+        let definition = process(&external_task("A", ""), "S>A");
+        let start = Start {
+            variables: [("secret".into(), variable(VariableValue::Null))].into(),
+            ..Start::default()
+        };
+        let mut instance = Stored::start(&pool, definition, start).await;
+        let key = (INSTANCE, "secret".to_owned());
+        let again = RowChange::Insert(variable(VariableValue::Null));
+        instance.last.changes = Changes::default();
+        instance.last.changes.variables.insert(key, again);
+        let mut transaction = pool.begin().await.expect("a transaction");
+        let error = store(
+            &mut transaction,
+            DEFINITION,
+            &instance.definition,
+            &instance.last,
+        )
+        .await;
+        let error = error.expect_err("the variable exists");
+        let RuntimeError::Store(StoreError::Db(sqlx::Error::Database(database))) = &error else {
+            panic!("{error}");
+        };
+        let details = database.downcast_ref::<sqlx::postgres::PgDatabaseError>();
+        assert!(
+            details
+                .detail()
+                .is_some_and(|detail| detail.contains("secret"))
+        );
+        for text in [
+            format!("{error:?}"),
+            format!("{error:#?}"),
+            error.to_string(),
+        ] {
+            assert!(text.contains("duplicate key"), "{text}");
+            assert!(!text.contains("secret"), "{text}");
+        }
+    })
+    .await;
+}
+
 // ---- Locks ----
 
 /// ADR-0064 points 2 and 3.
@@ -690,12 +924,29 @@ async fn a_row_that_is_missing_is_an_error() {
             local_variables: BTreeMap::new(),
         };
         let next = run(&instance.definition, state.clone(), complete).expect("it goes on");
+        let complete = Command::CompleteUserTask {
+            element_instance: instance.waiting("B").0,
+            variables: BTreeMap::new(),
+        };
+        let user = run(&instance.definition, state.clone(), complete).expect("it goes on");
+        // No command of this process deletes a variable or changes an element.
+        let mut deleted = user.clone();
+        deleted.changes = Changes::default();
+        let mut changed = deleted.clone();
+        let (id, element) = instance.waiting("A");
+        let update = RowChange::Update(element.clone());
+        changed.changes.elements.insert(id, update);
+        let key = (INSTANCE, "v".to_owned());
+        deleted.changes.variables.insert(key, RowChange::Delete);
         let canceled = run(&instance.definition, state, Command::Cancel).expect("it ends");
         for (table, outcome) in [
             ("process_instance", &next),
             ("element_instance", &next),
             ("external_task", &next),
             ("variable", &next),
+            ("user_task", &user),
+            ("element_instance", &changed),
+            ("variable", &deleted),
             ("process_instance", &canceled),
         ] {
             let mut transaction = pool.begin().await.expect("a transaction");
@@ -738,35 +989,41 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
         };
         let instance = Stored::start(&pool, process(&elements, pairs), start).await;
         let definition = &instance.definition;
-        for (sql, expected, can_be_canceled) in [
-            ("UPDATE element_instance SET element_id = E'no\\u200bne' WHERE kind = 'user_task'", "unknown element 'no\\u{200B}ne'", false),
-            ("UPDATE element_instance SET kind = 'timer' WHERE kind = 'join'", "unknown kind 'timer'", false),
-            ("UPDATE element_instance SET flow_id = 'f99' WHERE kind = 'async_before'", "unknown flow 'f99'", false),
-            ("UPDATE element_instance SET join_arrivals = '{f5,f77}' WHERE kind = 'join'", "unknown flow 'f77'", false),
-            ("UPDATE element_instance SET element_type = 'task' WHERE kind = 'join'", "'J' has the type 'task'", true),
-            ("UPDATE element_instance SET flow_id = NULL WHERE kind = 'async_before'", "'W' cannot wait as 'async_before'", true),
-            ("UPDATE element_instance SET flow_id = 'f1' WHERE kind = 'async_before'", "'W' cannot wait as 'async_before'", true),
-            ("UPDATE element_instance SET flow_id = NULL WHERE kind = 'async_after'", "'Y' cannot wait as 'async_after'", true),
-            ("UPDATE element_instance SET flow_id = 'f1' WHERE kind = 'async_after'", "'Y' cannot wait as 'async_after'", true),
-            ("UPDATE element_instance SET kind = 'async_before', flow_id = 'f8' WHERE element_id = 'A'", "'A' cannot wait as 'async_before'", true),
-            ("UPDATE element_instance SET kind = 'user_task' WHERE element_id = 'A'", "'A' cannot wait as 'user_task'", true),
-            ("UPDATE element_instance SET kind = 'external_task' WHERE element_id = 'B'", "'B' cannot wait as 'external_task'", true),
-            ("UPDATE element_instance SET join_arrivals = NULL WHERE kind = 'join'", "at the join 'J' do not fit", true),
-            ("UPDATE element_instance SET join_arrivals = '{}' WHERE kind = 'join'", "at the join 'J' do not fit", true),
-            ("UPDATE element_instance SET join_arrivals = '{NULL}' WHERE kind = 'join'", "at the join 'J' do not fit", true),
-            ("UPDATE element_instance SET join_arrivals = '{f4,f4}' WHERE kind = 'join'", "at the join 'J' do not fit", true),
-            ("UPDATE element_instance SET join_arrivals = '{f0}' WHERE kind = 'join'", "at the join 'J' do not fit", true),
-            ("UPDATE element_instance SET join_arrivals = '{f4,f5,f6}' WHERE kind = 'join'", "at the join 'J' do not fit", true),
-            ("UPDATE element_instance SET kind = 'join', join_arrivals = '{f4}' WHERE element_id = 'A'", "at the join 'A' do not fit", true),
-            ("UPDATE element_instance SET parent_id = id WHERE element_id = 'A'", "unknown scope", true),
-            ("UPDATE variable SET type = 'blob'", "variable 'v' cannot be read: the type is unknown", true),
-            ("UPDATE variable SET type = 'number'", "variable 'v' cannot be read: not the stored form", true),
-            ("UPDATE variable SET value = NULL", "variable 'v' cannot be read: the field 'value' is missing", true),
-            ("UPDATE variable SET value = '{\"a\": 1}', type = 'json'", "variable 'v' cannot be read", true),
-            ("UPDATE variable SET scope_id = gen_random_uuid()", "the variable 'v' belongs to an unknown scope", true),
-            ("UPDATE process_instance SET variables_json_size = 7", "larger than recorded", true),
-            ("UPDATE process_instance SET variables_size = -1", "larger than recorded", true),
-            ("DELETE FROM element_instance", "nothing waits", false),
+        for (sql, expected) in [
+            ("UPDATE element_instance SET element_id = E'no\\u200bne' WHERE kind = 'user_task'", "unknown element 'no\\u{200B}ne'"),
+            ("UPDATE element_instance SET kind = 'timer' WHERE kind = 'join'", "unknown kind 'timer'"),
+            ("UPDATE element_instance SET flow_id = 'f99' WHERE kind = 'async_before'", "unknown flow 'f99'"),
+            ("UPDATE element_instance SET join_arrivals = '{f5,f77}' WHERE kind = 'join'", "unknown flow 'f77'"),
+            ("UPDATE element_instance SET element_type = 'task' WHERE kind = 'join'", "'J' has the type 'task'"),
+            ("UPDATE element_instance SET flow_id = NULL WHERE kind = 'async_before'", "'W' cannot wait as 'async_before'"),
+            ("UPDATE element_instance SET flow_id = 'f1' WHERE kind = 'async_before'", "'W' cannot wait as 'async_before'"),
+            ("UPDATE element_instance SET flow_id = NULL WHERE kind = 'async_after'", "'Y' cannot wait as 'async_after'"),
+            ("UPDATE element_instance SET flow_id = 'f1' WHERE kind = 'async_after'", "'Y' cannot wait as 'async_after'"),
+            ("UPDATE element_instance SET kind = 'async_before', flow_id = 'f8' WHERE element_id = 'A'", "'A' cannot wait as 'async_before'"),
+            ("UPDATE element_instance SET kind = 'user_task' WHERE element_id = 'A'", "'A' cannot wait as 'user_task'"),
+            ("UPDATE element_instance SET kind = 'external_task' WHERE element_id = 'B'", "'B' cannot wait as 'external_task'"),
+            ("UPDATE element_instance SET join_arrivals = NULL WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET join_arrivals = '{}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET join_arrivals = '{NULL}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET join_arrivals = '{f4,f4}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET join_arrivals = '{f0}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET join_arrivals = '{f4,f5,f6}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET kind = 'join', join_arrivals = '{f4}' WHERE element_id = 'A'", "at the join 'A' do not fit"),
+            ("UPDATE element_instance SET parent_id = id WHERE element_id = 'A'", "unknown scope"),
+            ("UPDATE variable SET type = 'blob'", "variable 'v' cannot be read: the type is unknown"),
+            ("UPDATE variable SET type = 'number'", "variable 'v' cannot be read: not the stored form"),
+            ("UPDATE variable SET value = NULL", "variable 'v' cannot be read: the field 'value' is missing"),
+            ("UPDATE variable SET value = '{\"a\": 1}', type = 'json'", "variable 'v' cannot be read"),
+            ("UPDATE variable SET scope_id = gen_random_uuid()", "the variable 'v' belongs to an unknown scope"),
+            ("UPDATE process_instance SET variables_json_size = 7", "larger than recorded"),
+            ("UPDATE process_instance SET variables_size = 0", "larger than recorded"),
+            ("UPDATE element_instance SET join_arrivals = '{{f4},{f5}}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET join_arrivals = '[0:0]={f4}' WHERE kind = 'join'", "at the join 'J' do not fit"),
+            ("UPDATE element_instance SET flow_id = 'f4' WHERE kind = 'join'", "has a value in 'flow_id'"),
+            ("UPDATE element_instance SET flow_id = 'f0' WHERE kind = 'user_task'", "has a value in 'flow_id'"),
+            ("UPDATE element_instance SET join_arrivals = '{}' WHERE kind = 'async_after'", "has a value in 'join_arrivals'"),
+            ("UPDATE element_instance SET join_arrivals = '{f4}' WHERE kind = 'external_task'", "has a value in 'join_arrivals'"),
+            ("DELETE FROM element_instance", "nothing waits"),
         ] {
             let mut transaction = pool.begin().await.expect("a transaction");
             sqlx::query(sql).execute(&mut *transaction).await.expect(sql);
@@ -778,13 +1035,11 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
 
             // The connection still works, and the instance can go away.
             let locked = locked(&mut transaction).await;
-            let state = load_to_cancel(&mut transaction, &locked, definition).await;
-            assert_eq!(state.is_ok(), can_be_canceled, "{sql}");
-            if let Ok(state) = state {
-                let ended = run(definition, state, Command::Cancel).expect("it ends");
-                store(&mut transaction, DEFINITION, definition, &ended).await.expect(sql);
-                assert_eq!(rows(&mut transaction).await, [0; 8]);
-            }
+            let left = load_to_cancel(&mut transaction, &locked, definition).await;
+            let ended = canceled(definition, left.expect(sql));
+            assert_eq!(ended.history.last(), Some(&HistoryEvent::InstanceEnded));
+            store(&mut transaction, DEFINITION, definition, &ended).await.expect(sql);
+            assert_eq!(rows(&mut transaction).await, [0; 8]);
             transaction.rollback().await.expect("a rollback");
         }
         instance.check().await;
@@ -881,8 +1136,8 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         let state = load_to_cancel(&mut transaction, &instance, &definition)
             .await
             .expect("loaded");
-        assert_eq!(state.elements.len(), 10_000);
-        let ended = run(&definition, state, Command::Cancel).expect("it ends");
+        let ended = canceled(&definition, state);
+        assert_eq!(ended.history.len(), 10_001);
         let begin = std::time::Instant::now();
         store(&mut transaction, DEFINITION, &definition, &ended)
             .await
@@ -911,4 +1166,90 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         }
     })
     .await;
+}
+
+/// After five runs, PostgreSQL can keep one plan for all numbers of rows. If most
+/// instances are small, it must not compare each row of a large one with the whole
+/// list of changes. Small tables tempt it to read them all.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn each_list_of_changes_is_read_once_in_a_large_instance() {
+    for instances in ["500", "2000", "50000"] {
+        with_store(async |pool| {
+            let mut connection = pool.acquire().await.expect("a connection");
+            // Statistics that say one row per instance, before the large one.
+            let small = MANY
+                .replace("100000)", &format!("{instances})"))
+                .replace("10000 ELSE", "1 ELSE");
+            assert_ne!(small, MANY);
+            let large = "
+                INSERT INTO element_instance
+                    (id, process_instance_id, element_id, element_type, kind)
+                SELECT gen_random_uuid(), '00000000-0000-0001-0000-000000000000', 'B', 'task', 'join'
+                FROM generate_series(1, 2000);
+                INSERT INTO variable (id, process_instance_id, scope_id, name, type, size, json_size)
+                SELECT id, process_instance_id, id, 'v', 'null', 65, 4
+                FROM element_instance WHERE element_id = 'B';
+                SET plan_cache_mode = force_generic_plan;";
+            for sql in [small, large.into(), format!("PREPARE command AS {WRITE}")] {
+                sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(&mut *connection)
+                    .await
+                    .expect("prepared");
+            }
+            let [changed, deleted]: [String; 2] = sqlx::query_scalar(
+                "SELECT quote_literal(array_agg(id)::text) FROM (
+                     SELECT id, row_number() OVER () % 2 AS half
+                     FROM element_instance WHERE element_id = 'B') e
+                 GROUP BY half",
+            )
+            .fetch_all(&mut *connection)
+            .await
+            .expect("the elements")
+            .try_into()
+            .expect("two halves");
+            // Without $2, the statement leaves the row of the instance alone.
+            let mut values = vec!["NULL".to_owned(); 58];
+            let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
+            let all = |value| format!("array_fill({value}, ARRAY[1000])");
+            set(1, &format!("'{INSTANCE}'"));
+            set(10, "now()");
+            set(18, &changed);
+            set(19, &all("'join'::text"));
+            set(22, &deleted);
+            set(51, &changed);
+            set(52, &all("'v'::text"));
+            set(53, &all("'null'::text"));
+            set(55, &all("65::bigint"));
+            set(56, &all("4::bigint"));
+            set(57, &deleted);
+            set(58, &all("'v'::text"));
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) EXECUTE command ({})",
+                values.join(", ")
+            )))
+            .fetch_all(&mut *connection)
+            .await
+            .expect("a plan");
+            let lists: Vec<_> = plan
+                .iter()
+                .filter(|line| line.contains("Function Scan on n"))
+                .collect();
+            let plan = plan.join("\n");
+            assert!(lists.len() >= 4, "{plan}");
+            for list in lists {
+                let once = list.contains("loops=1)") || list.contains("never executed");
+                assert!(once, "{instances} instances: {list}\n{plan}");
+            }
+            let left: [i64; 8] = rows(&mut connection).await;
+            let instances: i64 = instances.parse().expect("a number");
+            assert_eq!(left[1], instances + 1 + 1_000, "elements");
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM variable WHERE revision > 1")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("a count");
+            assert_eq!(left, 1_000, "changed variables");
+        })
+        .await;
+    }
 }

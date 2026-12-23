@@ -21,6 +21,7 @@ mod variables;
 
 pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 pub use definition::{Definition, DefinitionError};
+pub(crate) use execute::cancel;
 pub use execute::{Cause, Command, CommandLimits, Ctx, ExecutionError, Outcome, Start, execute};
 pub(crate) use joins::check_joins;
 pub use joins::{Stuck, StuckJoin};

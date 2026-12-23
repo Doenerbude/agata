@@ -15,17 +15,18 @@ use agata_model::diagnostics::quote;
 use agata_model::model::{Behavior, BusinessRule, ElementIdx, FlowIdx, GatewayKind};
 use agata_store_pg::StoreError;
 use agata_store_pg::instance::{self as rows, LoadedElement, LoadedRow, LoadedVariable};
-use sqlx::PgConnection;
+use sqlx::PgTransaction;
 use uuid::Uuid;
 
 use crate::core::{
-    Changes, Definition, ElementInstance, ExternalTaskRow, Field, Form, FormBinding, InstanceRow,
-    InstanceState, Kind, Outcome, RowChange, UserTaskRow, check_joins,
+    Changes, Ctx, Definition, ElementInstance, ExecutionError, ExternalTaskRow, Field, Form,
+    FormBinding, InstanceRow, InstanceState, Kind, Outcome, RowChange, UserTaskRow, cancel,
+    check_joins,
 };
 use crate::id::new_id;
 use crate::variable::{JsonError, Variable};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum RuntimeError {
     #[error("the stored process instance {instance} is damaged: {damage}")]
@@ -37,6 +38,13 @@ pub enum RuntimeError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+/// Only the message, as for [`StoreError`].
+impl fmt::Debug for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RuntimeError({self})")
+    }
 }
 
 /// What is wrong with the rows of an instance.
@@ -62,6 +70,9 @@ pub enum Damage {
         element: String,
         kind: &'static str,
     },
+    /// Only other kinds of elements have a value there.
+    #[error("the element instance {id} has a value in '{column}'")]
+    UnexpectedValue { id: Uuid, column: &'static str },
     #[error("the paths that wait at the join '{}' do not fit its incoming flows", quote(.element))]
     Arrivals { element: String },
     #[error("the element instance {id} is in an unknown scope")]
@@ -145,10 +156,10 @@ fn loading_memory(size: usize, json_size: usize) -> usize {
 ///
 /// Only those of the database.
 pub async fn lock(
-    connection: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
     instance: Uuid,
 ) -> Result<Option<LockedInstance>, RuntimeError> {
-    let row = rows::lock(connection, instance).await?;
+    let row = rows::lock(transaction, instance).await?;
     Ok(row.map(|row| LockedInstance { id: instance, row }))
 }
 
@@ -158,57 +169,91 @@ pub async fn lock(
 ///
 /// [`RuntimeError::Damaged`] if the rows make no sense for this definition.
 pub async fn load(
-    connection: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
     instance: &LockedInstance,
     definition: &Definition,
 ) -> Result<InstanceState, RuntimeError> {
-    let (_, json_size) = instance.sizes()?;
-    let state = read(connection, instance, definition, Some(json_size)).await?;
+    let state = read(transaction, instance, definition).await?;
     check(&state, definition).map_err(|damage| instance.damaged(damage))?;
     Ok(state)
 }
 
-/// Loads what [`Command::Cancel`](crate::core::Command::Cancel) needs: only the
-/// elements. So neither large nor damaged variables stand in its way, nor
-/// elements that do not wait as they should. The state has no variables, and
-/// [`store`] deletes them all the same.
+/// An instance that was loaded without its variables, and perhaps without some
+/// elements, so all it can do is end.
+#[derive(Debug)]
+pub struct ToCancel(InstanceState);
+
+impl ToCancel {
+    /// Does the same as [`Command::Cancel`](crate::core::Command::Cancel).
+    /// [`store`] then deletes the instance.
+    ///
+    /// # Errors
+    ///
+    /// None is known: nothing is evaluated, and no limit applies.
+    pub fn cancel(self, definition: &Definition, ctx: &Ctx<'_>) -> Result<Outcome, ExecutionError> {
+        cancel(definition, self.0, ctx)
+    }
+}
+
+/// Loads what is needed to cancel an instance: only its elements, and of these
+/// only what the history names. No damage of the rows stands in the way: an
+/// element that nobody knows any more is left out, and the log says so. [`store`]
+/// deletes everything all the same.
 ///
 /// # Errors
 ///
-/// [`RuntimeError::Damaged`] if an element, a flow or a kind is unknown, or
-/// nothing waits.
+/// Only those of the database.
 pub async fn load_to_cancel(
-    connection: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
     instance: &LockedInstance,
     definition: &Definition,
-) -> Result<InstanceState, RuntimeError> {
-    read(connection, instance, definition, None).await
+) -> Result<ToCancel, RuntimeError> {
+    let mut state = InstanceState::new(instance.id);
+    let mut unknown = 0_usize;
+    let mut first = None;
+    rows::load(transaction, instance.id, false, |row| {
+        if let LoadedRow::Element(row) = row {
+            match element_to_cancel(definition.process(), &row) {
+                Ok(element) => {
+                    state.elements.insert(row.id, element);
+                }
+                Err(damage) => {
+                    unknown += 1;
+                    first.get_or_insert(damage);
+                }
+            }
+        }
+        Ok::<_, RuntimeError>(())
+    })
+    .await?;
+    if let Some(damage) = first {
+        let instance = instance.id;
+        tracing::warn!(%instance, unknown, %damage, "canceling a damaged process instance");
+    }
+    Ok(ToCancel(state))
 }
 
-/// Reads the rows. `json_size` is what all variables may take as text; `None`
-/// leaves them out, and also the checks that only matter if the instance goes on.
+/// Reads all rows of an instance that goes on.
 async fn read(
-    connection: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
     instance: &LockedInstance,
     definition: &Definition,
-    json_size: Option<usize>,
 ) -> Result<InstanceState, RuntimeError> {
     let process = definition.process();
     let mut state = InstanceState::new(instance.id);
     state.business_key.clone_from(&instance.row.business_key);
-    let mut json_left = json_size.unwrap_or_default();
-    let goes_on = json_size.is_some();
-    rows::load(connection, instance.id, goes_on, |row| {
+    let (mut size_left, mut json_left) = instance.sizes()?;
+    rows::load(transaction, instance.id, true, |row| {
         match row {
             LoadedRow::Element(row) => {
                 let id = row.id;
-                element(process, row, goes_on).map(|element| {
+                element(process, row).map(|element| {
                     state.elements.insert(id, element);
                 })
             }
             LoadedRow::Variable(row) => {
                 let key = (row.scope, row.name.clone());
-                variable(row, &mut json_left).map(|variable| {
+                variable(row, &mut size_left, &mut json_left).map(|variable| {
                     state.variables.insert(key, variable);
                 })
             }
@@ -222,69 +267,119 @@ async fn read(
     Ok(state)
 }
 
-fn element(
-    process: &CompiledProcess,
-    row: LoadedElement,
-    goes_on: bool,
-) -> Result<ElementInstance, Damage> {
-    let id = row.id;
-    let flow = |flow: String| match process.flow_by_id.get(&flow) {
+fn element(process: &CompiledProcess, row: LoadedElement) -> Result<ElementInstance, Damage> {
+    let ElementInstance {
+        element,
+        parent,
+        kind,
+    } = element_to_cancel(process, &row)?;
+    let LoadedElement {
+        id,
+        element: name,
+        element_type,
+        flow,
+        arrivals,
+        ..
+    } = row;
+    let find = |flow: String| match process.flow_by_id.get(&flow) {
         Some(idx) => Ok(*idx),
         None => Err(Damage::UnknownFlow { id, flow }),
     };
-    let Some(idx) = process.by_id.get(&row.element).copied() else {
-        return Err(Damage::UnknownElement {
-            id,
-            element: row.element,
-        });
-    };
-    let kind = match row.kind.as_str() {
-        ASYNC_BEFORE => Kind::AsyncBefore {
-            arrived_by: row.flow.map(flow).transpose()?,
+    let unexpected = |column| Err(Damage::UnexpectedValue { id, column });
+    if arrivals.is_some() && !matches!(kind, Kind::Join { .. }) {
+        return unexpected("join_arrivals");
+    }
+    let kind = match kind {
+        Kind::AsyncBefore { .. } => Kind::AsyncBefore {
+            arrived_by: flow.map(find).transpose()?,
         },
-        ASYNC_AFTER => Kind::AsyncAfter {
-            flow: row.flow.map(flow).transpose()?,
+        Kind::AsyncAfter { .. } => Kind::AsyncAfter {
+            flow: flow.map(find).transpose()?,
         },
-        JOIN => Kind::Join {
+        _ if flow.is_some() => return unexpected("flow_id"),
+        Kind::Join { .. } => {
             // Without an entry, `check` finds that the arrivals do not fit.
-            arrivals: match row.arrivals.unwrap_or_default().into_iter().collect() {
-                Some(arrivals) => {
-                    let arrivals: Vec<String> = arrivals;
-                    arrivals.into_iter().map(flow).collect::<Result<_, _>>()?
-                }
-                None => Vec::new(),
-            },
-        },
-        EXTERNAL_TASK => Kind::ExternalTask,
-        USER_TASK => Kind::UserTask,
-        _ => return Err(Damage::UnknownKind { id, kind: row.kind }),
+            let arrivals: Option<Vec<String>> = arrivals.unwrap_or_default().into_iter().collect();
+            let arrivals = arrivals.unwrap_or_default().into_iter().map(find);
+            Kind::Join {
+                arrivals: arrivals.collect::<Result<_, _>>()?,
+            }
+        }
+        kind @ (Kind::ExternalTask | Kind::UserTask) => kind,
     };
-    let expected = process.get_element(idx).map(|e| type_name(&e.behavior));
-    if goes_on && expected != Some(&row.element_type) {
+    let expected = process.get_element(element).map(|e| type_name(&e.behavior));
+    if expected != Some(&element_type) {
         return Err(Damage::ElementType {
             id,
-            element: row.element,
-            element_type: row.element_type,
+            element: name,
+            element_type,
         });
     }
     Ok(ElementInstance {
-        element: idx,
+        element,
+        parent,
+        kind,
+    })
+}
+
+/// The element and its kind, without the flows.
+fn element_to_cancel(
+    process: &CompiledProcess,
+    row: &LoadedElement,
+) -> Result<ElementInstance, Damage> {
+    let id = row.id;
+    let Some(element) = process.by_id.get(&row.element).copied() else {
+        let element = row.element.clone();
+        return Err(Damage::UnknownElement { id, element });
+    };
+    let kind = match row.kind.as_str() {
+        ASYNC_BEFORE => Kind::AsyncBefore { arrived_by: None },
+        ASYNC_AFTER => Kind::AsyncAfter { flow: None },
+        JOIN => Kind::Join {
+            arrivals: Vec::new(),
+        },
+        EXTERNAL_TASK => Kind::ExternalTask,
+        USER_TASK => Kind::UserTask,
+        _ => {
+            let kind = row.kind.clone();
+            return Err(Damage::UnknownKind { id, kind });
+        }
+    };
+    Ok(ElementInstance {
+        element,
         parent: row.parent,
         kind,
     })
 }
 
-/// `json_left` is the size of the variables that are still to come.
-fn variable(row: LoadedVariable<'_>, json_left: &mut usize) -> Result<Variable, Damage> {
-    let json = row.value.ok_or(JsonError::MissingValue);
-    *json_left = json_left
-        .checked_sub(json.as_ref().map_or(0, |json| json.len()))
-        .ok_or(Damage::Size)?;
-    json.and_then(|json| Variable::from_stored(&row.kind, json))
-        .map_err(|error| Damage::Variable {
+/// `size_left` and `json_left` are the sizes of the variables that are still to
+/// come, as the instance has recorded them.
+fn variable(
+    row: LoadedVariable<'_>,
+    size_left: &mut usize,
+    json_left: &mut usize,
+) -> Result<Variable, Damage> {
+    let take = |left: &mut usize, size| {
+        *left = left.checked_sub(size).ok_or(Damage::Size)?;
+        Ok(())
+    };
+    let read = match row.value {
+        Some(json) => {
+            take(json_left, json.len())?;
+            Variable::from_stored(&row.kind, json)
+        }
+        None => Err(JsonError::MissingValue),
+    };
+    match read {
+        Ok(variable) => {
+            take(size_left, variable.written(&row.name))?;
+            Ok(variable)
+        }
+        Err(error) => Err(Damage::Variable {
             name: row.name,
             error,
-        })
+        }),
+    }
 }
 
 /// Whether the core can go on with the state.
@@ -357,14 +452,14 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
 /// [`StoreError::RowsMissing`] if the stored instance is not the one that the
 /// command started from. After any error, the transaction must be rolled back.
 pub async fn store(
-    connection: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
     definition_id: Uuid,
     definition: &Definition,
     outcome: &Outcome,
 ) -> Result<(), RuntimeError> {
     let instance = outcome.state.id;
     let start = match &outcome.changes.instance {
-        Some(RowChange::Delete) => return Ok(rows::delete(connection, instance).await?),
+        Some(RowChange::Delete) => return Ok(rows::delete(transaction, instance).await?),
         None if !outcome.state.is_running() => return Ok(()),
         None => None,
         Some(RowChange::Insert(row)) => Some(row),
@@ -372,7 +467,7 @@ pub async fn store(
     };
     let write = changed_rows(definition_id, definition.process(), outcome, start)
         .ok_or(RuntimeError::UnexpectedChange(instance))?;
-    Ok(rows::write(connection, &write).await?)
+    Ok(rows::write(transaction, &write).await?)
 }
 
 /// `None` if the changes do not fit together.
@@ -542,18 +637,12 @@ fn user_task_row<'a>(id: Uuid, element: &'a str, task: &'a UserTaskRow) -> rows:
         Some(Form::Key(key)) => row.form_key = Some(key),
         Some(Form::Ref { id, binding }) => {
             row.form_ref = Some(id);
-            row.form_binding = Some(match binding {
-                FormBinding::Latest => "latest",
-                FormBinding::Deployment => "deployment",
-                FormBinding::Version(version) => {
-                    row.form_version = Some(*version);
-                    "version"
-                }
-                FormBinding::VersionTag(tag) => {
-                    row.form_version_tag = Some(tag);
-                    "version_tag"
-                }
-            });
+            row.form_binding = Some(binding_name(binding));
+            match binding {
+                FormBinding::Latest | FormBinding::Deployment => {}
+                FormBinding::Version(version) => row.form_version = Some(*version),
+                FormBinding::VersionTag(tag) => row.form_version_tag = Some(tag),
+            }
         }
     }
     row
@@ -611,6 +700,15 @@ fn type_name(behavior: &Behavior) -> &'static str {
     }
 }
 
+fn binding_name(binding: &FormBinding) -> &'static str {
+    match binding {
+        FormBinding::Latest => "latest",
+        FormBinding::Deployment => "deployment",
+        FormBinding::Version(_) => "version",
+        FormBinding::VersionTag(_) => "version_tag",
+    }
+}
+
 fn field_names(fields: &[Field]) -> Vec<&'static str> {
     let name = |field: &Field| match field {
         Field::Topic => "topic",
@@ -626,4 +724,87 @@ fn field_names(fields: &[Field]) -> Vec<&'static str> {
         Field::FormVersion => "form_version",
     };
     fields.iter().map(name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use agata_model::expr::ExprId;
+    use agata_model::model::{EndResult, ExternalTaskDef, StartEventDef, TopicOrigin, UserTaskDef};
+
+    use super::*;
+
+    /// Rows with these names exist, so no text here may ever change.
+    #[test]
+    fn the_names_in_the_rows_stay() {
+        let flow = None;
+        for (kind, name) in [
+            (Kind::AsyncBefore { arrived_by: flow }, "async_before"),
+            (Kind::AsyncAfter { flow }, "async_after"),
+            (Kind::Join { arrivals: vec![] }, "join"),
+            (Kind::ExternalTask, "external_task"),
+            (Kind::UserTask, "user_task"),
+        ] {
+            assert_eq!(kind_name(&kind), name);
+        }
+
+        for (field, name) in [
+            (Field::Topic, "topic"),
+            (Field::Priority, "priority"),
+            (Field::ProcessPriority, "process_priority"),
+            (Field::Assignee, "assignee"),
+            (Field::CandidateUsers, "candidate_users"),
+            (Field::CandidateGroups, "candidate_groups"),
+            (Field::DueDate, "due_date"),
+            (Field::FollowUpDate, "follow_up_date"),
+            (Field::FormKey, "form_key"),
+            (Field::FormRef, "form_ref"),
+            (Field::FormVersion, "form_version"),
+        ] {
+            assert_eq!(field_names(&[field]), [name]);
+        }
+
+        for (binding, name) in [
+            (FormBinding::Latest, "latest"),
+            (FormBinding::Deployment, "deployment"),
+            (FormBinding::Version(1), "version"),
+            (FormBinding::VersionTag("v1".into()), "version_tag"),
+        ] {
+            assert_eq!(binding_name(&binding), name);
+        }
+    }
+
+    #[test]
+    fn the_types_of_elements_stay() {
+        let task = ExternalTaskDef {
+            topic: ExprId(0),
+            origin: TopicOrigin::External,
+            priority: None,
+        };
+        let rule = BusinessRule::External(task.clone());
+        for (behavior, name) in [
+            (Behavior::StartEvent(StartEventDef::default()), "startEvent"),
+            (Behavior::EndEvent(EndResult::None), "endEvent"),
+            (Behavior::IntermediateThrowEvent, "intermediateThrowEvent"),
+            (
+                Behavior::Gateway(GatewayKind::Exclusive),
+                "exclusiveGateway",
+            ),
+            (Behavior::Gateway(GatewayKind::Parallel), "parallelGateway"),
+            (
+                Behavior::Gateway(GatewayKind::Inclusive),
+                "inclusiveGateway",
+            ),
+            (
+                Behavior::Gateway(GatewayKind::EventBased),
+                "eventBasedGateway",
+            ),
+            (Behavior::ServiceTask(task), "serviceTask"),
+            (Behavior::UserTask(UserTaskDef::default()), "userTask"),
+            (Behavior::BusinessRuleTask(rule), "businessRuleTask"),
+            (Behavior::ManualTask, "manualTask"),
+            (Behavior::Task, "task"),
+        ] {
+            assert_eq!(type_name(&behavior), name);
+        }
+    }
 }
