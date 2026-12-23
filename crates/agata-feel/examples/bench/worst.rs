@@ -530,6 +530,15 @@ fn cases(group: &str) -> Vec<Case> {
                     "context merge([prefixed, prefixed2])",
                 ),
                 looped("put into a wide context", "context put(prefixed, \"x\", 1)"),
+                looped(
+                    "= of 200,000 contexts with long texts",
+                    "prefixed_records = prefixed_records2",
+                ),
+                looped(
+                    "= of long texts far apart",
+                    "prefixed_texts = prefixed_texts2",
+                ),
+                looped("min of long texts far apart", "min(prefixed_texts)"),
                 looped("path of 20,000 contexts", "own records.k7"),
                 looped("filter 20,000 contexts", "own records[k7 = 0]"),
                 looped(
@@ -776,6 +785,17 @@ fn largest(end: &str) -> Value {
     format!("{}{end}", "a".repeat(4_000_000)).as_str().into()
 }
 
+/// The longest text that costs one step for its bytes.
+fn long_text(i: usize) -> Value {
+    format!("{i:0127}").as_str().into()
+}
+
+/// As many keys as a lookup searches for free, and keys and values as long as
+/// possible without a step for their bytes.
+fn prefixed_record(i: usize) -> Value {
+    Context::new((0..4).map(|k| (format!("{k:063}").into(), block(i)))).into()
+}
+
 fn id_record(i: usize) -> Value {
     Context::new([("id".into(), id(i))]).into()
 }
@@ -918,6 +938,14 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now, wide: bool) -> Conte
         all.push((name.into(), text.as_str().into()));
     }
     if wide {
+        for (name, value) in [
+            ("prefixed_records", prefixed_record as fn(usize) -> Value),
+            ("prefixed_records2", prefixed_record),
+            ("prefixed_texts", long_text),
+            ("prefixed_texts2", long_text),
+        ] {
+            all.push((name.into(), scattered(value)));
+        }
         names.insert("own records");
         all.push((
             "own records".into(),

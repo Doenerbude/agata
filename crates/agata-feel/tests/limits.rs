@@ -813,7 +813,7 @@ fn list_functions_pay_for_every_element() {
 }
 
 /// Lists of IDs are ordinary data. These differ only at their end, as IDs that
-/// were created one after the other do at their start.
+/// were created one after the other often do.
 #[test]
 fn a_thousand_ids_can_be_told_apart() {
     let ids =
@@ -844,6 +844,13 @@ fn comparing_texts_pays_for_blocks_of_bytes() {
         assert_eq!(of("=", left, right), equality, "{left} = {right}");
         assert_eq!(of("!=", left, right), equality, "{left} != {right}");
         assert_eq!(of("<", left, right), order, "{left} < {right}");
+    }
+    // Bytes count, not characters: `é` has two.
+    let text = "é".repeat(32);
+    for operator in ["=", "<"] {
+        let long = steps(&format!(r#""{text}" {operator} "{text}""#));
+        let short = steps(&format!(r#""x" {operator} "x""#));
+        assert_eq!(long - short, 1, "{operator}");
     }
 }
 
