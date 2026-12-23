@@ -114,6 +114,12 @@ impl Expr {
         &self.root
     }
 
+    /// About how many bytes the expression has on the heap, for a cache with a
+    /// limit. It can be far more than the length of its text.
+    pub fn heap_size(&self) -> usize {
+        self.root.heap()
+    }
+
     /// Evaluates the expression.
     ///
     /// # Errors

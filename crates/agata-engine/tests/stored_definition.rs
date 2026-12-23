@@ -10,9 +10,10 @@ use std::path::Path;
 use agata_engine::clock::ManualClock;
 use agata_engine::core::{
     Cause, Command, CommandLimits, Ctx, DecodeError, Definition, DefinitionError, EncodeError,
-    InstanceState, MAX_STORED_LEN, STORED_FORMAT, Start, execute,
+    InstanceState, Kind, MAX_STORED_LEN, STORED_FORMAT, Start, execute,
 };
 use agata_engine::expr::{CompiledExpression, Evaluation, ExprError, ExprOptions};
+use agata_engine::variable::{Variable, VariableValue};
 use agata_feel::{Context, Value as Feel};
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::model::{
@@ -108,26 +109,89 @@ fn evaluate(definition: &Definition, id: ExprId) -> Result<Feel, ExprError> {
 }
 
 fn start(definition: &Definition) -> Result<(), Cause> {
+    drive(definition, 0).map(|_| ())
+}
+
+/// Starts an instance and goes on `steps` times with something that waits.
+/// Returns how often that was possible.
+fn drive(definition: &Definition, steps: usize) -> Result<usize, Cause> {
     let next = std::cell::Cell::new(0);
     let new_id = || {
         next.set(next.get() + 1);
         Uuid::from_u128(next.get())
     };
-    let ctx = Ctx {
-        clock: &ManualClock::new("2026-01-15T12:00:00Z".parse().expect("a timestamp")),
-        new_id: &new_id,
-        limits: &CommandLimits {
-            max_elements: 100,
-            ..CommandLimits::default()
-        },
+    let clock = ManualClock::new("2026-01-15T12:00:00Z".parse().expect("a timestamp"));
+    let limits = CommandLimits {
+        max_elements: 100,
+        ..CommandLimits::default()
     };
-    let command = Command::Start(Start {
+    let ctx = Ctx {
+        clock: &clock,
+        new_id: &new_id,
+        limits: &limits,
+    };
+    let run = |state, command| {
+        let result = execute(definition, state, command, &ctx);
+        result.map(|outcome| outcome.state).map_err(|e| e.cause)
+    };
+    // What the samples read.
+    let text = |text: &str| Feel::from(text);
+    let variables: std::collections::BTreeMap<_, _> = [
+        ("reviewer", text("alice")),
+        ("users", text("bob")),
+        ("dueDate", text("2026-01-20T12:00:00Z")),
+        ("customerId", text("c-1")),
+        ("fallback", text("invoice")),
+        ("paymentId", text("p-1")),
+        ("key", text("k2")),
+        ("user", text("carol")),
+        ("approved", Feel::from(true)),
+        ("amount", Feel::from(2_000)),
+        ("a", Feel::from(1)),
+        (
+            "order",
+            Feel::Context(Context::new([("amount".into(), Feel::from(1))])),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        let limits = agata_feel::Limits::default();
+        let value = VariableValue::from_value(&value, &ExprOptions::default()).expect("a value");
+        let variable = Variable::new(value, &limits).expect("a variable");
+        (name.to_owned(), variable)
+    })
+    .collect();
+    let start = Command::Start(Start {
         business_key: None,
-        variables: std::collections::BTreeMap::new(),
+        variables: variables.clone(),
         start_user: None,
     });
-    let result = execute(definition, InstanceState::new(INSTANCE), command, &ctx);
-    result.map(|_| ()).map_err(|error| error.cause)
+    let mut state = run(InstanceState::new(INSTANCE), start)?;
+    for step in 0..steps {
+        let mut commands = state.elements.iter().filter_map(|(id, waiting)| {
+            let element_instance = *id;
+            Some(match waiting.kind {
+                Kind::ExternalTask => Command::CompleteExternalTask {
+                    element_instance,
+                    variables: variables.clone(),
+                    local_variables: variables.clone(),
+                },
+                Kind::UserTask => Command::CompleteUserTask {
+                    element_instance,
+                    variables: variables.clone(),
+                },
+                Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
+                    Command::ContinueAsync { element_instance }
+                }
+                Kind::Join { .. } => return None,
+            })
+        });
+        let Some(command) = commands.next_back() else {
+            return Ok(step);
+        };
+        state = run(state, command)?;
+    }
+    Ok(steps)
 }
 
 // ---- A process with everything that can be stored ----
@@ -370,25 +434,31 @@ fn fixture(name: &str) -> Vec<CompiledProcess> {
 
 /// If this fails, nodes cannot read what others have stored. Do not change the
 /// files: give the new form a higher format, and go on reading this one.
+///
+/// `order` and `small` are compared with what the parser makes. If it changes on
+/// purpose, only their expected process may change here.
+///
+/// No sample has a `parent`: nothing makes one before there are scopes (M5), and
+/// they need a higher format.
 #[test]
-fn the_bytes_of_the_samples_do_not_change() {
-    for (name, sample) in [("complete", COMPLETE), ("order", ORDER), ("small", SMALL)] {
+fn the_samples_do_not_change() {
+    let samples = [
+        ("complete", COMPLETE, complete(), "Europe/Berlin"),
+        ("order", ORDER, order(), "Z"),
+        ("small", SMALL, small(), "Z"),
+    ];
+    for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
         let json = encode(&loaded);
         assert!(json == sample, "{name}: {}", String::from_utf8_lossy(&json));
+        assert_eq!(loaded.process(), &process, "{name}");
+
+        let (deployed, _) = Definition::new(process, &options(zone)).expect("valid");
+        assert!(encode(&deployed) == sample, "{name}");
+        assert_eq!(loaded.options().default_zone, options(zone).default_zone);
+        assert_eq!(translations(&loaded), translations(&deployed), "{name}");
     }
-}
-
-#[test]
-fn the_complete_sample_is_the_process_that_was_stored() {
-    let (stored, _) = Definition::new(complete(), &options("Europe/Berlin")).expect("valid");
-    let json = encode(&stored);
-    assert!(json == COMPLETE, "{}", String::from_utf8_lossy(&json));
-
     let loaded = decode(COMPLETE).expect("it can be read");
-    assert_eq!(loaded.process(), &complete());
-    assert_eq!(loaded.options().default_zone, stored.options().default_zone);
-    assert_eq!(translations(&loaded), translations(&stored));
     let texts: Vec<_> = translations(&loaded).into_iter().flatten().collect();
     assert_eq!(texts, ["reviewer", "key", "amount < 1000"]);
 }
@@ -396,20 +466,37 @@ fn the_complete_sample_is_the_process_that_was_stored() {
 #[test]
 fn every_fixture_stays_the_same() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agata-model/tests/fixtures");
-    let mut count = 0;
+    let mut found = Vec::new();
     for folder in std::fs::read_dir(path).expect("fixtures") {
         let folder = folder.expect("a folder").path();
         for file in std::fs::read_dir(folder).expect("a folder") {
-            for process in fixture(file.expect("a file").path().to_str().expect("UTF-8")) {
+            let file = file.expect("a file");
+            let processes = fixture(file.path().to_str().expect("UTF-8"));
+            let name = file.file_name().into_string().expect("UTF-8");
+            found.push((name, processes.len()));
+            for process in processes {
                 let key = process.key.clone();
                 let result = Definition::new(process, &ExprOptions::default());
                 let (definition, _) = result.unwrap_or_else(|e| panic!("{key}: {e}"));
                 check_round_trip(&definition);
-                count += 1;
             }
         }
     }
-    assert!(count >= 5, "only {count} processes");
+    found.sort();
+    let found: Vec<_> = found.iter().map(|(name, n)| (name.as_str(), *n)).collect();
+    // A new fixture belongs into this list; 0 if the parser refuses it.
+    let expected = [
+        ("billion-laughs.bpmn", 0),
+        ("default-namespace.bpmn", 1),
+        ("feel.bpmn", 1),
+        ("java-delegates.bpmn", 1),
+        ("kitchen-sink.bpmn", 0),
+        ("modeler-root-namespaces.bpmn", 1),
+        ("order-m1a.bpmn", 1),
+        ("xxe.bpmn", 0),
+        ("zeebe-service-task.bpmn", 0),
+    ];
+    assert_eq!(found, expected);
     for process in [order(), small(), complete()] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
@@ -509,7 +596,7 @@ fn an_unknown_field_is_an_error_everywhere() {
             json.pointer_mut(&place).unwrap()["new"] = json!(1);
         });
         let error = decode(&json);
-        assert!(matches!(error, Err(DecodeError::Json(_))), "{place}");
+        assert!(matches!(error, Err(DecodeError::Json { .. })), "{place}");
     }
 }
 
@@ -564,14 +651,52 @@ fn a_wrong_index_is_an_error() {
     ] {
         refused(&with(COMPLETE, place, json!(index)));
     }
-    // A scope must come before what is in it, so there are no cycles.
-    for parent in [1, 2, 1_000] {
-        let json = changed(COMPLETE, |json| {
-            json["process"]["elements"][1]["parent"] = json!(parent);
-        });
-        let error = refused(&json);
-        assert!(error.contains("'Check'"), "{error}");
+}
+
+/// Otherwise a node without support for them would take their instances one day,
+/// because the format would not tell it apart.
+#[test]
+fn what_the_core_cannot_run_needs_a_higher_format() {
+    let place = "/process/elements/10/behavior/gateway";
+    for (name, kind) in [
+        ("inclusive", GatewayKind::Inclusive),
+        ("eventBased", GatewayKind::EventBased),
+    ] {
+        let error = decode(&with(COMPLETE, place, json!(name))).unwrap_err();
+        assert!(matches!(error, DecodeError::NotStorable(_)), "{error:?}");
+        assert!(error.to_string().contains("'Exclusive'"), "{error}");
+
+        let mut process = complete();
+        process.elements[10].behavior = Behavior::Gateway(kind);
+        let (definition, _) = Definition::new(process, &ExprOptions::default()).expect("valid");
+        let error = definition.encode().unwrap_err();
+        assert!(matches!(error, EncodeError::Unreadable(_)), "{error:?}");
+        assert!(error.to_string().contains("'Exclusive'"), "{error}");
     }
+
+    let json = changed(COMPLETE, |json| {
+        json["process"]["elements"][1]["parent"] = json!(0);
+    });
+    let error = decode(&json).unwrap_err();
+    assert!(matches!(error, DecodeError::NotStorable(_)), "{error:?}");
+    assert!(error.to_string().contains("'Check'"), "{error}");
+    let mut process = complete();
+    process.elements[1].parent = Some(ElementIdx(0));
+    let (definition, _) = Definition::new(process, &ExprOptions::default()).expect("valid");
+    assert!(matches!(
+        definition.encode(),
+        Err(EncodeError::Unreadable(_))
+    ));
+
+    // Their names in the format are not decided before #20.
+    let json = changed(COMPLETE, |json| {
+        let behavior = &mut json["process"]["elements"][6]["behavior"]["businessRuleTask"];
+        let topic = behavior["external"]["topic"].take();
+        *behavior = json!({"decision": {"decision": topic, "binding": "latest"}});
+    });
+    let error = decode(&json).unwrap_err();
+    assert!(matches!(error, DecodeError::NotStorable(_)), "{error:?}");
+    assert!(error.to_string().contains("DMN decision"), "{error}");
 }
 
 #[test]
@@ -591,26 +716,79 @@ fn an_id_that_exists_twice_is_an_error() {
 
 #[test]
 fn other_mistakes_are_errors() {
-    for (place, value) in [
-        ("/timeZone", json!("Europe/Nowhere")),
-        ("/timeZone", json!("")),
-        ("/process/elements/1/behavior", json!("callActivity")),
-        ("/process/elements", json!([])),
-        // Two start events.
-        ("/process/elements/10/behavior", json!({"startEvent": {}})),
-        ("/process/elements/10/behavior", json!({"startEvent": null})),
+    type Is = fn(&DecodeError) -> bool;
+    let time_zone: Is = |e| matches!(e, DecodeError::TimeZone(_));
+    let json_error: Is = |e| matches!(e, DecodeError::Json { .. });
+    let damaged: Is = |e| matches!(e, DecodeError::Damaged(_));
+    let no_start: Is = |e| {
+        matches!(
+            e,
+            DecodeError::Definition(DefinitionError::StartEvent { .. })
+        )
+    };
+    for (place, value, is_expected) in [
+        ("/timeZone", json!("Europe/Nowhere"), time_zone),
+        ("/timeZone", json!(""), time_zone),
+        (
+            "/process/elements/1/behavior",
+            json!("callActivity"),
+            json_error,
+        ),
+        (
+            "/process/elements/10/behavior",
+            json!({"startEvent": null}),
+            json_error,
+        ),
+        ("/process/elements", json!([]), damaged),
+        // Two start events, and none.
+        (
+            "/process/elements/10/behavior",
+            json!({"startEvent": {}}),
+            no_start,
+        ),
+        (
+            "/process/elements/0/behavior",
+            json!({"endEvent": "none"}),
+            no_start,
+        ),
         // Only JUEL has a translation.
-        ("/process/expressions/2/dialect", json!("feel")),
+        ("/process/expressions/2/dialect", json!("feel"), damaged),
     ] {
-        refused(&with(COMPLETE, place, value));
+        let error = decode(&with(COMPLETE, place, value.clone()));
+        let fits = error.as_ref().is_err_and(is_expected);
+        assert!(fits, "{place} {value}: {error:?}");
     }
-    // Not deployed by this version, so it is not executed either.
-    let json = changed(COMPLETE, |json| {
-        let behavior = &mut json["process"]["elements"][6]["behavior"]["businessRuleTask"];
-        let topic = behavior["external"]["topic"].take();
-        *behavior = json!({"decision": {"decision": topic, "binding": "latest"}});
+}
+
+/// The bytes can come from anywhere, and errors go to logs and clients.
+#[test]
+fn errors_are_short_and_escaped() {
+    let long = format!("a\u{202e}\n{}", "b".repeat(100_000));
+    let unknown = changed(SMALL, |json| json["process"][&long] = json!(1));
+    let variant = with(SMALL, "/process/elements/1/behavior", json!(long));
+    let twice = changed(SMALL, |json| {
+        json["process"]["elements"][0]["id"] = json!(long);
+        json["process"]["elements"][1]["id"] = json!(long);
     });
-    assert!(refused(&json).contains("DMN decision"));
+    let no_start = changed(SMALL, |json| {
+        json["process"]["key"] = json!(long);
+        json["process"]["elements"][0]["behavior"] = json!("task");
+    });
+    let zone = with(SMALL, "/timeZone", json!(long));
+    for json in [unknown, variant, twice, no_start, zone] {
+        let error = decode(&json).unwrap_err();
+        let mut next: Option<&dyn std::error::Error> = Some(&error);
+        while let Some(error) = next {
+            let text = error.to_string();
+            assert!(text.len() < 500, "{} bytes", text.len());
+            assert!(!text.contains(['\u{202e}', '\n']), "{text:?}");
+            next = error.source();
+        }
+    }
+    // It still says what is wrong and where.
+    let error = refused(&with(SMALL, "/process/line", json!("x")));
+    assert!(error.contains("expected u32"), "{error}");
+    assert!(error.contains("line 1 column"), "{error}");
 }
 
 #[test]
@@ -715,6 +893,33 @@ fn an_expression_that_no_longer_compiles_fails_when_it_is_evaluated() {
     assert!(matches!(error, DefinitionError::Expressions(_)));
 }
 
+/// All of them were accepted at the deployment, so a node with a smaller total
+/// must not run some and refuse others.
+#[test]
+fn only_the_limits_of_one_expression_count_when_it_is_loaded() {
+    let small_total = ExprOptions {
+        max_total_source: 1,
+        ..ExprOptions::default()
+    };
+    let (loaded, diagnostics) = Definition::decode(1, COMPLETE, &small_total).expect("readable");
+    assert_eq!(diagnostics, []);
+    assert_eq!(encode(&loaded), COMPLETE);
+    let error = Definition::new(complete(), &small_total).unwrap_err();
+    assert!(matches!(error, DefinitionError::Expressions(_)));
+
+    let mut short = ExprOptions::default();
+    short.limits.max_source_len = 3;
+    let (loaded, diagnostics) = Definition::decode(1, SMALL, &short).expect("readable");
+    let found: Vec<_> = diagnostics
+        .iter()
+        .map(|d| (d.code, d.element_id.as_deref()))
+        .collect();
+    assert_eq!(found, [(Code::FeelLimit, Some("T"))]);
+    let result = evaluate(&loaded, ExprId(0));
+    assert!(matches!(result, Err(ExprError::NotCompiled)), "{result:?}");
+    assert!(matches!(loaded.encode(), Err(EncodeError::NotCompiled)));
+}
+
 /// For the size of the cache (ADR-0063 point 6). `cargo test --release -p
 /// agata-engine --test stored_definition -- --ignored --nocapture`.
 #[test]
@@ -761,6 +966,13 @@ fn change_number(value: &mut Value, at: &mut usize, new: u32) {
     }
 }
 
+/// Otherwise the tests below would reach less than they seem to.
+#[test]
+fn the_undamaged_samples_run_to_their_end() {
+    assert_eq!(drive(&decode(ORDER).unwrap(), 20).unwrap(), 4);
+    assert_eq!(drive(&decode(SMALL).unwrap(), 20).unwrap(), 1);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(500) })]
 
@@ -777,7 +989,7 @@ proptest! {
             let end = (at + len).min(json.len());
             json.splice(at..end, new.iter().copied());
             if let Ok(definition) = decode(&json) {
-                let _ = start(&definition);
+                let _ = drive(&definition, 20);
             }
         }
     }
@@ -787,7 +999,7 @@ proptest! {
         for sample in [COMPLETE, ORDER, SMALL] {
             let json = changed(sample, |json| change_number(json, &mut { at }, new));
             if let Ok(definition) = decode(&json) {
-                let _ = start(&definition);
+                let _ = drive(&definition, 20);
             }
         }
     }

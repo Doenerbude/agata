@@ -105,6 +105,11 @@ impl Expr {
         compile(feel, &Names::default(), limits).map(Self)
     }
 
+    /// See [`crate::Expr::heap_size`].
+    pub fn heap_size(&self) -> usize {
+        self.0.heap_size()
+    }
+
     /// Evaluates the expression. The only warnings are about keys and positions
     /// that do not exist, which give `null` in JUEL too.
     pub fn evaluate(&self, cx: &EvalContext<'_>) -> Result<Evaluated, EvalError> {

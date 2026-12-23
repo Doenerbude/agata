@@ -7,10 +7,17 @@
 //!
 //! The format is made of the types here and those of `agata_model::model`.
 //! Changing it:
-//! - A new field has a default, which is left out. A definition that uses a new
-//!   field or variant gets a higher format, and all others keep theirs.
+//! - A new field has a default, which is left out and never changes. A definition
+//!   that uses a new field or variant gets a higher format, and all others keep
+//!   theirs. [`Uses`] decides this, and does not compile without a decision.
 //! - What was stored once must stay readable. The files in
 //!   `tests/fixtures/format-1` never change.
+//! - A new FEEL function, new syntax and new translations from JUEL keep the
+//!   format. A node that does not know them loads the definition, but reports the
+//!   expression and answers [`ExprError::NotCompiled`](crate::expr::ExprError) when
+//!   it is evaluated. As the deployment refuses such expressions, this always
+//!   means "this node cannot", never "the model is wrong". A text that an older
+//!   version would compile to something else needs a higher format.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -19,8 +26,9 @@ use agata_feel::{DefaultZone, TemporalError};
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::model::{
-    Behavior, Binding, BusinessRule, DecisionRefDef, Element, ElementIdx, ExternalTaskDef, FlowIdx,
-    FormDef, IoMapping, MapKey, MappingValue, SequenceFlow, StartEventDef, UserTaskDef,
+    Async, Behavior, Binding, BusinessRule, Element, ElementIdx, EndResult, ExternalTaskDef,
+    FlowIdx, FormDef, GatewayKind, IoMapping, IoParam, MapKey, MappingValue, SequenceFlow,
+    StartEventDef, TopicOrigin, UserTaskDef,
 };
 use agata_model::{CompiledProcess, Diagnostic};
 use serde::{Deserialize, Serialize};
@@ -60,7 +68,8 @@ pub enum EncodeError {
     Inconsistent,
 }
 
-/// Why a stored definition cannot be loaded.
+/// Why a stored definition cannot be loaded. The messages are short and escaped,
+/// whatever the document holds.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DecodeError {
@@ -72,11 +81,20 @@ pub enum DecodeError {
     #[error("the stored definition has {len} bytes, more than {MAX_STORED_LEN}")]
     TooLarge { len: usize },
     /// No JSON, or fields that are missing or not known.
-    #[error("the stored definition is damaged: {0}")]
-    Json(#[source] serde_json::Error),
+    #[error("the stored definition is damaged at line {line} column {column}: {message}")]
+    Json {
+        line: usize,
+        column: usize,
+        /// Quoted and shortened, because it can have text of the document.
+        message: String,
+    },
     /// Its parts do not fit together.
     #[error("the stored definition is damaged: {0}")]
     Damaged(String),
+    /// It has a part that the core cannot run and no format has yet. The parser
+    /// refuses the same, or the deployment.
+    #[error("{0} cannot be stored yet")]
+    NotStorable(String),
     #[error("the time zone of the stored definition cannot be used: {0}")]
     TimeZone(#[source] TemporalError),
     #[error(transparent)]
@@ -95,20 +113,25 @@ impl Definition {
     /// size above [`MAX_STORED_LEN`] is known to cause one.
     pub fn encode(&self) -> Result<StoredDefinition, EncodeError> {
         let json = serde_json::to_vec(&Document::new(self)?).map_err(EncodeError::Json)?;
-        let (process, ..) = read(&json).map_err(EncodeError::Unreadable)?;
-        if process != *self.process() {
+        let stored = read(&json).map_err(EncodeError::Unreadable)?;
+        if stored.process != *self.process() {
             return Err(EncodeError::Inconsistent);
         }
-        // Everything that can be stored is in the first format.
-        Ok(StoredDefinition { format: 1, json })
+        Ok(StoredDefinition {
+            format: stored.format,
+            json,
+        })
     }
 
     /// Loads what [`Definition::encode`] has stored, also in an older version.
     ///
     /// The time zone is that of the deployment. All other `options` are those of
-    /// this node; `strict_expressions` has no effect. The diagnostics are about
-    /// expressions that this version or its limits refuse. Only evaluating one
-    /// of them is an error.
+    /// this node; `strict_expressions` and `max_total_source` have no effect,
+    /// because they are for the deployment. The diagnostics are about expressions
+    /// that this version or its limits for one expression refuse. Only evaluating
+    /// one of them is an error,
+    /// [`ExprError::NotCompiled`](crate::expr::ExprError): this node cannot
+    /// evaluate it, but another one may.
     ///
     /// # Errors
     ///
@@ -121,28 +144,56 @@ impl Definition {
         if !(1..=STORED_FORMAT).contains(&format) {
             return Err(DecodeError::Format { format });
         }
-        let (process, translations, default_zone) = read(json)?;
+        let stored = read(json)?;
+        if stored.format > format {
+            let message = format!("it uses parts of format {}", stored.format);
+            return Err(DecodeError::Damaged(message));
+        }
         let options = ExprOptions {
-            default_zone,
+            default_zone: stored.default_zone,
             ..options.clone()
         };
-        Ok(Self::load(process, &translations, options)?)
+        Ok(Self::load(stored.process, &stored.translations, options)?)
     }
 }
 
-/// The process, the translation of each of its expressions, and the time zone.
-type Parts = (CompiledProcess, Vec<Option<String>>, DefaultZone);
+/// What a document holds.
+struct Stored {
+    /// The oldest format that has everything it uses.
+    format: i16,
+    process: CompiledProcess,
+    /// One for each expression of the process.
+    translations: Vec<Option<String>>,
+    default_zone: DefaultZone,
+}
 
-fn read(json: &[u8]) -> Result<Parts, DecodeError> {
+fn read(json: &[u8]) -> Result<Stored, DecodeError> {
     if json.len() > MAX_STORED_LEN {
         return Err(DecodeError::TooLarge { len: json.len() });
     }
     // `serde_json` refuses more than 128 levels. The deepest mapping of the
     // parser needs less.
-    let document: Document<'_> = serde_json::from_slice(json).map_err(DecodeError::Json)?;
+    let document: Document<'_> = serde_json::from_slice(json).map_err(|e| json_error(&e))?;
+    let format = document.format().map_err(DecodeError::NotStorable)?;
     let default_zone = document.time_zone.parse().map_err(DecodeError::TimeZone)?;
     let (process, translations) = document.link().map_err(DecodeError::Damaged)?;
-    Ok((process, translations, default_zone))
+    Ok(Stored {
+        format,
+        process,
+        translations,
+        default_zone,
+    })
+}
+
+fn json_error(error: &serde_json::Error) -> DecodeError {
+    let (line, column) = (error.line(), error.column());
+    let message = error.to_string();
+    let position = format!(" at line {line} column {column}");
+    DecodeError::Json {
+        line,
+        column,
+        message: quote(message.strip_suffix(&position).unwrap_or(&message)),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -258,6 +309,52 @@ impl<'a> Document<'a> {
         })
     }
 
+    /// The oldest format that has everything that the document uses, or which part
+    /// no format has. Every field is named here and in [`Uses`], so a new one does
+    /// not compile before its format is decided.
+    fn format(&self) -> Result<i16, String> {
+        let Self {
+            time_zone: _,
+            process,
+        } = self;
+        let Process {
+            key: _,
+            name: _,
+            version_tag: _,
+            history_ttl_days: _,
+            startable_in_tasklist: _,
+            task_priority: _,
+            line: _,
+            elements,
+            flows,
+            expressions,
+        } = process;
+        let mut uses = Uses::default();
+        for element in elements.iter() {
+            uses.element(element)
+                .map_err(|part| format!("element '{}': {part}", quote(&element.id)))?;
+        }
+        flows.iter().for_each(|flow| uses.flow(flow));
+        for expression in expressions {
+            let StoredExpression {
+                dialect,
+                source: _,
+                translation: _,
+                owner,
+                offset: _,
+                line: _,
+                column: _,
+            } = expression;
+            uses.format(match dialect {
+                Dialect::Literal | Dialect::Feel | Dialect::Juel => 1,
+            });
+            uses.format(match owner {
+                Owner::Process | Owner::Element(_) | Owner::Flow(_) => 1,
+            });
+        }
+        Ok(uses.format)
+    }
+
     /// The process with its lookups, and the translation of each expression.
     /// Every index is checked, so that no later use can panic or take what
     /// belongs to another element.
@@ -298,7 +395,7 @@ impl<'a> Document<'a> {
         };
         check_ids(&process)?;
         check_expressions(&process)?;
-        link_elements(&mut process)?;
+        link_elements(&mut process);
         link_flows(&mut process)?;
         Ok((process, translations))
     }
@@ -315,22 +412,12 @@ fn check_ids(process: &CompiledProcess) -> Result<(), String> {
     }
 }
 
-fn link_elements(process: &mut CompiledProcess) -> Result<(), String> {
+fn link_elements(process: &mut CompiledProcess) {
     for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-        match element.parent {
-            None => process.root.push(idx),
-            // A scope comes before what is in it, so no scope is in itself.
-            Some(parent) if parent < idx => {}
-            Some(_) => {
-                let id = quote(&element.id);
-                return Err(format!(
-                    "the parent of element '{id}' does not come before it"
-                ));
-            }
-        }
+        // No format has a parent yet.
+        process.root.push(idx);
         process.by_id.insert(element.id.clone(), idx);
     }
-    Ok(())
 }
 
 fn link_flows(process: &mut CompiledProcess) -> Result<(), String> {
@@ -393,60 +480,124 @@ fn check_expressions(process: &CompiledProcess) -> Result<(), String> {
     for (idx, flow) in (0..).map(FlowIdx).zip(&process.flows) {
         check(Owner::Flow(idx), &flow.id, flow.condition.as_slice())?;
     }
-    let mut used = Vec::new();
+    let mut uses = Uses::default();
     for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-        used.clear();
-        of_element(element, &mut used);
-        check(Owner::Element(idx), &element.id, &used)?;
+        uses.expressions.clear();
+        uses.element(element)?;
+        check(Owner::Element(idx), &element.id, &uses.expressions)?;
     }
     Ok(())
 }
 
-/// Adds the expressions that the element uses. Without `..` and `_`, so that a
-/// new one cannot be forgotten.
-fn of_element(element: &Element, used: &mut Vec<ExprId>) {
-    let Element {
-        id: _,
-        name: _,
-        parent: _,
-        behavior,
-        incoming: _,
-        outgoing: _,
-        default_flow: _,
-        asynchrony: _,
-        retry_time_cycle,
-        io: IoMapping { inputs, outputs },
-        properties: _,
-        offset: _,
-        line: _,
-    } = element;
-    used.extend(retry_time_cycle);
-    for parameter in inputs.iter().chain(outputs) {
-        of_mapping(&parameter.value, used);
+/// What parts of a document use.
+///
+/// Its functions name every field and every variant, without `..` and `_`. So a
+/// new one does not compile before somebody has decided here which format it needs
+/// (1 for what the first one has, or an error for what cannot be stored), and
+/// whether it is an expression.
+struct Uses {
+    /// The oldest format that has all of it.
+    format: i16,
+    expressions: Vec<ExprId>,
+}
+
+impl Default for Uses {
+    fn default() -> Self {
+        Self {
+            format: 1,
+            expressions: Vec::new(),
+        }
     }
-    match behavior {
-        Behavior::StartEvent(StartEventDef { initiator: _, form }) => of_form(form.as_ref(), used),
-        Behavior::ServiceTask(task) | Behavior::BusinessRuleTask(BusinessRule::External(task)) => {
-            let ExternalTaskDef {
-                topic,
-                origin: _,
-                priority,
-            } = task;
-            used.push(*topic);
-            used.extend(priority);
+}
+
+impl Uses {
+    fn format(&mut self, needed: i16) {
+        self.format = self.format.max(needed);
+    }
+
+    /// The error names a part that no format has.
+    fn element(&mut self, element: &Element) -> Result<(), &'static str> {
+        let Element {
+            id: _,
+            name: _,
+            parent,
+            behavior,
+            incoming: _,
+            outgoing: _,
+            default_flow: _,
+            asynchrony:
+                Async {
+                    before: _,
+                    after: _,
+                    exclusive: _,
+                },
+            retry_time_cycle,
+            io: IoMapping { inputs, outputs },
+            properties: _,
+            offset: _,
+            line: _,
+        } = element;
+        if parent.is_some() {
+            return Err("an element in another one");
         }
-        Behavior::BusinessRuleTask(BusinessRule::Decision(DecisionRefDef {
-            decision,
-            binding,
-            tenant_id,
-            result_variable: _,
-            map_result: _,
-        })) => {
-            used.push(*decision);
-            of_binding(binding, used);
-            used.extend(tenant_id);
+        self.expressions.extend(retry_time_cycle);
+        for IoParam { name: _, value } in inputs.iter().chain(outputs) {
+            self.mapping(value);
         }
-        Behavior::UserTask(UserTaskDef {
+        match behavior {
+            Behavior::StartEvent(StartEventDef { initiator: _, form }) => self.form(form.as_ref()),
+            Behavior::EndEvent(result) => self.format(match result {
+                EndResult::None | EndResult::Terminate => 1,
+            }),
+            Behavior::Gateway(kind) => self.format(match kind {
+                GatewayKind::Exclusive | GatewayKind::Parallel => 1,
+                GatewayKind::Inclusive => return Err("an inclusive gateway"),
+                GatewayKind::EventBased => return Err("an event-based gateway"),
+            }),
+            Behavior::ServiceTask(task) => self.external_task(task),
+            Behavior::UserTask(task) => self.user_task(task),
+            Behavior::BusinessRuleTask(rule) => match rule {
+                BusinessRule::External(task) => self.external_task(task),
+                BusinessRule::Decision(_) => return Err("a DMN decision"),
+            },
+            Behavior::IntermediateThrowEvent | Behavior::ManualTask | Behavior::Task => {
+                self.format(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn flow(&mut self, flow: &SequenceFlow) {
+        let SequenceFlow {
+            id: _,
+            name: _,
+            source: _,
+            target: _,
+            condition,
+            offset: _,
+            line: _,
+        } = flow;
+        self.expressions.extend(condition);
+    }
+
+    fn external_task(&mut self, task: &ExternalTaskDef) {
+        let ExternalTaskDef {
+            topic,
+            origin,
+            priority,
+        } = task;
+        self.format(match origin {
+            TopicOrigin::External
+            | TopicOrigin::JavaClass
+            | TopicOrigin::DelegateExpression
+            | TopicOrigin::Expression => 1,
+        });
+        self.expressions.push(*topic);
+        self.expressions.extend(priority);
+    }
+
+    fn user_task(&mut self, task: &UserTaskDef) {
+        let UserTaskDef {
             assignee,
             candidate_users,
             candidate_groups,
@@ -454,52 +605,45 @@ fn of_element(element: &Element, used: &mut Vec<ExprId>) {
             follow_up_date,
             priority,
             form,
-        }) => {
-            used.extend(candidate_users.iter().chain(candidate_groups));
-            for field in [assignee, due_date, follow_up_date, priority] {
-                used.extend(field);
-            }
-            of_form(form.as_ref(), used);
+        } = task;
+        self.expressions
+            .extend(candidate_users.iter().chain(candidate_groups));
+        for field in [assignee, due_date, follow_up_date, priority] {
+            self.expressions.extend(field);
         }
-        Behavior::EndEvent(_)
-        | Behavior::IntermediateThrowEvent
-        | Behavior::Gateway(_)
-        | Behavior::ManualTask
-        | Behavior::Task => {}
+        self.form(form.as_ref());
     }
-}
 
-fn of_form(form: Option<&FormDef>, used: &mut Vec<ExprId>) {
-    match form {
-        None => {}
-        Some(FormDef::Key(key)) => used.push(*key),
-        Some(FormDef::Ref { form_id, binding }) => {
-            used.push(*form_id);
-            of_binding(binding, used);
-        }
-    }
-}
-
-fn of_binding(binding: &Binding, used: &mut Vec<ExprId>) {
-    match binding {
-        Binding::Latest | Binding::Deployment => {}
-        Binding::Version(version) | Binding::VersionTag(version) => used.push(*version),
-    }
-}
-
-/// Recursive: the value is as deep as `serde_json` or the parser allows.
-fn of_mapping(value: &MappingValue, used: &mut Vec<ExprId>) {
-    match value {
-        MappingValue::Null => {}
-        MappingValue::Expr(expression) => used.push(*expression),
-        MappingValue::List(items) => items.iter().for_each(|item| of_mapping(item, used)),
-        MappingValue::Map(entries) => {
-            for (key, value) in entries {
-                match key {
-                    MapKey::Literal(_) => {}
-                    MapKey::Expr(expression) => used.push(*expression),
+    fn form(&mut self, form: Option<&FormDef>) {
+        match form {
+            None => {}
+            Some(FormDef::Key(key)) => self.expressions.push(*key),
+            Some(FormDef::Ref { form_id, binding }) => {
+                self.expressions.push(*form_id);
+                match binding {
+                    Binding::Latest | Binding::Deployment => self.format(1),
+                    Binding::Version(version) | Binding::VersionTag(version) => {
+                        self.expressions.push(*version);
+                    }
                 }
-                of_mapping(value, used);
+            }
+        }
+    }
+
+    /// Recursive: the value is as deep as `serde_json` or the parser allows.
+    fn mapping(&mut self, value: &MappingValue) {
+        match value {
+            MappingValue::Null => {}
+            MappingValue::Expr(expression) => self.expressions.push(*expression),
+            MappingValue::List(items) => items.iter().for_each(|item| self.mapping(item)),
+            MappingValue::Map(entries) => {
+                for (key, value) in entries {
+                    match key {
+                        MapKey::Literal(_) => {}
+                        MapKey::Expr(expression) => self.expressions.push(*expression),
+                    }
+                    self.mapping(value);
+                }
             }
         }
     }

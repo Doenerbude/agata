@@ -117,6 +117,15 @@ pub struct CompiledExpressions {
     max_variable_size: usize,
 }
 
+/// About how many bytes a block of `bytes` takes on the heap, with the
+/// bookkeeping of a common allocator on 64-bit systems.
+pub(crate) fn heap_block(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes.saturating_add(8).next_multiple_of(16).max(32)
+}
+
 /// What the evaluations of one command share: the clock and the steps that they
 /// may take together (ADR-0059). Create one per command.
 ///
@@ -275,6 +284,20 @@ impl CompiledExpressions {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// About how many bytes the entries have on the heap.
+    pub(crate) fn heap_size(&self) -> usize {
+        let of_entry = |entry: &CompiledExpression| match entry {
+            CompiledExpression::Literal(text) => heap_block(text.len()),
+            CompiledExpression::Feel(expr) => expr.heap_size(),
+            CompiledExpression::Juel { feel, expr } => heap_block(feel.len()) + expr.heap_size(),
+            CompiledExpression::NotTranslated
+            | CompiledExpression::Skipped
+            | CompiledExpression::Failed => 0,
+        };
+        heap_block(size_of_val(self.entries.as_slice()))
+            + self.entries.iter().map(of_entry).sum::<usize>()
     }
 
     /// Evaluates a gateway condition (ADR-0036 point 3).
@@ -895,13 +918,16 @@ pub fn compile_processes(
 /// the process, and is not translated again (ADR-0063).
 ///
 /// A diagnostic is about an expression that this version or the limits of
-/// `options` refuse. Only evaluating it is an error.
+/// `options` for one expression refuse. Only evaluating it is an error. The limit
+/// for all of them was checked at the deployment: here it would refuse some
+/// expressions of a running process, depending on the node.
 pub(crate) fn load_expressions(
     process: &CompiledProcess,
     translations: &[Option<String>],
     options: &ExprOptions,
 ) -> (CompiledExpressions, Vec<Diagnostic>) {
     let mut compiler = Compiler::new(options);
+    compiler.source_left = Some(usize::MAX);
     let expressions = compiler.table(process, |compiler, index, expression| {
         match translations.get(index) {
             Some(Some(feel)) => compiler.stored(process, expression, feel),
@@ -993,10 +1019,6 @@ impl<'a> Compiler<'a> {
         expression: &Expression,
         feel: &str,
     ) -> CompiledExpression {
-        let bytes = expression.source.len().saturating_add(feel.len());
-        if !self.charge(process, expression, bytes) {
-            return CompiledExpression::Skipped;
-        }
         match juel::Expr::compile(feel, &self.options.limits) {
             Ok(expr) => CompiledExpression::Juel {
                 feel: feel.to_owned(),
