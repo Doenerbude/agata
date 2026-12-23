@@ -37,6 +37,11 @@ impl<'a> Paths<'a> {
         true
     }
 
+    /// Drops all flows that are still to follow.
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// The flow to follow now.
     pub(super) fn next(&mut self) -> Option<FlowIdx> {
         while let Some(rest) = self.left.last_mut() {
