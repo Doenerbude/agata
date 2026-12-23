@@ -24,8 +24,6 @@ use crate::{StoreError, timestamptz};
 pub struct LockedRow {
     pub definition_id: Uuid,
     pub business_key: Option<String>,
-    pub state: String,
-    pub revision: i32,
     pub variables_size: i64,
     pub variables_json_size: i64,
 }
@@ -37,7 +35,7 @@ pub async fn lock(
     instance: Uuid,
 ) -> Result<Option<LockedRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT definition_id, business_key, state, revision, variables_size, variables_json_size
+        "SELECT definition_id, business_key, variables_size, variables_json_size
          FROM process_instance WHERE id = $1
          FOR UPDATE SKIP LOCKED",
     )
