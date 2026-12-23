@@ -1,6 +1,7 @@
 # ADR-0036: FEEL errors: rejected at deployment, null with a warning at run time, strict conditions
 
 - **Status:** Accepted (confirmed by project owner 2026-12-22)
+- **Changed** by ADR-0060: an unknown variable in a condition is an error
 - **Date:** 2026-12-21
 - **Source:** Plan `docs/plans/m2-feel.md`; requirements ENG-12, ENG-13, DEP-3, INC-1; ADR-0022, ADR-0023, ADR-0024
 

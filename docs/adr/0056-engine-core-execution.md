@@ -1,6 +1,6 @@
 # ADR-0056: How the engine core executes a command
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m3-engine-core.md` (issue #19); ENG-1, ENG-10, NFR-3, NFR-10; refines ADR-0012
 

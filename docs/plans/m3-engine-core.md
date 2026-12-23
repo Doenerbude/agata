@@ -68,7 +68,7 @@ pub fn execute(definition: &Definition, state: InstanceState, command: Command, 
 
 ## 3. Decisions
 
-| ADR | Question | Proposal |
+| ADR | Question | Decision |
 |---|---|---|
 | [0056](../adr/0056-engine-core-execution.md) | What does a command store, and what happens after an error? | waiting elements and open scopes; all or nothing |
 | [0057](../adr/0057-parallel-join-per-path.md) | When does a parallel join continue? | one token per incoming flow (BPMN), and a stuck instance is reported |
@@ -87,6 +87,7 @@ In `agata-feel` and `agata_engine::expr`: one step budget for several evaluation
 Tests:
 - an unknown variable in `not(…)`, `!=` and `if`, for FEEL and JUEL; after many other warnings; in a part that is skipped
 - the same variable with the value `null`; filters over contexts, `null`, numbers and an empty list; nested filters; `some` and `every`
+- the keys of a map (`map_keys`) share the budget too; then their own limit can go
 - many expressions share one budget; the measured worst cases stay as they are
 
 ### Feature 2: start, follow, end (ENG-1, ENG-2, ENG-3, NFR-15)
