@@ -73,8 +73,25 @@ pub(crate) fn sum(numbers: &[&Number], divisor: usize) -> Option<Number> {
     if digits.is_zero() {
         return Some(Number::zero());
     }
-    let (quotient, scale, rest) = quotient(digits, scale, BigInt::from(divisor), false);
-    Number::new(BigDecimal::new(quotient * 10 + rest, scale + 1))
+    Number::new(rounded_later(digits, scale, BigInt::from(divisor)))
+}
+
+/// `dividend / divisor` for a divisor that is not 0, to be rounded to 34
+/// digits: it is on the same side of every tie as the exact quotient.
+pub(super) fn divided(dividend: &BigDecimal, divisor: &BigDecimal) -> BigDecimal {
+    let (mut digits, scale) = dividend.as_bigint_and_exponent();
+    let (mut by, by_scale) = divisor.as_bigint_and_exponent();
+    if by.is_negative() {
+        (digits, by) = (-digits, -by);
+    }
+    rounded_later(digits, scale - by_scale, by)
+}
+
+/// The quotient with a last digit that tells whether anything was cut off.
+/// `divisor` is positive.
+fn rounded_later(digits: BigInt, scale: i64, divisor: BigInt) -> BigDecimal {
+    let (quotient, scale, rest) = quotient(digits, scale, divisor, false);
+    BigDecimal::new(quotient * 10 + rest, scale + 1)
 }
 
 /// The standard deviation of a sample. `None` for fewer than two numbers.
