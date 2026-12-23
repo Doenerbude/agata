@@ -1,0 +1,849 @@
+//! External tasks and user tasks (ENG-5; ADR-0047, ADR-0056, ADR-0058 to
+//! ADR-0060).
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use agata_engine::core::{
+    Cause, Command, CommandLimits, Definition, ExecutionError, ExternalTaskRow, Field, Form,
+    FormBinding, HistoryEvent, InstanceState, Kind, Outcome, RowChange, Start, UserTaskRow,
+};
+use agata_engine::expr::{ExprError, ExprOptions};
+use agata_engine::variable::{Variable, VariableError, VariableValue};
+use common::{INSTANCE, definition, flows, parse, run, run_with, steps};
+use uuid::Uuid;
+
+const S: &str = r#"<bpmn:startEvent id="S"/>"#;
+const NONE: &[(&str, i64)] = &[];
+
+fn number(value: i64) -> Variable {
+    variable(VariableValue::Integer(value))
+}
+
+fn variable(value: VariableValue) -> Variable {
+    Variable::new(value, &agata_feel::Limits::default()).expect("a valid value")
+}
+
+fn numbers(values: &[(&str, i64)]) -> BTreeMap<String, Variable> {
+    values
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), number(*value)))
+        .collect()
+}
+
+/// Input parameters, and outputs with `>` before them, such as `x: = 1`.
+fn io(parameters: &[&str]) -> String {
+    let parameters: String = parameters
+        .iter()
+        .map(|parameter| {
+            let (tag, parameter) = match parameter.strip_prefix('>') {
+                Some(output) => ("outputParameter", output),
+                None => ("inputParameter", *parameter),
+            };
+            let (name, value) = parameter.split_once(": ").expect("a name and a value");
+            format!(r#"<camunda:{tag} name="{name}">{value}</camunda:{tag}>"#)
+        })
+        .collect();
+    format!(
+        "<bpmn:extensionElements><camunda:inputOutput>{parameters}</camunda:inputOutput></bpmn:extensionElements>"
+    )
+}
+
+fn service(id: &str, topic: &str, parameters: &[&str]) -> String {
+    let io = io(parameters);
+    format!(
+        r#"<bpmn:serviceTask id="{id}" camunda:type="external" camunda:topic="{topic}">{io}</bpmn:serviceTask>"#
+    )
+}
+
+fn user(id: &str, attributes: &str) -> String {
+    format!(r#"<bpmn:userTask id="{id}" {attributes}/>"#)
+}
+
+fn flow(id: &str, from: &str, to: &str, condition: &str) -> String {
+    format!(
+        r#"<bpmn:sequenceFlow id="{id}" sourceRef="{from}" targetRef="{to}"><bpmn:conditionExpression>{condition}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+    )
+}
+
+fn try_start(definition: &Definition, limits: &CommandLimits) -> Result<Outcome, ExecutionError> {
+    let start = Start {
+        variables: numbers(&[("n", 5)]),
+        ..Start::default()
+    };
+    let state = InstanceState::new(INSTANCE);
+    run_with(definition, state, Command::Start(start), limits)
+}
+
+fn start(definition: &Definition) -> Outcome {
+    try_start(definition, &CommandLimits::default()).expect("the process starts")
+}
+
+/// The only waiting instance of the element.
+fn waiting(definition: &Definition, state: &InstanceState, element: &str) -> Uuid {
+    let element = definition.process().by_id[element];
+    let mut found = state.elements.iter().filter(|(_, e)| e.element == element);
+    let (id, _) = found.next().expect("a waiting element");
+    assert!(found.next().is_none(), "it waits more than once");
+    *id
+}
+
+fn external(id: Uuid, variables: &[(&str, i64)], local: &[(&str, i64)]) -> Command {
+    Command::CompleteExternalTask {
+        element_instance: id,
+        variables: numbers(variables),
+        local_variables: numbers(local),
+    }
+}
+
+fn user_done(id: Uuid, variables: &[(&str, i64)]) -> Command {
+    Command::CompleteUserTask {
+        element_instance: id,
+        variables: numbers(variables),
+    }
+}
+
+/// The variables of the process instance; there must be no others.
+fn process_variables(state: &InstanceState) -> String {
+    let variables: Vec<_> = state
+        .variables
+        .iter()
+        .map(|((scope, name), value)| {
+            assert_eq!(*scope, INSTANCE, "{name}");
+            match &**value.stored() {
+                VariableValue::Integer(value) => format!("{name}={value}"),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    variables.join(" ")
+}
+
+/// The only new row.
+fn new_row<T: std::fmt::Debug>(rows: &BTreeMap<Uuid, RowChange<T>>) -> &T {
+    let new: Vec<_> = rows
+        .values()
+        .filter_map(|change| match change {
+            RowChange::Insert(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    let [row] = new[..] else {
+        panic!("not one new task: {rows:?}");
+    };
+    row
+}
+
+fn external_row(outcome: &Outcome) -> &ExternalTaskRow {
+    new_row(&outcome.changes.external_tasks)
+}
+
+fn user_row(outcome: &Outcome) -> &UserTaskRow {
+    new_row(&outcome.changes.user_tasks)
+}
+
+/// ADR-0056 points 1 and 2.
+#[test]
+fn an_external_task_waits_and_goes_on() {
+    let body = format!("{S}{}{}", service("A", "mail", &[]), flows("S>A A>B")) + &user("B", "");
+    let definition = definition(&body);
+    let first = start(&definition);
+    assert_eq!(steps(&definition, &first), "start n= +S -S +A !A");
+    let id = waiting(&definition, &first.state, "A");
+    assert_eq!(first.state.elements[&id].kind, Kind::ExternalTask);
+    let row = ExternalTaskRow {
+        topic: "mail".into(),
+        priority: 0,
+    };
+    assert_eq!(external_row(&first), &row);
+    assert!(
+        first
+            .history
+            .contains(&HistoryEvent::ExternalTaskCreated { id, task: row })
+    );
+
+    let second = run(&definition, first.state, external(id, &[("r", 1)], NONE)).expect("goes on");
+    assert_eq!(steps(&definition, &second), "r= - +B !B");
+    assert_eq!(second.changes.instance, None);
+    assert_eq!(second.changes.external_tasks[&id], RowChange::Delete);
+    assert_eq!(process_variables(&second.state), "n=5 r=1");
+
+    let id = waiting(&definition, &second.state, "B");
+    assert_eq!(second.state.elements[&id].kind, Kind::UserTask);
+    let third = run(&definition, second.state, user_done(id, &[("n", 6)])).expect("ends");
+    assert_eq!(steps(&definition, &third), "n= - end");
+    assert_eq!(third.state, InstanceState::new(INSTANCE));
+    assert_eq!(third.changes.instance, Some(RowChange::Delete));
+    assert_eq!(third.changes.variables.len(), 2);
+}
+
+/// A service task with a Java delegate and a business rule task with a topic
+/// are external tasks, too (ADR-0025).
+#[test]
+fn every_external_implementation_is_an_external_task() {
+    for (element, topic, priority) in [
+        (
+            r#"<bpmn:businessRuleTask id="A" camunda:type="external" camunda:topic="rules" camunda:taskPriority="= n"/>"#,
+            "rules",
+            5,
+        ),
+        (
+            r#"<bpmn:serviceTask id="A" camunda:class="com.acme.Charge" camunda:taskPriority="-7"/>"#,
+            "com.acme.Charge",
+            -7,
+        ),
+    ] {
+        let definition = definition(&format!("{S}{element}{}", flows("S>A")));
+        let outcome = start(&definition);
+        let row = external_row(&outcome);
+        assert_eq!((row.topic.as_str(), row.priority), (topic, priority));
+    }
+}
+
+/// ADR-0058 point 4: an input of the same name keeps the result inside.
+#[test]
+fn a_result_changes_the_nearest_variable() {
+    for (inputs, after) in [
+        (&[][..], "n=9 new=2"),
+        (&["n: = 1"][..], "n=5 new=2"),
+        (&["other: = 1"][..], "n=9 new=2"),
+        (&["n: = 1", ">out: = n + new"][..], "n=5 new=2 out=11"),
+    ] {
+        let body = format!("{S}{}{}", service("A", "t", inputs), flows("S>A A>B")) + &user("B", "");
+        let definition = definition(&body);
+        let state = start(&definition).state;
+        let id = waiting(&definition, &state, "A");
+        let command = external(id, &[("n", 9), ("new", 2)], NONE);
+        let outcome = run(&definition, state, command).expect("it goes on");
+        assert_eq!(process_variables(&outcome.state), after, "{inputs:?}");
+    }
+}
+
+/// The same for a user task, also without parameters (ADR-0058 point 1).
+#[test]
+fn a_user_task_has_the_same_scopes() {
+    let task = |io: &str| format!(r#"<bpmn:userTask id="A">{io}</bpmn:userTask>"#);
+    for (task, after) in [(task(""), "n=9"), (task(&io(&["n: = 1"])), "n=5")] {
+        let definition = definition(&format!("{S}{task}{}{}", user("B", ""), flows("S>A A>B")));
+        let state = start(&definition).state;
+        let id = waiting(&definition, &state, "A");
+        let outcome = run(&definition, state, user_done(id, &[("n", 9)])).expect("it goes on");
+        assert_eq!(process_variables(&outcome.state), after);
+    }
+}
+
+/// ADR-0058 points 4 and 5. The result is set before the local variables
+/// (`ExternalTaskEntity.ensureVariablesSet`, 7.24.0), so it does not change one
+/// of the same name.
+#[test]
+fn a_condition_reads_the_local_variables_of_the_worker() {
+    let body = format!(
+        "{S}{}{}{}{}{}{}",
+        service("A", "t", &[]),
+        user("B", ""),
+        user("C", ""),
+        flows("S>A"),
+        flow("b", "A", "B", "= code = 1"),
+        flow("c", "A", "C", "= code = 2"),
+    );
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    let id = waiting(&definition, &state, "A");
+    let command = external(id, &[("code", 2)], &[("code", 1), ("secret", 3)]);
+    let outcome = run(&definition, state, command).expect("it goes on");
+    assert_eq!(steps(&definition, &outcome), "code= code= secret= - +B !B");
+    assert_eq!(process_variables(&outcome.state), "code=2 n=5");
+}
+
+/// ADR-0058 point 2: the fields see the inner scope.
+#[test]
+fn the_fields_of_a_task_see_its_inputs() {
+    let body = format!(
+        "{S}{}{}",
+        service("A", "${kind}-mail", &["kind: = &quot;fast&quot;"]),
+        flows("S>A"),
+    );
+    let outcome = start(&definition(&body));
+    assert_eq!(external_row(&outcome).topic, "fast-mail");
+
+    let io = io(&["who: = &quot;ann&quot;"]);
+    let body = format!(
+        r#"{S}<bpmn:userTask id="A" camunda:assignee="= who">{io}</bpmn:userTask>{}"#,
+        flows("S>A"),
+    );
+    let outcome = start(&definition(&body));
+    assert_eq!(user_row(&outcome).assignee.as_deref(), Some("ann"));
+}
+
+/// UT-1: the row has everything that the store needs.
+#[test]
+fn a_user_task_has_all_its_fields() {
+    let task = user(
+        "A",
+        r#"camunda:assignee="ann" camunda:candidateUsers="bob, eve" camunda:candidateGroups="= [&quot;a,b&quot;]" camunda:dueDate="2026-02-01T08:00:00" camunda:followUpDate="= date(&quot;2026-01-31&quot;)" camunda:priority="= n + 1" camunda:formKey="= &quot;order&quot;""#,
+    );
+    let outcome = start(&definition(&format!("{S}{task}{}", flows("S>A"))));
+    let row = user_row(&outcome);
+    assert_eq!(row.assignee.as_deref(), Some("ann"));
+    assert_eq!(row.candidate_users, ["bob", "eve"]);
+    assert_eq!(row.candidate_groups, ["a,b"]);
+    let date = |text: &str| Some(text.parse().expect("a timestamp"));
+    assert_eq!(row.due_at, date("2026-02-01T08:00:00Z"));
+    assert_eq!(row.follow_up_at, date("2026-01-31T00:00:00Z"));
+    assert_eq!(row.priority, 6);
+    assert_eq!(row.form, Some(Form::Key("order".into())));
+    let shown = format!("{outcome:?}");
+    for hidden in ["ann", "bob", "a,b", "order"] {
+        assert!(!shown.contains(hidden), "{hidden}: {shown}");
+    }
+}
+
+/// The default priority is that of Camunda 7 (`TaskEntity.priority`, 7.24.0).
+#[test]
+fn a_user_task_needs_no_fields() {
+    let outcome = start(&definition(&format!(
+        "{S}{}{}",
+        user("A", ""),
+        flows("S>A")
+    )));
+    let expected = UserTaskRow {
+        assignee: None,
+        candidate_users: Vec::new(),
+        candidate_groups: Vec::new(),
+        due_at: None,
+        follow_up_at: None,
+        priority: 50,
+        form: None,
+    };
+    assert_eq!(user_row(&outcome), &expected);
+}
+
+#[test]
+fn a_form_reference_keeps_its_binding() {
+    for (attributes, binding) in [
+        ("", FormBinding::Latest),
+        (
+            r#"camunda:formRefBinding="deployment""#,
+            FormBinding::Deployment,
+        ),
+        (
+            r#"camunda:formRefBinding="version" camunda:formRefVersion="${n}""#,
+            FormBinding::Version(5),
+        ),
+        (
+            r#"camunda:formRefBinding="version" camunda:formRefVersion="3""#,
+            FormBinding::Version(3),
+        ),
+    ] {
+        let task = user("A", &format!(r#"camunda:formRef="order" {attributes}"#));
+        let outcome = start(&definition(&format!("{S}{task}{}", flows("S>A"))));
+        let id = "order".into();
+        assert_eq!(user_row(&outcome).form, Some(Form::Ref { id, binding }));
+    }
+}
+
+/// ADR-0047: the error names the element and the field, but no value.
+#[test]
+fn a_field_that_cannot_be_used_ends_the_command() {
+    let external = |topic: &str| service("A", topic, &[]);
+    for (task, field, message) in [
+        (external("= n"), Field::Topic, "expected a string, but got number"),
+        (external("= missing"), Field::Topic, "expected a string, but got null"),
+        (
+            external("${missing}"),
+            Field::Topic,
+            "the expression reads a variable that does not exist",
+        ),
+        (
+            external("= &quot; &quot;"),
+            Field::Topic,
+            "the identifier is empty",
+        ),
+        (
+            r#"<bpmn:serviceTask id="A" camunda:type="external" camunda:topic="t" camunda:taskPriority="= 1.5"/>"#.into(),
+            Field::Priority,
+            "the priority is not a whole number from -2147483648 to 2147483647",
+        ),
+        (
+            user("A", r#"camunda:assignee="= &quot;secret&#10;name&quot;""#),
+            Field::Assignee,
+            "the identifier has control or invisible characters",
+        ),
+        (
+            user("A", r#"camunda:candidateUsers="= n""#),
+            Field::CandidateUsers,
+            "expected a string or a list of strings, but got number",
+        ),
+        (
+            user("A", r#"camunda:candidateGroups="= [&quot;secret&quot;, n]""#),
+            Field::CandidateGroups,
+            "expected a string or a list of strings, but got number",
+        ),
+        (
+            user("A", r#"camunda:dueDate="secret""#),
+            Field::DueDate,
+            "",
+        ),
+        (
+            user("A", r#"camunda:followUpDate="= n""#),
+            Field::FollowUpDate,
+            "expected a date and time, but got number",
+        ),
+        (
+            user("A", r#"camunda:priority="= true""#),
+            Field::Priority,
+            "expected a number, but got boolean",
+        ),
+        (
+            user("A", r#"camunda:formKey="= n""#),
+            Field::FormKey,
+            "expected a string, but got number",
+        ),
+        (
+            user("A", r#"camunda:formRef="= n""#),
+            Field::FormRef,
+            "expected a string, but got number",
+        ),
+        (
+            user(
+                "A",
+                r#"camunda:formRef="f" camunda:formRefBinding="version" camunda:formRefVersion="0""#,
+            ),
+            Field::FormVersion,
+            "the version is not a whole number from 1 to 2147483647",
+        ),
+    ] {
+        let definition = definition(&format!("{S}{task}{}", flows("S>A")));
+        let error = try_start(&definition, &CommandLimits::default()).expect_err(&task);
+        let Cause::Field { field: found, .. } = &error.cause else {
+            panic!("{task}: {error}");
+        };
+        assert_eq!(*found, field, "{task}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("element 'A': the {field} cannot be used: {message}")),
+            "{text}"
+        );
+        assert!(!text.contains("secret"), "{text}");
+    }
+}
+
+/// ADR-0036 point 4: the only sign of a typo in a field that has a value.
+#[test]
+fn the_warnings_of_fields_are_in_the_history() {
+    let task = user(
+        "A",
+        r#"camunda:assignee="= if typo = 1 then &quot;a&quot; else &quot;b&quot;" camunda:candidateUsers="= [&quot;c&quot;, if typo = 1 then &quot;a&quot; else &quot;b&quot;]""#,
+    );
+    let definition = definition(&format!("{S}{task}{}", flows("S>A")));
+    let outcome = start(&definition);
+    assert_eq!(
+        steps(&definition, &outcome),
+        "start n= +S -S +A ?assignee ?candidate users !A"
+    );
+    let warned = outcome.history.iter().any(|event| {
+        matches!(event, HistoryEvent::FieldWarnings { warnings, .. } if !warnings.is_empty())
+    });
+    assert!(warned);
+}
+
+/// The two paths of an instance with an external task `A` and a user task `B`.
+fn two_paths() -> (Definition, InstanceState) {
+    let body = format!(
+        "{S}{}{}{}",
+        service("A", "t", &[]),
+        user("B", ""),
+        flows("S>A S>B")
+    );
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    assert_eq!(state.elements.len(), 2);
+    (definition, state)
+}
+
+#[test]
+fn the_instance_ends_with_its_last_path() {
+    let (definition, state) = two_paths();
+    let (a, b) = (
+        waiting(&definition, &state, "A"),
+        waiting(&definition, &state, "B"),
+    );
+    for commands in [
+        [external(a, NONE, NONE), user_done(b, NONE)],
+        [user_done(b, NONE), external(a, NONE, NONE)],
+    ] {
+        let [first, second] = commands;
+        let outcome = run(&definition, state.clone(), first).expect("one path ends");
+        assert_eq!(steps(&definition, &outcome), "-");
+        assert!(outcome.state.is_running());
+        let outcome = run(&definition, outcome.state, second).expect("the last path ends");
+        assert_eq!(steps(&definition, &outcome), "- end");
+        assert_eq!(outcome.state, InstanceState::new(INSTANCE));
+    }
+}
+
+#[test]
+fn only_a_waiting_task_of_the_right_kind_can_be_completed() {
+    let (definition, state) = two_paths();
+    let (a, b) = (
+        waiting(&definition, &state, "A"),
+        waiting(&definition, &state, "B"),
+    );
+    let fails = |state: &InstanceState, command| {
+        run(&definition, state.clone(), command).expect_err("it cannot be completed")
+    };
+    for command in [external(b, NONE, NONE), user_done(a, NONE)] {
+        let error = fails(&state, command);
+        assert!(matches!(error.cause, Cause::WrongKind { .. }), "{error}");
+        assert!(error.element.is_some());
+    }
+    let done = run(&definition, state.clone(), external(a, NONE, NONE)).expect("it goes on");
+    let unknown = Uuid::from_u128(99);
+    for (state, command) in [
+        (&state, external(unknown, NONE, NONE)),
+        (&state, user_done(unknown, NONE)),
+        (&state, external(INSTANCE, NONE, NONE)),
+        (&done.state, external(a, NONE, NONE)),
+    ] {
+        let error = fails(state, command);
+        assert!(
+            matches!(error.cause, Cause::NoSuchElementInstance(_)),
+            "{error}"
+        );
+        assert_eq!(error.element, None);
+    }
+}
+
+/// So that only a running instance can end.
+#[test]
+fn only_a_running_instance_has_tasks_to_complete() {
+    let definition = definition(S);
+    let ended = start(&definition).state;
+    let id = Uuid::from_u128(1);
+    for state in [InstanceState::new(INSTANCE), ended] {
+        for command in [external(id, NONE, NONE), user_done(id, NONE)] {
+            let error = run(&definition, state.clone(), command).expect_err("not running");
+            assert!(matches!(error.cause, Cause::NotRunning), "{error}");
+        }
+    }
+}
+
+/// A state of another process ends with an error, not with a panic.
+#[test]
+fn a_task_of_another_process_is_not_completed() {
+    let (_, state) = two_paths();
+    let other = definition(S);
+    for id in state.elements.keys() {
+        for command in [external(*id, NONE, NONE), user_done(*id, NONE)] {
+            let error = run(&other, state.clone(), command).expect_err("another process");
+            assert!(
+                matches!(
+                    error.cause,
+                    Cause::NoSuchElementInstance(_) | Cause::WrongKind { .. }
+                ),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// ADR-0056 point 3: the task is still there and can be completed again.
+#[test]
+fn a_condition_that_fails_keeps_the_task() {
+    let body = format!(
+        "{S}{}{}{}{}",
+        service("A", "t", &["n: = 1", ">out: = ok"]),
+        user("B", ""),
+        flows("S>A"),
+        flow("b", "A", "B", "= ok = 1"),
+    );
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    let id = waiting(&definition, &state, "A");
+    let before = state.clone();
+    for (result, unknown) in [(&[("other", 1), ("n", 7)][..], true), (&[("ok", 2)], false)] {
+        let error = run(
+            &definition,
+            state.clone(),
+            external(id, result, &[("l", 1)]),
+        )
+        .expect_err("no flow");
+        assert_eq!(error.element.as_deref(), Some("A"));
+        let is_unknown = matches!(
+            error.cause,
+            Cause::Condition {
+                error: ExprError::UnknownVariable(_),
+                ..
+            }
+        );
+        assert_eq!(is_unknown, unknown, "{error}");
+        assert_eq!(state, before);
+    }
+    let outcome = run(&definition, state, external(id, &[("ok", 1)], NONE)).expect("goes on");
+    assert_eq!(process_variables(&outcome.state), "n=5 ok=1 out=1");
+}
+
+/// ADR-0056 point 2, for a state that an earlier command left: only the net
+/// change of each variable.
+#[test]
+fn variables_of_an_earlier_command_have_one_change() {
+    let body = format!(
+        "{S}{}{}{}",
+        service("A", "t", &["old: = 1", ">n: = n + 1"]),
+        service("B", "t", &["mine: = 2"]),
+        flows("S>A A>B")
+    );
+    let definition = definition(&body);
+    let first = start(&definition);
+    let a = waiting(&definition, &first.state, "A");
+    assert_eq!(
+        first.changes.variables[&(a, "old".into())],
+        RowChange::Insert(number(1))
+    );
+    // `old` is changed and then removed, `gone` is created and removed.
+    let command = external(a, &[("n", 7), ("old", 3), ("new", 4)], &[("gone", 5)]);
+    let second = run(&definition, first.state, command).expect("it goes on");
+    let b = waiting(&definition, &second.state, "B");
+    let changes: Vec<_> = second.changes.variables.into_iter().collect();
+    let mut expected = vec![
+        ((a, "old".to_owned()), RowChange::Delete),
+        ((b, "mine".to_owned()), RowChange::Insert(number(2))),
+        ((INSTANCE, "n".to_owned()), RowChange::Update(number(8))),
+        ((INSTANCE, "new".to_owned()), RowChange::Insert(number(4))),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(changes, expected);
+}
+
+/// A loop creates a new task each time.
+#[test]
+fn a_loop_through_a_task_waits_again() {
+    let body = format!("{S}{}{}", service("A", "t", &["x: = n"]), flows("S>A A>A"));
+    let definition = definition(&body);
+    let mut state = start(&definition).state;
+    for n in 0..3 {
+        let id = waiting(&definition, &state, "A");
+        let outcome = run(&definition, state, external(id, &[("n", n)], NONE)).expect("goes on");
+        assert_eq!(outcome.changes.elements.len(), 2);
+        state = outcome.state;
+        assert_eq!(state.variables.len(), 2);
+    }
+}
+
+/// NFR-15: a result is as untrusted as a start variable.
+#[test]
+fn results_are_checked() {
+    let options = ExprOptions {
+        max_variable_size: 100,
+        ..ExprOptions::default()
+    };
+    let body = format!(
+        "{S}{}{}{}",
+        service("A", "t", &[]),
+        user("B", ""),
+        flows("S>A S>B")
+    );
+    let (definition, _) = Definition::new(parse(&body), &options).expect("a definition");
+    let state = start(&definition).state;
+    let (a, b) = (
+        waiting(&definition, &state, "A"),
+        waiting(&definition, &state, "B"),
+    );
+    let long = variable(VariableValue::String("x".repeat(101).into()));
+    let bad: [(&str, Variable); 4] = [
+        ("", number(1)),
+        ("a\nb", number(1)),
+        (&"n".repeat(1025), number(1)),
+        ("x", long),
+    ];
+    for (name, value) in bad {
+        let variables: BTreeMap<_, _> = [(name.to_owned(), value)].into();
+        for command in [
+            Command::CompleteExternalTask {
+                element_instance: a,
+                variables: variables.clone(),
+                local_variables: BTreeMap::new(),
+            },
+            Command::CompleteExternalTask {
+                element_instance: a,
+                variables: BTreeMap::new(),
+                local_variables: variables.clone(),
+            },
+            Command::CompleteUserTask {
+                element_instance: b,
+                variables,
+            },
+        ] {
+            let error = run(&definition, state.clone(), command).expect_err("a bad result");
+            let fits = match &error.cause {
+                Cause::VariableName(_) => name != "x",
+                Cause::Variable { error, .. } => {
+                    name == "x" && matches!(error, VariableError::TooLarge { max: 100 })
+                }
+                _ => false,
+            };
+            assert!(fits, "{error}");
+        }
+    }
+    // They count towards the bytes written, too: twice each, and the end.
+    let bytes = 64 + 2 * (2 * (1 + 64));
+    for (max_written, fits) in [(bytes, true), (bytes - 1, false)] {
+        let limits = CommandLimits {
+            max_written,
+            ..CommandLimits::default()
+        };
+        let command = external(a, &[("r", 1)], &[("l", 1)]);
+        let result = run_with(&definition, state.clone(), command, &limits);
+        assert_eq!(result.is_ok(), fits, "{max_written}");
+    }
+}
+
+fn many(count: usize, attributes: &str) -> Definition {
+    let tasks: String = (0..count)
+        .map(|i| user(&format!("T{i}"), attributes))
+        .collect();
+    let pairs: Vec<_> = (0..count).map(|i| format!("S>T{i}")).collect();
+    definition(&format!("{S}{tasks}{}", flows(&pairs.join(" "))))
+}
+
+/// ADR-0059: the state holds at most so many waiting elements.
+#[test]
+fn the_waiting_elements_are_limited() {
+    let limits = CommandLimits {
+        max_waiting: 3,
+        ..CommandLimits::default()
+    };
+    let full = many(3, "");
+    let state = try_start(&full, &limits).expect("just enough").state;
+    // One goes and none comes.
+    let id = waiting(&full, &state, "T1");
+    run_with(&full, state, user_done(id, NONE), &limits).expect("it goes on");
+
+    let error = try_start(&many(4, ""), &limits).expect_err("too many");
+    assert_eq!(error.element.as_deref(), Some("T3"));
+    assert!(
+        matches!(error.cause, Cause::TooManyWaiting { max: 3 }),
+        "{error}"
+    );
+    assert_eq!(CommandLimits::default().max_waiting, 10_000);
+
+    // A task that is completed makes room for the first task after it. Its
+    // fields are not evaluated if there is none for the second.
+    let body = format!(
+        "{S}{}{}{}{}",
+        user("A", ""),
+        user("B", ""),
+        user("C", r#"camunda:assignee="= n""#),
+        flows("S>A A>B A>C")
+    );
+    let limits = CommandLimits {
+        max_waiting: 1,
+        ..CommandLimits::default()
+    };
+    let definition = definition(&body);
+    let state = try_start(&definition, &limits).expect("one waits").state;
+    let id = waiting(&definition, &state, "A");
+    let error = run_with(&definition, state, user_done(id, NONE), &limits).expect_err("too many");
+    assert_eq!(error.element.as_deref(), Some("C"));
+    assert!(matches!(error.cause, Cause::TooManyWaiting { max: 1 }));
+}
+
+/// ADR-0059: the rows, the events, and every text and candidate of both.
+#[test]
+fn the_fields_of_tasks_count_as_bytes_written() {
+    // The row and the event of the instance, `n`, the start event, and for the
+    // task its start, its element, its row and its event.
+    let empty = 8 * 64 + 2 * (1 + 64);
+    let long = "x".repeat(100);
+    for (task, texts) in [
+        (user("A", ""), 0),
+        (service("A", "t", &[]), 64),
+        (service("A", &long, &[]), 100),
+        (
+            user("A", r#"camunda:priority="1" camunda:dueDate="2026-02-01""#),
+            0,
+        ),
+        (
+            user(
+                "A",
+                &format!(
+                    r#"camunda:assignee="{long}" camunda:candidateUsers="a,b,{long}" camunda:candidateGroups="= [&quot;c&quot;]""#
+                ),
+            ),
+            100 + 64 + 64 + 100 + 64,
+        ),
+        (user("A", &format!(r#"camunda:formKey="{long}""#)), 100),
+        (user("A", r#"camunda:formRef="f""#), 64),
+    ] {
+        let definition = definition(&format!("{S}{task}{}", flows("S>A")));
+        let bytes = empty + 2 * texts;
+        for (max_written, fits) in [(bytes, true), (bytes - 1, false)] {
+            let limits = CommandLimits {
+                max_written,
+                ..CommandLimits::default()
+            };
+            let result = try_start(&definition, &limits);
+            assert_eq!(result.is_ok(), fits, "{task} {max_written}");
+            if let Err(error) = result {
+                assert!(
+                    matches!(error.cause, Cause::TooMuchWritten { .. }),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+/// The candidates of all tasks together stay below the limit, and a field that
+/// is too much ends the command before the next one is evaluated.
+#[test]
+fn many_tasks_with_many_candidates_end_at_the_limit() {
+    let candidates = r#"camunda:candidateUsers="= for i in 1..256 return string(i)""#;
+    let limits = CommandLimits {
+        max_written: 1024 * 1024,
+        ..CommandLimits::default()
+    };
+    let error = try_start(&many(100, candidates), &limits).expect_err("too much");
+    assert!(
+        matches!(error.cause, Cause::TooMuchWritten { .. }),
+        "{error}"
+    );
+    // 32 KiB for the candidates of a task, and its 5 entries.
+    let expected = 1024 * 1024 / (2 * 256 * 64 + 5 * 64);
+    assert_eq!(error.element, Some(format!("T{expected}")));
+
+    let next = format!(r#"{candidates} camunda:candidateGroups="= n""#);
+    let limits = CommandLimits {
+        max_written: 20_000,
+        ..CommandLimits::default()
+    };
+    let error = try_start(&many(1, &next), &limits).expect_err("too much");
+    assert!(
+        matches!(error.cause, Cause::TooMuchWritten { .. }),
+        "{error}"
+    );
+}
+
+/// Nothing of a task that a later command fails to create is kept.
+#[test]
+fn a_rejected_command_changes_nothing() {
+    let body = format!(
+        "{S}{}{}{}",
+        user("A", ""),
+        user("B", r#"camunda:dueDate="= due""#),
+        flows("S>A A>B")
+    );
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    let id = waiting(&definition, &state, "A");
+    let error = run(&definition, state.clone(), user_done(id, NONE)).expect_err("no date");
+    assert_eq!(error.element.as_deref(), Some("B"));
+    let due = VariableValue::Date("2026-02-01".into());
+    let command = Command::CompleteUserTask {
+        element_instance: id,
+        variables: [("due".to_owned(), variable(due))].into(),
+    };
+    let outcome = run(&definition, state, command).expect("it goes on");
+    assert!(user_row(&outcome).due_at.is_some());
+}

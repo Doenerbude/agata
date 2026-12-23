@@ -105,10 +105,10 @@ pub struct ElementInstance {
     pub kind: Kind,
 }
 
-/// What an element waits for, with what it needs to go on. [`execute`] does not
-/// create any of them yet.
+/// What an element waits for, with what it needs to go on. For a task that is
+/// nothing: its fields are only in the [`Changes`](super::Changes).
 ///
-/// [`execute`]: super::execute()
+/// The core creates only tasks so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     /// The boundary of `asyncBefore`.

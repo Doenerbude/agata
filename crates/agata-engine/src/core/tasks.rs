@@ -1,0 +1,406 @@
+//! External tasks and user tasks (ENG-5): creating them with their fields, and
+//! completing them.
+//!
+//! The state only knows that an element waits, and for what. No command reads a
+//! field of a task again, so the fields are only in the rows of [`Changes`] and
+//! in the history.
+//!
+//! [`Changes`]: super::Changes
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use agata_feel::Variables;
+use agata_model::expr::ExprId;
+use agata_model::model::{Binding, ElementIdx, ExternalTaskDef, FormDef, UserTaskDef};
+use jiff::Timestamp;
+use uuid::Uuid;
+
+use super::changes::{HistoryEvent, RowChange};
+use super::execute::{Cause, Run, warnings_size};
+use super::state::{ElementInstance, Kind, Visible, hidden};
+use crate::expr::{CompiledExpressions, Evaluation, ExprError, Typed};
+use crate::variable::{MIN_WRITTEN, Variable};
+
+/// The priority of an external task without one, as in Camunda 7.
+const EXTERNAL_TASK_PRIORITY: i32 = 0;
+/// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).
+const USER_TASK_PRIORITY: i32 = 50;
+
+/// A new external task. Its key is the ID of the element instance, and it was
+/// created at [`Outcome::at`](super::Outcome::at).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalTaskRow {
+    pub topic: String,
+    pub priority: i32,
+}
+
+/// A new user task, with the same key and time as an [`ExternalTaskRow`].
+///
+/// `Debug` does not show the people and the form, which can be personal data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserTaskRow {
+    pub assignee: Option<String>,
+    pub candidate_users: Vec<String>,
+    pub candidate_groups: Vec<String>,
+    pub due_at: Option<Timestamp>,
+    pub follow_up_at: Option<Timestamp>,
+    pub priority: i32,
+    pub form: Option<Form>,
+}
+
+impl fmt::Debug for UserTaskRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserTaskRow")
+            .field("assignee", &hidden(self.assignee.as_ref()))
+            .field("candidate_users", &self.candidate_users.len())
+            .field("candidate_groups", &self.candidate_groups.len())
+            .field("due_at", &self.due_at)
+            .field("follow_up_at", &self.follow_up_at)
+            .field("priority", &self.priority)
+            .field("form", &self.form.as_ref().map(|_| "hidden"))
+            .finish()
+    }
+}
+
+/// The form of a user task. Whether it exists is not checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Form {
+    /// `camunda:formKey`
+    Key(String),
+    /// `camunda:formRef`
+    Ref { id: String, binding: FormBinding },
+}
+
+/// Which version of a form a user task shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormBinding {
+    Latest,
+    /// The one that was deployed together with the process.
+    Deployment,
+    /// From 1 on.
+    Version(i32),
+    VersionTag(String),
+}
+
+/// A field of a task that is evaluated when the task is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Field {
+    Topic,
+    /// Of an external task or a user task.
+    Priority,
+    Assignee,
+    CandidateUsers,
+    CandidateGroups,
+    DueDate,
+    FollowUpDate,
+    FormKey,
+    FormRef,
+    FormVersion,
+}
+
+impl fmt::Display for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Topic => "topic",
+            Self::Priority => "priority",
+            Self::Assignee => "assignee",
+            Self::CandidateUsers => "candidate users",
+            Self::CandidateGroups => "candidate groups",
+            Self::DueDate => "due date",
+            Self::FollowUpDate => "follow-up date",
+            Self::FormKey => "form key",
+            Self::FormRef => "form reference",
+            Self::FormVersion => "form version",
+        })
+    }
+}
+
+/// A function of [`CompiledExpressions`] for one type of field.
+type Evaluate<T> = fn(
+    &CompiledExpressions,
+    ExprId,
+    &dyn Variables,
+    &mut Evaluation<'_>,
+) -> Result<Typed<T>, ExprError>;
+
+/// Where the fields of a task are evaluated.
+#[derive(Clone, Copy)]
+struct Task<'s> {
+    /// The instance of the element.
+    id: Uuid,
+    scopes: &'s [Uuid],
+}
+
+impl Run<'_> {
+    /// The order of the fields is that of `ExternalTaskActivityBehavior` of
+    /// Camunda 7.24.0.
+    pub(super) fn create_external_task(
+        &mut self,
+        idx: ElementIdx,
+        id: Uuid,
+        def: &ExternalTaskDef,
+        scopes: &[Uuid],
+    ) -> Result<(), Cause> {
+        self.wait(idx, id, Kind::ExternalTask)?;
+        self.charge_task()?;
+        let task = Task { id, scopes };
+        let priority = self.priority(task, def.priority)?;
+        let topic = self.identifier(task, Field::Topic, def.topic)?;
+        let row = ExternalTaskRow {
+            topic,
+            priority: priority.unwrap_or(EXTERNAL_TASK_PRIORITY),
+        };
+        RowChange::Insert(row.clone()).add_to(&mut self.changes.external_tasks, id);
+        self.record_charged(HistoryEvent::ExternalTaskCreated { id, task: row });
+        Ok(())
+    }
+
+    /// The order of the fields is that of `TaskDecorator` of Camunda 7.24.0. The
+    /// form comes last: Camunda 7 evaluates it only when somebody reads the task
+    /// (`TaskEntity.initializeFormKey`), but here it is stored.
+    pub(super) fn create_user_task(
+        &mut self,
+        idx: ElementIdx,
+        id: Uuid,
+        def: &UserTaskDef,
+        scopes: &[Uuid],
+    ) -> Result<(), Cause> {
+        self.wait(idx, id, Kind::UserTask)?;
+        self.charge_task()?;
+        let task = Task { id, scopes };
+        let due_at = self.date(task, Field::DueDate, def.due_date)?;
+        let follow_up_at = self.date(task, Field::FollowUpDate, def.follow_up_date)?;
+        let priority = self.priority(task, def.priority)?;
+        let assignee = match def.assignee {
+            Some(assignee) => Some(self.identifier(task, Field::Assignee, assignee)?),
+            None => None,
+        };
+        let row = UserTaskRow {
+            assignee,
+            candidate_users: self.candidates(task, Field::CandidateUsers, &def.candidate_users)?,
+            candidate_groups: self.candidates(
+                task,
+                Field::CandidateGroups,
+                &def.candidate_groups,
+            )?,
+            due_at,
+            follow_up_at,
+            priority: priority.unwrap_or(USER_TASK_PRIORITY),
+            form: match &def.form {
+                Some(form) => Some(self.form(task, form)?),
+                None => None,
+            },
+        };
+        RowChange::Insert(row.clone()).add_to(&mut self.changes.user_tasks, id);
+        self.record_charged(HistoryEvent::UserTaskCreated { id, task: row });
+        Ok(())
+    }
+
+    /// Sets the result of a task and leaves it. The result comes before the
+    /// local variables, as in Camunda 7.24.0
+    /// (`ExternalTaskEntity.ensureVariablesSet`), so it never changes one of them.
+    pub(super) fn complete(
+        &mut self,
+        id: Uuid,
+        kind: &Kind,
+        variables: BTreeMap<String, Variable>,
+        local_variables: BTreeMap<String, Variable>,
+    ) -> Result<(), Cause> {
+        let process = self.definition.process();
+        let unknown = Cause::NoSuchElementInstance(id);
+        let Some(instance) = self.state.elements.get(&id) else {
+            return Err(unknown);
+        };
+        let idx = instance.element;
+        let Some(element) = process.get_element(idx) else {
+            return Err(unknown);
+        };
+        self.current = Some(idx);
+        if instance.kind != *kind {
+            let expected = match kind {
+                Kind::ExternalTask => "an external task",
+                _ => "a user task",
+            };
+            return Err(Cause::WrongKind { expected });
+        }
+        let scopes = self.scopes(element, id);
+        for (name, value) in variables {
+            self.set_variable(&scopes, name, value)?;
+        }
+        for (name, value) in local_variables {
+            self.set_local(id, name, value)?;
+        }
+        self.leave(idx, id)
+    }
+
+    /// Adds a waiting element, if there is room for one more.
+    fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
+        let max = self.ctx.limits.max_waiting;
+        if self.state.elements.len() >= max {
+            return Err(Cause::TooManyWaiting { max });
+        }
+        self.charge(0)?;
+        let instance = ElementInstance {
+            element,
+            parent: None,
+            kind,
+        };
+        self.state.elements.insert(id, instance.clone());
+        RowChange::Insert(instance).add_to(&mut self.changes.elements, id);
+        Ok(())
+    }
+
+    /// Removes the row of the element instance `id` and of its task, if it waits.
+    pub(super) fn remove_waiting(&mut self, id: Uuid) {
+        let Some(instance) = self.state.elements.remove(&id) else {
+            return;
+        };
+        RowChange::Delete.add_to(&mut self.changes.elements, id);
+        match instance.kind {
+            Kind::ExternalTask => RowChange::Delete.add_to(&mut self.changes.external_tasks, id),
+            Kind::UserTask => RowChange::Delete.add_to(&mut self.changes.user_tasks, id),
+            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } | Kind::Join { .. } => {}
+        }
+    }
+
+    /// Counts the row of a task and its event, without their texts.
+    fn charge_task(&mut self) -> Result<(), Cause> {
+        self.charge(0)?;
+        self.charge(0)
+    }
+
+    /// Counts a text of a task, for its row and for its event.
+    fn charge_text(&mut self, text: &str) -> Result<(), Cause> {
+        self.charge(text.len().max(MIN_WRITTEN).saturating_mul(2))
+    }
+
+    /// The value of a field. Its warnings go to the history (ADR-0036 point 4).
+    fn field<T>(
+        &mut self,
+        task: Task<'_>,
+        field: Field,
+        evaluate: impl FnOnce(
+            &CompiledExpressions,
+            &Visible<'_>,
+            &mut Evaluation<'_>,
+        ) -> Result<Typed<T>, ExprError>,
+    ) -> Result<T, Cause> {
+        let Typed {
+            value,
+            mut warnings,
+        } = evaluate(
+            self.definition.expressions(),
+            &self.state.visible(task.scopes),
+            &mut self.evaluation,
+        )
+        .map_err(|error| Cause::Field { field, error })?;
+        if !warnings.is_empty() {
+            warnings.shrink_to_fit();
+            let size = warnings_size(&warnings);
+            let id = task.id;
+            self.record(
+                size,
+                HistoryEvent::FieldWarnings {
+                    id,
+                    field,
+                    warnings,
+                },
+            )?;
+        }
+        Ok(value)
+    }
+
+    /// A field with one expression.
+    fn single<T>(
+        &mut self,
+        task: Task<'_>,
+        field: Field,
+        expression: ExprId,
+        evaluate: Evaluate<T>,
+    ) -> Result<T, Cause> {
+        self.field(task, field, |expressions, visible, evaluation| {
+            evaluate(expressions, expression, visible, evaluation)
+        })
+    }
+
+    fn identifier(
+        &mut self,
+        task: Task<'_>,
+        field: Field,
+        expression: ExprId,
+    ) -> Result<String, Cause> {
+        let text = self.single(task, field, expression, CompiledExpressions::identifier)?;
+        self.charge_text(&text)?;
+        Ok(text)
+    }
+
+    fn priority(
+        &mut self,
+        task: Task<'_>,
+        expression: Option<ExprId>,
+    ) -> Result<Option<i32>, Cause> {
+        expression
+            .map(|id| self.single(task, Field::Priority, id, CompiledExpressions::priority))
+            .transpose()
+    }
+
+    fn date(
+        &mut self,
+        task: Task<'_>,
+        field: Field,
+        expression: Option<ExprId>,
+    ) -> Result<Option<Timestamp>, Cause> {
+        expression
+            .map(|id| self.single(task, field, id, CompiledExpressions::timestamp))
+            .transpose()
+    }
+
+    /// The candidates of one field. They are limited together
+    /// ([`CompiledExpressions::identifier_list`]), and count before the next
+    /// field is evaluated.
+    fn candidates(
+        &mut self,
+        task: Task<'_>,
+        field: Field,
+        ids: &[ExprId],
+    ) -> Result<Vec<String>, Cause> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut names = self.field(task, field, |expressions, visible, evaluation| {
+            expressions.identifier_list(ids, visible, evaluation)
+        })?;
+        for name in &names {
+            self.charge_text(name)?;
+        }
+        names.shrink_to_fit();
+        Ok(names)
+    }
+
+    fn form(&mut self, task: Task<'_>, form: &FormDef) -> Result<Form, Cause> {
+        let (form_id, binding) = match form {
+            FormDef::Key(key) => {
+                return Ok(Form::Key(self.identifier(task, Field::FormKey, *key)?));
+            }
+            FormDef::Ref { form_id, binding } => (form_id, binding),
+        };
+        let id = self.identifier(task, Field::FormRef, *form_id)?;
+        let version = Field::FormVersion;
+        let binding = match binding {
+            Binding::Latest => FormBinding::Latest,
+            Binding::Deployment => FormBinding::Deployment,
+            Binding::Version(expression) => FormBinding::Version(self.single(
+                task,
+                version,
+                *expression,
+                CompiledExpressions::version,
+            )?),
+            Binding::VersionTag(tag) => {
+                FormBinding::VersionTag(self.identifier(task, version, *tag)?)
+            }
+        };
+        Ok(Form::Ref { id, binding })
+    }
+}
