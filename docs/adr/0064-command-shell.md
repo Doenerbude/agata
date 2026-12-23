@@ -1,0 +1,36 @@
+# ADR-0064: A command runs in one transaction and never waits for a lock
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); ENG-1, JOB-7, NFR-1, NFR-3, NFR-15, ADO-10; refines ADR-0012 and ADR-0013; ADR-0059
+
+## Context
+
+ADR-0013 locks the instance for each command. A command can take seconds in the worst case (ADR-0059) and needs its variables in memory. Requests that wait for a lock hold a connection, so a single busy instance could use up the pool.
+
+## Decision
+
+1. One transaction locks the instance, loads it, runs the core, writes the changes and commits.
+2. **`READ COMMITTED`, and lock and load are separate statements.** The isolation level is set on every connection. A single statement that locks the instance and joins its variables can return the new instance with old variables, because a statement sees the data from its start.
+3. The lock is taken with `FOR UPDATE SKIP LOCKED`. If no row comes back, a plain `SELECT` tells a locked instance from one that does not exist. The command then gives back everything and tries again after a short random pause, until its deadline. A job is put back without counting an attempt.
+4. The job or external task of the command is locked next, with `FOR UPDATE` and a check of its owner and `lock_expires_at`. The order is always instance first. Nothing that holds a task or job waits for an instance.
+5. **Slots:** a command first takes a database slot, then a computing slot, then a connection. The computing slot is given back after the core has run, so writing and `COMMIT` do not hold it. The number of computing slots follows the number of cores.
+6. **Memory:** all loaded variables of a node share a budget. The size is known from the locked row, before anything is loaded. Without room, the command gives back everything and tries again.
+7. **Few round trips:** all changes, the history, tasks and jobs are written by one statement.
+8. One deadline covers all waiting. A command that has started to compute is finished, also if the client is gone. Time limits of the database end the transaction of a node that has disappeared.
+9. Only errors that surely changed nothing are repeated: serialization errors and deadlocks, up to 3 times. If the result of `COMMIT` is unknown, the client is told so.
+10. Only the engine creates IDs of instances.
+
+## Consequences
+
+- Slow commands and busy instances do not block other instances as long as slots are free, and never block reads.
+- Small machines need no settings of their own to stay within their memory and cores, except for lower limits per instance.
+- Waiting is not fair: with many requests for one instance, one can fail although others that came later succeed.
+
+## Alternatives considered
+
+- **Wait in the database (`FOR UPDATE`):** fair and simple, but every waiting request holds a connection.
+- **`NOWAIT`:** the same behavior, but each busy instance is an error in the log of the server.
+- **One kind of slot for the whole command:** either the transaction waits for a core, or the cores wait for the database.
+- **Compute without a lock and check `revision` when writing:** no long transaction, but parallel paths of one instance would often compute for nothing, and long commands might never win.
+- **One worker per instance in memory:** needs a cluster that knows which node owns an instance, against NFR-2.

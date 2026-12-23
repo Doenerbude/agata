@@ -1,0 +1,298 @@
+# M4: store, jobs and API – design and feature split
+
+## 1. Goal & scope
+
+Agata deploys a process, runs it in PostgreSQL, hands tasks to workers and answers over HTTP. After a crash, every instance goes on from its last wait state.
+
+| Req | M4 | Later |
+|---|---|---|
+| DEP-1, DEP-2, DEP-3 | deploy BPMN, versions per key, errors with element and line | forms: M6; DMN: #20; UI |
+| DEP-6 | a cache per node | clearing it on other nodes, once definitions can be suspended or deleted |
+| ENG-1, NFR-3 | every command is one transaction | – |
+| ENG-5 | external tasks and user tasks as rows | receive tasks: M5; forms and claiming: M6 |
+| ENG-10 | jobs behind async boundaries | timers: M5 |
+| VAR-1, VAR-2 | storing, and JSON for clients | files (VAR-3), encryption (VAR-5) |
+| JOB-1 to JOB-7 | acquire, lease, retry, limits; priority last | incidents (part of JOB-5): M6 |
+| EXT-1 to EXT-3 | fetch and lock, long polling, complete, failure, extend, unlock | BPMN errors: M5; filters on variables, gRPC, SDKs |
+| API-1 to API-4 | `/api/v1` with OpenAPI, pages, problem details, idempotency keys | `/engine-rest`: M7; events: M6 |
+| HIS-2 | instances with their final variables, elements, warnings | everything else in history: M6 |
+| NFR-1, NFR-2, NFR-15 | measured with one and two nodes; limits for requests, instances and parallel work | – |
+
+**Out of scope:** timers, messages, subprocesses (M5); incidents, retention, forms, claiming, changing variables from outside, suspending (M6 or later); sign-in, tenants, `/engine-rest` (M7). `tenant_id` stays `NULL`. A process with a DMN decision is refused at deployment (#20), and until feature 10 also one with an async boundary.
+
+## 2. Design
+
+### 2.1 Where the code lives
+
+| Part | Crate | Contents |
+|---|---|---|
+| SQL and row types | `agata-store-pg` | one function per statement; knows no engine types |
+| Runtime | `agata_engine::runtime` | maps rows to the core and back, command shell, cache, jobs, external tasks |
+| Services | `agata_engine::services` | deploy, start, complete, query: used by REST, later by MCP (#56) and `/engine-rest` |
+| HTTP | `agata-server` | JSON, errors, limits, OpenAPI; no SQL |
+
+SQL is written with `sqlx::query` and bound parameters. The macros that check SQL at build time need a database or generated files for every build; instead, every statement has a test against a real PostgreSQL.
+
+### 2.2 One command, step by step (ADR-0064)
+
+1. Wait for a database slot, then for a computing slot. Nothing else is held meanwhile.
+2. `BEGIN` (`READ COMMITTED`), lock the instance and read the size of its variables. If the row is locked, or the memory budget has no room: roll back, give everything back, and try again after 5 to 200 ms.
+3. **In a new statement**, lock the job or external task with a check of its owner, and load elements and variables.
+4. Run `core::execute` on a blocking thread, then give back the computing slot.
+5. Write changes, history, tasks and jobs in one combined statement, and `COMMIT`.
+6. After the commit, report new jobs and tasks to all nodes.
+
+- That is 5 round trips instead of about 12 with a statement per table. The definition is usually in the cache.
+- **One deadline:** a request has 10 s for steps 1 to 3 together; then `503 busy`. A command that has started to compute is finished, also if the client hangs up. A job is put back instead.
+- An error of the core rolls everything back. The client gets it; a job counts it as a failed attempt.
+- If the connection breaks during `COMMIT`, the result is unknown. Nothing is repeated, and the client gets `503 unknown-result`; an idempotency key makes repeating safe.
+- **Lock order:** instance first, then its tasks and jobs. Fetching and acquiring lock only those rows, with `SKIP LOCKED`, and never wait for an instance.
+- Only the engine creates IDs of instances (UUIDv7). No API and no library function accepts one, so an ID is never used twice.
+
+### 2.3 Definitions (ADR-0063)
+
+- `process_definition.compiled` is authoritative: the `CompiledProcess`, the FEEL text of each translated JUEL expression, and the default time zone at the deployment, as JSON. The XML stays in `resource`, for the diagram and for deploying it again.
+- `compiled_format` is the oldest format that a reader must know. A definition gets a higher number only if it uses something new. Jobs have a copy, so older nodes leave them alone.
+- An expression that a newer version refuses does not stop the definition: only evaluating it is an error.
+- The cache keeps definitions up to 64 MiB of stored bytes per node, and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
+- A deployment is all or nothing, and expressions share the limits of their document (`compile_processes`, ADR-0046). A file without an executable process, or one key twice, is an error. Deployments run one after another per schema; waiting ones hold no connection.
+
+### 2.4 Schema changes
+
+New migrations only. No version of Agata has ever written these tables, so unused columns can go at once.
+
+| Table | Change |
+|---|---|
+| `process_instance` | new `stuck`, `variables_size` |
+| `element_instance` | `kind` (`async_before`, `async_after`, `join`, `external_task`, `user_task`) replaces `state`; new `flow_id`; index on `parent_id` where it is set. `join_arrivals` stays: BPMN IDs in the order of arrival |
+| `external_task`, `user_task` | `id` is the ID of the element instance, `element_instance_id` goes; new `not_set` |
+| `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
+| `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
+| `variable` | new `size`, to add up without loading |
+| `job` | new `compiled_format`, `lost_leases` |
+| `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
+| `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`) |
+| `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition |
+
+- **Hot tables** (`process_instance`, `job`, `external_task`) get a lower `fillfactor` and an earlier autovacuum; the values are measured in feature 6. `lock_expires_at` gets no index, so changing a lock stays cheap.
+- Each list of the API has an index for the filters that it offers, and for no others.
+- The core counts at least 64 bytes for each token at a join, but an ID can be 255 bytes long. It will count the length of the ID.
+- On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
+- **Migrations** run on a connection of their own without `statement_timeout`. Creating the schema happens under the same lock.
+- `jiff-sqlx` maps `timestamptz`. PostgreSQL keeps microseconds; nanoseconds are cut off.
+
+### 2.5 Jobs (ADR-0066)
+
+- Every new async boundary gets a job in the same transaction. The core returns it as `Changes::jobs`, because the retry cycle can be an expression. The job goes with its boundary.
+- The lease is 60 s, by the clock of the database. The time of a step still comes from `Clock`.
+- The job is deleted in the transaction of its command, so its effect happens once, even if two nodes run it.
+- **Failure:** a second transaction checks the lease in the same way, stores the error, takes one attempt away and sets the next time. The default is 3 attempts, after 10 s and after 1 min. `R3/PT5M` and `PT1M,PT10M` in a model mean 3 attempts each, as in Camunda 7.
+- **Lost lease:** takes no attempt. The job then runs alone on its node, and is stopped only if it loses its lease three times that way.
+- **After the last attempt**, the job stays with `retries = 0` and its error. The API lists it, and setting its retries starts it again. M6 makes it an incident.
+- **Many jobs of one instance:** a node runs them one after another and does not acquire more of an instance that it is working on. If two nodes meet at one instance, one puts its job back: one update and a pause of 50 to 250 ms, no attempt.
+- `exclusive="false"` is accepted, but has no effect (ADR-0013).
+
+### 2.6 External tasks (ADR-0067)
+
+- **Fetch and lock:** highest priority first, then oldest, with an index scan per topic. The answer has the visible variables, or only those asked for. What does not fit into it is not locked, but it always has one task.
+- **Long polling** for up to 60 s holds no connection. New tasks wake one waiting request per topic, and that one wakes the next if tasks are left. Every 5 s, one query per node looks for topics with free tasks, which also finds expired locks.
+- **Complete** takes `variables` and `localVariables`; only conditions and outputs of the task see the local ones (ADR-0058).
+- **Failure** sets the retries that the worker sends and the time until the next fetch. At 0, the task is listed as failed, and its retries can be set.
+
+### 2.7 Limits
+
+| Limit per node | Default | Exceeded |
+|---|---|---|
+| Database connections | 20, and one for `LISTEN` | – |
+| Database slots for commands | 12, of these 8 for jobs | wait, within the deadline |
+| Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
+| Loaded variables, answers with variables included | 64 MiB | wait, within the deadline |
+| Requests being read | 32 MiB | `503` |
+| Waiting long polls | 1,000 | `503` with `Retry-After` |
+
+| Other limit | Default | Exceeded |
+|---|---|---|
+| Variables of one instance, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
+| One request | 16 MiB | `413` |
+| One answer with variables | 16 MiB | fewer entries |
+| Entries per page, tasks per fetch | 100 | `400` |
+| Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
+
+- The other 8 connections serve reads, fetching and acquiring. All limits can be changed; more slots than connections, or a budget below the limit for one instance, is an error at startup.
+- `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
+- `LISTEN` and these settings need a direct connection or a pooler in session mode, not PgBouncer in transaction mode. After `LISTEN` has reconnected, the node polls once.
+
+### 2.8 REST API (ADR-0068)
+
+| Under `/api/v1` | Purpose |
+|---|---|
+| `POST /deployments` | name and files as JSON; returns definitions and warnings |
+| `POST /process-instances`, `POST /{id}/cancel` | start by key (latest or a version) or ID; end it |
+| `GET /process-instances`, `/{id}` | list; one with what it waits for, also after its end |
+| `GET /process-instances/{id}/variables` | names, types and sizes, values only on request; after the end, the final ones |
+| `GET /user-tasks`, `/{id}`, `POST /{id}/complete` | also `unassigned=true`: no assignee and no candidates |
+| `POST /external-tasks/fetch-and-lock`, `POST /{id}/complete`, `/failure`, `/extend-lock`, `/unlock` | section 2.6 |
+| `GET /external-tasks`, `/jobs`, `PUT /{id}/retries` | with `failed=true`: what needs help |
+| `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, one, its XML |
+
+- **What does it wait for?** Each waiting element is listed with its reason: a worker or user, a job with its last error and next attempt, or a join with the flows that are missing. `stuck` is true if only joins wait. The missing flows are computed, not stored. `failed=true` lists instances with failed jobs or tasks, and `stuck=true` stuck ones.
+- `notSet` names the fields that the model has, but whose expression gave nothing.
+- **Forms:** a user task returns its form key, or its form reference as evaluated. As in Camunda 7, a reference is resolved when somebody opens the form (M6). The IDs of definition and deployment are there, so every binding can still be resolved.
+- No start user before M7: the API does not accept one, because nobody could check it. `camunda:initiator` is then `null`.
+
+### 2.9 What later work needs
+
+- **#55 (CLI) and #56 (MCP):** services with pages and limits, stable error codes, values only on request, the reason why an instance waits, and the final variables.
+- **M5:** older nodes leave unknown kinds of jobs and higher formats alone; `Changes::jobs` takes timers; a scope is another `kind`.
+- **M6:** retention can be computed from `ended_at`; failed jobs, failed tasks and `stuck` are the source of the incidents.
+- **M7:** services get the caller as a parameter from the start; the principal is part of the idempotency key.
+
+## 3. Decisions
+
+All were accepted by the project owner on 2026-12-23.
+
+| ADR | Question | Decision |
+|---|---|---|
+| [0063](../adr/0063-stored-process-definitions.md) | What is stored of a definition? | the compiled process as versioned JSON, with translations and time zone; it is authoritative |
+| [0064](../adr/0064-command-shell.md) | How does a command run against the database? | one transaction that never waits for a lock, few round trips, limited slots and memory |
+| [0065](../adr/0065-variables-in-the-database-and-in-json.md) | How are variables stored and shown? | tags only where JSON has no type; clients get plain JSON with a type |
+| [0066](../adr/0066-job-execution.md) | How do jobs run, fail and wake a node? | failures and lost leases count separately; `NOTIFY` after the commit |
+| [0067](../adr/0067-external-task-broker.md) | How do workers get tasks? | rules of Camunda 7; the task has the ID of its element instance |
+| [0068](../adr/0068-rest-api-conventions.md) | What do all endpoints share? | JSON only, problem details with codes, opaque cursors, idempotency keys |
+| [0069](../adr/0069-server-without-sign-in.md) | How is a server without sign-in protected? | only on this computer, unless allowed explicitly |
+| [0070](../adr/0070-history-before-m6.md) | What history does M4 write? | instances, their final variables, elements and warnings |
+
+## 4. Decisions for the owner
+
+The owner accepted all recommendations on 2026-12-23.
+
+| # | Question and options | Recommendation and consequence |
+|---|---|---|
+| O1 | A process can store who started it in a variable (`camunda:initiator`). May a caller overwrite it by sending a variable of the same name? **(a)** Yes, as in Camunda 7. **(b)** No. **(c)** Yes until sign-in exists (M7), then no. | **(c).** Until M7 there is no verified name to protect. Afterwards, a process that checks "not the same person" could otherwise be deceived. From M7 on, a start that sends such a variable gets an error, unlike in Camunda 7. |
+| O2 | There is no sign-in before M7. Who may reach the server? **(a)** The whole network. **(b)** Only programs on the same computer, unless somebody allows more on purpose. | **(b).** With (a), anybody in the network could start and cancel processes. (b) costs one more setting when Agata runs in Docker or on a server. |
+| O3 | May an update of Agata change processes that are already deployed? **(a)** No: they keep the form in which they were checked. **(b)** Yes: they are read again from the model with every update. | **(a).** With (b), an update could stop or change a running process. With (a), a model has to be deployed again to use a corrected parser. Corrections in the FEEL functions themselves still reach all processes. |
+| O4 | How much history does M4 keep, before the full history of M6? **(a)** None. **(b)** When each step started and ended, warnings, and the variables as they are at the end. **(c)** Everything. | **(b).** The result of a finished process is not lost, and it stays cheap. Missing until M6: older values during the run, and who changed what. Nothing is deleted automatically before M6. |
+| O5 | Update the database library `sqlx` to 0.9 now? It needs Rust 1.94 instead of 1.85. **(a)** Now. **(b)** Later. | **(a).** Now almost no code uses it; later, every query has to change. Two exceptions of the security check go. Whoever builds Agata needs a Rust version from 2026. |
+
+## 5. Features
+
+Each feature is one issue and one pull request. The bullets are the tests that it has to pass. 1, 2 and 3 can start at once; the others follow in order. Workers can use Agata after feature 9. 13 to 15 can wait.
+
+### Feature 1: tests with PostgreSQL (ADR-0030)
+`sqlx` 0.9 and `jiff-sqlx`; a schema per test; CI on Linux with PostgreSQL 15 and 17. The tests are in files `pg_*.rs` and marked `#[ignore]`, so `cargo test --workspace` needs no database; CI and `CLAUDE.md` get the command that runs them.
+- migrations: on an empty schema, twice, by two nodes at once, in two schemas of one database, longer than the `statement_timeout`
+- `timestamptz` and back: years 1 and 9999, microseconds, values with nanoseconds
+- CI fails if no database test has run
+
+### Feature 2: stored form of a definition (ADR-0063)
+- every fixture and random processes: decoding gives the same process; the bytes of committed samples do not change
+- a process without new features keeps the lowest format; an unknown field, a higher format, a wrong index and cut bytes are errors, no panic
+- the deepest mapping that the parser accepts can be stored and read
+- a stored translation is used even if the translator would now give another one; the zone of the node does not matter
+- an expression that no longer compiles fails only when it is evaluated
+
+### Feature 3: variables (ADR-0065)
+The stored form, the JSON of clients (reading moves from `agata feel` to the engine), the limit per instance in the core.
+- every type alone and nested, up to the depth limit; order of keys; keys named like a tag
+- numbers: 34 digits, limits of `i64`, `1e300`; doubles return with the same bits, except that `-0.0` becomes 0
+- U+0000 in texts, keys and names; the same key twice; a type that does not fit its value
+- plain JSON and back; `converted`; `numbers=text`, also nested
+- the limit: exactly reached, exceeded by a start, a result and an output; an instance above a lowered limit can shrink and be canceled
+
+### Feature 4: storing and loading an instance (ENG-1)
+The migration of section 2.4; loading, and the combined statement for changes. Lists of candidates and arrivals go in as `jsonb` for each row, because `UNNEST` flattens arrays.
+- **the random processes of M3 with the database:** after every command, loading gives `Outcome::state`
+- several rounds of one join, arrivals in order; boundaries with and without a flow; all fields of both tasks
+- a finished or canceled instance leaves no row in any runtime table
+- **a `Cancel` of 10,000 waiting elements among 100,000 other instances** uses an index for every table
+- damaged rows: unknown element, flow, kind, type, arrivals that do not fit
+
+### Feature 5: deployment and cache (DEP-1, DEP-2, DEP-3, DEP-6)
+- several files and processes; one with an error stores nothing and reports every diagnostic; limits for a whole document
+- no executable process, the same key twice, a file that is no BPMN, a DMN decision, an async boundary
+- 50 deployments of one key at once give the versions 1 to 50, and other requests still get a connection
+- the cache: loaded once under load, its limit, a definition larger than the cache
+
+### Feature 6: command shell and first measurement (ADR-0064, NFR-1, NFR-3)
+Start, complete both kinds of tasks, cancel.
+- two tasks of one instance completed at once: both count, and the join continues once; the same task twice: one succeeds
+- **a command that waited for another one sees the variables that it wrote**
+- a locked instance: others go on, no connection is held, `busy` after the deadline
+- slow commands in all computing slots, and large instances above the memory budget: reads and health checks still answer
+- a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
+- **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
+
+### Feature 7: history (ADR-0070, HIS-2)
+- the history of the random processes gives the same elements and end states as `Outcome::history`
+- final variables: completed, canceled, started and ended in one command; no variables of tasks
+- warnings, and fields that were not set, also after the task has ended
+
+### Feature 8: HTTP basis (ADR-0068, ADR-0069)
+Deploy, start, cancel, complete a user task, one instance with its variables.
+- each error code with its status; no error contains a value of a variable
+- the committed OpenAPI file fits the code, and every route is in it; an `Idempotency-Key` is refused until feature 13
+- start-up on `0.0.0.0` and `[::]` without the permission; foreign `Host` and `Origin`; the UI on :5173
+- bodies that are too large, not UTF-8, not JSON, without a length, or stop halfway
+- the quickstart with Docker Compose starts a process
+
+### Feature 9: external tasks with HTTP (ADR-0067, EXT-1 to EXT-3)
+- a worker in a script completes a process with three tasks; local variables are seen by conditions and then gone
+- 10 workers and 1,000 tasks of several topics and priorities: the right order, no double lock, an index for each topic
+- every operation with a wrong worker, an expired lock, a lock that another one took, a finished task
+- inputs hide process variables; only the variables asked for; an answer at its size limit
+- long polling: woken by the same and by another node, a second waiting worker, timeout, client gone, too many
+- a model error after a task: `422` with element and cause, and the task is still there
+
+### Feature 10: jobs with HTTP (ADR-0066, JOB-1 to JOB-5, JOB-7, ENG-10)
+Async boundaries can be deployed from here on.
+- async before and after, also at the start event; cancel removes the jobs
+- two nodes and 1,000 jobs, also all of one instance: each takes effect once, and other instances go on meanwhile
+- retry cycles: `R3/PT5M`, lists, an expression, `null`, invalid ones at deployment and at run time
+- after the last attempt nothing runs; new retries start it again
+- **a job that kills its node, next to seven others:** it is stopped, and the others finish with all attempts; a database outage takes none
+- a node without `NOTIFY` finds the job by polling; two schemas do not wake each other; unknown kinds and higher formats are left alone
+- shutting down finishes running jobs and gives back the others
+
+### Feature 11: lists (API-2)
+Instances, user tasks, external tasks and jobs, with their filters.
+- pages in both orders while entries come and go: none twice, none lost that was there all the time
+- running, ended, canceled, stuck and failed instances; tasks without anybody; what each kind of element waits for
+- each filter with a plan on 100,000 instances
+
+### Feature 12: crash tests and measurements (NFR-1, NFR-2, NFR-3)
+- nodes are killed at random moments under load: every instance ends, no step is lost, every effect is there once
+- the three-step process with workers over HTTP: instances per second and p99 of reads, with one and with two nodes. The numbers go into this plan
+
+### Feature 13: idempotency keys (API-4, contract in ADR-0068)
+- the same key again, at once and later: the same answer, one instance; also if the task is already gone
+- another body: `422`; a failed request does not use up its key; an expired key can be used again; deletion in batches
+
+### Feature 14: definitions over HTTP
+- all versions and only the latest; the XML byte for byte
+
+### Feature 15: `camunda:jobPriority` (JOB-6)
+On activities and processes, by the rules of ADR-0061 and ADR-0062. It changes ADR-0024 point 4, so it brings its own ADR. Until then all jobs have priority 0 and the parser warns.
+- order of execution; activity before process; `null`, a typo, no number
+
+## 6. Deviations
+
+- **Architecture §4 and §5:** `NOTIFY` after the commit instead of with the insert. In a small measurement (PostgreSQL 17 in Docker, 2 cores, 16 connections), it cost 30 to 50 % of the transactions per second. ADR-0014 leaves the moment open.
+- **ADR-0058 point 4** expects local variables of a user task from M4 on. They come with the Tasks UI in M6; the rule itself stays.
+- **ADR-0013** has a path without a lock that uses `revision`. M4 needs none; `revision` is still kept up to date.
+- **API-2** asks for sorting. M4 sorts only by creation, in both directions; more comes with the UI that needs it.
+- **Camunda 7** (checked in the sources of 7.24.0 that the ADRs name): pauses between attempts by default; a mistake in a retry cycle is an error when the job is created; variables sent with a failure are refused until M7 needs them (`ExternalTaskEntity.failed` sets them).
+
+## 7. Risks and weakest points
+
+1. **NFR-1 is open.** 1,000 instances per second with three tasks are 4,000 commands per second, so 12 slots leave 3 ms for each. Measured with pgbench on 2 shared cores: 248 instances per second with a round trip per statement, 443 with two round trips per command, and 992 starts per second. If 5 round trips are too many, database functions can combine more of them. Settings that can lose data, such as `synchronous_commit = off`, are no solution.
+2. **Every command loads all variables of its instance.** That is simple and correct, but slow for large instances with many tasks. Loading only what expressions can read is possible later, without changing the schema.
+3. **A command holds its transaction while the core computes.** With slow commands in all computing slots, all other commands wait. Reads do not.
+4. **The compiled form is kept for years.** Every change of the model types in M5 has to read format 1. The committed samples find mistakes, but the work remains.
+5. **Trying again is not fair.** Under constant load on one instance, a request can lose until its deadline.
+6. **M4 is large.** After features 9 and 10 there is something usable to stop at.
+
+## 8. Checked by
+
+Two independent checks on 2026-12-23. They led to these changes:
+- **Design:** final variables are kept; lost leases no longer use up attempts; format number as the oldest reader; translations and time zone are stored; computing slots and a memory budget; one deadline; workers and the first measurement come earlier; fewer owner decisions.
+- **Database:** missing indexes for deleting; lock and load as separate statements; leases checked with a row lock; `SKIP LOCKED` instead of `NOWAIT`; combined writes; idempotency keys written last; `UNNEST` without array columns; poolers and time limits for migrations.
