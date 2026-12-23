@@ -197,6 +197,11 @@ impl CompiledExpressions {
         self.entries.get(id.0 as usize)
     }
 
+    /// All entries, in the order of their [`ExprId`].
+    pub fn iter(&self) -> impl Iterator<Item = &CompiledExpression> {
+        self.entries.iter()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

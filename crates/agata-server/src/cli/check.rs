@@ -2,8 +2,7 @@
 
 use std::path::PathBuf;
 
-use agata_engine::expr::{ExprOptions, compile_processes};
-use agata_engine::model::expr::Dialect;
+use agata_engine::expr::{CompiledExpression, ExprOptions, compile_processes};
 use agata_engine::model::{ParseOptions, Severity, parse_bpmn};
 use serde::Serialize;
 
@@ -16,6 +15,9 @@ pub struct CheckArgs {
     /// Print JSON for programs
     #[arg(long)]
     json: bool,
+    /// Report JUEL without a translation to FEEL as an error, not a warning
+    #[arg(long)]
+    strict_expressions: bool,
 }
 
 #[derive(Serialize)]
@@ -30,7 +32,11 @@ struct Json<'a> {
 pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
     let options = ParseOptions::default();
     let xml = read(&args.file, options.limits.max_bytes)?;
-    let (problems, unchecked) = problems(&xml, &options);
+    let expr_options = ExprOptions {
+        strict_expressions: args.strict_expressions,
+        ..ExprOptions::default()
+    };
+    let (problems, unchecked) = problems(&xml, &options, &expr_options);
     let valid = is_valid(&problems);
     let text = if args.json {
         to_json(&Json {
@@ -45,10 +51,14 @@ pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
     Ok(Report { text, valid })
 }
 
-/// The problems in document order, and the number of JUEL expressions, which
-/// are not translated yet (ADR-0039). If the parser finds an error, there is no
-/// number, because the expressions are unknown.
-fn problems(xml: &[u8], options: &ParseOptions) -> (Vec<Problem>, Option<usize>) {
+/// The problems in document order, and the number of JUEL expressions without a
+/// translation, which cannot be checked (ADR-0039). If the parser finds an
+/// error, there is no number, because the expressions are unknown.
+fn problems(
+    xml: &[u8],
+    options: &ParseOptions,
+    expr_options: &ExprOptions,
+) -> (Vec<Problem>, Option<usize>) {
     let parsed = match parse_bpmn(xml, options) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -58,20 +68,19 @@ fn problems(xml: &[u8], options: &ParseOptions) -> (Vec<Problem>, Option<usize>)
             );
         }
     };
-    let (_, errors) = compile_processes(&parsed.processes, &ExprOptions::default());
+    let (tables, found) = compile_processes(&parsed.processes, expr_options);
     let mut problems: Vec<Problem> = parsed
         .warnings
         .into_iter()
-        .chain(errors)
+        .chain(found)
         .map(Into::into)
         .collect();
     // Those without a position, such as `too-many-diagnostics`, come last.
     problems.sort_by_key(|p| (p.line.is_none(), p.line, p.column));
-    let unchecked = parsed
-        .processes
+    let unchecked = tables
         .iter()
-        .flat_map(|process| &process.expressions)
-        .filter(|expression| expression.dialect == Dialect::Juel)
+        .flat_map(|table| table.iter())
+        .filter(|entry| matches!(entry, CompiledExpression::NotTranslated))
         .count();
     (problems, Some(unchecked))
 }
@@ -96,8 +105,12 @@ fn text(file: &str, problems: &[Problem], unchecked: Option<usize>) -> String {
         Some(0) => {}
         Some(count) => {
             let expressions = plural(count, "JUEL expression");
-            let verb = if count == 1 { "was" } else { "were" };
-            text += &format!("note: {expressions} {verb} not checked\n");
+            let rest = if count == 1 {
+                "has no translation to FEEL and fails when it is evaluated"
+            } else {
+                "have no translation to FEEL and fail when they are evaluated"
+            };
+            text += &format!("note: {expressions} {rest}\n");
             summary += &format!(", {expressions} not checked");
         }
     }
