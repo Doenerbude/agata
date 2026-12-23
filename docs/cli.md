@@ -4,7 +4,7 @@
 
 ## `agata check <file>`
 
-Checks a BPMN file: its structure first, and if that has no errors, its FEEL expressions. `-` reads from stdin.
+Checks a BPMN file: its structure first, and if that has no errors, its FEEL and JUEL expressions. `-` reads from stdin.
 
 ```console
 $ agata check invoice.bpmn
@@ -12,7 +12,18 @@ error[feel-unknown-function] at 6:50 (element 'Approve'): there is no function o
 checked invoice.bpmn: 1 error, 0 warnings
 ```
 
-JUEL expressions (`${…}`) are not translated yet and are not checked. The output says how many there are. If the structure has errors, no expression is checked, and the output says that too.
+JUEL expressions (`${…}`) are translated to FEEL and checked. Some have no safe translation, such as method calls. Each of them is a warning (`juel-untranslatable`), and a process that evaluates it gets an error. The last line counts them:
+
+```console
+$ agata check order.bpmn
+warning[juel-untranslatable] at 5:91 (element 'Review'): the call of the method `find` is not translated: FEEL has no Java objects
+note: 1 JUEL expression has no translation to FEEL and fails when it is evaluated
+checked order.bpmn: 0 errors, 1 warning, 1 JUEL expression not checked
+```
+
+The exit code is then still 0. With `--strict-expressions` they are errors, and it is 1. A syntax error in JUEL is always an error.
+
+If the structure has errors, no expression is checked, and the output says that too.
 
 ## `agata feel <expression>`
 
@@ -65,7 +76,7 @@ $ agata feel --json '0.1 + 0.2'
 | `version` | both | Version of this format, now 1 |
 | `valid` | both | `true` if no problem is an error |
 | `problems` | both | Every problem. For `check` they are in document order, those without a position last. For `feel` they are in the order of the evaluation |
-| `unchecked` | `check` | Number of JUEL expressions that were not checked. `null` if the structure has errors, because then no expression is checked |
+| `unchecked` | `check` | Number of JUEL expressions that were not checked, because they have no translation to FEEL or because all expressions together exceed the limit. Translated expressions and those with a syntax error do not count. `null` if the structure has errors, because then no expression is checked |
 | `type` | `feel` | FEEL type of the result, such as `number`, `date and time` or `context`. Missing if there is no result |
 | `value` | `feel` | The result. Missing if there is no result |
 
