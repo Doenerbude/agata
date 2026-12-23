@@ -350,22 +350,76 @@ fn a_bad_map_key_is_reported_at_its_attribute() {
     ok(parse(map_xml(&entry(&format!("${{{long}}}")))));
 }
 
-/// The same text gives the same key. Camunda 7 keeps the last entry.
+/// The same text gives the same key, and the last entry wins, as in Camunda 7.
 #[test]
-fn a_repeated_map_key_is_rejected() {
-    for key in ["a", "${x}", "=x"] {
-        let xml = map_xml(&format!("{}\n{}", entry(key), entry(key)));
-        let res = parse(xml.clone());
-        let d = assert_diag(&res, Code::InvalidIoMapping, Some("T"));
-        assert_eq!(count(&res, Code::InvalidIoMapping), 1);
+fn a_repeated_map_key_is_a_warning_and_the_last_entry_wins() {
+    for (key, shown_key) in [("a", "a"), ("${x}", "J:${x}"), ("=x", "F:x")] {
+        let entry = |value: &str| format!(r#"<camunda:entry key="{key}">{value}</camunda:entry>"#);
+        let other = r#"<camunda:entry key="b">0</camunda:entry>"#;
+        let entries = [&entry("${old}"), other, &entry("2"), &entry("3")].map(String::from);
+        let xml = map_xml(&entries.join("\n"));
+        let (p, mut warnings) = ok(parse(xml.clone()));
+        warnings.retain(|d| d.code != Code::AmbiguousFeelPrefix);
+        assert_eq!(
+            shown(&p, &element(&p, "T").io.inputs),
+            [format!("a: {{{shown_key}=L:3, b=L:0}}")]
+        );
+        // Problems in a dropped entry are still found.
+        assert!(p.expressions.iter().any(|e| e.source == "${old}"));
+        assert_eq!(warnings.len(), 2, "{warnings:#?}");
         let (line, column) = place(&xml, r#"key=""#);
-        let expected = (line.map(|l| l + 1), column.map(|c| c + 5));
-        assert_eq!((d.line, d.column), expected, "{key}");
+        for (d, lines) in warnings.iter().zip([2, 3]) {
+            assert_eq!(
+                (d.code, d.severity),
+                (Code::DuplicateMapKey, Severity::Warning)
+            );
+            assert_eq!(d.element_id.as_deref(), Some("T"));
+            let expected = (line.map(|l| l + lines), column.map(|c| c + 5));
+            assert_eq!((d.line, d.column), expected, "{key}");
+        }
     }
     // Other texts, and the same key in another map.
     let nested = r#"<camunda:entry key="b"><camunda:map><camunda:entry key="a"/></camunda:map></camunda:entry>"#;
     let keys = ["a", " a", "A", "${a}", "=a"].map(entry).concat();
-    ok(parse(map_xml(&format!("{keys}{nested}"))));
+    let (_, warnings) = ok(parse(map_xml(&format!("{keys}{nested}"))));
+    assert!(warnings.iter().all(|d| d.code != Code::DuplicateMapKey));
+}
+
+/// A dropped entry can be a map or list of its own.
+#[test]
+fn a_repeated_map_key_replaces_a_nested_value() {
+    let entries = r#"<camunda:entry key="a"><camunda:map><camunda:entry key="a">1</camunda:entry></camunda:map></camunda:entry>
+<camunda:entry key="a"><camunda:list><camunda:value>2</camunda:value></camunda:list></camunda:entry>"#;
+    let (p, warnings) = ok(parse(map_xml(entries)));
+    assert_eq!(shown(&p, &element(&p, "T").io.inputs), ["a: {a=[L:2]}"]);
+    assert_eq!(warnings.len(), 1);
+}
+
+/// The key is classified after the XML parser has resolved the references.
+#[test]
+fn a_map_key_with_character_references_is_classified_by_its_text() {
+    let (p, _) = ok(parse(map_xml(&["&#36;{x}", "&#61;x"].map(entry).concat())));
+    assert_eq!(
+        shown(&p, &element(&p, "T").io.inputs),
+        ["a: {J:${x}=L:1, F:x=L:1}"]
+    );
+    let res = parse(map_xml(&entry("a&#10;b")));
+    assert_diag(&res, Code::InvalidAttribute, Some("T"));
+    assert!(res.is_err());
+}
+
+#[test]
+fn a_nested_map_can_have_an_expression_as_key() {
+    let map = format!("<camunda:map>{}</camunda:map>", entry("${x}"));
+    let entries = format!(
+        r#"<camunda:entry key="l"><camunda:list>{map}</camunda:list></camunda:entry>
+<camunda:entry key="${{m}}">{map}</camunda:entry>"#
+    );
+    let (p, _) = ok(parse(map_xml(&entries)));
+    assert_eq!(
+        shown(&p, &element(&p, "T").io.inputs),
+        ["a: {l=[{J:${x}=L:1}], J:${m}={J:${x}=L:1}}"]
+    );
 }
 
 /// NFR-15: keys with an expression count towards `max_expressions`.

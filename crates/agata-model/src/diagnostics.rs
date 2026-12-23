@@ -84,6 +84,7 @@ codes! {
     ConflictingFormDefinition => "conflicting-form-definition",
     ConflictingAssignment => "conflicting-assignment",
     InvalidIoMapping => "invalid-io-mapping",
+    DuplicateMapKey => "duplicate-map-key",
     // FEEL, reported when a process is compiled (ADR-0036)
     FeelSyntax => "feel-syntax",
     FeelUnknownFunction => "feel-unknown-function",
@@ -363,6 +364,7 @@ mod tests {
             ),
             (Code::ConflictingAssignment, "conflicting-assignment"),
             (Code::InvalidIoMapping, "invalid-io-mapping"),
+            (Code::DuplicateMapKey, "duplicate-map-key"),
             (Code::FeelSyntax, "feel-syntax"),
             (Code::FeelUnknownFunction, "feel-unknown-function"),
             (Code::FeelWrongArguments, "feel-wrong-arguments"),
