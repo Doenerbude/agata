@@ -15,7 +15,8 @@ use agata_model::{CompiledProcess, ParseOptions, parse_bpmn};
 use jiff::Timestamp;
 use uuid::Uuid;
 
-pub const INSTANCE: Uuid = Uuid::from_u128(1000);
+/// Not one of the IDs that a command gets.
+pub const INSTANCE: Uuid = Uuid::from_u128(1 << 64);
 pub const NOW: &str = "2026-01-15T12:00:00Z";
 
 /// The only process of a document with `body` inside.
@@ -139,7 +140,7 @@ fn apply_rows<K: Ord + Clone, T: Clone>(
 }
 
 /// The history in short: `+A` and `-A` for the start and end of element `A`,
-/// `name=` for a variable, `?flow` for the warnings of a condition, `start` and `end` for the instance.
+/// `name=` for a variable, `?flow` or `?name` for the warnings of a condition or a parameter, `start` and `end` for the instance.
 pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
     let mut open = std::collections::HashMap::new();
     let steps: Vec<String> = outcome
@@ -159,6 +160,7 @@ pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
             HistoryEvent::ConditionWarnings { flow, .. } => {
                 format!("?{}", definition.process().flow(*flow).id)
             }
+            HistoryEvent::MappingWarnings { parameter, .. } => format!("?{parameter}"),
             HistoryEvent::InstanceEnded => "end".into(),
         })
         .collect();

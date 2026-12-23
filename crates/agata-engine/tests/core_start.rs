@@ -293,17 +293,10 @@ fn a_process_whose_flows_do_not_fit_its_elements_is_refused() {
 /// Nothing is skipped silently.
 #[test]
 fn what_is_not_supported_yet_fails_with_its_element() {
-    let io = |parameter: &str| {
-        format!(
-            r#"<bpmn:task id="X"><bpmn:extensionElements><camunda:inputOutput>{parameter}</camunda:inputOutput></bpmn:extensionElements></bpmn:task>"#
-        )
-    };
     let gateway = format!(
         r#"<bpmn:parallelGateway id="X"/>{}<bpmn:sequenceFlow id="g" sourceRef="X" targetRef="A"/>"#,
         tasks("A")
     );
-    let input = io(r#"<camunda:inputParameter name="a">1</camunda:inputParameter>"#);
-    let output = io(r#"<camunda:outputParameter name="a">1</camunda:outputParameter>"#);
     for (element, what) in [
         (gateway.as_str(), "a parallel gateway"),
         (r#"<bpmn:userTask id="X"/>"#, "a user task"),
@@ -327,8 +320,6 @@ fn what_is_not_supported_yet_fails_with_its_element() {
             r#"<bpmn:task id="X" camunda:asyncAfter="true"/>"#,
             "an async boundary",
         ),
-        (&input, "an input or output parameter"),
-        (&output, "an input or output parameter"),
     ] {
         let definition = definition(&format!("{S}{element}{}", flows("S>X")));
         let error = start(&definition).expect_err(element);
@@ -337,16 +328,6 @@ fn what_is_not_supported_yet_fails_with_its_element() {
             format!("element 'X': {what} cannot be executed yet")
         );
     }
-}
-
-#[test]
-fn an_initiator_is_not_supported_yet() {
-    let body = r#"<bpmn:startEvent id="X" camunda:initiator="who"/>"#;
-    let error = start(&definition(body)).expect_err("an initiator");
-    assert_eq!(
-        error.to_string(),
-        "element 'X': an initiator cannot be executed yet"
-    );
 }
 
 /// ENG-1: nothing stays behind, but the history has the variables.
@@ -487,7 +468,8 @@ fn the_bytes_written_are_limited() {
     };
     for (start, bytes) in [
         (Start::default(), empty),
-        (variables(&[("x", "")]), empty + 2 * 64),
+        // The name, and 64 bytes for a small value.
+        (variables(&[("x", "")]), empty + 2 * (1 + 64)),
         // The name, 16 bytes for the value, and its text.
         (
             variables(&[("x", &"x".repeat(1000))]),
