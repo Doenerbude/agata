@@ -445,3 +445,85 @@ fn a_number_is_decided_by_its_value() {
     let tiny: Number = "1.50".parse().unwrap();
     assert_eq!(stored(&tiny.into()), Ok(V::Double(1.5)));
 }
+
+/// The size of a value is what storing it counts (ADR-0048).
+#[test]
+fn the_size_is_the_smallest_limit_that_a_value_fits() {
+    let entry = |key: &str, value| (key.to_owned(), value);
+    let value = VariableValue::Object(vec![
+        entry("null", VariableValue::Null),
+        entry("text", VariableValue::String("four".into())),
+        entry("date", VariableValue::Date("2026-01-15".into())),
+        entry(
+            "list",
+            VariableValue::List(vec![VariableValue::Bool(true), VariableValue::Integer(12)]),
+        ),
+    ]);
+    assert_eq!(value.size(), 11 * 16 + 4 * 4 + 4 + 10);
+    let feel = value
+        .to_value(&ExprOptions::default().limits)
+        .expect("valid");
+    let store = |max_variable_size| {
+        let options = ExprOptions {
+            max_variable_size,
+            ..ExprOptions::default()
+        };
+        VariableValue::from_value(&feel, &options)
+    };
+    assert_eq!(store(value.size()), Ok(value.clone()));
+    assert!(store(value.size() - 1).is_err());
+}
+
+/// Numbers count written out: `1e300` has 301 digits.
+#[test]
+fn the_size_of_a_number_is_that_of_its_plain_text() {
+    for (double, plain) in [
+        (1e300, 301),
+        (-1e300, 302),
+        (1.5e-10, "0.00000000015".len()),
+        (-0.25, "-0.25".len()),
+        (1234.5, "1234.5".len()),
+        (1e19, 20),
+        (12e18, 20),
+        (f64::MAX, 309),
+        // 0.000…5: 323 zeros after the point.
+        (5e-324, 2 + 324),
+    ] {
+        assert_eq!(
+            VariableValue::Double(double).size(),
+            16 + plain,
+            "{double:e}"
+        );
+    }
+    let decimal = "0.1234567890123456789012345678901234";
+    assert_eq!(
+        VariableValue::Decimal(decimal.into()).size(),
+        16 + decimal.len()
+    );
+}
+
+/// `size` and `from_value` count the same, for all lengths of digits and
+/// exponents.
+#[test]
+fn the_size_of_a_number_is_what_storing_it_counts() {
+    let digits = "9182736455463728190123456789012345";
+    for length in [1, 2, 3, 15, 16, 17, 18, 19, 20, 33, 34] {
+        for exponent in (-340..=330).step_by(7).chain(-20..=20) {
+            for sign in ["", "-"] {
+                let text = format!("{sign}{}e{exponent}", &digits[..length]);
+                let number: agata_feel::Number = text.parse().expect("a number");
+                let value = Value::from(number);
+                let store = |max_variable_size| {
+                    let options = ExprOptions {
+                        max_variable_size,
+                        ..ExprOptions::default()
+                    };
+                    VariableValue::from_value(&value, &options)
+                };
+                let size = store(usize::MAX).expect("a variable").size();
+                assert!(store(size).is_ok(), "{text}");
+                assert!(store(size - 1).is_err(), "{text}");
+            }
+        }
+    }
+}

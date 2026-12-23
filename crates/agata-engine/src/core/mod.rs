@@ -1,0 +1,20 @@
+//! The execution core: a function from a state and a command to a new state,
+//! without I/O (ADR-0012, ADR-0056).
+//!
+//! [`execute`] runs one [`Command`] until every path waits or has ended. It
+//! returns the new state, the rows to write ([`Changes`]) and every step that
+//! was taken ([`HistoryEvent`]). If anything fails, there is only an error, and
+//! the instance stays as it was.
+//!
+//! Time and IDs come from [`Ctx`], so the same input gives the same result.
+
+mod changes;
+mod definition;
+mod execute;
+mod paths;
+mod state;
+
+pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};
+pub use definition::{Definition, DefinitionError};
+pub use execute::{Cause, Command, CommandLimits, Ctx, ExecutionError, Outcome, Start, execute};
+pub use state::{ElementInstance, InstanceState, Kind};
