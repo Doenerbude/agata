@@ -32,6 +32,7 @@ DEP-3 requires that unsupported elements are rejected with clear errors. Real Ca
   - An element of another tool is ignored, unless it has the name of a BPMN element that the parser reads there; that is an error too. A foreign `extensionElements` in a flow node is a warning.
   - Inside an expression, a parameter value, a list or a map, every element that is not read is an error, also one of another tool. A BPMN expression may have `documentation` and `extensionElements`.
   - Flow nodes, flows and conditions in a place where BPMN does not have them are errors, except in skipped processes and in `extensionElements`.
+- *(Note of 2026-12-23, #111; decided during the implementation, reported to the owner in the pull request of #111.)* Point 4 applies to every place outside of skipped processes: a vendor element that nobody reads there is a warning, except `properties`, which are data for other tools. So is a `<process>` outside of the namespace of BPMN. Elements and attributes of `activiti:` are not foreign ones: Camunda 7 still reads this older namespace, so they give the warning `ignored-extension`.
 - Error collection is staged, so fixing one error can surface the next.
 - `max_list_items` applies per attribute. The total is bounded by `max_expressions`.
 

@@ -3,6 +3,7 @@
 //! All tables live in a dedicated schema (default `agata`, ADO-9). It is set as
 //! the connection's `search_path`, so SQL in this crate is written unqualified.
 
+pub mod definition;
 pub mod instance;
 
 use std::fmt;

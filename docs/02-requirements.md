@@ -30,12 +30,12 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.1 Modeling & deployment
 | ID | Req | Prio |
 |---|---|---|
-| DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI | M |
-| DEP-2 | Version definitions automatically per key. Running instances stay on their version | M |
-| DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements *(M1a: parser part)* | M |
+| DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI *(M4: BPMN in the engine library; API and UI are open)* | M |
+| DEP-2 | Version definitions automatically per key. Running instances stay on their version *(M4: versions)* | M |
+| DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements *(M1a: parser part; M4: deployment)* | M |
 | DEP-4 | Detect duplicates (unchanged resources do not create a new version) | S |
 | DEP-5 | Accept the `camunda:` and `operaton:` extension namespaces and map them to Agata's own (`agata:`) *(M1a: parser part)* | M |
-| DEP-6 | Keep an in-memory definition cache that is invalidated across nodes | M |
+| DEP-6 | Keep an in-memory definition cache that is invalidated across nodes *(M4: cache; nothing has to be invalidated until definitions can be suspended or deleted)* | M |
 | DEP-7 | Delete deployments, with a cascade option | S |
 | DEP-8 | Embed a BPMN/DMN modeler (bpmn-js/dmn-js) in the web UI with Agata-specific property panels | C |
 
