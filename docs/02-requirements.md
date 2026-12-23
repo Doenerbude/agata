@@ -220,7 +220,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | NFR-7 | **Security**: TLS, no secrets in logs, OWASP ASVS L2 for the web app, SBOM per release, `cargo audit`/`cargo deny` in CI | M |
 | NFR-8 | **Deployment**: single binary, Docker image, Helm chart, docker-compose for local dev | M (binary/docker), S (Helm) |
 | NFR-9 | **Configuration**: TOML file plus env vars (12-factor) | M |
-| NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports | S |
+| NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports *(M3: the engine core runs with a given clock and given IDs; no public harness yet)* | S |
 | NFR-11 | **Quality**: engine test coverage ≥ 80 %. A BPMN conformance test suite (e.g. based on the BPMN MIWG models) | S |
 | NFR-12 | **Documentation**: user guide, API reference (OpenAPI), migration guide from Camunda 7 / Operaton | M |
 | NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions *(M1a: the parser reports unsupported elements, Java delegates and JUEL as diagnostics; the command is not built yet)* | S |
