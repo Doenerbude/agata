@@ -203,13 +203,14 @@ Scope:
 pub struct CompiledExpressions { /* parallel to CompiledProcess::expressions */ }
 pub fn compile_expressions(p: &CompiledProcess, o: &ExprOptions) -> (CompiledExpressions, Vec<Diagnostic>);
 impl CompiledExpressions {
-    // The clock is read once per call; limits and zone come from `ExprOptions`.
+    // `Evaluation` holds the clock and the budget of the command (#81). The clock
+    // is read once per call; limits and zone come from `ExprOptions`.
     // Warnings are kept on success too.
-    pub fn condition(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+    pub fn condition(&self, id: ExprId, variables: &dyn Variables, evaluation: &mut Evaluation)
         -> Result<Condition, ExprError>;
-    pub fn value(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+    pub fn value(&self, id: ExprId, variables: &dyn Variables, evaluation: &mut Evaluation)
         -> Result<Evaluated, ExprError>;
-    pub fn identifier(&self, id: ExprId, variables: &dyn Variables, clock: &dyn Clock)
+    pub fn identifier(&self, id: ExprId, variables: &dyn Variables, evaluation: &mut Evaluation)
         -> Result<Typed<String>, ExprError>;
     // Also `identifier_list` (all expressions of one field), `priority` (i32)
     // and `timestamp` (ADR-0047).
@@ -243,14 +244,14 @@ Built in #72, in `agata_feel::juel`:
 Built in #73, in `agata_engine::expr`:
 - `compile_processes` translates JUEL, with `strict_expressions` and the diagnostics `juel-syntax`, `juel-untranslatable` and `juel-text-format` (ADR-0054). JUEL sources and their FEEL texts count towards `max_total_source`.
 - `CompiledExpression::Juel` keeps the FEEL text for `migrate check`. Escape it where it is shown.
-- `ExprError::Failed` keeps the kind of the failed operation. Conditional events (not parsed yet) must treat `UnknownVariable` as `false`.
+- `ExprError::Failed` keeps the kind of the failed operation. Conditional events (not parsed yet) must treat `ExprError::UnknownVariable` as `false`.
 - In the fixture, `${payments.charge(order)}` is a `camunda:expression`, so the parser reports it as `java-delegate-as-external-task`. In other fields it is `juel-untranslatable`.
 
 Tests:
 - the result pairs of juel-table.md
 - one test per row of the ADR-0039 table, and one per untranslatable construct
 - result pairs (JUEL in Camunda 7 vs Agata) for null, strings holding numbers and `empty`: equal, or an error
-- an unknown variable is an error for JUEL and a warning for FEEL
+- an unknown variable is an error for JUEL and a warning for FEEL (in conditions an error too, ADR-0060)
 - the `camunda7/*.bpmn` fixtures: `${amount < 1000}` works, `${payments.charge(order)}` is reported
 - limits and proptest as for FEEL; the translated text is at most 64 KiB
 
