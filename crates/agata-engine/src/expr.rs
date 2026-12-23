@@ -1048,7 +1048,8 @@ impl<'a> Compiler<'a> {
                     );
                 }
                 CompiledExpression::Juel {
-                    feel: translation.feel,
+                    // Kept for as long as the definition, see `heap_size`.
+                    feel: translation.feel.into_boxed_str().into_string(),
                     expr: translation.expr,
                 }
             }

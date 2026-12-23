@@ -558,6 +558,7 @@ impl Uses {
             Behavior::UserTask(task) => self.user_task(task),
             Behavior::BusinessRuleTask(rule) => match rule {
                 BusinessRule::External(task) => self.external_task(task),
+                // Whoever stores decisions names their fields and variants here, too.
                 BusinessRule::Decision(_) => return Err("a DMN decision"),
             },
             Behavior::IntermediateThrowEvent | Behavior::ManualTask | Behavior::Task => {

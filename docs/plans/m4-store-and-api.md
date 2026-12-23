@@ -44,7 +44,7 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 
 - That is 5 round trips instead of about 12 with a statement per table. The definition is usually in the cache.
 - **One deadline:** a request has 10 s for steps 1 to 3 together; then `503 busy`. A command that has started to compute is finished, also if the client hangs up. A job is put back instead.
-- An error of the core rolls everything back. The client gets it; a job counts it as a failed attempt.
+- An error of the core rolls everything back. The client gets it; a job counts it as a failed attempt. The exception is `NotCompiled` (feature 6).
 - If the connection breaks during `COMMIT`, the result is unknown. Nothing is repeated, and the client gets `503 unknown-result`; an idempotency key makes repeating safe.
 - **Lock order:** instance first, then its tasks and jobs. Fetching and acquiring lock only those rows, with `SKIP LOCKED`, and never wait for an instance.
 - Only the engine creates IDs of instances (UUIDv7). No API and no library function accepts one, so an ID is never used twice.
@@ -234,7 +234,7 @@ Start, complete both kinds of tasks, cancel.
 - **a command that waited for another one sees the variables that it wrote**
 - a locked instance: others go on, no connection is held, `busy` after the deadline
 - slow commands in all computing slots, and large instances above the memory budget: reads and health checks still answer
-- `NotCompiled` means that this node cannot evaluate an expression (*not yet confirmed by the owner*): everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause and without a failed attempt, so another node can take it. The log names the definition and the element. All other errors of expressions are errors of the model or its data
+- `NotCompiled` means that this node cannot evaluate an expression (*not yet confirmed by the owner*): everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause of up to 1 min and without a failed attempt, so another node can take it. It keeps the reason as its error. If no node could run it for a day, it gets `retries = 0`, like after its last attempt, and can be started again. The log names the definition and the element. All other errors of expressions are errors of the model or its data
 - a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
 - **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
 
