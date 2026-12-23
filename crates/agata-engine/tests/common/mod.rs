@@ -4,11 +4,12 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use agata_engine::Clock;
 use agata_engine::core::{
-    Changes, Command, CommandLimits, Ctx, Definition, DefinitionError, ExecutionError,
-    HistoryEvent, InstanceState, Outcome, RowChange, execute,
+    Changes, Command, CommandLimits, Ctx, Definition, DefinitionError, ElementInstance,
+    ExecutionError, HistoryEvent, InstanceState, Kind, Outcome, RowChange, execute,
 };
 use agata_engine::expr::ExprOptions;
 use agata_model::{CompiledProcess, ParseOptions, parse_bpmn};
@@ -74,11 +75,14 @@ pub fn run_with(
     command: Command,
     limits: &CommandLimits,
 ) -> Result<Outcome, ExecutionError> {
-    let next = Cell::new(0);
+    // The state has the IDs of earlier commands.
+    let used = state.elements.keys().map(Uuid::as_u128).max();
+    let next = Cell::new(used.unwrap_or_default());
     let new_id = || {
         next.set(next.get() + 1);
         Uuid::from_u128(next.get())
     };
+    let before = state.clone();
     let outcome = execute(
         definition,
         state.clone(),
@@ -93,6 +97,7 @@ pub fn run_with(
         apply(state, &outcome.changes) == outcome.state,
         "the changes do not lead to the new state"
     );
+    check_tasks(&before, &outcome.changes);
     Ok(outcome)
 }
 
@@ -125,9 +130,34 @@ fn apply(mut state: InstanceState, changes: &Changes) -> InstanceState {
     state
 }
 
+/// The rows of the tasks come and go with their elements.
+fn check_tasks(before: &InstanceState, changes: &Changes) {
+    let of_kind = |kind: Kind| -> Vec<(Uuid, bool)> {
+        let changed = |(id, change): (&Uuid, &RowChange<ElementInstance>)| {
+            let (instance, new) = match change {
+                RowChange::Insert(instance) => (instance, true),
+                RowChange::Update(_) => return None,
+                RowChange::Delete => (&before.elements[id], false),
+            };
+            (instance.kind == kind).then_some((*id, new))
+        };
+        changes.elements.iter().filter_map(changed).collect()
+    };
+    fn rows<T>(rows: &BTreeMap<Uuid, RowChange<T>>) -> Vec<(Uuid, bool)> {
+        let new = |change: &RowChange<T>| match change {
+            RowChange::Insert(_) => true,
+            RowChange::Update(_) => panic!("the core changes no task"),
+            RowChange::Delete => false,
+        };
+        rows.iter().map(|(id, change)| (*id, new(change))).collect()
+    }
+    assert_eq!(rows(&changes.external_tasks), of_kind(Kind::ExternalTask));
+    assert_eq!(rows(&changes.user_tasks), of_kind(Kind::UserTask));
+}
+
 fn apply_rows<K: Ord + Clone, T: Clone>(
-    rows: &mut std::collections::BTreeMap<K, T>,
-    changes: &std::collections::BTreeMap<K, RowChange<T>>,
+    rows: &mut BTreeMap<K, T>,
+    changes: &BTreeMap<K, RowChange<T>>,
 ) {
     for (key, change) in changes {
         let fits = match change {
@@ -140,7 +170,9 @@ fn apply_rows<K: Ord + Clone, T: Clone>(
 }
 
 /// The history in short: `+A` and `-A` for the start and end of element `A`,
-/// `name=` for a variable, `?flow` or `?name` for the warnings of a condition or a parameter, `start` and `end` for the instance.
+/// `name=` for a variable, `!A` for the new task of element `A`, `?flow`, `?name` or `?field` for the warnings
+/// of a condition, a parameter or a field, `start` and `end` for the instance.
+/// An element of an earlier command is `-`.
 pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
     let mut open = std::collections::HashMap::new();
     let steps: Vec<String> = outcome
@@ -155,12 +187,15 @@ pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
                 format!("+{name}")
             }
             HistoryEvent::ElementEnded { id } => {
-                format!("-{}", open[id])
+                format!("-{}", open.get(id).map_or("", |name| name.as_str()))
             }
             HistoryEvent::ConditionWarnings { flow, .. } => {
                 format!("?{}", definition.process().flow(*flow).id)
             }
             HistoryEvent::MappingWarnings { parameter, .. } => format!("?{parameter}"),
+            HistoryEvent::ExternalTaskCreated { id, .. }
+            | HistoryEvent::UserTaskCreated { id, .. } => format!("!{}", open[id]),
+            HistoryEvent::FieldWarnings { field, .. } => format!("?{field}"),
             HistoryEvent::InstanceEnded => "end".into(),
         })
         .collect();

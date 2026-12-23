@@ -299,15 +299,6 @@ fn what_is_not_supported_yet_fails_with_its_element() {
     );
     for (element, what) in [
         (gateway.as_str(), "a parallel gateway"),
-        (r#"<bpmn:userTask id="X"/>"#, "a user task"),
-        (
-            r#"<bpmn:serviceTask id="X" camunda:type="external" camunda:topic="t"/>"#,
-            "an external task",
-        ),
-        (
-            r#"<bpmn:businessRuleTask id="X" camunda:type="external" camunda:topic="t"/>"#,
-            "an external task",
-        ),
         (
             r#"<bpmn:endEvent id="X"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#,
             "a terminate end event",
@@ -318,6 +309,10 @@ fn what_is_not_supported_yet_fails_with_its_element() {
         ),
         (
             r#"<bpmn:task id="X" camunda:asyncAfter="true"/>"#,
+            "an async boundary",
+        ),
+        (
+            r#"<bpmn:userTask id="X" camunda:asyncBefore="true"/>"#,
             "an async boundary",
         ),
     ] {

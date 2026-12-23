@@ -694,3 +694,65 @@ fn the_keys_of_a_map_count_before_its_values() {
         "{error}"
     );
 }
+
+/// The bytes of the warnings of every parameter, one entry for each event.
+fn warning_bytes(outcome: &Outcome) -> Vec<usize> {
+    let bytes = |event: &HistoryEvent| match event {
+        HistoryEvent::MappingWarnings {
+            parameter,
+            warnings,
+            ..
+        } => {
+            let texts = warnings.iter().map(|w| 64 + w.message.len());
+            Some(parameter.len() + texts.sum::<usize>())
+        }
+        _ => None,
+    };
+    outcome.history.iter().filter_map(bytes).collect()
+}
+
+/// The value counts twice and its warnings once: the half of a byte is not
+/// rounded up for each of them.
+#[test]
+fn many_warnings_are_not_rounded_up_one_by_one() {
+    let items = 400;
+    let list = |name: &str| {
+        let item = format!("<camunda:value>= {name}</camunda:value>");
+        let list = format!("p: <camunda:list>{}</camunda:list>", item.repeat(items));
+        definition(&chain(&[task("A", &[&list])]))
+    };
+    // One of the names leads to an odd number of bytes.
+    let (definition, warnings) = ["a", "ab"]
+        .into_iter()
+        .map(|name| {
+            let definition = list(name);
+            let outcome = run_start(&definition, Start::default(), &CommandLimits::default())
+                .expect("it runs");
+            let warnings = warning_bytes(&outcome);
+            (definition, warnings)
+        })
+        .find(|(_, warnings)| warnings.iter().all(|bytes| bytes % 2 == 1))
+        .expect("an odd number");
+    assert_eq!(warnings.len(), items);
+    // The row and the events of the instance, two elements, and the value.
+    let bytes = 7 * 64 + warnings.iter().sum::<usize>() + 2 * (1 + 64 + items * 64);
+    assert!(run_written(&definition, Start::default(), bytes).is_ok());
+    assert!(run_written(&definition, Start::default(), bytes - 1).is_err());
+}
+
+/// The warnings leave less room for the parts after them, so the mistake at the
+/// end is not reached.
+#[test]
+fn warnings_take_the_room_of_the_value() {
+    let warned = "<camunda:value>= [a, b, c, d, e, f, g, h, i, j]</camunda:value>".repeat(20);
+    let list = format!(
+        "p: <camunda:list>{warned}<camunda:value>= x</camunda:value><camunda:value>${{typo}}</camunda:value></camunda:list>"
+    );
+    let definition = definition(&chain(&[task("A", &[&list])]));
+    // The variable `x` takes 20,000 bytes, the warnings about as many, and a copy
+    // of `x` would take 20,000 again.
+    let cause = run_written(&definition, large(10_000), 70_000).expect_err("too much");
+    assert!(matches!(cause, Cause::TooMuchWritten { .. }), "{cause}");
+    let cause = run_written(&definition, large(10_000), MIB).expect_err("a mistake");
+    assert!(matches!(cause, Cause::Mapping { .. }), "{cause}");
+}
