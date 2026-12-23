@@ -27,6 +27,11 @@ DEP-3 requires that unsupported elements are rejected with clear errors. Real Ca
 - A Camunda model that forgot `isExecutable` deploys nothing, which matches C7, and the warning plus the M4 "no definitions" error explain why.
 - The code list must be documented, and its codes stay stable.
 - Control characters and invisible characters (ZWNJ, ZWJ, variation selectors and similar) are deliberately rejected in IDs, derived topics and identifier-like literals: topics, users and groups, decision and form references, variable and property names, map keys and version tags. This is a hardening choice, even where XML allows them. It also rejects, for example, Persian user or group IDs written with ZWNJ. Expressions and free text (names, I/O and property values) are exempt. *(Extended from IDs and derived topics on 2026-12-21, NFR-15.)*
+- *(Note of 2026-12-23, #93, NFR-15; confirmed by the project owner.)* The rules for foreign and vendor elements apply inside `extensionElements`. Outside it:
+  - A vendor element directly in a process, flow node or sequence flow is an error (`unsupported-element`).
+  - An element of another tool is ignored, unless it has the name of a BPMN element that the parser reads there; that is an error too. A foreign `extensionElements` in a flow node is a warning.
+  - Inside an expression, a parameter value, a list or a map, every element that is not read is an error, also one of another tool. A BPMN expression may have `documentation` and `extensionElements`.
+  - Flow nodes, flows and conditions in a place where BPMN does not have them are errors, except in skipped processes and in `extensionElements`.
 - Error collection is staged, so fixing one error can surface the next.
 - `max_list_items` applies per attribute. The total is bounded by `max_expressions`.
 
