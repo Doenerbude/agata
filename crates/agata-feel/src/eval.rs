@@ -26,14 +26,23 @@ pub const MAX_WARNINGS: usize = 32;
 pub trait Variables {
     /// The value of `name`, or `None` if there is no such variable.
     ///
-    /// This must be cheap: a reference costs one step, whatever the size of
-    /// the value.
+    /// This must be cheap: the steps of a reference do not depend on the size
+    /// of the value.
     fn get(&self, name: &str) -> Option<Value>;
+
+    /// How many variables [`Self::get`] searches, which decides the steps of a
+    /// reference. 0 only if the search does not depend on their number; a
+    /// wrapper forwards the call.
+    fn count(&self) -> usize;
 }
 
 impl Variables for Context {
     fn get(&self, name: &str) -> Option<Value> {
         Context::get(self, name).cloned()
+    }
+
+    fn count(&self) -> usize {
+        self.entries().len()
     }
 }
 
@@ -107,9 +116,15 @@ impl Expr {
     }
 }
 
-/// Steps of `/`, which costs far more than the other operators: the quotient
-/// is computed to 100 digits.
-const QUOTIENT_STEPS: usize = 30;
+/// Steps of a sum, difference or product of two numbers besides those of the
+/// operator: the digits are aligned, multiplied and rounded.
+const NUMBER_STEPS: usize = 1;
+
+/// Steps of `/`: the quotient is computed to 80 digits.
+const QUOTIENT_STEPS: usize = 10;
+
+/// Steps for each bit of a whole exponent.
+const EXPONENT_BIT_STEPS: usize = 6;
 
 /// Steps of a power, paid before the work. A whole exponent takes one
 /// multiplication or two for each of its bits, and a negative one also a
@@ -118,7 +133,7 @@ fn power_steps(exponent: &Number) -> usize {
     match exponent.to_i64() {
         Some(n) => {
             let quotient = if n < 0 { QUOTIENT_STEPS } else { 0 };
-            quotient + 4 * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize
+            quotient + EXPONENT_BIT_STEPS * (i64::BITS - n.unsigned_abs().leading_zeros()) as usize
         }
         None => 2 * SERIES_STEPS,
     }
@@ -500,16 +515,19 @@ impl Evaluator<'_> {
     }
 
     /// Looks `name` up in the scopes, innermost first. Each scope that is
-    /// searched hashes the name again; the first one is part of the step of
+    /// searched pays for the name again; the first one is part of the step of
     /// the reference.
     fn local(&mut self, name: &str) -> Eval<Option<Value>> {
-        self.pay_name(name)?;
-        for searched in 0..self.scopes.len() {
+        for (searched, scope) in self.scopes.iter().rev().enumerate() {
             if searched > 0 {
-                self.pay(1)?;
-                self.pay_name(name)?;
+                self.steps.pay(1)?;
             }
-            let scope = &self.scopes[self.scopes.len() - 1 - searched];
+            match scope {
+                Scope::Element(Value::Context(context)) => {
+                    self.steps.pay_lookup(name, context.entries().len())?;
+                }
+                _ => self.steps.pay_name(name)?,
+            }
             if let Some(value) = scope.get(name) {
                 return Ok(Some(value.clone()));
             }
@@ -521,6 +539,7 @@ impl Evaluator<'_> {
         if let Some(value) = self.local(name)? {
             return Ok(value);
         }
+        self.steps.pay_lookup(name, self.cx.variables.count())?;
         let Some(value) = self.cx.variables.get(name) else {
             return Ok(self.null(node, WarningKind::UnknownVariable, || {
                 format!("there is no variable `{}`", quote_name(name))
@@ -550,14 +569,16 @@ impl Evaluator<'_> {
 
     fn path(&mut self, node: &Node, value: &Value, key: &str) -> Eval {
         self.pay(1)?;
-        self.pay_name(key)?;
         match value {
-            Value::Context(context) => Ok(match context.get(key) {
-                Some(value) => value.clone(),
-                None => self.null(node, WarningKind::UnknownKey, || {
-                    format!("the context has no key `{}`", quote_name(key))
-                }),
-            }),
+            Value::Context(context) => {
+                self.steps.pay_lookup(key, context.entries().len())?;
+                Ok(match context.get(key) {
+                    Some(value) => value.clone(),
+                    None => self.null(node, WarningKind::UnknownKey, || {
+                        format!("the context has no key `{}`", quote_name(key))
+                    }),
+                })
+            }
             Value::List(list) => self.path_of_list(node, list, key, &mut 0),
             other => match temporal::property(other, key) {
                 Some(Ok(value)) => self.built(value),
@@ -699,8 +720,11 @@ impl Evaluator<'_> {
         }
         match (a, b) {
             (Value::Number(a), Value::Number(b)) => {
-                if op == Pow {
-                    self.pay(power_steps(b))?;
+                match op {
+                    Add | Sub | Mul => self.pay(NUMBER_STEPS)?,
+                    // Paid above.
+                    Div => {}
+                    Pow => self.pay(power_steps(b))?,
                 }
                 let result = match op {
                     Add => a.checked_add(b),
@@ -806,6 +830,7 @@ impl Evaluator<'_> {
                     };
                     if answer == Ok(true) {
                         // The match settles what the elements before it left open.
+                        self.pay(self.warnings.len().saturating_sub(warned))?;
                         self.warnings.truncate(warned);
                         return Ok(Some(true));
                     }

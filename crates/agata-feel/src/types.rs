@@ -40,7 +40,7 @@ pub(crate) const SIMPLE: &[&str] = &[
 
 impl Type {
     /// Whether `value` is of this type. Pays a step for each value and entry
-    /// it looks at, and for long keys.
+    /// it looks at, and for finding the keys.
     pub(crate) fn holds(&self, value: &Value, steps: &mut Steps) -> Result<bool, LimitExceeded> {
         steps.pay(1)?;
         Ok(match (self, value) {
@@ -93,7 +93,7 @@ fn entries_hold(
     steps: &mut Steps,
 ) -> Result<bool, LimitExceeded> {
     for (key, entry) in entries {
-        steps.pay_name(key)?;
+        steps.pay_lookup(key, context.entries().len())?;
         match context.get(key) {
             Some(value) if entry.holds_part(value, steps)? => {}
             _ => return Ok(false),
