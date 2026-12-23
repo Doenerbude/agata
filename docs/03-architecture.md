@@ -82,7 +82,7 @@ Benefits:
 
 `element_instance` contains **only active** entries. Each has a `parent_id`, which is its scope: a process, subprocess or multi-instance body. Completed elements are removed from the runtime and kept in history. The runtime tables therefore stay small and fast, no matter how much history accumulates.
 
-A waiting parallel join is an `element_instance` that stores the flows that have arrived (`join_arrivals`, ADR-0057). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
+A waiting parallel join has one `element_instance` for each round that is not complete. It stores the flows that have arrived (`join_arrivals`, ADR-0057). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
 
 ### 3.4 Variables
 

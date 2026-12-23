@@ -303,12 +303,19 @@ impl Run<'_> {
         }
     }
 
-    /// Adds a waiting element, if there is room for one more.
-    pub(super) fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
+    /// Finds room for one more path that waits.
+    pub(super) fn add_waiting_path(&mut self) -> Result<(), Cause> {
         let max = self.ctx.limits.max_waiting;
-        if self.state.elements.len() >= max {
+        if self.waiting >= max {
             return Err(Cause::TooManyWaiting { max });
         }
+        self.waiting += 1;
+        Ok(())
+    }
+
+    /// Adds a waiting element with one path, if there is room for one more.
+    pub(super) fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
+        self.add_waiting_path()?;
         self.charge(0)?;
         let instance = ElementInstance {
             element,
@@ -325,6 +332,7 @@ impl Run<'_> {
         let Some(instance) = self.state.elements.remove(&id) else {
             return;
         };
+        self.waiting = self.waiting.saturating_sub(instance.paths());
         RowChange::Delete.add_to(&mut self.changes.elements, id);
         match instance.kind {
             Kind::ExternalTask => RowChange::Delete.add_to(&mut self.changes.external_tasks, id),

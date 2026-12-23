@@ -29,6 +29,9 @@ fn body(elements: &str, pairs: &str) -> String {
         };
         body += &match kind {
             "user" => format!(r#"<bpmn:userTask id="{id}" {attributes}/>"#),
+            "ext" => format!(
+                r#"<bpmn:serviceTask id="{id}" camunda:type="external" camunda:topic="t" {attributes}/>"#
+            ),
             "task" => format!(r#"<bpmn:task id="{id}" {attributes}/>"#),
             "par" => format!(r#"<bpmn:parallelGateway id="{id}" {attributes}/>"#),
             "xor" => format!(r#"<bpmn:exclusiveGateway id="{id}" {attributes}/>"#),
@@ -89,12 +92,29 @@ impl Instance {
     }
 
     fn go_on_with(&mut self, element: &str, variables: &[(&str, i64)]) -> String {
+        let command = self.command(element, variables);
+        self.run(command)
+    }
+
+    /// As [`go_on`](Self::go_on), but keeps the last state after an error.
+    fn go_on_within(
+        &mut self,
+        element: &str,
+        limits: &CommandLimits,
+    ) -> Result<(), ExecutionError> {
+        let command = self.command(element, &[]);
+        let state = self.last.state.clone();
+        self.last = run_with(&self.definition, state, command, limits)?;
+        Ok(())
+    }
+
+    fn command(&self, element: &str, variables: &[(&str, i64)]) -> Command {
         let idx = self.definition.process().by_id[element];
         let mut elements = self.last.state.elements.iter();
         let found = elements.find(|(_, e)| e.element == idx && !is_join(&e.kind));
         let (id, waiting) = found.expect("it waits");
         let element_instance = *id;
-        let command = match waiting.kind {
+        match waiting.kind {
             Kind::UserTask => Command::CompleteUserTask {
                 element_instance,
                 variables: variables
@@ -103,8 +123,31 @@ impl Instance {
                     .collect(),
             },
             _ => Command::ContinueAsync { element_instance },
-        };
-        self.run(command)
+        }
+    }
+
+    /// The canceled IDs, which must be those of the deleted rows but `completed`.
+    fn check_canceled(&self, completed: Option<Uuid>) {
+        let canceled = self.last.history.iter().filter_map(|event| match event {
+            HistoryEvent::ElementCanceled { id } | HistoryEvent::BoundaryCanceled { id, .. } => {
+                Some(*id)
+            }
+            _ => None,
+        });
+        let mut ids: Vec<Uuid> = canceled.chain(completed).collect();
+        ids.sort();
+        let rows = &self.last.changes.elements;
+        assert!(rows.values().all(|row| *row == RowChange::Delete));
+        assert_eq!(ids, rows.keys().copied().collect::<Vec<_>>());
+    }
+
+    fn id(&self, element: &str) -> Uuid {
+        let idx = self.definition.process().by_id[element];
+        let mut elements = self.last.state.elements.iter();
+        *elements
+            .find(|(_, e)| e.element == idx)
+            .expect("it waits")
+            .0
     }
 
     fn steps(&self) -> String {
@@ -454,22 +497,46 @@ fn terminate_ends_everything() {
         "S>U S>A A>J U>J S>B S>C S>V V>T V>Z J>Z",
     );
     assert_eq!(instance.waits(), ">B >C J(f2) U V");
+    let completed = instance.id("V");
     assert_eq!(instance.go_on("V"), "- x x x>B x>C +T -T end");
     assert!(instance.has_ended());
     assert_eq!(instance.last.changes.user_tasks.len(), 2);
-    let canceled = instance
-        .last
-        .history
-        .iter()
-        .filter_map(|event| match event {
-            HistoryEvent::ElementCanceled { id } | HistoryEvent::BoundaryCanceled { id, .. } => {
-                Some(*id)
-            }
-            _ => None,
-        });
-    let deleted: Vec<Uuid> = instance.last.changes.elements.keys().copied().collect();
     // V is completed, not canceled.
-    assert_eq!(canceled.count() + 1, deleted.len());
+    instance.check_canceled(Some(completed));
+}
+
+#[test]
+fn an_open_external_task_is_canceled() {
+    let start = || Instance::start("ext:X user:V end:T", "S>X S>V V>T");
+    let mut instance = start();
+    let task = instance.id("X");
+    instance.go_on("V");
+    let deleted = [(task, RowChange::Delete)].into();
+    assert_eq!(instance.last.changes.external_tasks, deleted);
+    let mut instance = start();
+    instance.run(Command::Cancel);
+    assert_eq!(instance.last.changes.external_tasks, deleted);
+    instance.check_canceled(None);
+
+    let instance = Instance::start("ext:X end:T", "S>X S>T");
+    assert_eq!(instance.steps(), "start n= +S -S +X !X xX +T -T end");
+    assert!(instance.last.changes.external_tasks.is_empty());
+}
+
+#[test]
+fn a_join_can_change_and_be_canceled_in_one_command() {
+    let mut instance = Instance::start(
+        "user:A user:B user:V par:F par:J end:T task:D",
+        "S>A S>B S>V A>J B>J V>F F>J F>T J>D",
+    );
+    instance.go_on("A");
+    let (join, completed) = (instance.id("J"), instance.id("V"));
+    assert_eq!(instance.go_on("V"), "- +F -F x x +T -T end");
+    assert_eq!(
+        instance.last.changes.elements.get(&join),
+        Some(&RowChange::Delete)
+    );
+    instance.check_canceled(Some(completed));
 }
 
 #[test]
@@ -526,6 +593,7 @@ fn cancel_ends_everything() {
     assert!(instance.has_ended());
     assert_eq!(instance.last.changes.instance, Some(RowChange::Delete));
     assert_eq!(instance.last.changes.elements.len(), 4);
+    instance.check_canceled(None);
 
     // It has ended, and before its start there is nothing to cancel either.
     let state = instance.last.state.clone();
@@ -547,7 +615,7 @@ fn cancel_needs_no_room() {
     let instance = Instance::start("user:A user:B", "S>A S>B");
     let limits = CommandLimits {
         max_elements: 0,
-        max_written: 64,
+        max_written: 0,
         max_waiting: 0,
     };
     let state = instance.last.state.clone();
@@ -654,10 +722,129 @@ fn joins_count_towards_the_limits() {
         "task:A task:B par:J task:D",
         &format!("S>A {}B>J J>D", many(500)),
     ));
-    try_start(&wide, &limited(64 * 520, 1)).expect("room for each token");
-    let error = try_start(&wide, &limited(64 * 400, 1)).expect_err("too many tokens");
+    try_start(&wide, &limited(64 * 520, 500)).expect("room for each token");
+    let error = try_start(&wide, &limited(64 * 400, 500)).expect_err("too many tokens");
     assert_eq!(error.element.as_deref(), Some("J"));
     assert!(matches!(error.cause, Cause::TooMuchWritten { .. }));
+}
+
+fn waiting(max_waiting: usize) -> CommandLimits {
+    CommandLimits {
+        max_waiting,
+        ..CommandLimits::default()
+    }
+}
+
+/// ADR-0059: each token at a join counts, not only its round.
+#[test]
+fn every_token_at_a_join_counts_as_waiting() {
+    // Each time, T waits again and brings three tokens for a new round.
+    let start = || {
+        Instance::start(
+            "task:T:before user:B par:J task:D",
+            "S>T S>B T>T T>J T>J T>J B>J J>D",
+        )
+    };
+    let mut instance = start();
+    for _ in 0..2 {
+        instance.go_on_within("T", &waiting(8)).expect("room");
+    }
+    // B, T and six tokens.
+    let error = instance.go_on_within("T", &waiting(10)).expect_err("full");
+    assert_eq!(error.element.as_deref(), Some("J"));
+    assert!(matches!(error.cause, Cause::TooManyWaiting { max: 10 }));
+    instance.go_on_within("T", &waiting(11)).expect("it fits");
+
+    // A completed round makes room, and its last token needs none, also above a
+    // limit that is lower now: ten less four.
+    instance.go_on_within("B", &waiting(3)).expect("only less");
+    assert_eq!(instance.last.state.elements.len(), 3);
+    instance.go_on_within("T", &waiting(9)).expect_err("full");
+    instance.go_on_within("T", &waiting(10)).expect("it fits");
+
+    let state = instance.last.state.clone();
+    run_with(&instance.definition, state, Command::Cancel, &waiting(0)).expect("it ends");
+}
+
+/// The tokens of a round that is completed or canceled in the same command.
+#[test]
+fn a_round_that_is_gone_makes_room_in_the_same_command() {
+    // Two rounds of three tokens, one after the other, then D waits.
+    let pairs = "S>A S>A A>J A>J A>J J>D";
+    let body = definition(&body("task:A par:J user:D", pairs));
+    // At most the first D and two tokens: the third token needs no room.
+    try_start(&body, &waiting(3)).expect("it fits");
+    let error = try_start(&body, &waiting(2)).expect_err("D and two tokens wait");
+    assert!(matches!(error.cause, Cause::TooManyWaiting { max: 2 }));
+
+    let pairs = "S>A S>T A>J A>J B>J J>D";
+    let canceled = definition(&self::body(
+        "task:A task:B par:J task:D end:T:before",
+        pairs,
+    ));
+    let outcome = try_start(&canceled, &waiting(2)).expect("it fits");
+    assert_eq!(outcome.state.elements.len(), 1);
+}
+
+#[test]
+fn a_round_counts_as_one_element() {
+    let definition = definition(&body("task:A task:B par:J task:D", "S>A S>B A>J B>J J>D"));
+    let limits = |max_elements| CommandLimits {
+        max_elements,
+        ..CommandLimits::default()
+    };
+    try_start(&definition, &limits(5)).expect("S, A, B, J and D");
+    let error = try_start(&definition, &limits(4)).expect_err("one too many");
+    assert_eq!(error.element.as_deref(), Some("D"));
+    assert!(matches!(error.cause, Cause::TooManyElements { max: 4 }));
+}
+
+/// A row is written as a whole, with the tokens of earlier commands.
+#[test]
+fn a_changed_row_counts_with_all_its_tokens() {
+    let pairs = format!("S>M S>A S>B {}A>J B>J J>D", "M>J ".repeat(99));
+    let mut instance = Instance::start("task:M user:A user:B par:J task:D", &pairs);
+    // The end of A, and 100 flows of 4 bytes.
+    let limits = |max_written| CommandLimits {
+        max_written,
+        ..CommandLimits::default()
+    };
+    let error = instance.go_on_within("A", &limits(64 + 399));
+    let error = error.expect_err("too much");
+    assert!(matches!(error.cause, Cause::TooMuchWritten { .. }));
+    instance
+        .go_on_within("A", &limits(64 + 400))
+        .expect("it fits");
+}
+
+#[test]
+fn a_damaged_join_is_found_without_a_token() {
+    let mut instance = Instance::start(
+        "task:A user:B user:U par:J task:D",
+        "S>A S>B S>U A>J B>J J>D",
+    );
+    let (join, open) = (instance.id("J"), instance.id("B"));
+    let elements = &mut instance.last.state.elements;
+    elements.remove(&open);
+    elements.get_mut(&join).expect("the join").kind = Kind::Join {
+        arrivals: vec![FlowIdx(0)],
+    };
+    let error = instance.go_on_within("U", &CommandLimits::default());
+    let error = error.expect_err("the flow does not lead to the join");
+    assert_eq!(error.element.as_deref(), Some("J"));
+    assert!(matches!(error.cause, Cause::DamagedJoin), "{error}");
+}
+
+#[test]
+fn a_join_waits_after_it_once_for_each_flow() {
+    let mut instance = Instance::start(
+        "task:A task:B par:J:after user:C user:D",
+        "S>A S>B A>J B>J J>C J>D",
+    );
+    assert_eq!(instance.waits(), ">J >J");
+    assert_eq!(instance.go_on("J"), "+C !C");
+    assert_eq!(instance.go_on("J"), "+D !D");
+    assert_eq!(instance.waits(), "C D");
 }
 
 /// The work for a token does not grow with the flows or the rounds.

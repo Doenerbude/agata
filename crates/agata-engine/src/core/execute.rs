@@ -17,7 +17,7 @@ use super::changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 use super::definition::Definition;
 use super::joins::{Joins, Stuck, is_join};
 use super::paths::Paths;
-use super::state::{InstanceState, Kind, hidden};
+use super::state::{ElementInstance, InstanceState, Kind, hidden};
 use super::tasks::Field;
 use super::variables::{Direction, MappingError};
 use crate::Clock;
@@ -105,8 +105,9 @@ pub struct CommandLimits {
     /// least 64 for every value and every key in it. So does a task, with at
     /// least 64 for every text and every candidate.
     pub max_written: usize,
-    /// Waiting elements in the instance, also those of earlier commands; 10,000
-    /// by default.
+    /// Paths that wait in the instance, also those of earlier commands; 10,000
+    /// by default. Each task and each async boundary is one, and each path that
+    /// has arrived at a parallel join. The last path of a round does not wait.
     pub max_waiting: usize,
 }
 
@@ -168,8 +169,8 @@ pub enum Cause {
     TooManyElements { max: usize },
     #[error("the command writes more than {max} bytes")]
     TooMuchWritten { max: usize },
-    /// The element is the first one that was too many.
-    #[error("more than {max} elements of the process instance wait")]
+    /// The element is the one that the first path too many has reached.
+    #[error("more than {max} paths of the process instance wait")]
     TooManyWaiting { max: usize },
     /// Only `true` and `false` are answers. The default flow is not taken.
     #[error("the condition of the flow '{flow}' cannot be used: {error}")]
@@ -275,6 +276,10 @@ pub(super) struct Run<'a> {
     pub(super) current: Option<ElementIdx>,
     entered: usize,
     written: usize,
+    /// The paths that wait now, see [`CommandLimits::max_waiting`].
+    pub(super) waiting: usize,
+    /// Whether [`cancel_all`](Self::cancel_all) has run.
+    canceled: bool,
 }
 
 impl<'a> Run<'a> {
@@ -285,6 +290,8 @@ impl<'a> Run<'a> {
         ctx: &'a Ctx<'a>,
         now: &'a Timestamp,
     ) -> Self {
+        let waiting = state.elements.values().map(ElementInstance::paths);
+        let waiting = waiting.fold(0, usize::saturating_add);
         Self {
             definition,
             ctx,
@@ -297,6 +304,8 @@ impl<'a> Run<'a> {
             current: None,
             entered: 0,
             written: 0,
+            waiting,
+            canceled: false,
         }
     }
 
@@ -420,9 +429,11 @@ impl<'a> Run<'a> {
     }
 
     /// Cancels everything that waits, and drops the paths that have not started.
-    /// The steps do not count as written: there are at most as many as waiting
-    /// elements, and an instance can be canceled under any limits.
+    /// The steps, and the end of the instance after them, do not count as
+    /// written, so that an instance can be canceled under any limits. There are
+    /// at most as many as elements that wait, and one more.
     pub(super) fn cancel_all(&mut self) {
+        self.canceled = true;
         self.not_started.clear();
         self.joins = None;
         let waiting: Vec<_> = self
@@ -555,6 +566,10 @@ impl<'a> Run<'a> {
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
         self.changes.instance = RowChange::Delete.after(self.changes.instance.take());
+        if self.canceled {
+            self.record_charged(HistoryEvent::InstanceEnded);
+            return Ok(());
+        }
         self.record(0, HistoryEvent::InstanceEnded)
     }
 
@@ -565,7 +580,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// Adds a step that was counted while it was built.
+    /// Adds a step that was counted while it was built, or that does not count.
     pub(super) fn record_charged(&mut self, event: HistoryEvent) {
         self.history.push(event);
     }
