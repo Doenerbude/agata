@@ -8,13 +8,14 @@
 //! like this is an error that names it, and never a panic. The messages contain
 //! no values.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use agata_model::CompiledProcess;
 use agata_model::diagnostics::quote;
 use agata_model::model::{Behavior, BusinessRule, ElementIdx, FlowIdx, GatewayKind};
 use agata_store_pg::StoreError;
-use agata_store_pg::instance::{self as rows, LoadedElement, LoadedRow, LoadedVariable};
+use agata_store_pg::instance::{self as rows, LoadedElement, LoadedRow, LoadedVariable, Target};
 use sqlx::PgTransaction;
 use uuid::Uuid;
 
@@ -124,7 +125,7 @@ impl LockedInstance {
     }
 
     /// The sums of [`Variable::written`] and [`Variable::json_len`].
-    fn sizes(&self) -> Result<(usize, usize), RuntimeError> {
+    pub(super) fn sizes(&self) -> Result<(usize, usize), RuntimeError> {
         let size = usize::try_from(self.row.variables_size);
         let json_size = usize::try_from(self.row.variables_json_size);
         match (size, json_size) {
@@ -144,7 +145,7 @@ impl LockedInstance {
 /// The factors are measured (`tests/pg_memory.rs`). Many small variables take up
 /// to six times what they count. While a large text is received, buffers that
 /// double have almost four times its JSON.
-fn loading_memory(size: usize, json_size: usize) -> usize {
+pub(super) fn loading_memory(size: usize, json_size: usize) -> usize {
     size.saturating_mul(6)
         .saturating_add(json_size.saturating_mul(4))
 }
@@ -159,8 +160,16 @@ pub async fn lock(
     transaction: &mut PgTransaction<'_>,
     instance: Uuid,
 ) -> Result<Option<LockedInstance>, RuntimeError> {
-    let row = rows::lock(transaction, instance).await?;
-    Ok(row.map(|row| LockedInstance { id: instance, row }))
+    lock_target(transaction, Target::Instance(instance)).await
+}
+
+/// As [`lock`], also for the instance of a task.
+pub(super) async fn lock_target(
+    transaction: &mut PgTransaction<'_>,
+    target: Target,
+) -> Result<Option<LockedInstance>, RuntimeError> {
+    let row = rows::lock(transaction, target).await?;
+    Ok(row.map(|row| LockedInstance { id: row.id, row }))
 }
 
 /// Loads the state of an instance, as the last command has left it.
@@ -443,6 +452,100 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
     }
 }
 
+/// How large the variables of an instance are after a command, and what it writes.
+/// Adding this up takes a while for many variables, so it is done once, together
+/// with the command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Sizes {
+    /// The sums of [`Variable::written`] and [`Variable::json_len`]; 0 if the
+    /// instance has ended.
+    variables: (usize, usize),
+    /// The bytes of the new and changed rows: the JSON of variables, and texts.
+    written: usize,
+}
+
+impl Sizes {
+    pub(super) fn new(outcome: &Outcome) -> Self {
+        if !outcome.state.is_running() {
+            return Self::default();
+        }
+        let variables = outcome.state.variables.values().map(Variable::json_len);
+        let json_size = variables.fold(0, usize::saturating_add);
+        Self {
+            variables: (outcome.state.variables_size(), json_size),
+            written: written(&outcome.changes),
+        }
+    }
+
+    /// What [`load`] needs for the instance afterwards.
+    pub(super) fn loading_memory(self) -> usize {
+        loading_memory(self.variables.0, self.variables.1)
+    }
+
+    /// The most memory that the state and [`store`] take together. The factors are
+    /// measured (`tests/pg_memory.rs`): each value is a text first, and is then
+    /// copied to a buffer that doubles when it is full.
+    pub(super) fn writing_memory(self) -> usize {
+        self.variables
+            .0
+            .saturating_mul(6)
+            .saturating_add(self.written.saturating_mul(6))
+    }
+}
+
+/// The bytes of all rows that [`store`] sends, with [`ROW`] for each.
+fn written(changes: &Changes) -> usize {
+    /// More than the columns and lists of a row without its texts and JSON.
+    const ROW: usize = 512;
+    /// A candidate with its place in a list.
+    const TEXT: usize = 32;
+
+    fn new<K, T>(rows: &BTreeMap<K, RowChange<T>>) -> impl Iterator<Item = &T> {
+        rows.values().filter_map(|change| match change {
+            RowChange::Insert(row) | RowChange::Update(row) => Some(row),
+            RowChange::Delete => None,
+        })
+    }
+    let texts = |list: &[String]| list.iter().map(|text| text.len() + TEXT).sum::<usize>();
+    let len = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let rows = changes.elements.len()
+        + changes.external_tasks.len()
+        + changes.user_tasks.len()
+        + changes.variables.len()
+        + 1;
+    let variables = changes.variables.iter().map(|((_, name), change)| {
+        let json = match change {
+            RowChange::Insert(row) | RowChange::Update(row) => row.json_len(),
+            RowChange::Delete => 0,
+        };
+        json.saturating_add(name.len())
+    });
+    let arrivals = new(&changes.elements).map(|element| match &element.kind {
+        Kind::Join { arrivals } => arrivals.len() * TEXT,
+        _ => 0,
+    });
+    let topics = new(&changes.external_tasks).map(|task| task.topic.len());
+    let tasks = new(&changes.user_tasks).map(|task| {
+        let form = match &task.form {
+            None => 0,
+            Some(Form::Key(key)) => key.len(),
+            Some(Form::Ref { id, binding }) => {
+                id.len()
+                    + match binding {
+                        FormBinding::VersionTag(tag) => tag.len(),
+                        _ => 0,
+                    }
+            }
+        };
+        len(&task.assignee) + texts(&task.candidate_users) + texts(&task.candidate_groups) + form
+    });
+    variables
+        .chain(arrivals)
+        .chain(topics)
+        .chain(tasks)
+        .fold(rows.saturating_mul(ROW), usize::saturating_add)
+}
+
 /// Stores what a command has changed. `definition_id` is the row of
 /// `definition`. If the instance has ended, all its rows are deleted; if it has
 /// started and ended in this command, there is nothing to store.
@@ -457,6 +560,18 @@ pub async fn store(
     definition: &Definition,
     outcome: &Outcome,
 ) -> Result<(), RuntimeError> {
+    let sizes = Sizes::new(outcome);
+    store_sized(transaction, definition_id, definition, outcome, sizes).await
+}
+
+/// As [`store`], with the [`Sizes`] of the outcome.
+pub(super) async fn store_sized(
+    transaction: &mut PgTransaction<'_>,
+    definition_id: Uuid,
+    definition: &Definition,
+    outcome: &Outcome,
+    sizes: Sizes,
+) -> Result<(), RuntimeError> {
     let instance = outcome.state.id;
     let start = match &outcome.changes.instance {
         Some(RowChange::Delete) => return Ok(rows::delete(transaction, instance).await?),
@@ -465,7 +580,7 @@ pub async fn store(
         Some(RowChange::Insert(row)) => Some(row),
         Some(RowChange::Update(_)) => return Err(RuntimeError::UnexpectedChange(instance)),
     };
-    let write = changed_rows(definition_id, definition.process(), outcome, start)
+    let write = changed_rows(definition_id, definition.process(), outcome, sizes, start)
         .ok_or(RuntimeError::UnexpectedChange(instance))?;
     Ok(rows::write(transaction, &write).await?)
 }
@@ -475,6 +590,7 @@ fn changed_rows<'a>(
     definition: Uuid,
     process: &'a CompiledProcess,
     outcome: &'a Outcome,
+    sizes: Sizes,
     start: Option<&'a InstanceRow>,
 ) -> Option<rows::Write<'a>> {
     let Outcome { state, changes, .. } = outcome;
@@ -486,7 +602,6 @@ fn changed_rows<'a>(
         user_tasks,
         variables,
     } = changes;
-    let json_sizes = state.variables.values().map(Variable::json_len);
     let mut write = rows::Write {
         instance: state.id,
         is_new: start.is_some(),
@@ -495,8 +610,8 @@ fn changed_rows<'a>(
         business_key: state.business_key.as_deref(),
         start_user: start.and_then(|row| row.start_user.as_deref()),
         stuck: outcome.stuck.is_some(),
-        variables_size: number(state.variables_size()),
-        variables_json_size: number(json_sizes.fold(0, usize::saturating_add)),
+        variables_size: number(sizes.variables.0),
+        variables_json_size: number(sizes.variables.1),
         at: outcome.at,
         new_elements: Vec::new(),
         changed_elements: Vec::new(),

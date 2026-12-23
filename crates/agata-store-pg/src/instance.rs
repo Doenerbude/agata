@@ -25,26 +25,71 @@ use crate::{StoreError, timestamptz};
 /// No `Debug`: the business key can be personal data.
 #[derive(Clone, FromRow)]
 pub struct LockedRow {
+    pub id: Uuid,
     pub definition_id: Uuid,
     pub business_key: Option<String>,
     pub variables_size: i64,
     pub variables_json_size: i64,
 }
 
+/// How a command names its instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Instance(Uuid),
+    /// The instance that an external task belongs to.
+    ExternalTask(Uuid),
+    /// The instance that a user task belongs to.
+    UserTask(Uuid),
+}
+
+/// The columns of [`LockedRow`]. A task never moves to another instance, so it
+/// does not matter that the inner `SELECT` runs before the lock is there.
+macro_rules! lock_where {
+    ($id:literal) => {
+        concat!(
+            "SELECT id, definition_id, business_key, variables_size, variables_json_size
+             FROM process_instance WHERE id = ",
+            $id,
+            " FOR UPDATE SKIP LOCKED"
+        )
+    };
+}
+
 /// Locks an instance until the end of the transaction. `None` if there is no such
-/// instance or another transaction has locked it: this never waits.
+/// instance or task, or if another transaction has locked it: this never waits.
+/// [`exists`] tells which.
 pub async fn lock(
     connection: &mut PgConnection,
-    instance: Uuid,
+    target: Target,
 ) -> Result<Option<LockedRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT definition_id, business_key, variables_size, variables_json_size
-         FROM process_instance WHERE id = $1
-         FOR UPDATE SKIP LOCKED",
-    )
-    .bind(instance)
-    .fetch_optional(connection)
-    .await
+    let (statement, id) = match target {
+        Target::Instance(id) => (lock_where!("$1"), id),
+        Target::ExternalTask(id) => (
+            lock_where!("(SELECT process_instance_id FROM external_task WHERE id = $1)"),
+            id,
+        ),
+        Target::UserTask(id) => (
+            lock_where!("(SELECT process_instance_id FROM user_task WHERE id = $1)"),
+            id,
+        ),
+    };
+    sqlx::query_as(statement)
+        .bind(id)
+        .fetch_optional(connection)
+        .await
+}
+
+/// Whether there is such an instance or task, locked or not.
+pub async fn exists(connection: &mut PgConnection, target: Target) -> Result<bool, sqlx::Error> {
+    let (statement, id) = match target {
+        Target::Instance(id) => ("SELECT EXISTS (SELECT FROM process_instance WHERE id = $1)", id),
+        Target::ExternalTask(id) => ("SELECT EXISTS (SELECT FROM external_task WHERE id = $1)", id),
+        Target::UserTask(id) => ("SELECT EXISTS (SELECT FROM user_task WHERE id = $1)", id),
+    };
+    sqlx::query_scalar(statement)
+        .bind(id)
+        .fetch_one(connection)
+        .await
 }
 
 /// One row of [`load`].

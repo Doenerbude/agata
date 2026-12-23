@@ -101,6 +101,11 @@ where
         }
     }
 
+    /// The value of `id` if it is there, without waiting.
+    pub(super) fn peek(&self, id: Uuid) -> Option<Arc<T>> {
+        lock(&self.state).touch(id)
+    }
+
     #[cfg(test)]
     fn size(&self) -> usize {
         lock(&self.state).size

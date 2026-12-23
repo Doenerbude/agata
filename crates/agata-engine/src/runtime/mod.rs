@@ -1,14 +1,18 @@
 //! Running commands against the database (ADR-0064).
 //!
-//! So far, this deploys models ([`Deployments`]), keeps the definitions that a
-//! node uses ([`Definitions`]), and maps the rows of one instance to the state of
-//! the core, and what a command changes back to rows. The shell around it, with its slots, its
-//! memory budget and its deadline, comes next (M4, feature 6).
+//! [`Deployments`] stores models, [`Definitions`] keeps the definitions that a
+//! node uses, and [`Commands`] starts, continues and cancels instances, within
+//! the slots, the memory budget and the deadline of the node. [`load`] and
+//! [`store`] map the rows of one instance to the state of the core, and what a
+//! command changes back to rows.
 
+mod budget;
 mod cache;
 mod definitions;
 mod deployment;
 mod instance;
+mod shell;
+mod slots;
 
 pub use definitions::{
     DefinitionVersion, Definitions, LoadError, MAX_CACHED_MEMORY, MAX_DEFINITION_MEMORY,
@@ -20,3 +24,5 @@ pub use deployment::{
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
+pub use shell::{CommandError, CommandOptions, CommandOptionsError, Commands, Completed};
+pub use slots::ComputingSlots;
