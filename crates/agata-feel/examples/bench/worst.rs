@@ -69,6 +69,7 @@ pub const GROUPS: &[&str] = &[
     "long patterns",
     "wide",
     "lists",
+    "texts",
     "contexts",
     "ranges",
     "pairs",
@@ -609,6 +610,49 @@ fn cases(group: &str) -> Vec<Case> {
             ));
             cases
         }
+        // Pairs of texts that are equal or differ only at the end.
+        "texts" => {
+            let mut cases = calls(&[
+                "text = text2",
+                "block = block2",
+                "block < block2",
+                "block != block2",
+                "largest = largest2",
+                "largest < largest2",
+                "largest in [largest2]",
+                "largest between largest2 and largest2",
+                "is(largest, largest2)",
+                "[largest] = [largest2]",
+                "{a: largest} = {a: largest2}",
+                "min(largest, largest2)",
+                "before(largest, largest2)",
+                "includes([largest..largest], largest2)",
+                "list contains([largest], largest2)",
+            ]);
+            for operation in [
+                "ids = ids2",
+                "distinct values(ids)",
+                "union(ids, ids2)",
+                "index of(ids, \"\")",
+                "index of(ids, id)",
+                "max(ids)",
+                "blocks = blocks2",
+                "distinct values(blocks)",
+                "min(blocks)",
+                "many ids = many ids2",
+                "is(many ids, many ids2)",
+                "index of(many ids, id)",
+                "list contains(many ids, id)",
+                "min(many ids)",
+                "max(many ids)",
+                "many ids[item = id]",
+                "many ids[item < id]",
+                "id records = id records2",
+            ] {
+                cases.push(looped(operation, operation));
+            }
+            cases
+        }
         "contexts" => calls(&[
             "get value({a: 1}, \"a\")",
             "get value(wide, \"k50000\")",
@@ -707,6 +751,33 @@ fn list(items: impl IntoIterator<Item = Value>) -> Value {
     List::new(items).into()
 }
 
+/// Enough texts not to fit into the caches.
+const MANY: usize = 200_000;
+
+/// The numbers below `MANY`, each once, far from its neighbors.
+fn scattered() -> impl Iterator<Item = usize> {
+    (0..MANY).map(|i| i * 7_919 % MANY)
+}
+
+/// A UUID that differs from others only at its end.
+fn id(i: usize) -> Value {
+    format!("0198c5a2-7b1e-7000-8000-{i:012x}").as_str().into()
+}
+
+/// The longest text that is compared without a step for its bytes.
+fn block(i: usize) -> Value {
+    format!("{i:063}").as_str().into()
+}
+
+/// A text of almost the greatest weight.
+fn largest(end: &str) -> Value {
+    format!("{}{end}", "a".repeat(4_000_000)).as_str().into()
+}
+
+fn id_record(i: usize) -> Value {
+    Context::new([("id".into(), id(i))]).into()
+}
+
 fn record(tag: usize, keys: usize) -> Value {
     Context::new((0..keys).map(|k| (format!("k{k}").into(), Value::from((k + tag) as i64)))).into()
 }
@@ -773,6 +844,20 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now, wide: bool) -> Conte
             "words".into(),
             list((0..1_000).map(|i| format!("word {i}").as_str().into())),
         ),
+        ("text2".into(), "a".repeat(10_000).as_str().into()),
+        ("block".into(), block(1)),
+        ("block2".into(), block(2)),
+        ("largest".into(), largest("a")),
+        ("largest2".into(), largest("b")),
+        ("id".into(), id(MANY)),
+        ("ids".into(), list((0..1_000).map(id))),
+        ("ids2".into(), list((0..1_000).map(id))),
+        ("blocks".into(), list((0..1_000).map(block))),
+        ("blocks2".into(), list((0..1_000).map(block))),
+        ("many ids".into(), list(scattered().map(id))),
+        ("many ids2".into(), list(scattered().map(id))),
+        ("id records".into(), list(scattered().map(id_record))),
+        ("id records2".into(), list(scattered().map(id_record))),
         (
             "people".into(),
             list((0..1_000).map(|i| {
@@ -811,6 +896,9 @@ fn variables(names: &mut Names, limits: &Limits, now: &Now, wide: bool) -> Conte
         ),
     ];
     names.insert("many people");
+    for name in ["many ids", "many ids2", "id records", "id records2"] {
+        names.insert(name);
+    }
     let mut deep = Value::from(0);
     for _ in 0..100 {
         deep = Context::new([("k".into(), deep)]).into();

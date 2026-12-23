@@ -812,13 +812,63 @@ fn list_functions_pay_for_every_element() {
     }
 }
 
+/// Lists of IDs are ordinary data. These differ only at their end, as IDs that
+/// were created one after the other do at their start.
+#[test]
+fn a_thousand_ids_can_be_told_apart() {
+    let ids =
+        || (0..1_000).map(|i| Value::from(format!("0198c5a2-7b1e-7000-8000-{i:012x}").as_str()));
+    let all = Value::from(List::new(ids()));
+    for call in ["distinct values(l)", "union(l, [])"] {
+        assert!(with_list(call, ids()) == Ok(all.clone()), "{call}");
+    }
+}
+
+/// Besides the step of the comparison, one per 64 bytes that may be read.
+#[test]
+fn comparing_texts_pays_for_blocks_of_bytes() {
+    let of = |operator: &str, left: usize, right: usize| {
+        let text = |length| "x".repeat(length);
+        let short = steps(&format!(r#""x" {operator} "x""#));
+        let long = format!(r#""{}" {operator} "{}""#, text(left), text(right));
+        steps(&long) - short
+    };
+    for (left, right, equality, order) in [
+        (63, 63, 0, 0),
+        (64, 64, 1, 1),
+        (6_400, 6_400, 100, 100),
+        // Texts of different lengths are different; an order needs the bytes.
+        (6_400, 6_401, 0, 100),
+        (6_400, 640, 0, 10),
+    ] {
+        assert_eq!(of("=", left, right), equality, "{left} = {right}");
+        assert_eq!(of("!=", left, right), equality, "{left} != {right}");
+        assert_eq!(of("<", left, right), order, "{left} < {right}");
+    }
+}
+
+#[test]
+fn long_texts_in_a_loop_cost_steps() {
+    let text = |end: &str| Value::from(format!("{}{end}", "x".repeat(1_000_000)).as_str());
+    let variables = Context::new([("a".into(), text("a")), ("b".into(), text("b"))]);
+    for comparison in ["a = b", "a < b", "[a] = [b]", "min(a, b) = 1", "a in [b]"] {
+        let source = format!("for i in 1..100 return {comparison}");
+        assert_eq!(
+            evaluate(&build(&source), &variables),
+            Err(LimitExceeded::Steps),
+            "{comparison}"
+        );
+    }
+}
+
 #[test]
 fn comparisons_of_all_pairs_are_paid() {
     for call in ["distinct values(l)", "union(l, [])"] {
         let numbers = (0..5_000).map(Value::from);
         assert_eq!(with_list(call, numbers), Err(LimitExceeded::Steps));
-        // Long strings that differ at the end.
-        let long = (0..100).map(|i| Value::from(format!("{}{i}", "x".repeat(1_000)).as_str()));
+        // Long strings that differ at the end: 16 steps for each of almost
+        // 80,000 pairs.
+        let long = (0..400).map(|i| Value::from(format!("{}{i:03}", "x".repeat(1_000)).as_str()));
         assert_eq!(with_list(call, long), Err(LimitExceeded::Steps));
     }
 }
@@ -1099,13 +1149,13 @@ fn context_functions_work_on_the_deepest_value() {
 
 #[test]
 fn range_functions_pay_for_long_strings() {
-    let text = "x".repeat(20_000);
     for call in ["before(s, s)", "coincides(s, s)", "includes([s..s], s)"] {
-        let source = format!(r#"{{s: "{text}", r: {call}}}"#);
-        assert_eq!(
-            with_steps(&source, 15_000),
-            Err(LimitExceeded::Steps),
-            "{call}"
-        );
+        let run = |length| {
+            let text = "x".repeat(length);
+            // One comparison of 20,000 bytes costs 312 steps and its own.
+            with_steps(&format!(r#"{{s: "{text}", r: {call}}}"#), 312)
+        };
+        assert_eq!(run(20_000), Err(LimitExceeded::Steps), "{call}");
+        assert!(run(1).is_ok(), "{call}");
     }
 }
