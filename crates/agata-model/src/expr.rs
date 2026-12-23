@@ -94,6 +94,17 @@ pub(crate) fn classify_value<'a>(
     }))
 }
 
+/// The dialect that a `language` attribute names: FEEL, JUEL or none.
+pub(crate) fn language_dialect(language: &str) -> Option<Dialect> {
+    match language.to_ascii_lowercase().as_str() {
+        "feel"
+        | "https://www.omg.org/spec/feel/20140401"
+        | "http://www.omg.org/spec/feel/20140401" => Some(Dialect::Feel),
+        "juel" => Some(Dialect::Juel),
+        _ => None,
+    }
+}
+
 /// Classifies a `conditionExpression` body: (dialect, source, skip).
 pub(crate) fn classify_condition<'a>(
     text: &'a str,
@@ -114,12 +125,10 @@ pub(crate) fn classify_condition<'a>(
         None => Ok((Dialect::Feel, trimmed, lead)),
     };
     if let Some(language) = language {
-        return match language.to_ascii_lowercase().as_str() {
-            "feel"
-            | "https://www.omg.org/spec/feel/20140401"
-            | "http://www.omg.org/spec/feel/20140401" => feel(trimmed, lead),
-            "juel" => Ok((Dialect::Juel, trimmed, lead)),
-            _ => Err(Code::UnsupportedExpressionLanguage),
+        return match language_dialect(language) {
+            Some(Dialect::Feel) => feel(trimmed, lead),
+            Some(_) => Ok((Dialect::Juel, trimmed, lead)),
+            None => Err(Code::UnsupportedExpressionLanguage),
         };
     }
     let wrapped =

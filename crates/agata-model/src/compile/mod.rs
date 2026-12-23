@@ -11,7 +11,7 @@ mod process;
 mod tasks;
 mod validate;
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::ops::Range;
 
 use crate::ParsedBpmn;
@@ -63,6 +63,9 @@ pub(crate) struct Sink {
     items: BinaryHeap<Keyed>,
     /// Worst severity among the evicted diagnostics.
     dropped: Option<Severity>,
+    /// Offsets of the elements that were reported as unsupported; the size of
+    /// the document bounds them.
+    unsupported: HashSet<u32>,
 }
 
 impl Sink {
@@ -73,6 +76,7 @@ impl Sink {
             seq: 0,
             items: BinaryHeap::new(),
             dropped: None,
+            unsupported: HashSet::new(),
         }
     }
 
@@ -85,6 +89,11 @@ impl Sink {
     fn finish(self) -> (Vec<Pending>, Option<Severity>) {
         let items = self.items.into_sorted_vec();
         (items.into_iter().map(|k| k.pending).collect(), self.dropped)
+    }
+
+    /// Whether the element at `offset` was reported as unsupported.
+    fn is_unsupported(&self, offset: usize) -> bool {
+        self.unsupported.contains(&to_u32(offset))
     }
 
     fn evict(&mut self, severity: Severity) {
@@ -157,6 +166,9 @@ impl Sink {
         offset: usize,
         related: Option<usize>,
     ) {
+        if code == Code::UnsupportedElement {
+            self.unsupported.insert(to_u32(offset));
+        }
         if self.drop_if_full(severity, offset) {
             return;
         }
@@ -243,9 +255,12 @@ enum Slot {
 /// the node has no text.
 fn text_of(node: roxmltree::Node<'_, '_>) -> (String, Option<usize>) {
     let mut text = String::new();
+    // Where the text node with the first non-blank character starts.
     let mut start = None;
     for t in node.children().filter(|n| n.is_text()) {
-        start.get_or_insert(t.range().start);
+        if text.trim().is_empty() {
+            start = Some(t.range().start);
+        }
         text.push_str(t.text().unwrap_or_default());
     }
     let text = text.trim_matches(|c| c <= ' ').to_owned();

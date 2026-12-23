@@ -728,10 +728,10 @@ fn unexpected_content_of_a_flow_node_is_an_error() {
 #[test]
 fn schema_content_of_flow_nodes_is_accepted() {
     let common = r#"<bpmn:documentation>d</bpmn:documentation><bpmn:extensionElements><m:x xmlns:m="urn:m"/></bpmn:extensionElements><bpmn:auditing/><bpmn:monitoring/><bpmn:categoryValueRef>C</bpmn:categoryValueRef><bpmn:incoming>F</bpmn:incoming><bpmn:outgoing>F</bpmn:outgoing><m:note xmlns:m="urn:m"/>"#;
-    let event = "<bpmn:property/><bpmn:eventDefinitionRef>D</bpmn:eventDefinitionRef>";
+    let event = "<bpmn:property/>";
     let p = ok(process(&format!(
         r#"<bpmn:startEvent id="S">{common}{event}<bpmn:dataOutput/><bpmn:outputSet/></bpmn:startEvent>
-<bpmn:userTask id="T">{common}<bpmn:property/><bpmn:resourceRole/><bpmn:performer/><bpmn:rendering/></bpmn:userTask>
+<bpmn:userTask id="T">{common}<bpmn:property/><bpmn:rendering/></bpmn:userTask>
 <bpmn:exclusiveGateway id="X">{common}</bpmn:exclusiveGateway>
 <bpmn:endEvent id="E">{common}{event}<bpmn:dataInput/><bpmn:inputSet/></bpmn:endEvent>{}{}{}"#,
         flow("F1", "S", "T"),
@@ -757,4 +757,162 @@ fn unexpected_content_of_a_process_is_an_error() {
         ));
         assert_only_error_at(&xml, Code::UnsupportedElement, id, child);
     }
+}
+
+/// DEP-3: flow nodes, flows and conditions stand where BPMN has them.
+#[test]
+fn elements_in_a_wrong_place_are_errors() {
+    let g = r#"<bpmn:sequenceFlow id="G" sourceRef="S" targetRef="E"/>"#;
+    let bare = r#"<sequenceFlow id="G" sourceRef="S" targetRef="E"/>"#;
+    let task = r#"<bpmn:userTask id="G"/>"#;
+    let doc = |in_process: &str, in_flow: &str, after: &str| {
+        definitions(&format!(
+            r#"<bpmn:process id="P" isExecutable="true">
+<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>{in_process}
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="E">{in_flow}</bpmn:sequenceFlow>
+</bpmn:process>{after}"#
+        ))
+    };
+    for element in [g, bare, task] {
+        for xml in [
+            doc("", "", element),
+            doc(
+                &format!("<bpmn:laneSet><bpmn:lane>{element}</bpmn:lane></bpmn:laneSet>"),
+                "",
+                "",
+            ),
+            doc(
+                &format!("<bpmn:monitoring>{element}</bpmn:monitoring>"),
+                "",
+                "",
+            ),
+            doc(
+                "",
+                "",
+                &format!("<bpmn:collaboration>{element}</bpmn:collaboration>"),
+            ),
+        ] {
+            assert_only_error_at(&xml, Code::UnsupportedElement, "G", element);
+        }
+    }
+    for condition in [
+        "<bpmn:conditionExpression>a</bpmn:conditionExpression>",
+        "<conditionExpression>a</conditionExpression>",
+    ] {
+        for parent in [
+            "monitoring",
+            "auditing",
+            "documentation",
+            "categoryValueRef",
+        ] {
+            let xml = doc(
+                "",
+                &format!("<bpmn:{parent}>{condition}</bpmn:{parent}>"),
+                "",
+            );
+            assert_only_error_at(&xml, Code::UnsupportedElement, "F", condition);
+        }
+        let xml = doc(condition, "", "");
+        assert!(parse(xml).is_err());
+    }
+}
+
+/// ADR-0024: other tools may store what they like in their extensions, and a
+/// process that is skipped has no other diagnostics.
+#[test]
+fn extensions_and_skipped_processes_are_not_searched() {
+    let g = r#"<bpmn:sequenceFlow id="G"><bpmn:documentation><bpmn:conditionExpression/></bpmn:documentation></bpmn:sequenceFlow>"#;
+    let p = ok(definitions(&format!(
+        r#"<bpmn:extensionElements><m:x xmlns:m="urn:m">{g}</m:x></bpmn:extensionElements>
+<bpmn:process id="Q" isExecutable="false"><bpmn:laneSet>{}</bpmn:laneSet></bpmn:process>
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"><bpmn:extensionElements><m:x xmlns:m="urn:m">{}</m:x></bpmn:extensionElements></bpmn:startEvent></bpmn:process>
+<bpmn:choreography id="C">{}</bpmn:choreography>"#,
+        g.replace("\"G\"", "\"G2\""),
+        g.replace("\"G\"", "\"G3\""),
+        r#"<bpmn:sequenceFlow id="G4"/>"#,
+    )));
+    assert!(p.warnings.is_empty(), "{:#?}", p.warnings);
+}
+
+/// DEP-3: a reference to an event definition is not read.
+#[test]
+fn event_definition_references_are_rejected() {
+    let reference = "<bpmn:eventDefinitionRef>D</bpmn:eventDefinitionRef>";
+    for (start, end, id) in [(reference, "", "S"), ("", reference, "E")] {
+        let xml = process(&format!(
+            r#"<bpmn:startEvent id="S">{start}</bpmn:startEvent><bpmn:endEvent id="E">{end}</bpmn:endEvent>
+{}"#,
+            flow("F", "S", "E")
+        ));
+        assert_only_error_at(&xml, Code::UnsupportedElement, id, reference);
+    }
+}
+
+/// DEP-3: positions of text and of a condition behind another element.
+#[test]
+fn text_behind_an_element_has_its_own_position() {
+    let xml = one_flow("", "\n<bpmn:documentation>d</bpmn:documentation>\n  stray");
+    assert_only_error_at(&xml, Code::UnsupportedElement, "F", "stray");
+
+    let xml = one_flow(
+        "",
+        "<bpmn:conditionExpression>\n<bpmn:documentation>d</bpmn:documentation>\n  amount = 1</bpmn:conditionExpression>",
+    );
+    let p = ok(&xml).processes.remove(0);
+    let e = &p.expressions[0];
+    assert_eq!(e.source, "amount = 1");
+    assert_eq!(e.offset as usize, xml.find("amount").unwrap());
+}
+
+/// DEP-3: the BPMN condition is compiled, whatever stands before it.
+#[test]
+fn a_condition_in_a_wrong_namespace_does_not_replace_the_real_one() {
+    let xml = one_flow(
+        "",
+        r#"<conditionExpression language="odd"/><bpmn:conditionExpression>a</bpmn:conditionExpression>"#,
+    );
+    assert_only_error_at(&xml, Code::UnsupportedElement, "F", "<conditionE");
+}
+
+/// DEP-3: attributes that BPMN does not know are a warning on flow nodes and
+/// processes.
+#[test]
+fn unknown_attributes_of_nodes_and_processes_warn() {
+    let body = |attribute: &str| {
+        format!(
+            r#"<bpmn:startEvent id="S" isInterrupting="true"/><bpmn:exclusiveGateway id="X" gatewayDirection="Diverging" {attribute}/><bpmn:endEvent id="E"/>{}{}"#,
+            flow("F1", "S", "X"),
+            flow("F2", "X", "E"),
+        )
+    };
+    for attribute in [r#"defualt="F2""#, r#"bpmn:default="F2""#] {
+        let p = ok(process(&body(attribute)));
+        let got: Vec<_> = p
+            .warnings
+            .iter()
+            .map(|d| (d.code, d.element_id.as_deref()))
+            .collect();
+        assert_eq!(got, [(Code::InvalidAttribute, Some("X"))], "{attribute}");
+    }
+    assert!(
+        ok(process(&body(r#"xmlns:x="urn:x" x:default="F2""#)))
+            .warnings
+            .is_empty()
+    );
+    let p = ok(process(&body("")).replace(
+        "isExecutable=",
+        r#"isClosed="true" executable="1" isExecutable="#,
+    ));
+    assert_eq!(p.warnings.len(), 1, "{:#?}", p.warnings);
+    assert_eq!(p.warnings[0].element_id.as_deref(), Some("P"));
+}
+
+/// DEP-3: extensions of a flow node in a wrong namespace.
+#[test]
+fn extension_elements_in_a_foreign_namespace_warn() {
+    let p = ok(process(
+        r#"<bpmn:startEvent id="S"><x:extensionElements xmlns:x="urn:x"/></bpmn:startEvent>"#,
+    ));
+    let got: Vec<_> = p.warnings.iter().map(|d| d.code).collect();
+    assert_eq!(got, [Code::UnknownExtension]);
 }

@@ -6,12 +6,17 @@
 
 use roxmltree::{Attribute, Node};
 
-use super::content::{expression_text, is_bpmn, is_foreign, reject_child, reject_text};
+use super::content::{
+    EXPRESSION_ATTRS, check_attributes, expression_text, is_bpmn, is_foreign, reject_child,
+    reject_text,
+};
 use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, check_identifier};
 use crate::diagnostics::{Code, quote};
-use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list, split_owner_list};
+use crate::expr::{
+    Dialect, ExprId, Owner, classify_value, language_dialect, split_list, split_owner_list,
+};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
@@ -455,9 +460,37 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             }
         }
         let (text, start) = expression
-            .map(|node| expression_text(self.sink, id, node))
+            .map(|node| self.performer_expression(node))
             .unwrap_or_default();
+        if text.is_empty() {
+            let name = performer.tag_name().name();
+            self.warning(
+                Code::UnsupportedElement,
+                format!("<{name}> has no <formalExpression> with text and is ignored"),
+                performer.range().start,
+            );
+        }
         (text, start.unwrap_or_else(|| performer.range().start))
+    }
+
+    /// The text of a `formalExpression`. Its `language` must fit the text,
+    /// which marks FEEL with `=` like other value fields.
+    fn performer_expression(&mut self, node: Node<'a, 'i>) -> (String, Option<usize>) {
+        let id = self.node.attribute("id");
+        check_attributes(self.sink, id, node, EXPRESSION_ATTRS, &[]);
+        let (text, start) = expression_text(self.sink, id, node);
+        if let Some(language) = node.attribute("language") {
+            let feel = text.starts_with('=') || text.contains("(=");
+            let message = match language_dialect(language) {
+                Some(Dialect::Feel) if !feel => "FEEL in a performer starts with '='".to_owned(),
+                Some(Dialect::Juel) if feel => "the text is FEEL, but the language is JUEL".into(),
+                Some(_) => return (text, start),
+                None => format!("the language '{}' is not supported", quote(language)),
+            };
+            let at = node.range().start;
+            self.error_at(Code::UnsupportedExpressionLanguage, message, at);
+        }
+        (text, start)
     }
 
     fn user_task(&mut self) -> UserTaskDef {

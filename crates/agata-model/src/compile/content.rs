@@ -5,9 +5,12 @@ use roxmltree::Node;
 
 use super::extensions::report_unread;
 use super::{Sink, text_of};
-use crate::diagnostics::{Code, quote};
+use crate::diagnostics::{Code, Severity, quote};
 use crate::ext::{VendorNs, audit_attributes_of};
 use crate::ns;
+
+/// The attributes of a BPMN expression.
+pub(super) const EXPRESSION_ATTRS: &[&str] = &["id", "language", "evaluatesToTypeRef"];
 
 pub(super) fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
     node.is_element()
@@ -16,7 +19,7 @@ pub(super) fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
 }
 
 /// The namespace of `node`; `xmlns=""` means none.
-fn namespace<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+pub(super) fn namespace<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     node.tag_name().namespace().filter(|uri| !uri.is_empty())
 }
 
@@ -90,20 +93,44 @@ pub(super) fn check_attributes(
     allowed: &[&str],
     vendor: &[&str],
 ) {
+    check_names(sink, element_id, node, allowed, Severity::Error);
+    audit_attributes_of(node, element_id, vendor, &[], sink);
+}
+
+/// Reports the attributes without a namespace, or in the one of BPMN, that are
+/// not in `allowed`.
+pub(super) fn check_names(
+    sink: &mut Sink,
+    element_id: Option<&str>,
+    node: Node<'_, '_>,
+    allowed: &[&str],
+    severity: Severity,
+) {
     for attr in node.attributes() {
         let known = match attr.namespace() {
             None => allowed.contains(&attr.name()),
             Some(uri) => uri != ns::BPMN,
         };
         if !known {
+            let prefix = if attr.namespace().is_some() {
+                " with a namespace"
+            } else {
+                ""
+            };
             let message = format!(
-                "attribute '{}' is not allowed in <{}>",
+                "attribute '{}'{prefix} is not allowed in <{}>",
                 quote(attr.name()),
                 quote(node.tag_name().name())
             );
             let at = attr.range().start;
-            sink.error(Code::InvalidAttribute, message, element_id, at);
+            sink.push(
+                severity,
+                Code::InvalidAttribute,
+                message,
+                element_id,
+                at,
+                None,
+            );
         }
     }
-    audit_attributes_of(node, element_id, vendor, &[], sink);
 }

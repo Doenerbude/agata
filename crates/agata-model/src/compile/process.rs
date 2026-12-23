@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::{Document, Node};
 
+use super::content::{check_names, is_bpmn, namespace, reject_child};
 use super::flows::compile_flows;
-use super::nodes::compile_nodes;
+use super::nodes::{FLOW_ELEMENTS, compile_nodes};
 use super::validate::validate;
 use super::{Compiled, Sink, check_identifier, to_u32};
-use crate::diagnostics::{Code, is_unsafe_char, quote};
+use crate::diagnostics::{Code, Severity, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Expression, Owner};
 use crate::ext::{audit_attributes, parse_bool, vendor_attr, vendor_attribute};
 use crate::model::CompiledProcess;
@@ -18,11 +19,14 @@ use crate::options::{JavaDelegatePolicy, Limits, ParseOptions};
 
 const BPMNDI: &str = "http://www.omg.org/spec/BPMN/20100524/DI";
 
-fn is_bpmn(node: Node, local: &str) -> bool {
-    node.is_element()
-        && node.tag_name().namespace() == Some(ns::BPMN)
-        && node.tag_name().name() == local
-}
+const PROCESS_ATTRS: &[&str] = &[
+    "id",
+    "name",
+    "processType",
+    "isClosed",
+    "isExecutable",
+    "definitionalCollaborationRef",
+];
 
 /// `n` or `P<n>D` as days.
 fn parse_ttl_days(value: &str) -> Option<u32> {
@@ -52,7 +56,7 @@ pub(super) fn compile_document(
         );
         return Vec::new();
     }
-    check_unique_ids(doc, sink);
+    let misplaced = check_ids_and_places(doc, sink);
 
     let mut ctx = Context {
         limits,
@@ -89,6 +93,13 @@ pub(super) fn compile_document(
             },
         }
     }
+    for node in misplaced {
+        // Not again if the check of its parent reported it.
+        if !sink.is_unsupported(node.range().start) {
+            let id = node.ancestors().find_map(|n| n.attribute("id"));
+            reject_child(sink, id, node);
+        }
+    }
     if executable == 0 {
         sink.warning(
             Code::NoExecutableProcess,
@@ -102,9 +113,21 @@ pub(super) fn compile_document(
 
 /// IDs are unique across the whole document, including skipped processes and
 /// the diagram interchange.
-fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
+///
+/// Returns the flow nodes, flows and conditions that do not stand where BPMN
+/// has them. Skipped processes and `extensionElements` are not searched.
+fn check_ids_and_places<'a, 'i>(doc: &'a Document<'i>, sink: &mut Sink) -> Vec<Node<'a, 'i>> {
     let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut misplaced = Vec::new();
+    let mut skip_to = 0;
     for node in doc.descendants().filter(|n| n.is_element()) {
+        if node.range().start >= skip_to {
+            if is_bpmn(node, "extensionElements") || is_skipped_process(node) {
+                skip_to = node.range().end;
+            } else if is_misplaced(node) {
+                misplaced.push(node);
+            }
+        }
         let namespace = node.tag_name().namespace();
         if namespace != Some(ns::BPMN) && namespace != Some(BPMNDI) {
             continue;
@@ -125,6 +148,37 @@ fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
             first.insert(id, at);
         }
     }
+    misplaced
+}
+
+fn is_skipped_process(node: Node<'_, '_>) -> bool {
+    is_bpmn(node, "process")
+        && node
+            .attribute("isExecutable")
+            .and_then(|v| parse_bool(v, false))
+            != Some(true)
+}
+
+/// Whether `node` is a flow node, flow or condition with a parent that cannot
+/// have one.
+fn is_misplaced(node: Node<'_, '_>) -> bool {
+    const CONTAINERS: &[&str] = &[
+        "process",
+        "subProcess",
+        "transaction",
+        "adHocSubProcess",
+        "choreography",
+        "subChoreography",
+    ];
+    let parents = match node.tag_name().name() {
+        "conditionExpression" => &["sequenceFlow"],
+        name if FLOW_ELEMENTS.contains(&name) => CONTAINERS,
+        _ => return false,
+    };
+    namespace(node).is_none_or(|uri| uri == ns::BPMN)
+        && node
+            .parent_element()
+            .is_none_or(|p| !parents.contains(&p.tag_name().name()))
 }
 
 pub(super) struct Context<'l> {
@@ -160,6 +214,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
     let id = required_id(node, ctx, sink);
     let eid = node.attribute("id");
 
+    check_names(sink, eid, node, PROCESS_ATTRS, Severity::Warning);
     audit_attributes(
         node,
         &["versionTag", "historyTimeToLive", "isStartableInTasklist"],

@@ -41,14 +41,14 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `id-too-long` | An `id` is longer than `max_id_len`. |
 | `value-too-long` | A topic, name, key or literal value is longer than the limit. |
 | `unresolved-reference` | `sourceRef`, `targetRef` or `default` names no element of the same process. |
-| `unsupported-element` | The element is not supported (`planned: M1b` in the message if it is coming). Includes `camunda:connector` and `camunda:script`, and elements or text where BPMN does not allow them, such as a second `conditionExpression`. |
+| `unsupported-element` | The element is not supported (`planned: M1b` in the message if it is coming). Includes `camunda:connector` and `camunda:script`, and elements or text where BPMN does not allow them, such as a second `conditionExpression`, and `eventDefinitionRef`. W: a performer that assigns nobody. |
 | `unsupported-event-definition` | The event definition is not supported on this event. |
-| `unsupported-expression-language` | A condition `language` other than FEEL or JUEL. |
+| `unsupported-expression-language` | The `language` of a condition or performer is not FEEL or JUEL, or does not fit the text of the performer. |
 | `conflicting-extension` | The same attribute is set in two vendor namespaces, or `failedJobRetryTimeCycle` is set twice. |
 | `unknown-extension` | W: an unknown vendor attribute or extension element is ignored. |
 | `ignored-extension` | W: a known extension that is not executed (listeners, `jobPriority`, `formData`, `resultVariable` on delegates) is ignored. |
 | `data-association-ignored` | W: data associations are ignored; use `camunda:inputOutput`. |
-| `invalid-attribute` | An attribute has an invalid value, or is not allowed here. |
+| `invalid-attribute` | An attribute has an invalid value, or is not allowed here (W on processes and flow nodes if BPMN does not know it). |
 | `missing-attribute` | A required attribute is missing. |
 | `ambiguous-feel-prefix` | W: a `camunda:` or `operaton:` value starts with `=`: FEEL in Agata, a literal in Camunda 7. |
 | `no-start-event` | The process has no start event. |
@@ -65,7 +65,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `java-delegate-rejected` | A Java delegate under the `Reject` policy. |
 | `conflicting-form-definition` | `formKey` and `formRef` are both set. |
 | `conflicting-assignment` | More than one assignee (`humanPerformer`, `camunda:assignee`). |
-| `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter, list item or map entry is malformed or has other content than text or one `list` or `map`. |
+| `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter, list item or map entry is malformed or has other content than text or one `list` or `map` (W for text directly in a `list` or `map`). |
 | `duplicate-map-key` | W: a map of an I/O parameter has two keys that are written the same. The last entry is used. |
 | `feel-syntax` | A FEEL expression cannot be parsed. Like the other `feel-*` codes, reported by `agata_engine::expr::compile_expressions`, not by the parser. |
 | `feel-unknown-function` | A FEEL expression calls a function that does not exist. |

@@ -767,3 +767,48 @@ fn misplaced_extensions_are_reported() {
     let codes: Vec<_> = warnings.iter().map(|d| d.code).collect();
     assert_eq!(codes, [Code::UnknownExtension]);
 }
+
+/// DEP-3: Camunda 7 skips this content too, so it is only a warning.
+#[test]
+fn skipped_content_of_extensions_warns() {
+    for (inner, code, text) in [
+        (
+            io(
+                r#"<camunda:inputParameter name="p"><camunda:list>stray<camunda:value>a</camunda:value></camunda:list></camunda:inputParameter>"#,
+            ),
+            Code::InvalidIoMapping,
+            "<list>",
+        ),
+        (
+            io(
+                r#"<camunda:inputParameter name="p"><camunda:map>stray<camunda:entry key="k">a</camunda:entry></camunda:map></camunda:inputParameter>"#,
+            ),
+            Code::InvalidIoMapping,
+            "<map>",
+        ),
+        (
+            io(r#"<inputParameter name="p">a</inputParameter>"#),
+            Code::UnknownExtension,
+            "vendor namespace",
+        ),
+        (
+            ext(
+                r#"<camunda:properties><property name="a" value="b"/><x:y xmlns:x="urn:x"/></camunda:properties>"#,
+            ),
+            Code::UnknownExtension,
+            "<property>",
+        ),
+        (
+            ext("<camunda:properties><camunda:propery/></camunda:properties>"),
+            Code::UnknownExtension,
+            "<propery>",
+        ),
+    ] {
+        let (_, warnings) = ok(parse(task_xml("userTask", "", &inner)));
+        let [d] = warnings.as_slice() else {
+            panic!("{inner}: {warnings:#?}");
+        };
+        assert_eq!((d.code, d.element_id.as_deref()), (code, Some("T")), "{d}");
+        assert!(d.message.contains(text), "{d}");
+    }
+}
