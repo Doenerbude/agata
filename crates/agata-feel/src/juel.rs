@@ -101,8 +101,8 @@ impl Expr {
     }
 }
 
-/// Why a JUEL expression has no translation, and where: the first reason in the
-/// source.
+/// Why a JUEL expression has no translation, and where. If there are several
+/// reasons, this is one of them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct Untranslated {
@@ -140,7 +140,8 @@ pub enum Reason {
     Remainder,
     /// `list[i]`
     ComputedIndex,
-    /// A name with `$`, or one that is a keyword in FEEL.
+    /// A name with `$` or an invisible character, or one that is a keyword in
+    /// FEEL.
     Name,
     /// `a + b`, where FEEL could join two strings.
     Addition,

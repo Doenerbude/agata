@@ -208,6 +208,9 @@ fn what_is_not_translated() {
         ("é ${list[i]}", Reason::ComputedIndex, 10..11),
         ("${a.in}", Reason::Name, 4..6),
         ("${a$b}", Reason::Name, 2..5),
+        // Letters that nobody sees.
+        ("${ok\u{3164}}", Reason::Name, 2..7),
+        ("${a.ok\u{115F}}", Reason::Name, 4..9),
         ("${a + b}", Reason::Addition, 4..5),
         ("${1e999}", Reason::Number, 2..7),
         ("${a = 1}", Reason::Syntax, 4..5),

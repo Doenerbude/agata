@@ -32,7 +32,7 @@ Not translated:
 - functions other than `now()`, such as `dateTime()`, `currentUser()`, `currentUserGroups()`, `S()`, `XML()` and `JSON()`
 - `%` and `mod`, because the sign differs for negative numbers
 - computed indexes
-- names that are FEEL keywords or contain `$`
+- names that are FEEL keywords or contain `$` or invisible characters
 
 **Unknown variables.** In Camunda 7 an unknown variable is an error, except in a conditional event, whose condition then counts as `false`. In FEEL, `typo != "x"` would be `true`. The engine therefore treats the `unknown-variable` warning as an error when the expression came from JUEL.
 
