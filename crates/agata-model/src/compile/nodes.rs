@@ -5,17 +5,18 @@ use std::collections::HashSet;
 
 use roxmltree::Node;
 
+use super::content::{check_names, is_foreign, reject_child};
 use super::extensions;
 use super::process::{Context, count_flow_element, required_id};
 use super::tasks;
 use super::{Sink, to_u32};
-use crate::diagnostics::{Code, quote};
+use crate::diagnostics::{Code, Severity, quote};
 use crate::model::{Behavior, CompiledProcess, Element, ElementIdx, EndResult, GatewayKind};
 use crate::ns;
 
 /// Local names of BPMN flow nodes and flows: they need an ID and count
 /// towards `max_flow_elements`.
-const FLOW_ELEMENTS: &[&str] = &[
+pub(super) const FLOW_ELEMENTS: &[&str] = &[
     "startEvent",
     "endEvent",
     "intermediateCatchEvent",
@@ -55,6 +56,55 @@ const IGNORED: &[&str] = &[
     "property",
     "auditing",
     "monitoring",
+];
+
+/// Children of a flow node that this module or [`tasks`] reads or reports,
+/// besides the event definitions.
+const NODE_CONTENT: &[&str] = &[
+    "performer",
+    "resourceRole",
+    "humanPerformer",
+    "potentialOwner",
+    "dataInputAssociation",
+    "dataOutputAssociation",
+    "multiInstanceLoopCharacteristics",
+    "standardLoopCharacteristics",
+    "ioSpecification",
+];
+
+/// Children of a flow node that have no effect, also not in Camunda 7.
+const NODE_NO_EFFECT: &[&str] = &[
+    "documentation",
+    "extensionElements",
+    "auditing",
+    "monitoring",
+    "categoryValueRef",
+    "incoming",
+    "outgoing",
+    "property",
+    "rendering",
+    "dataInput",
+    "dataOutput",
+    "inputSet",
+    "outputSet",
+];
+
+/// The attributes that BPMN has for the supported flow nodes. Whether one fits
+/// the element is not checked, except for `default`.
+const NODE_ATTRS: &[&str] = &[
+    "id",
+    "name",
+    "default",
+    "isForCompensation",
+    "startQuantity",
+    "completionQuantity",
+    "implementation",
+    "operationRef",
+    "gatewayDirection",
+    "instantiate",
+    "eventGatewayType",
+    "isInterrupting",
+    "parallelMultiple",
 ];
 
 const PLANNED_M1B: &str = "planned: M1b";
@@ -100,10 +150,14 @@ pub(super) fn compile_nodes<'a, 'i>(
         dropped: false,
     };
     for child in process_node.children().filter(|n| n.is_element()) {
+        let local = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
+            if !is_foreign(child, FLOW_ELEMENTS) {
+                reject_child(sink, child.attribute("id"), child);
+                graph.dropped |= FLOW_ELEMENTS.contains(&local);
+            }
             continue;
         }
-        let local = child.tag_name().name();
         if !FLOW_ELEMENTS.contains(&local) {
             if !IGNORED.contains(&local) {
                 sink.error(
@@ -186,6 +240,13 @@ fn classify<'a>(
         );
         return None;
     }
+    check_names(
+        sink,
+        node.attribute("id"),
+        node,
+        NODE_ATTRS,
+        Severity::Warning,
+    );
     let mut result = Some(match local {
         "startEvent" => tasks::compile_start_event(node, idx, ctx, sink, process),
         "endEvent" => Behavior::EndEvent(EndResult::None),
@@ -226,11 +287,29 @@ fn classify<'a>(
         }
     });
     for child in node.children().filter(|n| n.is_element()) {
+        let name = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
+            if name.ends_with("EventDefinition") || !is_foreign(child, NODE_CONTENT) {
+                reject_child(sink, node.attribute("id"), child);
+            } else if name == "extensionElements" {
+                sink.warning(
+                    Code::UnknownExtension,
+                    "<extensionElements> is not in the namespace of BPMN and is ignored".into(),
+                    node.attribute("id"),
+                    child.range().start,
+                );
+            }
             continue;
         }
-        let name = child.tag_name().name();
         match name {
+            // User tasks read these two.
+            "humanPerformer" | "potentialOwner" if local == "userTask" => {}
+            "humanPerformer" | "potentialOwner" | "performer" | "resourceRole" => sink.warning(
+                Code::UnsupportedElement,
+                format!("<{name}> assigns nobody in <{local}> and is ignored"),
+                node.attribute("id"),
+                child.range().start,
+            ),
             "dataInputAssociation" | "dataOutputAssociation" => sink.warning(
                 Code::DataAssociationIgnored,
                 format!("<{}> is ignored; use camunda:inputOutput", quote(name)),
@@ -273,7 +352,8 @@ fn classify<'a>(
                     *r = EndResult::Terminate;
                 }
             }
-            _ => {}
+            _ if NODE_CONTENT.contains(&name) || NODE_NO_EFFECT.contains(&name) => {}
+            _ => reject_child(sink, node.attribute("id"), child),
         }
     }
     result

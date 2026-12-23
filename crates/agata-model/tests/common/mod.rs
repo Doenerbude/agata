@@ -167,3 +167,34 @@ pub type UnsafeRow = (
     &'static str,
     Box<dyn Fn(&str) -> String>,
 );
+
+/// Asserts that `res` has exactly one error, `code` on `element_id`, at the
+/// `<` of the first occurrence of `at` in `xml` (or its first character).
+pub fn assert_only_error_at(xml: &str, code: Code, element_id: &str, at: &str) -> Diagnostic {
+    let Err(e) = parse(xml) else {
+        panic!("accepted: {xml}");
+    };
+    let errors: Vec<_> = e
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    let [d] = errors.as_slice() else {
+        panic!("{at}: {errors:#?}");
+    };
+    let offset = xml.find(at).unwrap_or_else(|| panic!("no {at} in {xml}"));
+    let before = &xml[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    assert_eq!(
+        (d.code, d.element_id.as_deref()),
+        (code, Some(element_id)),
+        "{at}: {d}"
+    );
+    assert_eq!(
+        (d.line, d.column),
+        (Some(line as u32), Some(column as u32)),
+        "{at}: {d}"
+    );
+    (*d).clone()
+}

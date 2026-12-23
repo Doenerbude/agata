@@ -1058,3 +1058,119 @@ fn potential_owner_rejects_unclosed_feel_wrapper() {
         [(Dialect::Literal, "user(x".to_owned())]
     );
 }
+
+/// DEP-3: a performer has one expression, and nothing in it is skipped.
+#[test]
+fn unexpected_content_of_a_performer_is_an_error() {
+    const FE: &str = "<bpmn:formalExpression>a</bpmn:formalExpression>";
+    let rae = |inner: &str| {
+        format!("<bpmn:resourceAssignmentExpression>{inner}</bpmn:resourceAssignmentExpression>")
+    };
+    let second = r#"<bpmn:formalExpression id="FE2">b</bpmn:formalExpression>"#;
+    for tag in ["humanPerformer", "potentialOwner"] {
+        for (inner, at) in [
+            (
+                rae("<bpmn:formalExpression>a<b/></bpmn:formalExpression>"),
+                "<b/>",
+            ),
+            (rae("<formalExpression>a</formalExpression>"), "<formalE"),
+            (
+                rae(r#"<x:formalExpression xmlns:x="urn:x">a</x:formalExpression>"#),
+                "<x:formalE",
+            ),
+            (
+                rae("<bpmn:formalExpresion>a</bpmn:formalExpresion>"),
+                "<bpmn:formalE",
+            ),
+            (
+                rae(&format!("{FE}{second}")),
+                r#"<bpmn:formalExpression id="FE2""#,
+            ),
+            (
+                format!("{}{}", rae(FE), rae(second)),
+                r#"<bpmn:formalExpression id="FE2""#,
+            ),
+            (rae("kermit"), "kermit"),
+            ("kermit".to_owned(), "kermit"),
+            ("<resourceAssignmentExpression/>".to_owned(), "<resourceA"),
+        ] {
+            let xml = process(&format!(
+                r#"<bpmn:startEvent id="S"/>
+<bpmn:userTask id="T"><bpmn:{tag}>{inner}</bpmn:{tag}></bpmn:userTask>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#
+            ));
+            assert_only_error_at(&xml, Code::UnsupportedElement, "T", at);
+        }
+        let (_, warnings) = ok_task(
+            "userTask",
+            "",
+            &format!(
+                r#"<bpmn:{tag}><bpmn:documentation>d</bpmn:documentation><bpmn:extensionElements><m:x xmlns:m="urn:m"/></bpmn:extensionElements>{}</bpmn:{tag}>"#,
+                rae(&format!("<bpmn:documentation>d</bpmn:documentation>{FE}"))
+            ),
+        );
+        assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+}
+
+/// DEP-3: valid BPMN that assigns nobody here, as in Camunda 7.
+#[test]
+fn performers_without_an_effect_warn() {
+    let rae = |inner: &str| {
+        format!("<bpmn:resourceAssignmentExpression>{inner}</bpmn:resourceAssignmentExpression>")
+    };
+    let none = "<bpmn:resourceRef>R</bpmn:resourceRef>";
+    let some = rae("<bpmn:formalExpression>a</bpmn:formalExpression>");
+    let old = rae("<bpmn:expression>a</bpmn:expression>");
+    let empty = rae("<bpmn:formalExpression/>");
+    for (task, tag, inner) in [
+        ("userTask", "humanPerformer", none),
+        ("userTask", "humanPerformer", &old),
+        ("userTask", "potentialOwner", &old),
+        ("userTask", "potentialOwner", &empty),
+        ("userTask", "potentialOwner", ""),
+        ("userTask", "performer", &some),
+        ("userTask", "resourceRole", &some),
+        ("manualTask", "humanPerformer", &some),
+    ] {
+        let (_, warnings) = ok_task(task, "", &format!("<bpmn:{tag}>{inner}</bpmn:{tag}>"));
+        let got: Vec<_> = warnings
+            .iter()
+            .map(|d| (d.code, d.element_id.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [(Code::UnsupportedElement, Some("T"))],
+            "{task} {tag} {inner}"
+        );
+    }
+}
+
+/// ADR-0023: the language of a performer is checked as that of a condition.
+#[test]
+fn the_language_of_a_performer_is_checked() {
+    const FEEL: &str = "https://www.omg.org/spec/FEEL/20140401";
+    let xml = |attribute: &str, text: &str| {
+        process(&format!(
+            r#"<bpmn:startEvent id="S"/>
+<bpmn:userTask id="T"><bpmn:potentialOwner><bpmn:resourceAssignmentExpression><bpmn:formalExpression {attribute}>{text}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></bpmn:potentialOwner></bpmn:userTask>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#
+        ))
+    };
+    let language = |l: &str| format!(r#"language="{l}""#);
+    for (l, text) in [
+        ("juel", "${a}"),
+        ("JUEL", "a"),
+        (FEEL, "=a"),
+        ("feel", "user(=a), b"),
+    ] {
+        assert!(parse(xml(&language(l), text)).is_ok(), "{l} {text}");
+    }
+    for (l, text) in [("groovy", "a"), ("feel", "a"), ("juel", "=a")] {
+        let res = parse(xml(&language(l), text));
+        assert!(res.is_err());
+        assert_diag(&res, Code::UnsupportedExpressionLanguage, Some("T"));
+    }
+    let res = parse(xml(r#"Language="juel""#, "a"));
+    assert_diag(&res, Code::InvalidAttribute, Some("T"));
+}
