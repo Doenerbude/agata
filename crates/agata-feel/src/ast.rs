@@ -138,6 +138,19 @@ pub(crate) enum CompareOp {
     Ge,
 }
 
+impl CompareOp {
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
 impl From<Number> for NodeKind {
     fn from(n: Number) -> Self {
         Self::Literal(n.into())
