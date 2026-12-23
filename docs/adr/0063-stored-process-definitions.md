@@ -20,9 +20,9 @@ A deployed process can run for years, while the parser and the translation from 
 3. **Guard** (c): sample files of every format are committed. A test fails if their bytes or their decoded process change.
 4. **Checks** (d): decoding checks every index and that lists and lookups fit each other. Mistakes are errors, never panics.
 5. If a newer version refuses an expression, the definition still loads, and only evaluating this expression is an error. `strict_expressions` applies only at deployment.
-6. Each node caches definitions, limited by their estimated memory (*changed in #108, not yet confirmed by the owner; before: by their stored size*). Compiled expressions take far more memory than their text, so the stored size says little.
+6. Each node caches definitions, limited by their estimated memory (*changed in #108, confirmed by the project owner on 2026-12-23; before: by their stored size*). Compiled expressions take far more memory than their text, so the stored size says little.
 
-### Details from the implementation (#108, not yet confirmed by the owner)
+### Details from the implementation (#108, confirmed by the project owner on 2026-12-23)
 
 - What follows from the rest is not stored: the lookups by ID, the elements outside of any scope, and the incoming and outgoing flows of each element. Loading makes them from the elements and flows, so they always fit.
 - `line`, `offset` and `column` are stored: messages about a deployed process name the same place as at the deployment, and the loaded process equals the deployed one.

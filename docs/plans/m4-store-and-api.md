@@ -61,7 +61,7 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 - `compiled_format` is the oldest format that a reader must know. A definition gets a higher number only if it uses something new. Jobs have a copy, so older nodes leave them alone.
 - An expression that a newer version refuses does not stop the definition: only evaluating it is an error, `NotCompiled`. The deployment refuses such expressions, so this always means "this node cannot", never "the model is wrong".
 - A deployment refuses inclusive and event-based gateways. The parser already does, and they have no stored form. Support for them needs format 2.
-- The cache keeps definitions up to 64 MiB of estimated memory per node (`Definition::memory`; *not yet confirmed by the owner*), and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
+- The cache keeps definitions up to 64 MiB of estimated memory per node (`Definition::memory`), and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
 - A deployment is all or nothing, and expressions share the limits of their document (`compile_processes`, ADR-0046). A file without an executable process, or one key twice, is an error. Deployments run one after another per schema; waiting ones hold no connection.
 
 ### 2.4 Schema changes
@@ -116,7 +116,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
 | Loaded variables, answers with variables included | 64 MiB | wait, within the deadline |
 | Requests being read | 32 MiB | `503` |
-| Cached definitions, by estimated memory (*not yet confirmed by the owner*) | 64 MiB | others are dropped and loaded again when needed |
+| Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls | 1,000 | `503` with `Retry-After` |
 
 | Other limit | Default | Exceeded |
@@ -234,7 +234,7 @@ Start, complete both kinds of tasks, cancel.
 - **a command that waited for another one sees the variables that it wrote**
 - a locked instance: others go on, no connection is held, `busy` after the deadline
 - slow commands in all computing slots, and large instances above the memory budget: reads and health checks still answer
-- `NotCompiled` means that this node cannot evaluate an expression (*not yet confirmed by the owner*): everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause of up to 1 min and without a failed attempt, so another node can take it. It keeps the reason as its error. If no node could run it for a day, it gets `retries = 0`, like after its last attempt, and can be started again. The log names the definition and the element. All other errors of expressions are errors of the model or its data
+- `NotCompiled` means that this node cannot evaluate an expression: everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause of up to 1 min and without a failed attempt, so another node can take it. It keeps the reason as its error. If no node could run it for a day, it gets `retries = 0`, like after its last attempt, and can be started again. The log names the definition and the element. All other errors of expressions are errors of the model or its data
 - a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
 - **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
 
