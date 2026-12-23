@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use agata_model::model::{Behavior, BusinessRule, ElementIdx, FlowIdx};
 use agata_model::{CompiledProcess, Diagnostic, Severity};
 
-use crate::expr::{CompiledExpressions, ExprOptions, compile_expressions};
+use crate::expr::{CompiledExpressions, ExprOptions, compile_expressions, load_expressions};
 
 /// A process with its compiled expressions, checked once for all its instances.
 #[derive(Debug, Clone)]
@@ -51,43 +51,47 @@ impl Definition {
         process: CompiledProcess,
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
-        let name = || process.key.clone();
-        if !is_consistent(&process) {
-            return Err(DefinitionError::Reference { process: name() });
-        }
-        let mut starts = Vec::new();
-        for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-            match &element.behavior {
-                Behavior::StartEvent(_) => starts.push(idx),
-                Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => {
-                    return Err(DefinitionError::Decision {
-                        element: element.id.clone(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        let [start] = starts[..] else {
-            return Err(DefinitionError::StartEvent { process: name() });
-        };
+        let start = check(&process)?;
         let (expressions, diagnostics) = compile_expressions(&process, options);
         if diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err(DefinitionError::Expressions(diagnostics));
         }
+        let definition = Self::with(process, expressions, options.clone(), start);
+        Ok((definition, diagnostics))
+    }
+
+    /// A process that was deployed earlier, with the translation of each
+    /// expression from JUEL. Mistakes in expressions are only reported.
+    pub(super) fn load(
+        process: CompiledProcess,
+        translations: &[Option<String>],
+        options: ExprOptions,
+    ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
+        let start = check(&process)?;
+        let (expressions, diagnostics) = load_expressions(&process, translations, &options);
+        let definition = Self::with(process, expressions, options, start);
+        Ok((definition, diagnostics))
+    }
+
+    fn with(
+        process: CompiledProcess,
+        expressions: CompiledExpressions,
+        options: ExprOptions,
+        start: ElementIdx,
+    ) -> Self {
         let conditional = process
             .flows
             .iter()
             .filter(|flow| flow.condition.is_some())
             .map(|flow| flow.source)
             .collect();
-        let definition = Self {
+        Self {
             process,
             expressions,
-            options: options.clone(),
+            options,
             start,
             conditional,
-        };
-        Ok((definition, diagnostics))
+        }
     }
 
     pub fn process(&self) -> &CompiledProcess {
@@ -111,6 +115,30 @@ impl Definition {
     /// Whether an outgoing flow of the element has a condition.
     pub(super) fn has_conditions(&self, element: ElementIdx) -> bool {
         self.conditional.contains(&element)
+    }
+}
+
+/// Whether the process can be executed. Returns its start event.
+fn check(process: &CompiledProcess) -> Result<ElementIdx, DefinitionError> {
+    let name = || process.key.clone();
+    if !is_consistent(process) {
+        return Err(DefinitionError::Reference { process: name() });
+    }
+    let mut starts = Vec::new();
+    for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
+        match &element.behavior {
+            Behavior::StartEvent(_) => starts.push(idx),
+            Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => {
+                return Err(DefinitionError::Decision {
+                    element: element.id.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    match starts[..] {
+        [start] => Ok(start),
+        _ => Err(DefinitionError::StartEvent { process: name() }),
     }
 }
 
