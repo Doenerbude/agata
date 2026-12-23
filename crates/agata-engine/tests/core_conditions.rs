@@ -126,7 +126,7 @@ fn an_exclusive_gateway_with_one_flow_takes_it() {
     assert_eq!(ends(&split(&with_default(GATEWAY, "A"), &[""])), "A");
 }
 
-/// A loop until a condition holds needs no wait state.
+/// Every path that arrives goes on at once.
 #[test]
 fn an_exclusive_gateway_joins_without_waiting() {
     let body = format!(
@@ -226,6 +226,7 @@ fn a_condition_without_an_answer_is_an_error() {
         ("= count(for i in 1..100000000 return i) > 0", |e| {
             matches!(e, ExprError::Limit(LimitExceeded::ValueWeight))
         }),
+        ("${bean.ok()}", |e| matches!(e, ExprError::NotTranslated)),
         ("= typo > 1", unknown),
         ("= not(typo = true)", unknown),
         ("${typo != 1}", unknown),
@@ -307,6 +308,12 @@ fn warnings_count_as_bytes_written() {
         written("= order.totl = 1") - written("= order.total = 9"),
         64 + message.len()
     );
+    // Two in one condition; the messages are as long as `a` and `b`.
+    let two = "the context has no key `a`".len() + "the context has no key `b`".len();
+    assert_eq!(
+        written("= [order.a, order.b] = []") - written("= [order.total, n] = []"),
+        2 * 64 + two
+    );
 }
 
 /// ADR-0059: all conditions of a command share one budget.
@@ -339,7 +346,13 @@ fn a_loop_that_chooses_many_flows_ends_at_the_limit() {
     for i in 0..3_000 {
         body += &flow(&format!("again{i}"), "X", "X", "");
     }
-    let error = fails(&body);
+    // `X` is entered four times. Without a limit for the lists, the loop would
+    // go on until the bytes written are used up.
+    let limits = CommandLimits {
+        max_written: 64 * 1024,
+        ..CommandLimits::default()
+    };
+    let error = run_limited(&definition(&body), &limits).expect_err("a limit");
     assert!(matches!(
         error.cause,
         Cause::TooManyElements { max: 10_000 }
