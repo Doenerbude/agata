@@ -234,19 +234,19 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 found.push((name, attr));
             }
         }
-        if let Some(&("type", attr)) = found.first() {
-            if attr.value().trim() != "external" {
-                let value = attr.value().trim().to_owned();
-                self.error_at(
-                    Code::InvalidAttribute,
-                    format!(
-                        "camunda:type '{}' is not supported; only 'external' is",
-                        quote(&value)
-                    ),
-                    attr.range().start,
-                );
-                return None;
-            }
+        if let Some(&("type", attr)) = found.first()
+            && attr.value().trim() != "external"
+        {
+            let value = attr.value().trim().to_owned();
+            self.error_at(
+                Code::InvalidAttribute,
+                format!(
+                    "camunda:type '{}' is not supported; only 'external' is",
+                    quote(&value)
+                ),
+                attr.range().start,
+            );
+            return None;
         }
         if found.len() + others > 1 {
             self.error(

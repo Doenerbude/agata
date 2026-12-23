@@ -219,7 +219,7 @@ RETURNING *;
 - **Observability** [NFR-6]:
   - `tracing` + OpenTelemetry OTLP, with the trace context passed through jobs and external tasks (`traceparent` stored on the job).
   - `/metrics` in Prometheus format, plus `/health/live` and `/health/ready`.
-- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock), or explicitly with `agata db migrate`.
+- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock, on a connection without time limits), or explicitly with `agata db migrate`.
   - Migrations only move forward.
   - Schema changes are expand → contract across two minor versions, so rolling upgrades work.
 - **Artifacts**: a static musl binary and a distroless image [NFR-4, NFR-8].
