@@ -10,7 +10,7 @@ ADR-0036 says that typed targets convert the result explicitly or fail. It does 
 
 ## Decision
 
-1. **Identifiers** are strings. Evaluated values and literals follow one rule (`agata_model::identifier`): surrounding whitespace is removed; empty and over-long values, and values with control or invisible characters, are errors. An evaluated value is untrusted data: the caller must authorize an evaluated tenant before any lookup.
+1. **Identifiers** are strings. Evaluated values and literals follow one rule (`agata_model::identifier`): surrounding whitespace is removed; empty and over-long values, and values with control or invisible characters, are errors. An evaluated value is untrusted data: the caller must authorize an evaluated tenant before any lookup. Keys of map parameters follow the same rule, but keep their surrounding whitespace, as in Camunda 7; if two keys of a map are written the same, the last entry is used with a warning, and if they only become equal when they are evaluated, that is an error (#77).
 2. **Candidate lists** accept a list of strings or a string that is split at commas, as in Camunda 7. Entries of a list are not split, so `=[dept]` keeps a value with a comma as one entry. An empty list names nobody. All expressions of one field share the limits: the number of entries and of expressions, the length of a candidate string, and the warnings of one evaluation.
 3. **Priorities** are whole numbers, or their text, that fit the `integer` columns (32 bit).
 4. **Due and follow-up dates** accept a date and time, a date, or their ISO 8601 text. A date is its midnight. A value without an offset or zone is in the configured default zone. ADR-0042 point 3, which fills in no zone, is about comparing values and does not apply here.

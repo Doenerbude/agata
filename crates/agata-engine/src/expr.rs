@@ -11,7 +11,7 @@
 //! results, but `null` behaves as in Camunda 7 and every other operation
 //! without a result is an error (ADR-0053).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
@@ -21,6 +21,7 @@ use agata_feel::{
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
+use agata_model::model::{MapKey, MappingValue};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -57,6 +58,9 @@ pub struct ExprOptions {
     /// Whether JUEL without a safe translation to FEEL is an error instead of
     /// a warning; off by default (ADR-0039).
     pub strict_expressions: bool,
+    /// Most keys of one map that are expressions; 32 by default. Each is
+    /// evaluated with its own [`Limits::max_steps`]. Literal keys do not count.
+    pub max_map_key_expressions: usize,
 }
 
 impl Default for ExprOptions {
@@ -71,6 +75,7 @@ impl Default for ExprOptions {
             max_list_items: model.max_list_items,
             max_variable_size: 16 * 1024 * 1024,
             strict_expressions: false,
+            max_map_key_expressions: 32,
         }
     }
 }
@@ -101,6 +106,7 @@ pub struct CompiledExpressions {
     default_zone: DefaultZone,
     max_identifier_len: usize,
     max_list_items: usize,
+    max_map_key_expressions: usize,
 }
 
 /// The result of a typed target.
@@ -146,6 +152,12 @@ pub enum ExprError {
     /// The entries of a field are more than the limit.
     #[error("the list has more than {max} entries")]
     TooManyEntries { max: usize, warnings: Vec<Warning> },
+    /// More keys of a map are expressions than the limit.
+    #[error("the map has more than {max} keys that are expressions")]
+    TooManyKeys { max: usize },
+    /// Two keys of a map are the same.
+    #[error("the map has the same key twice")]
+    DuplicateKey { warnings: Vec<Warning> },
     /// A number or text that is not a priority.
     #[error("the priority is not a whole number from {} to {}", i32::MIN, i32::MAX)]
     InvalidPriority { warnings: Vec<Warning> },
@@ -181,6 +193,15 @@ pub enum ExprError {
     NoSuchExpression(ExprId),
 }
 
+/// Why the keys of a map cannot be used, and which entry is the reason.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("entry {} of the map: {error}", .index + 1)]
+pub struct MapKeyError {
+    /// The position in the entries of the map, from 0.
+    pub index: usize,
+    pub error: ExprError,
+}
+
 impl ExprError {
     /// The warnings of the evaluation; empty if it did not get that far.
     pub fn warnings(&self) -> &[Warning] {
@@ -188,6 +209,7 @@ impl ExprError {
             Self::WrongType { warnings, .. }
             | Self::Identifier { warnings, .. }
             | Self::TooManyEntries { warnings, .. }
+            | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
             Self::Failed(warning) => std::slice::from_ref(warning),
@@ -297,8 +319,9 @@ impl CompiledExpressions {
     /// # Errors
     ///
     /// As [`identifier`](Self::identifier), and
-    /// [`ExprError::TooManyEntries`]. The error carries the warnings of the
-    /// expressions up to the failing one.
+    /// [`ExprError::TooManyEntries`]. If a result is not accepted, the error
+    /// carries the warnings of the expressions up to it; if there is no result
+    /// at all, the warnings of the expressions before it are lost.
     pub fn identifier_list(
         &self,
         ids: &[ExprId],
@@ -360,6 +383,98 @@ impl CompiledExpressions {
                 other => Err(EntryError::WrongType(other.type_name())),
             }),
             other => Err(EntryError::WrongType(other.type_name())),
+        }
+    }
+
+    /// Evaluates the keys of one map of a mapping (ENG-13), in the order of its
+    /// `entries`. An evaluated key passes the same rule as a literal one
+    /// ([`identifier::check_exact`]): white space around it stays, as in
+    /// Camunda 7. The clock is read once.
+    ///
+    /// Camunda 7 keeps a number as a key of its own type, and silently drops an
+    /// entry if its key becomes equal to another one. Both are errors here.
+    ///
+    /// The limits are per map: [`ExprOptions::max_map_key_expressions`], so at
+    /// most that many times `max_identifier_len` bytes of evaluated keys, and
+    /// the warnings of at most one evaluation.
+    ///
+    /// # Errors
+    ///
+    /// As [`identifier`](Self::identifier), [`ExprError::TooManyKeys`] before
+    /// anything is evaluated, and [`ExprError::DuplicateKey`]. The first error
+    /// ends the evaluation. If a result is not accepted, the error carries the
+    /// warnings of the keys up to it; if there is no result at all, the
+    /// warnings of the keys before it are lost.
+    pub fn map_keys(
+        &self,
+        entries: &[(MapKey, MappingValue)],
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Typed<Vec<String>>, MapKeyError> {
+        let max = self.max_map_key_expressions;
+        let mut expressions = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| matches!(key, MapKey::Expr(_)));
+        if let Some((index, _)) = expressions.nth(max) {
+            let error = ExprError::TooManyKeys { max };
+            return Err(MapKeyError { index, error });
+        }
+        let instant = clock.now();
+        let mut warnings = FieldWarnings::default();
+        let mut seen = HashSet::new();
+        let mut keys = Vec::new();
+        for (index, (key, _)) in entries.iter().enumerate() {
+            let key = self
+                .map_key(key, variables, instant, &mut warnings)
+                .and_then(|key| {
+                    if seen.insert(key.clone()) {
+                        Ok(key)
+                    } else {
+                        let warnings = std::mem::take(&mut warnings).finish();
+                        Err(ExprError::DuplicateKey { warnings })
+                    }
+                })
+                .map_err(|error| MapKeyError { index, error })?;
+            keys.push(key);
+        }
+        Ok(Typed {
+            value: keys,
+            warnings: warnings.finish(),
+        })
+    }
+
+    /// One key of a map. Its warnings are added to `warnings`, or all of them
+    /// are moved to the error.
+    fn map_key(
+        &self,
+        key: &MapKey,
+        variables: &dyn Variables,
+        instant: Timestamp,
+        warnings: &mut FieldWarnings,
+    ) -> Result<String, ExprError> {
+        let value;
+        let text: &str = match key {
+            MapKey::Literal(text) => text,
+            MapKey::Expr(id) => {
+                let evaluated = self.evaluate_at(*id, variables, instant)?;
+                warnings.extend(evaluated.warnings);
+                value = evaluated.value;
+                match &value {
+                    Value::String(text) => text,
+                    other => {
+                        let warnings = std::mem::take(warnings).finish();
+                        return Err(wrong_type("string", other, warnings));
+                    }
+                }
+            }
+        };
+        match identifier::check_exact(text, self.max_identifier_len) {
+            Ok(()) => Ok(text.to_owned()),
+            Err(problem) => Err(ExprError::Identifier {
+                problem,
+                warnings: std::mem::take(warnings).finish(),
+            }),
         }
     }
 
@@ -605,6 +720,7 @@ impl<'a> Compiler<'a> {
             default_zone: self.options.default_zone.clone(),
             max_identifier_len: self.options.max_identifier_len,
             max_list_items: self.options.max_list_items,
+            max_map_key_expressions: self.options.max_map_key_expressions,
         }
     }
 

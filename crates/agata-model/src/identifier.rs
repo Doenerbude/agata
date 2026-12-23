@@ -32,14 +32,25 @@ pub fn unsafe_char(value: &str) -> Option<char> {
 /// An [`IdentifierError`] for the first of these rules that is broken.
 pub fn check(value: &str, max_len: usize) -> Result<&str, IdentifierError> {
     let value = value.trim();
-    if value.is_empty() {
+    check_exact(value, max_len)?;
+    Ok(value)
+}
+
+/// Like [`check`], but for a text whose surrounding whitespace is part of it,
+/// such as a map key: it counts towards the length and must be safe too.
+///
+/// # Errors
+///
+/// An [`IdentifierError`] for the first of these rules that is broken.
+pub fn check_exact(value: &str, max_len: usize) -> Result<(), IdentifierError> {
+    if value.trim().is_empty() {
         Err(IdentifierError::Empty)
     } else if value.len() > max_len {
         Err(IdentifierError::TooLong { max: max_len })
     } else if unsafe_char(value).is_some() {
         Err(IdentifierError::UnsafeCharacter)
     } else {
-        Ok(value)
+        Ok(())
     }
 }
 

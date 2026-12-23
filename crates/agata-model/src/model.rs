@@ -132,7 +132,16 @@ pub enum MappingValue {
     Expr(ExprId),
     List(Vec<MappingValue>),
     /// Entries in document order.
-    Map(Vec<(String, MappingValue)>),
+    Map(Vec<(MapKey, MappingValue)>),
+}
+
+/// The key of a `camunda:entry`. Neither form is trimmed, as in Camunda 7.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapKey {
+    /// Checked by the parser: not blank, limited, no unsafe characters.
+    Literal(String),
+    /// The result is unknown here; the engine checks it.
+    Expr(ExprId),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
