@@ -185,6 +185,9 @@ pub enum ExprError {
     /// A number or text that is not a priority.
     #[error("the priority is not a whole number from {} to {}", i32::MIN, i32::MAX)]
     InvalidPriority { warnings: Vec<Warning> },
+    /// A number or text that is not a version.
+    #[error("the version is not a whole number from 1 to {}", i32::MAX)]
+    InvalidVersion { warnings: Vec<Warning> },
     /// A text or date that names no instant Agata can store.
     #[error("{problem}")]
     InvalidDate {
@@ -241,6 +244,7 @@ impl ExprError {
             | Self::KeysTooLarge { warnings, .. }
             | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
+            | Self::InvalidVersion { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
             Self::UnknownVariable(warning) | Self::Failed(warning) => std::slice::from_ref(warning),
             _ => &[],
@@ -562,10 +566,42 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<i32>, ExprError> {
+        match self.whole_number(id, variables, evaluation)? {
+            (Some(value), warnings) => Ok(Typed { value, warnings }),
+            (None, warnings) => Err(ExprError::InvalidPriority { warnings }),
+        }
+    }
+
+    /// Evaluates the version of a form: like a [`priority`](Self::priority), but
+    /// from 1 on.
+    ///
+    /// # Errors
+    ///
+    /// As [`priority`](Self::priority), with [`ExprError::InvalidVersion`].
+    pub fn version(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<i32>, ExprError> {
+        match self.whole_number(id, variables, evaluation)? {
+            (Some(value), warnings) if value >= 1 => Ok(Typed { value, warnings }),
+            (_, warnings) => Err(ExprError::InvalidVersion { warnings }),
+        }
+    }
+
+    /// The whole number that a number or a text is, or `None` if it does not fit
+    /// an `integer` column, and the warnings.
+    fn whole_number(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<(Option<i32>, Vec<Warning>), ExprError> {
         let Evaluated {
             value, warnings, ..
         } = self.evaluate(id, variables, evaluation)?;
-        let priority = match &value {
+        let number = match &value {
             Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
             Value::String(text) => {
                 evaluation.budget.pay_text(text)?;
@@ -573,10 +609,7 @@ impl CompiledExpressions {
             }
             other => return Err(wrong_type("number", other, warnings)),
         };
-        match priority {
-            Some(value) => Ok(Typed { value, warnings }),
-            None => Err(ExprError::InvalidPriority { warnings }),
-        }
+        Ok((number, warnings))
     }
 
     /// Evaluates a due or follow-up date: a date and time, a date, or their

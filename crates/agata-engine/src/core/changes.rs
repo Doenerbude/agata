@@ -9,6 +9,7 @@ use agata_model::model::{ElementIdx, FlowIdx};
 use uuid::Uuid;
 
 use super::state::{ElementInstance, hidden};
+use super::tasks::{ExternalTaskRow, Field, UserTaskRow};
 use super::variables::Direction;
 use crate::variable::Variable;
 
@@ -18,6 +19,12 @@ use crate::variable::Variable;
 pub struct Changes {
     pub instance: Option<RowChange<InstanceRow>>,
     pub elements: BTreeMap<Uuid, RowChange<ElementInstance>>,
+    /// By element instance, which is in [`elements`](Self::elements), too. A
+    /// task is only created and deleted here: who claims or locks it is not
+    /// known to the core, so it is not in the state either.
+    pub external_tasks: BTreeMap<Uuid, RowChange<ExternalTaskRow>>,
+    /// As [`external_tasks`](Self::external_tasks).
+    pub user_tasks: BTreeMap<Uuid, RowChange<UserTaskRow>>,
     /// By scope and name, as in the state.
     pub variables: BTreeMap<(Uuid, String), RowChange<Variable>>,
 }
@@ -84,6 +91,26 @@ pub enum HistoryEvent {
         /// `None` for the keys of one map, whose spans are in any of its keys.
         expression: Option<ExprId>,
         warnings: Vec<Warning>,
+    },
+    /// The warnings of a field of the new task of the element `id`, which got its
+    /// value all the same. The spans are in the expression of the field, or in
+    /// any of its expressions if it has several candidates; for JUEL, in its
+    /// translation.
+    FieldWarnings {
+        id: Uuid,
+        field: Field,
+        warnings: Vec<Warning>,
+    },
+    /// The element `id` waits for a worker from now on. It is completed by its
+    /// [`ElementEnded`](Self::ElementEnded).
+    ExternalTaskCreated {
+        id: Uuid,
+        task: ExternalTaskRow,
+    },
+    /// As [`ExternalTaskCreated`](Self::ExternalTaskCreated), for a person.
+    UserTaskCreated {
+        id: Uuid,
+        task: UserTaskRow,
     },
     ElementEnded {
         id: Uuid,

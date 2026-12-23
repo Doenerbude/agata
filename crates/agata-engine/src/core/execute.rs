@@ -16,7 +16,8 @@ use uuid::Uuid;
 use super::changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 use super::definition::Definition;
 use super::paths::Paths;
-use super::state::{InstanceState, hidden};
+use super::state::{InstanceState, Kind, hidden};
+use super::tasks::Field;
 use super::variables::{Direction, MappingError};
 use crate::Clock;
 use crate::expr::{Condition, Evaluation, ExprError};
@@ -30,6 +31,21 @@ pub enum Command {
     /// `execute` cannot refuse its ID: after [`HistoryEvent::InstanceEnded`],
     /// never use it again.
     Start(Start),
+    /// A worker has done the external task of an element instance.
+    CompleteExternalTask {
+        element_instance: Uuid,
+        /// The result. Each one changes the nearest variable of its name, from
+        /// the task on, or creates one in the process instance (ADR-0058).
+        variables: BTreeMap<String, Variable>,
+        /// Only the conditions and outputs of the task see them.
+        local_variables: BTreeMap<String, Variable>,
+    },
+    /// Somebody has done the user task of an element instance.
+    CompleteUserTask {
+        element_instance: Uuid,
+        /// As for an external task.
+        variables: BTreeMap<String, Variable>,
+    },
 }
 
 /// `Debug` does not show the business key and the user, which can be personal
@@ -75,8 +91,12 @@ pub struct CommandLimits {
     pub max_elements: usize,
     /// Bytes written to rows and to the history, each at least 64; 64 MiB by
     /// default. A variable counts for its row and for its history, with at
-    /// least 64 for every value and every key in it.
+    /// least 64 for every value and every key in it. So does a task, with at
+    /// least 64 for every text and every candidate.
     pub max_written: usize,
+    /// Waiting elements in the instance, also those of earlier commands; 10,000
+    /// by default.
+    pub max_waiting: usize,
 }
 
 impl Default for CommandLimits {
@@ -84,6 +104,7 @@ impl Default for CommandLimits {
         Self {
             max_elements: 10_000,
             max_written: 64 * 1024 * 1024,
+            max_waiting: 10_000,
         }
     }
 }
@@ -117,12 +138,23 @@ pub enum Cause {
     NotSupported(&'static str),
     #[error("the process instance has already started")]
     AlreadyStarted,
+    /// It has not started, or has ended.
+    #[error("the process instance is not running")]
+    NotRunning,
+    /// It never existed, or it has gone on already.
+    #[error("no element of the process instance waits with the ID {0}")]
+    NoSuchElementInstance(Uuid),
+    #[error("the element does not wait as {expected}")]
+    WrongKind { expected: &'static str },
     /// The element is the first one that was too many, or the one that is left
     /// if too many chosen flows wait to be followed.
     #[error("the command enters more than {max} elements without a wait state")]
     TooManyElements { max: usize },
     #[error("the command writes more than {max} bytes")]
     TooMuchWritten { max: usize },
+    /// The element is the first one that was too many.
+    #[error("more than {max} elements of the process instance wait")]
+    TooManyWaiting { max: usize },
     /// Only `true` and `false` are answers. The default flow is not taken.
     #[error("the condition of the flow '{flow}' cannot be used: {error}")]
     Condition {
@@ -137,6 +169,9 @@ pub enum Cause {
         parameter: String,
         error: MappingError,
     },
+    /// A field of a new task.
+    #[error("the {field} cannot be used: {error}")]
+    Field { field: Field, error: ExprError },
     #[error("no outgoing flow matches, and there is no default flow")]
     NoMatchingFlow,
     #[error("the business key cannot be used: {0}")]
@@ -165,6 +200,26 @@ pub fn execute(
     let mut run = Run::new(definition, state, ctx, &now);
     let result = match command {
         Command::Start(start) => run.start(start),
+        _ if !run.state.is_running() => Err(Cause::NotRunning),
+        Command::CompleteExternalTask {
+            element_instance,
+            variables,
+            local_variables,
+        } => run.complete(
+            element_instance,
+            &Kind::ExternalTask,
+            variables,
+            local_variables,
+        ),
+        Command::CompleteUserTask {
+            element_instance,
+            variables,
+        } => run.complete(
+            element_instance,
+            &Kind::UserTask,
+            variables,
+            BTreeMap::new(),
+        ),
     };
     match result.and_then(|()| run.follow_flows()) {
         Ok(()) => Ok(Outcome {
@@ -185,7 +240,7 @@ pub fn execute(
 /// A command while it runs.
 pub(super) struct Run<'a> {
     pub(super) definition: &'a Definition,
-    ctx: &'a Ctx<'a>,
+    pub(super) ctx: &'a Ctx<'a>,
     /// Shared by all expressions of the command. Its clock stands still.
     pub(super) evaluation: Evaluation<'a>,
     pub(super) state: InstanceState,
@@ -193,7 +248,7 @@ pub(super) struct Run<'a> {
     history: Vec<HistoryEvent>,
     not_started: Paths<'a>,
     /// The element that an error names.
-    current: Option<ElementIdx>,
+    pub(super) current: Option<ElementIdx>,
     entered: usize,
     written: usize,
 }
@@ -291,7 +346,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// Starts an element, and leaves it, as none of them waits yet.
+    /// Starts an element, and leaves it unless it is a task that waits.
     pub(super) fn enter(&mut self, idx: ElementIdx) -> Result<(), Cause> {
         self.current = Some(idx);
         let max = self.ctx.limits.max_elements;
@@ -315,12 +370,19 @@ impl<'a> Run<'a> {
         )?;
         let scopes = self.scopes(element, id);
         self.run_inputs(&element.io.inputs, id, &scopes)?;
-        self.leave(idx, id)
+        match &element.behavior {
+            Behavior::ServiceTask(def)
+            | Behavior::BusinessRuleTask(BusinessRule::External(def)) => {
+                self.create_external_task(idx, id, def, &scopes)
+            }
+            Behavior::UserTask(def) => self.create_user_task(idx, id, def, &scopes),
+            _ => self.leave(idx, id),
+        }
     }
 
     /// Ends the element instance `id` in the order of ADR-0058 point 5: the
     /// conditions of its flows do not see its outputs.
-    fn leave(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
+    pub(super) fn leave(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
         let element = self.definition.process().element(idx);
         let scopes = self.scopes(element, id);
         let flows = self.choose_flows(idx, id, &scopes)?;
@@ -328,6 +390,7 @@ impl<'a> Run<'a> {
         if scopes.first() == Some(&id) {
             self.remove_scope(id);
         }
+        self.remove_waiting(id);
         self.record(0, HistoryEvent::ElementEnded { id })?;
         let max = self.ctx.limits.max_elements;
         if !self.not_started.add(flows, max) {
@@ -419,8 +482,13 @@ impl<'a> Run<'a> {
     /// Adds a step to the history. `size` is that of its texts and values.
     pub(super) fn record(&mut self, size: usize, event: HistoryEvent) -> Result<(), Cause> {
         self.charge(size)?;
-        self.history.push(event);
+        self.record_charged(event);
         Ok(())
+    }
+
+    /// Adds a step that was counted while it was built.
+    pub(super) fn record_charged(&mut self, event: HistoryEvent) {
+        self.history.push(event);
     }
 
     /// The bytes that the command may still write.
@@ -474,15 +542,14 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         Behavior::Gateway(GatewayKind::Inclusive | GatewayKind::EventBased) => {
             Some("this kind of gateway")
         }
-        Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(BusinessRule::External(_)) => {
-            Some("an external task")
-        }
         // `Definition::new` refuses it.
         Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => Some("a DMN decision"),
-        Behavior::UserTask(_) => Some("a user task"),
         Behavior::StartEvent(_)
         | Behavior::EndEvent(EndResult::None)
         | Behavior::IntermediateThrowEvent
+        | Behavior::ServiceTask(_)
+        | Behavior::BusinessRuleTask(BusinessRule::External(_))
+        | Behavior::UserTask(_)
         | Behavior::ManualTask
         | Behavior::Task => None,
     };
