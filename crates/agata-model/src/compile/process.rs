@@ -10,7 +10,7 @@ use super::flows::compile_flows;
 use super::nodes::{FLOW_ELEMENTS, compile_nodes};
 use super::tasks::process_priority;
 use super::validate::validate;
-use super::{Compiled, Sink, check_identifier, to_u32};
+use super::{Compiled, Sink, check_identifier, to_u32, unread};
 use crate::diagnostics::{Code, Severity, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Expression, Owner};
 use crate::ext::{audit_attributes, parse_bool, vendor_attr, vendor_attribute};
@@ -104,6 +104,7 @@ pub(super) fn compile_document(
             reject_child(sink, id, node);
         }
     }
+    unread::report(doc, sink);
     if executable == 0 {
         sink.warning(
             Code::NoExecutableProcess,
@@ -155,7 +156,7 @@ fn check_ids_and_places<'a, 'i>(doc: &'a Document<'i>, sink: &mut Sink) -> Vec<N
     misplaced
 }
 
-fn is_skipped_process(node: Node<'_, '_>) -> bool {
+pub(super) fn is_skipped_process(node: Node<'_, '_>) -> bool {
     is_bpmn(node, "process")
         && node
             .attribute("isExecutable")

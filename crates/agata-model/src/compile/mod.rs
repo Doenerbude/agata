@@ -9,6 +9,7 @@ mod flows;
 mod nodes;
 mod process;
 mod tasks;
+mod unread;
 mod validate;
 
 use std::collections::{BinaryHeap, HashSet};
@@ -66,6 +67,8 @@ pub(crate) struct Sink {
     /// Offsets of the elements that were reported as unsupported; the size of
     /// the document bounds them.
     unsupported: HashSet<u32>,
+    /// Offsets of the `extensionElements` whose content was read or reported.
+    read: HashSet<u32>,
 }
 
 impl Sink {
@@ -77,6 +80,7 @@ impl Sink {
             items: BinaryHeap::new(),
             dropped: None,
             unsupported: HashSet::new(),
+            read: HashSet::new(),
         }
     }
 
@@ -94,6 +98,15 @@ impl Sink {
     /// Whether the element at `offset` was reported as unsupported.
     fn is_unsupported(&self, offset: usize) -> bool {
         self.unsupported.contains(&to_u32(offset))
+    }
+
+    /// Remembers that somebody has read or reported what is in `container`.
+    fn set_read(&mut self, container: roxmltree::Node<'_, '_>) {
+        self.read.insert(to_u32(container.range().start));
+    }
+
+    fn is_read(&self, container: roxmltree::Node<'_, '_>) -> bool {
+        self.read.contains(&to_u32(container.range().start))
     }
 
     fn evict(&mut self, severity: Severity) {
