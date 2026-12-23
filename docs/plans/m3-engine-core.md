@@ -129,6 +129,14 @@ Tests:
 - first match in document order, default flow, no match; a default flow without a condition next to true ones
 - conditions that give `null`, text or an error, or read an unknown variable; the default flow is not taken
 
+Built in #83:
+- `choose_flows` evaluates the conditions when an element is left, before `ElementEnded` and before any flow is followed. An activity or event evaluates all of them, an exclusive gateway those up to the first match, so a mistake behind it does not show, as in Camunda 7.
+- `Cause::Condition` names the flow and carries the `ExprError`, also when the budget of the command is used up. `Cause::NoMatchingFlow` is the error without a match and a default flow. Start events and throw events follow the same rules as activities.
+- An exclusive gateway without a default flow takes a flow without a condition where it stands in document order, as in Camunda 7. Conditions after it are never evaluated, although the warning of the parser says that it acts as the default.
+- `HistoryEvent::ConditionWarnings` keeps the warnings of a condition that has a result, true or false. Each warning counts 64 bytes and its message. M4 needs a place for them in the history.
+- `InstanceState::visible` is the only place that looks up variables for expressions. Feature 4 extends it to scopes.
+- The flow of a gateway, a default flow, and all flows of an element are borrowed from the model. If an activity or event chooses only some of its flows, they are a list of their own that counts towards the limit of 10,000 waiting flows.
+
 ### Feature 4: variables and mappings (ENG-13, VAR-2)
 
 Scopes, lookup, setting, inputs, outputs, lists and maps, the initiator; the limit for bytes written.
