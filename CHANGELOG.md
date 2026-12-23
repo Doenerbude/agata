@@ -29,6 +29,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- Comparing long texts in FEEL counts less towards the step limit: one step per 64 bytes instead of one per byte. `distinct values` and `union` now work on about 1,410 different texts such as UUIDs with the default limits, instead of about 230. Results do not change (#70).
 - The planned translation of JUEL to FEEL is checked against the source of Camunda 7 and Operaton. ADR-0039 is corrected, `docs/plans/juel-table.md` lists the evidence and the results of both languages, and ADR-0053 lets `null` behave as in Camunda 7 in expressions from JUEL and makes every other operation without a result an error (#71).
 - The step limit of FEEL is measured: at the default of 1,000,000 steps, none of almost 600 measured cases took more than about 0.75 s in a release build. The prices follow the measured cost: `+`, `-` and `*` of numbers cost one step more, `**` 6 instead of 4 per bit of a whole exponent, and `/`, which is faster now, 10 instead of 30. Finding a key or a variable costs the same everywhere, by the size of the context; `get value`, comparing contexts and the functions that copy contexts become cheaper. Results and defaults do not change (#42).
 - An empty `AGATA_CONFIG` counts as not set, and the help no longer shows the value of the variable (#54).
