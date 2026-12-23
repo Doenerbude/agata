@@ -11,7 +11,7 @@
 //! results, but `null` behaves as in Camunda 7 and every other operation
 //! without a result is an error (ADR-0053).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
@@ -21,6 +21,7 @@ use agata_feel::{
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
+use agata_model::model::MapKey;
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -146,6 +147,9 @@ pub enum ExprError {
     /// The entries of a field are more than the limit.
     #[error("the list has more than {max} entries")]
     TooManyEntries { max: usize, warnings: Vec<Warning> },
+    /// Two keys of a map are the same.
+    #[error("the map has the same key twice")]
+    DuplicateKey { warnings: Vec<Warning> },
     /// A number or text that is not a priority.
     #[error("the priority is not a whole number from {} to {}", i32::MIN, i32::MAX)]
     InvalidPriority { warnings: Vec<Warning> },
@@ -188,6 +192,7 @@ impl ExprError {
             Self::WrongType { warnings, .. }
             | Self::Identifier { warnings, .. }
             | Self::TooManyEntries { warnings, .. }
+            | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
             Self::Failed(warning) => std::slice::from_ref(warning),
@@ -361,6 +366,57 @@ impl CompiledExpressions {
             }),
             other => Err(EntryError::WrongType(other.type_name())),
         }
+    }
+
+    /// Evaluates the keys of one map of a mapping (ENG-13), in the order of its
+    /// entries. An evaluated key passes the same rule as a literal one
+    /// ([`identifier::check_exact`]): white space around it stays, as in
+    /// Camunda 7. The clock is read once, and the warnings are limited like
+    /// those of one evaluation.
+    ///
+    /// Camunda 7 keeps a number as a key of its own type, and silently drops an
+    /// entry whose key another one has. Both are errors here.
+    ///
+    /// # Errors
+    ///
+    /// As [`identifier`](Self::identifier), and [`ExprError::DuplicateKey`].
+    /// The error carries the warnings of the keys up to the failing one.
+    pub fn map_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k MapKey>,
+        variables: &dyn Variables,
+        clock: &dyn Clock,
+    ) -> Result<Typed<Vec<String>>, ExprError> {
+        let instant = clock.now();
+        let mut warnings = FieldWarnings::default();
+        let mut texts = Vec::new();
+        for key in keys {
+            let value = match key {
+                MapKey::Literal(text) => Value::from(text.as_str()),
+                MapKey::Expr(id) => {
+                    let evaluated = self.evaluate_at(*id, variables, instant)?;
+                    warnings.extend(evaluated.warnings);
+                    evaluated.value
+                }
+            };
+            let Value::String(text) = &value else {
+                return Err(wrong_type("string", &value, warnings.finish()));
+            };
+            if let Err(problem) = identifier::check_exact(text, self.max_identifier_len) {
+                let warnings = warnings.finish();
+                return Err(ExprError::Identifier { problem, warnings });
+            }
+            texts.push(text.to_string());
+        }
+        let warnings = warnings.finish();
+        let distinct: HashSet<&str> = texts.iter().map(String::as_str).collect();
+        if distinct.len() < texts.len() {
+            return Err(ExprError::DuplicateKey { warnings });
+        }
+        Ok(Typed {
+            value: texts,
+            warnings,
+        })
     }
 
     /// Evaluates a priority: a whole number, or a text of one, that fits the
