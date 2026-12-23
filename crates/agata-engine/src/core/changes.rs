@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use agata_model::model::ElementIdx;
+use agata_feel::Warning;
+use agata_model::model::{ElementIdx, FlowIdx};
 use uuid::Uuid;
 
 use super::state::{ElementInstance, hidden};
@@ -59,6 +60,14 @@ pub enum HistoryEvent {
         id: Uuid,
         parent: Option<Uuid>,
         element: ElementIdx,
+    },
+    /// The warnings of one condition that was evaluated when the element `id`
+    /// was left, whether it was true or false. The spans are in the expression
+    /// of the flow; for JUEL, in its translation.
+    ConditionWarnings {
+        id: Uuid,
+        flow: FlowIdx,
+        warnings: Vec<Warning>,
     },
     ElementEnded {
         id: Uuid,
