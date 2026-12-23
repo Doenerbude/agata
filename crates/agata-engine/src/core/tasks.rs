@@ -316,7 +316,7 @@ impl Run<'_> {
     /// Adds a waiting element with one path, if there is room for one more.
     pub(super) fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
         self.add_waiting_path()?;
-        self.charge(0)?;
+        self.charge(self.arrivals_len(&kind))?;
         let instance = ElementInstance {
             element,
             parent: None,

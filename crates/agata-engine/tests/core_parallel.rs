@@ -805,17 +805,41 @@ fn a_round_counts_as_one_element() {
 fn a_changed_row_counts_with_all_its_tokens() {
     let pairs = format!("S>M S>A S>B {}A>J B>J J>D", "M>J ".repeat(99));
     let mut instance = Instance::start("task:M user:A user:B par:J task:D", &pairs);
-    // The end of A, and 100 flows of 4 bytes.
+    // The end of A, and the IDs of 100 flows: f3 to f102.
     let limits = |max_written| CommandLimits {
         max_written,
         ..CommandLimits::default()
     };
-    let error = instance.go_on_within("A", &limits(64 + 399));
+    let error = instance.go_on_within("A", &limits(64 + 295));
     let error = error.expect_err("too much");
     assert!(matches!(error.cause, Cause::TooMuchWritten { .. }));
     instance
-        .go_on_within("A", &limits(64 + 400))
+        .go_on_within("A", &limits(64 + 296))
         .expect("it fits");
+}
+
+/// The row has the IDs of the flows, which are longer than the least that counts.
+#[test]
+fn a_token_counts_the_length_of_its_flow_id() {
+    let long = |n: usize| {
+        let id = format!("{}{n}", "x".repeat(200));
+        format!(r#"<bpmn:sequenceFlow id="{id}" sourceRef="A" targetRef="J"/>"#)
+    };
+    let body = format!(
+        "{}{}",
+        body("task:A task:B par:J task:D", "S>A B>J J>D"),
+        (0..10).map(long).collect::<String>()
+    );
+    let definition = definition(&body);
+    let tokens = 10 * 201;
+    let limits = |max_written| CommandLimits {
+        max_written,
+        ..CommandLimits::default()
+    };
+    let error = try_start(&definition, &limits(tokens)).expect_err("too many");
+    assert!(matches!(error.cause, Cause::TooMuchWritten { .. }));
+    // The instance, its variable `n`, S and A twice each, and the start of J.
+    try_start(&definition, &limits(tokens + 64 * 9 + 2)).expect("room for the IDs");
 }
 
 #[test]

@@ -103,6 +103,75 @@ async fn two_schemas_in_one_database_are_separate() {
     .await;
 }
 
+/// Deleting an instance looks for rows by every foreign key, once for each deleted
+/// row. Without an index, that reads the whole table each time.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn every_foreign_key_to_an_instance_has_an_index() {
+    with_schema(async |config| {
+        migrate(&config).await.expect("the tables");
+        let mut connection = plain_connection().await;
+        let keys: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT t.relname::text, a.attname::text,
+                    EXISTS (SELECT FROM pg_index i WHERE i.indrelid = t.oid AND i.indisvalid
+                            AND i.indkey[0] = c.conkey[1])
+             FROM pg_constraint c
+             JOIN pg_class t ON t.oid = c.conrelid
+             JOIN pg_class target ON target.oid = c.confrelid
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.conkey[1]
+             WHERE c.contype = 'f' AND c.connamespace = $1::regnamespace
+                   AND target.relname IN ('process_instance', 'element_instance')
+             ORDER BY 1, 2",
+        )
+        .bind(&config.schema)
+        .fetch_all(&mut connection)
+        .await
+        .expect("the foreign keys");
+        assert!(keys.len() >= 7, "{keys:?}");
+        for (table, column, has_index) in keys {
+            assert!(has_index, "{table}.{column}");
+        }
+    })
+    .await;
+}
+
+/// Open rows of the new history tables go to partitions of their own.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn every_history_table_has_a_partition_for_open_rows() {
+    with_schema(async |config| {
+        migrate(&config).await.expect("the tables");
+        let mut connection = plain_connection().await;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT relname::text FROM pg_class
+             WHERE relkind = 'p' AND relnamespace = $1::regnamespace ORDER BY 1",
+        )
+        .bind(&config.schema)
+        .fetch_all(&mut connection)
+        .await
+        .expect("the partitioned tables");
+        assert!(tables.contains(&"hist_variable".to_owned()));
+        assert!(tables.contains(&"hist_warning".to_owned()));
+        for table in tables {
+            let check: Option<String> = sqlx::query_scalar(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+                 WHERE connamespace = $1::regnamespace AND conname = $2 || '_open_null_removal'",
+            )
+            .bind(&config.schema)
+            .bind(&table)
+            .fetch_optional(&mut connection)
+            .await
+            .expect("the constraints");
+            assert_eq!(
+                check.as_deref(),
+                Some("CHECK ((removal_time IS NULL))"),
+                "{table}"
+            );
+        }
+    })
+    .await;
+}
+
 /// Another node holds the lock for longer than the time limits.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
