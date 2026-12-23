@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: agata
       POSTGRES_PASSWORD: agata
       POSTGRES_DB: agata
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]   # only this computer: the password is public
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agata"]
@@ -20,7 +20,7 @@ services:
     environment:
       AGATA_DATABASE_URL: postgres://agata:agata@postgres:5432/agata
       AGATA_LOG_FORMAT: json
-    ports: ["8080:8080"]
+    ports: ["127.0.0.1:8080:8080"]   # only this computer: there is no sign-in yet
     depends_on:
       postgres: { condition: service_healthy }
     profiles: ["full"]   # `--profile full` also builds and runs the engine
