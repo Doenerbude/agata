@@ -171,6 +171,18 @@ Tests:
 - an invalid topic, assignee or date
 - the limits for waiting elements and for bytes written, with many tasks that have many candidates
 
+Built in #85:
+- **State:** the element and its `Kind`, nothing else, as no command reads a field of a task again. **Changes:** `external_tasks` and `user_tasks`, by element instance, have a row with every evaluated field and one that deletes it. What the model has (name, properties) and what only the store knows (lock, claim) is not in them. **History:** `ExternalTaskCreated` and `UserTaskCreated` have the same fields; `ElementEnded` completes the task.
+- Service tasks and business rule tasks with an external implementation or a Java delegate are external tasks.
+- Order on entering: scope, inputs, the check of `max_waiting`, then the fields. External task: priority, topic (`ExternalTaskActivityBehavior`). User task: due date, follow-up date, priority, assignee, candidate users, candidate groups (`TaskDecorator`), then the form.
+- Camunda 7 evaluates the form when somebody reads the task (`TaskEntity.initializeFormKey`). Here it is evaluated with the other fields, because the row has it: a mistake in it shows when the task is created. Whether the form exists is not checked. Its version goes through `CompiledExpressions::version`, which is `priority` from 1 on.
+- Without a priority, an external task has 0 and a user task 50, as in Camunda 7.
+- The result of a worker is set before its local variables (`ExternalTaskEntity.ensureVariablesSet`), so it never changes a local variable of the same name.
+- `Cause::Field` names the field. `HistoryEvent::FieldWarnings` keeps the warnings; M4 needs a place for them, as for those of conditions and mappings.
+- `Cause::NoSuchElementInstance` for an ID that never existed or has gone on, `Cause::WrongKind` for another kind of element, `Cause::NotRunning` for an instance that has not started or has ended.
+- Bytes written: 64 each for the element, the row of the task and its event. Every text and candidate counts at least 64, twice, before the next field is evaluated. The candidates of one field are limited by `max_list_items`.
+- The room of a parameter is counted in whole bytes, so many warnings are no longer rounded up one by one.
+
 ### Feature 6: async boundaries (ENG-10)
 
 `asyncBefore`, `asyncAfter`, `ContinueAsync`.
