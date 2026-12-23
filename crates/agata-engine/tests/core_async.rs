@@ -544,16 +544,3 @@ fn a_failure_after_the_boundary_keeps_it() {
         resume(&definition, &state, id);
     }
 }
-
-/// What cannot be executed fails before it waits, not in a job.
-#[test]
-fn an_unsupported_element_does_not_wait() {
-    let body = format!(
-        r#"{S}<bpmn:endEvent id="X" {BEFORE}><bpmn:terminateEventDefinition/></bpmn:endEvent>{}"#,
-        flows("S>X")
-    );
-    let error =
-        try_start(&definition(&body), &CommandLimits::default()).expect_err("not supported");
-    assert_eq!(error.element.as_deref(), Some("X"));
-    assert!(matches!(error.cause, Cause::NotSupported(_)), "{error}");
-}

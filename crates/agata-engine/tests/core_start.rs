@@ -10,7 +10,7 @@ use agata_engine::core::{
 use agata_engine::expr::ExprOptions;
 use agata_engine::variable::{Variable, VariableError, VariableValue};
 use agata_model::identifier::IdentifierError;
-use agata_model::model::{ElementIdx, FlowIdx};
+use agata_model::model::{Behavior, ElementIdx, FlowIdx, GatewayKind};
 use common::{INSTANCE, NOW, definition, flows, parse, run, run_with, steps, try_definition};
 use uuid::Uuid;
 
@@ -290,25 +290,24 @@ fn a_process_whose_flows_do_not_fit_its_elements_is_refused() {
     }
 }
 
-/// Nothing is skipped silently.
+/// Nothing is skipped silently. The parser refuses such a gateway already.
 #[test]
 fn what_is_not_supported_yet_fails_with_its_element() {
-    let gateway = format!(
-        r#"<bpmn:parallelGateway id="X"/>{}<bpmn:sequenceFlow id="g" sourceRef="X" targetRef="A"/>"#,
-        tasks("A")
-    );
-    for (element, what) in [
-        (gateway.as_str(), "a parallel gateway"),
-        (
-            r#"<bpmn:endEvent id="X"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#,
-            "a terminate end event",
-        ),
-    ] {
-        let definition = definition(&format!("{S}{element}{}", flows("S>X")));
-        let error = start(&definition).expect_err(element);
+    for attributes in ["", r#"camunda:asyncBefore="true""#] {
+        let mut process = parse(&format!(
+            r#"{S}<bpmn:parallelGateway id="X" {attributes}/>{}{}"#,
+            tasks("A"),
+            flows("S>X X>A")
+        ));
+        let gateway = process.by_id["X"].0 as usize;
+        process.elements[gateway].behavior = Behavior::Gateway(GatewayKind::Inclusive);
+        let (definition, _) =
+            Definition::new(process, &ExprOptions::default()).expect("a definition");
+        // Also before the boundary, not in a job behind it.
+        let error = start(&definition).expect_err("not supported");
         assert_eq!(
             error.to_string(),
-            format!("element 'X': {what} cannot be executed yet")
+            "element 'X': this kind of gateway cannot be executed yet"
         );
     }
 }

@@ -43,8 +43,8 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 |---|---|---|
 | ENG-1 | Token-based execution model with transactional state in PG and an ACID wait state per step | M |
 | ENG-2 | Start events: none, message, timer, signal | M (none/message/timer), S (signal) |
-| ENG-3 | End events: none, terminate, error, message, escalation, signal | M (none/terminate/error), S (rest) |
-| ENG-4 | Gateways: exclusive, parallel, inclusive, event-based | M (excl/par), S (incl/event) |
+| ENG-3 | End events: none, terminate, error, message, escalation, signal *(M3: none and terminate in the engine core, in memory)* | M (none/terminate/error), S (rest) |
+| ENG-4 | Gateways: exclusive, parallel, inclusive, event-based *(M3: exclusive and parallel in the engine core, in memory)* | M (excl/par), S (incl/event) |
 | ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory)* | M (service/user/receive/none/BR), S (script/send) |
 | ENG-6 | Intermediate catch/throw events: timer, message, signal, link, error, escalation, conditional, compensation | M (timer/message), S (signal/link/escalation/compensation), C (conditional) |
 | ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |

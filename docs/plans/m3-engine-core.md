@@ -213,6 +213,17 @@ Tests:
 - an exclusive split before a parallel join reports `Stuck`; not while a task or an async boundary is open
 - terminate and cancel with open tasks, waiting joins, and paths that have not started yet
 
+Built in #87:
+- **Joins** (`core/joins.rs`): a parallel gateway with more than one incoming flow is a join. It has one `Kind::Join` row for each round that is not complete, so a join can have several rows. A token goes to the first round without its flow. An earlier round therefore has all flows of a later one, and the order of the rounds needs no field of its own: the round with the most arrivals is the first.
+- **History:** a join starts with the first token of a round and ends with the last one, with the ID of its row. **Deviation:** Camunda 7 has one activity instance for each token.
+- **Limits:** a round counts once towards `max_elements`. Towards `max_waiting`, every token that waits at a join counts, like a task or a boundary. The token that completes a round needs no room; the ones before it do, also if the same command completes the round. Each token counts as one row written. The row is copied once per command, and then counts with all its tokens.
+- **`Outcome::stuck`** is set when nothing but joins waits. It has each join once, with the flows that its first round needs. It is a result and not an error, so the command counts and its state is stored. Only `Cancel` can follow.
+- `Cause::DamagedJoin`: the arrivals in the state do not fit the process or each other. `ContinueAsync` checks the flow of an `asyncBefore` boundary, too. An instance with such a state can still be canceled.
+- **Terminate and `Cancel`** remove everything that waits, with its variables. `HistoryEvent::ElementCanceled` names tasks and joins, `BoundaryCanceled` async boundaries, whose ID no other step has. The outputs of canceled tasks do not run (ADR-0058); Camunda 7 runs them unless `skipOutputMappingOnCanceledActivities` is set (`PvmAtomicOperationDeleteCascadeFireActivityEnd`).
+- A terminate end event cancels everything else before it starts, and before its `asyncBefore` boundary, as in Camunda 7 (`BpmnParse`, `PvmAtomicOperationsTransitionInterruptFlowScope`). Until M5 brings subprocesses, that is the whole instance.
+- The steps of a cancellation, and `InstanceEnded` in the same command, do not count towards the bytes written, so that every instance can be canceled, also above a lowered limit (note in ADR-0059).
+- For M4: `element_instance.join_arrivals` has a place for the flows. It stores the BPMN IDs as text, while the core counts an index of 4 bytes for each: M4 has to decide whether to count the length of the IDs or to store something smaller. `ElementCanceled` ends the history row of the element, `BoundaryCanceled` has none; both delete the row in `Changes::elements`, and with a boundary its job. For M6: `Outcome::stuck` becomes the incident.
+
 ### Feature 8: scenarios and random processes (NFR-10)
 
 The fixture `order-m1a.bpmn` from start to end; random processes with random orders of commands.
