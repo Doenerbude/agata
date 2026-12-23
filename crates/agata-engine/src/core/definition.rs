@@ -2,10 +2,16 @@
 
 use std::collections::HashSet;
 
-use agata_model::model::{Behavior, BusinessRule, ElementIdx, FlowIdx};
+use agata_model::diagnostics::quote;
+use agata_model::model::{
+    Behavior, BusinessRule, Element, ElementIdx, FlowIdx, IoMapping, MapKey, MappingValue,
+    SequenceFlow,
+};
 use agata_model::{CompiledProcess, Diagnostic, Severity};
 
-use crate::expr::{CompiledExpressions, ExprOptions, compile_expressions};
+use crate::expr::{
+    CompiledExpressions, ExprOptions, compile_expressions, heap_block, load_expressions,
+};
 
 /// A process with its compiled expressions, checked once for all its instances.
 #[derive(Debug, Clone)]
@@ -16,22 +22,25 @@ pub struct Definition {
     start: ElementIdx,
     /// The elements with a condition on an outgoing flow.
     conditional: HashSet<ElementIdx>,
+    /// See [`Definition::memory`].
+    memory: usize,
 }
 
-/// Why a process cannot be executed at all.
+/// Why a process cannot be executed at all. The messages quote and shorten the
+/// IDs; the fields hold them as they are.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DefinitionError {
-    #[error("the process '{process}' needs exactly one start event")]
+    #[error("the process '{}' needs exactly one start event", quote(.process))]
     StartEvent { process: String },
-    #[error("element '{element}': a DMN decision cannot be executed yet")]
+    #[error("element '{}': a DMN decision cannot be executed yet", quote(.element))]
     Decision { element: String },
     /// The errors and warnings, at most `max_diagnostics` of
     /// [`ExprOptions`].
     #[error("the process has expressions with mistakes")]
     Expressions(Vec<Diagnostic>),
     /// Not possible for a process that comes from the parser.
-    #[error("the elements and flows of the process '{process}' do not fit together")]
+    #[error("the elements and flows of the process '{}' do not fit together", quote(.process))]
     Reference { process: String },
 }
 
@@ -51,43 +60,49 @@ impl Definition {
         process: CompiledProcess,
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
-        let name = || process.key.clone();
-        if !is_consistent(&process) {
-            return Err(DefinitionError::Reference { process: name() });
-        }
-        let mut starts = Vec::new();
-        for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-            match &element.behavior {
-                Behavior::StartEvent(_) => starts.push(idx),
-                Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => {
-                    return Err(DefinitionError::Decision {
-                        element: element.id.clone(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        let [start] = starts[..] else {
-            return Err(DefinitionError::StartEvent { process: name() });
-        };
+        let start = check(&process)?;
         let (expressions, diagnostics) = compile_expressions(&process, options);
         if diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err(DefinitionError::Expressions(diagnostics));
         }
+        let definition = Self::with(process, expressions, options.clone(), start);
+        Ok((definition, diagnostics))
+    }
+
+    /// A process that was deployed earlier, with the translation of each
+    /// expression from JUEL. Mistakes in expressions are only reported.
+    pub(super) fn load(
+        process: CompiledProcess,
+        translations: &[Option<String>],
+        options: ExprOptions,
+    ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
+        let start = check(&process)?;
+        let (expressions, diagnostics) = load_expressions(&process, translations, &options);
+        let definition = Self::with(process, expressions, options, start);
+        Ok((definition, diagnostics))
+    }
+
+    fn with(
+        process: CompiledProcess,
+        expressions: CompiledExpressions,
+        options: ExprOptions,
+        start: ElementIdx,
+    ) -> Self {
         let conditional = process
             .flows
             .iter()
             .filter(|flow| flow.condition.is_some())
             .map(|flow| flow.source)
             .collect();
-        let definition = Self {
+        let memory = size_of::<Self>() + process_heap(&process) + expressions.heap_size();
+        Self {
+            memory,
             process,
             expressions,
-            options: options.clone(),
+            options,
             start,
             conditional,
-        };
-        Ok((definition, diagnostics))
+        }
     }
 
     pub fn process(&self) -> &CompiledProcess {
@@ -103,6 +118,13 @@ impl Definition {
         &self.options
     }
 
+    /// About how many bytes the definition takes in memory, for a cache with a
+    /// limit. It can be far more than its stored form: a compiled expression is
+    /// larger than its text.
+    pub fn memory(&self) -> usize {
+        self.memory
+    }
+
     /// The start event.
     pub fn start(&self) -> ElementIdx {
         self.start
@@ -111,6 +133,30 @@ impl Definition {
     /// Whether an outgoing flow of the element has a condition.
     pub(super) fn has_conditions(&self, element: ElementIdx) -> bool {
         self.conditional.contains(&element)
+    }
+}
+
+/// Whether the process can be executed. Returns its start event.
+fn check(process: &CompiledProcess) -> Result<ElementIdx, DefinitionError> {
+    let name = || process.key.clone();
+    if !is_consistent(process) {
+        return Err(DefinitionError::Reference { process: name() });
+    }
+    let mut starts = Vec::new();
+    for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
+        match &element.behavior {
+            Behavior::StartEvent(_) => starts.push(idx),
+            Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => {
+                return Err(DefinitionError::Decision {
+                    element: element.id.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    match starts[..] {
+        [start] => Ok(start),
+        _ => Err(DefinitionError::StartEvent { process: name() }),
     }
 }
 
@@ -142,4 +188,82 @@ fn is_consistent(process: &CompiledProcess) -> bool {
     }
     // No flow is in two lists, so none is missing.
     incoming == process.flows.len() && outgoing == process.flows.len()
+}
+
+/// About how many bytes the process has on the heap, with unused capacity.
+fn process_heap(process: &CompiledProcess) -> usize {
+    // An entry of a lookup by ID, with the usual unused room of the map.
+    const ENTRY: usize = 48;
+
+    let name = |name: &Option<String>| name.as_ref().map_or(0, text_heap);
+    let of_element = |element: &Element| {
+        let IoMapping { inputs, outputs } = &element.io;
+        let of_behavior = match &element.behavior {
+            Behavior::UserTask(task) => {
+                list_heap(&task.candidate_users) + list_heap(&task.candidate_groups)
+            }
+            _ => 0,
+        };
+        // Its ID is also in the lookup.
+        ENTRY
+            + 2 * text_heap(&element.id)
+            + name(&element.name)
+            + list_heap(&element.incoming)
+            + list_heap(&element.outgoing)
+            + list_heap(inputs)
+            + list_heap(outputs)
+            + inputs
+                .iter()
+                .chain(outputs)
+                .map(|parameter| text_heap(&parameter.name) + mapping_heap(&parameter.value))
+                .sum::<usize>()
+            + list_heap(&element.properties)
+            + element
+                .properties
+                .iter()
+                .map(|(key, value)| text_heap(key) + text_heap(value))
+                .sum::<usize>()
+            + of_behavior
+    };
+    let of_flow = |flow: &SequenceFlow| ENTRY + 2 * text_heap(&flow.id) + name(&flow.name);
+    list_heap(&process.elements)
+        + list_heap(&process.flows)
+        + list_heap(&process.expressions)
+        + list_heap(&process.root)
+        + process.elements.iter().map(of_element).sum::<usize>()
+        + process.flows.iter().map(of_flow).sum::<usize>()
+        + process
+            .expressions
+            .iter()
+            .map(|expression| text_heap(&expression.source))
+            .sum::<usize>()
+}
+
+/// Recursive: a process with deeper values than the parser allows cannot be
+/// stored.
+fn mapping_heap(value: &MappingValue) -> usize {
+    match value {
+        MappingValue::Null | MappingValue::Expr(_) => 0,
+        MappingValue::List(items) => {
+            list_heap(items) + items.iter().map(mapping_heap).sum::<usize>()
+        }
+        MappingValue::Map(entries) => {
+            let of_entry = |(key, value): &(MapKey, MappingValue)| {
+                let key = match key {
+                    MapKey::Literal(text) => text_heap(text),
+                    MapKey::Expr(_) => 0,
+                };
+                key + mapping_heap(value)
+            };
+            list_heap(entries) + entries.iter().map(of_entry).sum::<usize>()
+        }
+    }
+}
+
+fn text_heap(text: &String) -> usize {
+    heap_block(text.capacity())
+}
+
+fn list_heap<T>(list: &Vec<T>) -> usize {
+    heap_block(list.capacity() * size_of::<T>())
 }

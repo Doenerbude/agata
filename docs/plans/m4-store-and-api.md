@@ -44,7 +44,7 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 
 - That is 5 round trips instead of about 12 with a statement per table. The definition is usually in the cache.
 - **One deadline:** a request has 10 s for steps 1 to 3 together; then `503 busy`. A command that has started to compute is finished, also if the client hangs up. A job is put back instead.
-- An error of the core rolls everything back. The client gets it; a job counts it as a failed attempt.
+- An error of the core rolls everything back. The client gets it; a job counts it as a failed attempt. The exception is `NotCompiled` (feature 6).
 - If the connection breaks during `COMMIT`, the result is unknown. Nothing is repeated, and the client gets `503 unknown-result`; an idempotency key makes repeating safe.
 - **Lock order:** instance first, then its tasks and jobs. Fetching and acquiring lock only those rows, with `SKIP LOCKED`, and never wait for an instance.
 - Only the engine creates IDs of instances (UUIDv7). No API and no library function accepts one, so an ID is never used twice.
@@ -52,9 +52,16 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 ### 2.3 Definitions (ADR-0063)
 
 - `process_definition.compiled` is authoritative: the `CompiledProcess`, the FEEL text of each translated JUEL expression, and the default time zone at the deployment, as JSON. The XML stays in `resource`, for the diagram and for deploying it again.
+- The document is written with the names of the model types: `camelCase`, enums tagged with the name of their variant, defaults left out. One element and one expression:
+  ```json
+  {"id": "Task_1", "behavior": {"userTask": {"assignee": 0}}, "async": {"before": true}, "offset": 194, "line": 2}
+  {"dialect": "juel", "source": "${user}", "translation": "user", "owner": {"element": 1}, "offset": 234, "line": 2, "column": 108}
+  ```
+  Expressions, elements and flows are named by their position in their lists. The lookups by ID and the incoming and outgoing flows are not stored, because loading makes them again.
 - `compiled_format` is the oldest format that a reader must know. A definition gets a higher number only if it uses something new. Jobs have a copy, so older nodes leave them alone.
-- An expression that a newer version refuses does not stop the definition: only evaluating it is an error.
-- The cache keeps definitions up to 64 MiB of stored bytes per node, and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
+- An expression that a newer version refuses does not stop the definition: only evaluating it is an error, `NotCompiled`. The deployment refuses such expressions, so this always means "this node cannot", never "the model is wrong".
+- A deployment refuses inclusive and event-based gateways. The parser already does, and they have no stored form. Support for them needs format 2.
+- The cache keeps definitions up to 64 MiB of estimated memory per node (`Definition::memory`), and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
 - A deployment is all or nothing, and expressions share the limits of their document (`compile_processes`, ADR-0046). A file without an executable process, or one key twice, is an error. Deployments run one after another per schema; waiting ones hold no connection.
 
 ### 2.4 Schema changes
@@ -109,6 +116,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
 | Loaded variables, answers with variables included | 64 MiB | wait, within the deadline |
 | Requests being read | 32 MiB | `503` |
+| Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls | 1,000 | `503` with `Retry-After` |
 
 | Other limit | Default | Exceeded |
@@ -193,6 +201,8 @@ Each feature is one issue and one pull request. The bullets are the tests that i
 - a stored translation is used even if the translator would now give another one; the zone of the node does not matter
 - an expression that no longer compiles fails only when it is evaluated
 
+Measured without a database on 2 shared cores: the order process of the tests takes 4.5 KB, and storing or loading it about 0.05 ms. A process with 1,000 user tasks and 2,000 expressions takes 0.5 MB, 6 ms to store and 8 ms to load. A loaded definition takes about three to five times its stored size in memory, so the cache of 64 MiB has room for thousands of normal definitions.
+
 ### Feature 3: variables (ADR-0065)
 The stored form, the JSON of clients (reading moves from `agata feel` to the engine), the limit per instance in the core.
 - every type alone and nested, up to the depth limit; order of keys; keys named like a tag
@@ -213,7 +223,10 @@ The migration of section 2.4; loading, and the combined statement for changes. L
 - several files and processes; one with an error stores nothing and reports every diagnostic; limits for a whole document
 - no executable process, the same key twice, a file that is no BPMN, a DMN decision, an async boundary
 - 50 deployments of one key at once give the versions 1 to 50, and other requests still get a connection
-- the cache: loaded once under load, its limit, a definition larger than the cache
+- the cache: loaded once under load, its limit in estimated memory, a definition larger than the cache (used, but not kept)
+- an inclusive or event-based gateway, also from a parser that would accept it
+- a stored definition with an expression that this node cannot compile: it is loaded and cached, and the log names the definition and the element once
+- a stored definition that cannot be loaded, also because of an unknown time zone: other definitions still work
 
 ### Feature 6: command shell and first measurement (ADR-0064, NFR-1, NFR-3)
 Start, complete both kinds of tasks, cancel.
@@ -221,6 +234,7 @@ Start, complete both kinds of tasks, cancel.
 - **a command that waited for another one sees the variables that it wrote**
 - a locked instance: others go on, no connection is held, `busy` after the deadline
 - slow commands in all computing slots, and large instances above the memory budget: reads and health checks still answer
+- `NotCompiled` means that this node cannot evaluate an expression: everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause of up to 1 min and without a failed attempt, so another node can take it. It keeps the reason as its error. If no node could run it for a day, it gets `retries = 0`, like after its last attempt, and can be started again. The log names the definition and the element. All other errors of expressions are errors of the model or its data
 - a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
 - **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
 

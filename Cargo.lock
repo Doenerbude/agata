@@ -11,6 +11,8 @@ dependencies = [
  "agata-store-pg",
  "jiff",
  "proptest",
+ "serde",
+ "serde_json",
  "sqlx",
  "thiserror",
  "tracing",

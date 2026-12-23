@@ -780,6 +780,18 @@ impl fmt::Display for DateTime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultZone(Zone);
 
+/// The text that [`FromStr`] reads.
+impl fmt::Display for DefaultZone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            // `from_str` never makes a local one.
+            Zone::Local => Ok(()),
+            Zone::Offset(offset) => write_offset(f, *offset),
+            Zone::Named { zone, .. } => f.write_str(zone.iana_name().unwrap_or_default()),
+        }
+    }
+}
+
 /// UTC (ADR-0035).
 impl Default for DefaultZone {
     fn default() -> Self {
@@ -1624,6 +1636,18 @@ mod tests {
     #[test]
     fn the_default_zone_is_utc() {
         assert_eq!(DefaultZone::default(), "Z".parse().unwrap());
+        // A stored definition has this text (ADR-0063).
+        for text in [
+            "Z",
+            "+05:30",
+            "-00:01",
+            "+01:02:03",
+            "Etc/UTC",
+            "Europe/Berlin",
+        ] {
+            prints::<DefaultZone>(text, text);
+        }
+        prints::<DefaultZone>("+00:00", "Z");
     }
 
     fn now(seconds: i64, nanoseconds: i32, zone: &str) -> Result<Now, TemporalError> {

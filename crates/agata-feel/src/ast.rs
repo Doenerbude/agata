@@ -17,6 +17,115 @@ pub(crate) struct Node {
     pub(crate) span: Span,
 }
 
+/// Bytes of a block on the heap, with the bookkeeping of a common allocator on
+/// 64-bit systems.
+fn block(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes.saturating_add(8).next_multiple_of(16).max(32)
+}
+
+/// A shared text, with its two counters.
+fn text(text: &str) -> usize {
+    block(2 * size_of::<usize>() + text.len())
+}
+
+fn boxed<T>(content: usize) -> usize {
+    block(size_of::<T>()) + content
+}
+
+/// A vector without unused capacity.
+fn items<T>(items: &[T], heap: impl Fn(&T) -> usize) -> usize {
+    block(size_of_val(items)) + items.iter().map(heap).sum::<usize>()
+}
+
+impl Node {
+    /// About how many bytes the node has on the heap. Recursive, as the height
+    /// of the tree is limited.
+    pub(crate) fn heap(&self) -> usize {
+        let node = Self::heap;
+        match &self.kind {
+            NodeKind::Literal(value) => match value {
+                Value::String(string) => text(string),
+                // Its digits. No literal has more than 34.
+                Value::Number(_) => block(2 * size_of::<u64>()),
+                Value::Null
+                | Value::Boolean(_)
+                | Value::Date(_)
+                | Value::Time(_)
+                | Value::DateTime(_)
+                | Value::DaysTimeDuration(_)
+                | Value::YearsMonthsDuration(_) => 0,
+                // The parser makes none of them.
+                Value::List(_) | Value::Context(_) | Value::Range(_) => {
+                    usize::try_from(value.weight()).unwrap_or(usize::MAX)
+                }
+            },
+            NodeKind::Variable(name) => text(name),
+            NodeKind::Call(_, nodes)
+            | NodeKind::List(nodes)
+            | NodeKind::And(nodes)
+            | NodeKind::Or(nodes) => items(nodes, node),
+            NodeKind::Path(base, selectors) => {
+                boxed::<Self>(base.heap())
+                    + items(selectors, |selector| match selector {
+                        Selector::Key(key) => text(key),
+                        Selector::Filter(filter) => boxed::<Self>(filter.heap()),
+                    })
+            }
+            NodeKind::InstanceOf(value, of) => boxed::<Self>(value.heap()) + type_heap(of),
+            NodeKind::Context(entries) => items(entries, |(key, value)| text(key) + value.heap()),
+            NodeKind::Range(range) => {
+                let bound = |bound: &BoundNode| match bound {
+                    BoundNode::Unbounded => 0,
+                    BoundNode::Included(node) | BoundNode::Excluded(node) => node.heap(),
+                };
+                boxed::<RangeNode>(bound(&range.start) + bound(&range.end))
+            }
+            NodeKind::Negate(value) | NodeKind::Not(value) => boxed::<Self>(value.heap()),
+            NodeKind::Arithmetic(first, rest) => {
+                boxed::<Self>(first.heap()) + items(rest, |(_, node)| node.heap())
+            }
+            NodeKind::Compare(_, sides) => boxed::<(Self, Self)>(sides.0.heap() + sides.1.heap()),
+            NodeKind::Between(parts) | NodeKind::If(parts) => {
+                let (a, b, c) = &**parts;
+                boxed::<(Self, Self, Self)>(a.heap() + b.heap() + c.heap())
+            }
+            NodeKind::In(value, tests) => {
+                boxed::<Self>(value.heap())
+                    + items(tests, |test| match test {
+                        Test::Compare(_, node) | Test::Matches(node) => node.heap(),
+                    })
+            }
+            NodeKind::For(over) | NodeKind::Quantified { over, .. } => {
+                let iterations = items(&over.iterations, |iteration| {
+                    text(&iteration.name)
+                        + match &iteration.domain {
+                            Domain::Of(node) => node.heap(),
+                            Domain::Between(ends) => {
+                                boxed::<(Self, Self)>(ends.0.heap() + ends.1.heap())
+                            }
+                        }
+                });
+                boxed::<Loop>(iterations + over.body.heap())
+            }
+        }
+    }
+}
+
+fn type_heap(of: &Type) -> usize {
+    match of {
+        Type::Any | Type::Simple(_) | Type::Null | Type::Function => 0,
+        Type::List(part) | Type::Range(part) => part
+            .as_ref()
+            .map_or(0, |part| boxed::<Type>(type_heap(part))),
+        Type::Context(entries) => entries.as_ref().map_or(0, |entries| {
+            items(entries, |(key, part)| text(key) + type_heap(part))
+        }),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum NodeKind {
     Literal(Value),
