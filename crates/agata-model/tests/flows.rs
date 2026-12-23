@@ -541,3 +541,164 @@ fn condition_on_event_outgoing_is_kept() {
     assert!(p.warnings.is_empty(), "{:#?}", p.warnings);
     assert_eq!(p.processes[0].flows[0].condition, Some(ExprId(0)));
 }
+
+/// A process with one flow `F` that has `attributes` and `content`.
+fn one_flow(attributes: &str, content: &str) -> String {
+    process(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="E"{attributes}>{content}</bpmn:sequenceFlow>"#
+    ))
+}
+
+/// DEP-3: everything in a flow that is not read is an error.
+#[test]
+fn unexpected_content_of_a_flow_is_an_error() {
+    let condition = "<bpmn:conditionExpression>a</bpmn:conditionExpression>";
+    let second = r#"<bpmn:conditionExpression id="C2">b</bpmn:conditionExpression>"#;
+    for (content, at) in [
+        (
+            "<conditionExpression>a</conditionExpression>".to_owned(),
+            "<conditionE",
+        ),
+        (
+            r#"<x:conditionExpression xmlns:x="urn:x">a</x:conditionExpression>"#.to_owned(),
+            "<x:cond",
+        ),
+        (
+            "<camunda:conditionExpression>a</camunda:conditionExpression>".to_owned(),
+            "<camunda:cond",
+        ),
+        (
+            "<bpmn:conditionExpresion>a</bpmn:conditionExpresion>".to_owned(),
+            "<bpmn:cond",
+        ),
+        (
+            "<bpmn:incoming>S</bpmn:incoming>".to_owned(),
+            "<bpmn:incoming",
+        ),
+        ("<camunda:executionListener/>".to_owned(), "<camunda:exec"),
+        ("<other/>".to_owned(), "<other"),
+        (
+            format!("{condition}{second}"),
+            r#"<bpmn:conditionExpression id="C2""#,
+        ),
+        ("\n  ${a}\n".to_owned(), "${a}"),
+        (format!("{condition}<![CDATA[b]]>"), "b]]>"),
+    ] {
+        assert_only_error_at(&one_flow("", &content), Code::UnsupportedElement, "F", at);
+    }
+}
+
+/// DEP-3: an expression has no child elements that are not read.
+#[test]
+fn unexpected_content_of_a_condition_is_an_error() {
+    for child in [
+        "<b/>",
+        "<bpmn:text>and b</bpmn:text>",
+        r#"<x:b xmlns:x="urn:x">and b</x:b>"#,
+        "<camunda:script>b</camunda:script>",
+    ] {
+        let xml = one_flow(
+            "",
+            &format!("<bpmn:conditionExpression>a{child}</bpmn:conditionExpression>"),
+        );
+        assert_only_error_at(&xml, Code::UnsupportedElement, "F", child);
+    }
+}
+
+/// DEP-3: what the BPMN schema allows in a flow has no diagnostics.
+#[test]
+fn schema_content_of_a_flow_is_accepted() {
+    let xml = one_flow(
+        r#" name="n" isImmediate="true" xmlns:m="urn:m" m:color="red""#,
+        r#"
+<bpmn:documentation>d</bpmn:documentation>
+<bpmn:extensionElements><m:x/><camunda:properties><camunda:property name="a" value="b"/></camunda:properties></bpmn:extensionElements>
+<bpmn:auditing/><bpmn:monitoring/><bpmn:categoryValueRef>C</bpmn:categoryValueRef>
+<!-- c --><m:note>n</m:note>
+<bpmn:conditionExpression id="C" evaluatesToTypeRef="x" m:y="z"><bpmn:documentation>d</bpmn:documentation>a<!-- c --> = 1<bpmn:extensionElements><m:x/></bpmn:extensionElements></bpmn:conditionExpression>"#,
+    );
+    let p = ok(&xml);
+    assert!(p.warnings.is_empty(), "{:#?}", p.warnings);
+    assert_eq!(p.processes[0].expressions[0].source, "a = 1");
+}
+
+/// DEP-3: attributes that BPMN does not know on a flow or its condition.
+#[test]
+fn unexpected_attributes_of_a_flow_are_errors() {
+    for attribute in [
+        r#"conditionExpression="a""#,
+        r#"sourceref="S""#,
+        r#"bpmn:name="a""#,
+    ] {
+        let xml = one_flow(&format!(" {attribute}"), "");
+        assert_only_error_at(&xml, Code::InvalidAttribute, "F", attribute);
+    }
+    for attribute in [
+        r#"Language="juel""#,
+        r#"bpmn:language="juel""#,
+        r#"type="x""#,
+    ] {
+        let xml = one_flow(
+            "",
+            &format!("<bpmn:conditionExpression {attribute}>a</bpmn:conditionExpression>"),
+        );
+        assert_only_error_at(&xml, Code::InvalidAttribute, "F", attribute);
+    }
+}
+
+/// ADR-0024 point 4: extensions of a flow are reported as on flow nodes.
+#[test]
+fn extensions_of_a_flow_are_reported() {
+    let p = ok(one_flow(
+        r#" camunda:async="true""#,
+        r#"<bpmn:extensionElements><camunda:executionListener event="take"/><camunda:odd/></bpmn:extensionElements><bpmn:conditionExpression camunda:language="juel">a</bpmn:conditionExpression>"#,
+    ));
+    let got: Vec<_> = p
+        .warnings
+        .iter()
+        .map(|d| (d.code, d.element_id.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Code::UnknownExtension, Some("F")),
+            (Code::IgnoredExtension, Some("F")),
+            (Code::UnknownExtension, Some("F")),
+            (Code::UnknownExtension, Some("F")),
+        ]
+    );
+}
+
+/// DEP-3: the content is checked although a reference of the flow is wrong.
+#[test]
+fn content_of_an_unresolved_flow_is_checked() {
+    let res = parse(process(
+        r#"<bpmn:startEvent id="S"/><bpmn:sequenceFlow id="F" sourceRef="S" targetRef="Nope"><other/></bpmn:sequenceFlow>"#,
+    ));
+    assert_diag(&res, Code::UnresolvedReference, Some("F"));
+    assert_diag(&res, Code::UnsupportedElement, Some("F"));
+}
+
+/// ENG-4: the warning names the flow and what happens to the ones after it.
+#[test]
+fn warning_for_a_gateway_flow_without_condition_says_what_happens() {
+    let p = ok(process(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:exclusiveGateway id="X"/><bpmn:endEvent id="E"/>{}{}{}{}"#,
+        flow("F0", "S", "X"),
+        cond_flow("F1", "X", "E", "a"),
+        flow("F2", "X", "E"),
+        cond_flow("F3", "X", "E", "b"),
+    )));
+    let [d] = p.warnings.as_slice() else {
+        panic!("{:#?}", p.warnings);
+    };
+    assert_eq!(d.code, Code::ExclusiveGatewayFlows);
+    for part in [
+        "'F2'",
+        "no flow before it matches",
+        "after it are never evaluated",
+    ] {
+        assert!(d.message.contains(part), "{d}");
+    }
+}

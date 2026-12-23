@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 
 use roxmltree::{Children, Node};
 
+use super::content::{is_foreign, reject_child};
 use super::process::Context;
 use super::tasks::{Content, Tc};
 use super::{Sink, text_of};
@@ -88,39 +89,53 @@ pub(super) fn compile(
                     vendor,
                 );
             }
-            "connector" | "script" => {
-                let name = child.tag_name().name();
-                let at = child.range().start;
-                tc.error_at(
-                    Code::UnsupportedElement,
-                    format!("<{}> is not supported", quote(name)),
-                    at,
-                );
-            }
-            "formData"
-            | "taskListener"
-            | "executionListener"
-            | "field"
-            | "errorEventDefinition" => {
-                let name = child.tag_name().name();
-                let at = child.range().start;
-                tc.warning(
-                    Code::IgnoredExtension,
-                    format!("<{}> is not executed and is ignored", quote(name)),
-                    at,
-                );
-            }
-            name => {
-                let at = child.range().start;
-                tc.warning(
-                    Code::UnknownExtension,
-                    format!("<{}> is unknown and is ignored", quote(name)),
-                    at,
-                );
-            }
+            _ => report_extension(tc.sink, tc.node.attribute("id"), child),
         }
     }
     out
+}
+
+/// Reports what is in the `extensionElements` of a sequence flow or its
+/// condition. The engine reads nothing there; `properties` are data for other
+/// tools.
+pub(super) fn report_unread(sink: &mut Sink, id: Option<&str>, container: Node<'_, '_>) {
+    for child in container.children().filter(|n| n.is_element()) {
+        if vendor_of(child).is_none() {
+            if !is_foreign(child, &[]) {
+                reject_child(sink, id, child);
+            }
+        } else if child.tag_name().name() != "properties" {
+            report_extension(sink, id, child);
+        }
+    }
+}
+
+/// Reports a vendor extension that is not read (ADR-0024 point 4).
+fn report_extension(sink: &mut Sink, id: Option<&str>, node: Node<'_, '_>) {
+    let name = quote(node.tag_name().name());
+    let at = node.range().start;
+    match node.tag_name().name() {
+        "connector" | "script" => sink.error(
+            Code::UnsupportedElement,
+            format!("<{name}> is not supported"),
+            id,
+            at,
+        ),
+        "formData" | "taskListener" | "executionListener" | "field" | "errorEventDefinition" => {
+            sink.warning(
+                Code::IgnoredExtension,
+                format!("<{name}> is not executed and is ignored"),
+                id,
+                at,
+            );
+        }
+        _ => sink.warning(
+            Code::UnknownExtension,
+            format!("<{name}> is unknown and is ignored"),
+            id,
+            at,
+        ),
+    }
 }
 
 /// Which I/O parameters an element allows: (input, output).

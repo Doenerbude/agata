@@ -3,16 +3,61 @@
 
 use roxmltree::Node;
 
+use super::content::{
+    check_attributes, expression_text, is_bpmn, is_foreign, reject_child, reject_text,
+};
+use super::extensions::report_unread;
 use super::nodes::Graph;
 use super::process::{Context, NewExpression, add_expression};
-use super::{Sink, text_of, to_u32};
+use super::{Sink, to_u32};
 use crate::diagnostics::{Code, quote};
 use crate::expr::{ExprId, Owner, classify_condition};
 use crate::ext::vendor_attr;
 use crate::model::{Behavior, CompiledProcess, FlowIdx, GatewayKind, SequenceFlow};
-use crate::ns;
 
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+const CONDITION: &str = "conditionExpression";
+const FLOW_ATTRS: &[&str] = &["id", "name", "sourceRef", "targetRef", "isImmediate"];
+const CONDITION_ATTRS: &[&str] = &["id", "language", "evaluatesToTypeRef"];
+
+/// Elements of a flow that have no effect, also not in Camunda 7.
+const NO_EFFECT: &[&str] = &[
+    "documentation",
+    "auditing",
+    "monitoring",
+    "categoryValueRef",
+];
+
+/// Checks the attributes and the content of a flow and returns its condition.
+/// A condition in a wrong namespace is reported and still returned, so that no
+/// rule reports it as missing.
+fn check_flow<'a, 'i>(node: Node<'a, 'i>, id: &str, sink: &mut Sink) -> Option<Node<'a, 'i>> {
+    check_attributes(sink, Some(id), node, FLOW_ATTRS, &[]);
+    reject_text(sink, Some(id), node);
+    let mut condition: Option<Node<'a, 'i>> = None;
+    for child in node.children().filter(|n| n.is_element()) {
+        if child.tag_name().name() == CONDITION {
+            if !is_bpmn(child, CONDITION) {
+                reject_child(sink, Some(id), child);
+            } else if let Some(first) = condition {
+                sink.error_related(
+                    Code::UnsupportedElement,
+                    "the sequence flow has more than one <conditionExpression>".into(),
+                    Some(id),
+                    child.range().start,
+                    first.range().start,
+                );
+            }
+            condition.get_or_insert(child);
+        } else if is_bpmn(child, "extensionElements") {
+            report_unread(sink, Some(id), child);
+        } else if !NO_EFFECT.iter().any(|name| is_bpmn(child, name)) && !is_foreign(child, &[]) {
+            reject_child(sink, Some(id), child);
+        }
+    }
+    condition
+}
 
 pub(super) fn compile_flows<'a>(
     graph: &Graph<'a, '_>,
@@ -25,6 +70,7 @@ pub(super) fn compile_flows<'a>(
     for &node in &graph.flow_nodes {
         let id = node.attribute("id").unwrap_or_default();
         let at = node.range().start;
+        let condition = check_flow(node, id, sink);
         let mut endpoint = |attr: &str| -> Option<Option<crate::model::ElementIdx>> {
             let Some(reference) = node.attribute(attr) else {
                 sink.error(
@@ -70,10 +116,7 @@ pub(super) fn compile_flows<'a>(
         process.flow_by_id.insert(id.to_owned(), idx);
         process.elements[source.0 as usize].outgoing.push(idx);
         process.elements[target.0 as usize].incoming.push(idx);
-        condition_nodes.push(
-            node.children()
-                .find(|n| n.is_element() && is_bpmn(*n, "conditionExpression")),
-        );
+        condition_nodes.push(condition);
     }
 
     // Pass 2: `default` attributes.
@@ -180,15 +223,21 @@ pub(super) fn compile_flows<'a>(
                         }
                     }
                     (flows, None) => {
-                        let unconditioned = flows.iter().filter(|f| !has_condition(f)).count();
-                        if unconditioned > 1 {
+                        let mut unconditioned = flows.iter().filter(|f| !has_condition(f));
+                        let first = unconditioned.next();
+                        if unconditioned.next().is_some() {
                             err(
                                 "more than one outgoing flow has no condition and there is no default flow",
                             );
-                        } else if unconditioned == 1 {
+                        } else if let Some(flow) = first {
                             sink.warning(
                                 Code::ExclusiveGatewayFlows,
-                                "one outgoing flow has no condition and acts as the default".into(),
+                                format!(
+                                    "the outgoing flow '{}' has no condition and is not the default flow: \
+                                     it is taken if no flow before it matches, and the conditions of \
+                                     the flows after it are never evaluated",
+                                    quote(&process.flows[flow.0 as usize].id)
+                                ),
                                 Some(id),
                                 at,
                             );
@@ -210,10 +259,6 @@ fn no_outgoing(sink: &mut Sink, id: &str, at: usize) {
     );
 }
 
-fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
-    node.tag_name().namespace() == Some(ns::BPMN) && node.tag_name().name() == local
-}
-
 /// Compiles a `conditionExpression` (ADR-0023, rules 1-3).
 fn compile_condition(
     cond: Node<'_, '_>,
@@ -224,6 +269,8 @@ fn compile_condition(
     process: &mut CompiledProcess,
 ) -> Option<ExprId> {
     let at = cond.range().start;
+    check_attributes(sink, Some(flow_id), cond, CONDITION_ATTRS, &["resource"]);
+    let (text, first) = expression_text(sink, Some(flow_id), cond);
     let mut invalid = |code: Code, message: String| {
         sink.error(code, message, Some(flow_id), at);
         None
@@ -246,7 +293,6 @@ fn compile_condition(
             "a condition with camunda:resource is not supported".into(),
         );
     }
-    let (text, first) = text_of(cond);
     let (dialect, source, skip) =
         match classify_condition(&text, cond.attribute("language"), ctx.limits.max_expr_len) {
             Ok(v) => v,
