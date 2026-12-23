@@ -16,7 +16,7 @@ One command has these limits. All are configurable, and exceeding one is an erro
 |---|---|
 | Elements entered | 10,000 |
 | FEEL steps of all expressions together | 5,000,000 |
-| Bytes written to variables, with at least 64 per write | 64 MiB |
+| Bytes written to variables, fields of tasks and the history, warnings included, with at least 64 per entry | 64 MiB |
 | Waiting elements in one instance | 10,000 |
 
 Literal values in mappings count as writes, too. The limits for a single expression (ADR-0037) and a single value (ADR-0048) still apply.
