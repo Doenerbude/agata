@@ -232,6 +232,15 @@ Scope: the JUEL parser, the translator, composite text, `strict_expressions`, th
 
 The translator (#72) includes the JUEL mode in the evaluator (ADR-0053).
 
+Built in #72, in `agata_feel::juel`:
+- `translate` gives the FEEL text, the compiled expression and whether values are put into text (for `juel-text-format`). Otherwise it gives the first reason in the source, with its kind and byte range.
+- The FEEL text has only the parentheses that FEEL needs. A property test checks that random trees keep their structure.
+- `a ? b : now()` is not translated, because Camunda 7 reads a function `b:now`. `a ? b : (now())` works.
+- Positions beyond 32 bits are not translated, because Java cuts them off.
+- Among the measured expressions of the longest allowed size, translating takes at most about 35 ms and evaluating about 70 ms (release build, 2 cores).
+
+Left for #73: the connection to models and the engine, `strict_expressions` and the diagnostics.
+
 Tests:
 - the result pairs of juel-table.md
 - one test per row of the ADR-0039 table, and one per untranslatable construct
