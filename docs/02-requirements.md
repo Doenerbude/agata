@@ -52,7 +52,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
 | ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(M1a: model; M3: wait states in the engine core, in memory)* | M |
 | ENG-11 | Compensation and cancel semantics | C |
-| ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2 features 1–2: FEEL core, dates and durations)* | M (FEEL), S (JS), C (WASM) |
+| ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2: FEEL and the translation of JUEL)* | M (FEEL), S (JS), C (WASM) |
 | ENG-21 | Camunda JUEL compatibility: translate the common JUEL patterns (`${var}`, comparisons, boolean logic, method-free expressions) to FEEL at deploy time, warn on the rest | S |
 | ENG-13 | Input/output variable mappings per activity *(M1a: model; M3: applied in the engine core, in memory)* | M |
 | ENG-14 | Execution listeners and task listeners, modeled as hooks that emit events or webhooks rather than running code | S |
@@ -115,7 +115,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ID | Req | Prio |
 |---|---|---|
 | DMN-1 | Decision tables with all standard hit policies (UNIQUE, FIRST, PRIORITY, ANY, COLLECT + aggregators, RULE ORDER, OUTPUT ORDER) | M |
-| DMN-2 | FEEL (DMN 1.3 level), as a standalone Rust crate *(M2 features 1–2: core language, dates and durations; see `docs/plans/m2-feel.md`)* | M |
+| DMN-2 | FEEL (DMN 1.3 level), as a standalone Rust crate *(M2: `agata-feel`; see `docs/plans/m2-feel.md`)* | M |
 | DMN-3 | DRG / required decisions, literal expressions | S |
 | DMN-4 | Evaluate decisions standalone through the API | M |
 | DMN-5 | Decision history (inputs, outputs, matched rules) | S |
@@ -220,12 +220,12 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | NFR-7 | **Security**: TLS, no secrets in logs, OWASP ASVS L2 for the web app, SBOM per release, `cargo audit`/`cargo deny` in CI | M |
 | NFR-8 | **Deployment**: single binary, Docker image, Helm chart, docker-compose for local dev | M (binary/docker), S (Helm) |
 | NFR-9 | **Configuration**: TOML file plus env vars (12-factor) | M |
-| NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports | S |
+| NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports *(M3: the engine core runs with a given clock and given IDs; no public harness yet)* | S |
 | NFR-11 | **Quality**: engine test coverage ≥ 80 %. A BPMN conformance test suite (e.g. based on the BPMN MIWG models) | S |
 | NFR-12 | **Documentation**: user guide, API reference (OpenAPI), migration guide from Camunda 7 / Operaton | M |
 | NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions *(M1a: the parser reports unsupported elements, Java delegates and JUEL as diagnostics; the command is not built yet)* | S |
 | NFR-13 | **License**: Apache 2.0 | M |
-| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 features 1–2 (FEEL)* | M |
+| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 (FEEL)* | M |
 
 ---
 

@@ -10,6 +10,7 @@ dependencies = [
  "agata-model",
  "agata-store-pg",
  "jiff",
+ "proptest",
  "sqlx",
  "thiserror",
  "tracing",
