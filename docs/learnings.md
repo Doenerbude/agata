@@ -13,9 +13,12 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`topic = ANY($1) … ORDER BY priority DESC, created_at LIMIT n` sorts all matching rows** although `(topic, priority DESC, created_at)` is indexed (PostgreSQL 17). `unnest($1) CROSS JOIN LATERAL (… LIMIT n)` reads only `n` entries per topic.
 - **One statement that locks a row (`FOR UPDATE`) and joins others can return the new row with old joined rows** if it had to wait: it sees the data from its start. Lock first, load in a second statement (`READ COMMITTED`).
 - **`UNNEST` flattens arrays of arrays.** Pass `jsonb[]` for array columns and convert each row, with `ORDINALITY` if the order matters. **`jsonb` has no `-0.0`**, it becomes `0.0`.
+- **`CREATE SCHEMA IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` fail if two sessions run them at once** (`duplicate key value violates unique constraint "pg_namespace_nspname_index"`). Take an advisory lock first.
+- **Settings in the connection options (`-c name=value`) win over `ALTER DATABASE … SET` and `ALTER ROLE … SET`.** An unknown name ends the connection, such as `transaction_timeout` before PostgreSQL 17.
 
 ## Libraries
 
+- **jiff-sqlx: nanoseconds are cut off towards the year 2000**, so earlier times move forward by up to 1 µs. Bind `agata_store_pg::timestamptz(…)`, which always rounds down.
 - **jiff: many constructors and operators panic outside their range**, for example `Span::months`, `SignedDuration::from_hours` and `+`. For input from outside, use the `try_*` and `checked_*` variants.
 - **jiff: two `TimeZone` operations are slow in a loop.** Looking for transitions (`preceding`) and `==` between different zones read the zone data. Compute the first once, and compare the names before using `==`.
 - **bigdecimal: `/` computes a quotient that does not end digit by digit to 100 digits**, which takes about 30 µs. Dividing scaled integers (`number/sum.rs`) gives the same 34 digits in about 3 µs.

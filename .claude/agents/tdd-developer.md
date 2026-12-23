@@ -20,7 +20,7 @@ Never write production code without a failing test that requires it. Never weake
 ## Where tests go
 - Pure logic (model, FEEL, engine core): unit tests in the same file (`#[cfg(test)]`) or `tests/` of the crate. Use `ManualClock` and fixed IDs; no I/O.
 - BPMN behavior: prefer small `.bpmn` fixtures under `crates/<crate>/tests/fixtures/`, one per behavior.
-- PostgreSQL code: integration tests marked `#[ignore = "needs postgres"]` unless a DB is available via `AGATA_TEST_DATABASE_URL`. Start one with `docker compose -f deploy/docker-compose.yml up -d postgres`.
+- PostgreSQL code: integration tests in files `pg_*.rs`, marked `#[ignore = "needs PostgreSQL"]`, with a schema per test (`with_schema` in `crates/agata-store-pg/tests/common/mod.rs`). Run them with `scripts/test-pg.sh` (`CONTRIBUTING.md`).
 - Frontend: Vitest + Testing Library (add them if missing; ask before adding other test frameworks).
 
 ## Rules

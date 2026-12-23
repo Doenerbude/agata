@@ -62,7 +62,7 @@ Be skeptical; do not just trust the green tests of Stage 2.
 
 - **Run the full suite**, without a filter: `cargo test --workspace --locked`. Also `cd web && npm run build` if `web/` changed, and `cargo deny check && cargo audit` if dependencies changed.
 - Use the feature for real: start the engine and drive the flow with `curl`, or run the parser or evaluator on a real model. If a UI could not be checked, say so instead of claiming that it works.
-- If migrations, SQL or locking changed, check against a real PostgreSQL (`docker compose -f deploy/docker-compose.yml up -d postgres`), including the ignored tests that need it.
+- If migrations, SQL or locking changed, run the tests with a real PostgreSQL: `scripts/test-pg.sh`, with `AGATA_TEST_DATABASE_URL` set to a database only for tests (`CONTRIBUTING.md`).
 - Try to break it: bad input, empty states, limits, concurrent access, the unhappy paths the issue does not mention.
 
 If something fails, fix it (back through red and green) and note the fix in the same comment. Do not hand known-broken work to the Reviewer.

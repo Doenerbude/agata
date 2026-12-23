@@ -21,6 +21,8 @@ pub use agata_feel as feel;
 /// The model crate, whose types are part of this API.
 pub use agata_model as model;
 
+use std::fmt;
+
 use agata_store_pg::{Pool, StoreConfig, StoreError};
 
 pub use clock::{Clock, SystemClock};
@@ -33,7 +35,7 @@ pub enum EngineError {
     Db(#[from] sqlx::Error),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub database_url: String,
     /// PostgreSQL schema holding all Agata tables (ADO-9).
@@ -43,6 +45,25 @@ pub struct EngineConfig {
     pub auto_migrate: bool,
     /// Name of this node, used as lock owner. Defaults to a random id.
     pub node_id: Option<String>,
+}
+
+/// Leaves out the database URL.
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            database_url: _,
+            schema,
+            max_connections,
+            auto_migrate,
+            node_id,
+        } = self;
+        f.debug_struct("EngineConfig")
+            .field("schema", schema)
+            .field("max_connections", max_connections)
+            .field("auto_migrate", auto_migrate)
+            .field("node_id", node_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for EngineConfig {
@@ -72,10 +93,10 @@ impl Engine {
             schema: cfg.schema.clone(),
             max_connections: cfg.max_connections,
         };
-        let pool = agata_store_pg::connect(&store).await?;
         if cfg.auto_migrate {
-            agata_store_pg::migrate(&pool, &cfg.schema).await?;
+            agata_store_pg::migrate(&store).await?;
         }
+        let pool = agata_store_pg::connect(&store).await?;
         let node_id = cfg
             .node_id
             .unwrap_or_else(|| format!("node-{}", id::new_id()));
@@ -104,5 +125,19 @@ impl Engine {
     pub async fn ping(&self) -> Result<(), EngineError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EngineConfig;
+
+    #[test]
+    fn debug_output_leaves_out_the_database_url() {
+        let text = format!("{:?}", EngineConfig::default());
+        assert!(
+            text.contains("schema") && !text.contains("postgres:"),
+            "{text}"
+        );
     }
 }

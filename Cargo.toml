@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
@@ -24,7 +24,8 @@ uuid = { version = "1", features = ["v7", "serde"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "json", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "json", "migrate", "macros"] }
+jiff-sqlx = { version = "1", default-features = false, features = ["postgres"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace", "cors"] }
 clap = { version = "4", features = ["derive", "env"] }

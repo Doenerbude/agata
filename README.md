@@ -34,7 +34,7 @@ Agata is for teams that move away from Camunda 7, whose Community Edition [reach
 
 ## Quick start
 
-You need Rust 1.85 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
+You need Rust 1.94 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
 
 1. Start PostgreSQL (port 5432, only reachable from your computer) and the engine (port 8080). The engine creates its tables by itself:
 

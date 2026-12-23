@@ -1,6 +1,6 @@
 # ADR-0030: GitHub Actions as the CI gate
 
-- **Status:** Accepted
+- **Status:** Accepted. Note 2026-12-23, confirmed by the project owner with the M4 plan: the job `Rust (ubuntu-latest)` also runs the tests with PostgreSQL 15 and 17 (`scripts/test-pg.sh`)
 - **Date:** 2026-12-21
 - **Source:** Repository published on GitHub by the project owner; NFR-7, ADR-0018, ADR-0028
 
