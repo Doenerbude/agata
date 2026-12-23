@@ -10,32 +10,42 @@
 
 ## Decision
 
-1. **JSON only**, also for deployments: the XML is a text in the request. Requests that change something need `Content-Type: application/json`. Field names are in `camelCase`, times in UTC with `Z`.
+1. **JSON only**, also for deployments: the XML is a text in the request. Requests with a body need `Content-Type: application/json`. Field names are in `camelCase`, times in UTC with `Z`.
 2. **Errors** are problem details (RFC 9457) with a stable `code` that is never renamed. Where they exist, they name `elementId`, `cause` and, for models, the `diagnostics` of ADR-0024. They never contain values of variables.
 
 | Status | Meaning |
 |---|---|
 | 400 | the request is malformed |
+| 401, 403 | not signed in (from M7 on); not allowed, also a foreign `Host` or `Origin` (ADR-0069) |
 | 404 | no such object, or it has ended |
 | 409 | it exists, but not in the needed state, such as a lock of another worker |
-| 413 | too large |
+| 413, 415 | too large; not JSON |
 | 422 | the model or its execution has an error; nothing has changed |
-| 503 | busy or not reachable; try again (`Retry-After`) |
+| 500 | a mistake in Agata; the details are only in the log |
+| 503 | busy or not reachable; try again (`Retry-After`). The code `unknown-result` says that the change may have happened |
 
-3. **Lists** return `{"items": […], "next": "…"}`, newest first. `next` is passed as `after`; it is missing on the last page. `limit` is 50 by default and at most 100. There are no total counts.
-4. **Idempotency:** starting an instance and completing a task accept `Idempotency-Key`. The key is stored in the transaction of the command, for 24 h and per principal. The same key with the same request returns the first answer, with another request `422`. Failed requests are not stored.
-5. **OpenAPI** is generated from the code with `utoipa`. The file is committed, and a test compares them, so every change of the API is visible in review.
-6. New fields can come at any time, as in ADR-0050. Removing one needs `/api/v2`.
+3. **Lists** return `{"items": […], "next": "…"}`, sorted by creation, newest first or with `order=asc`. `next` is an opaque text for `after`; it is missing on the last page. `limit` is 50 by default and at most 100. There are no total counts.
+4. **Open enumerations:** states, kinds, types, causes and codes can get new values at any time, and so can objects get new fields (ADR-0050). Clients must accept what they do not know. Removing something needs `/api/v2`.
+5. **Idempotency:** `POST` for deployments, starting an instance and completing a task accept `Idempotency-Key`, 1 to 255 visible ASCII characters.
+   - A key belongs to a principal, before M7 always `anonymous`, and is valid for 24 h.
+   - Compared is the SHA-256 of the method, the path with its query, and the exact bytes of the body. The same key with another hash is `422 idempotency-key-reused`.
+   - The key is read before the command. Key, status and answer are written as the last statement of its transaction, with `ON CONFLICT (principal, key) DO UPDATE … WHERE expires_at < now()`. If that changes no row, another request was faster: roll back and return its answer.
+   - If a task is gone, the key is read again before `404`.
+   - Failed requests are not stored. After `unknown-result`, a client sends the same request with the same key. Without a key, it has to look before it repeats, or a deployment can create a second version.
+   - Until this is built, a request with the header is refused, not carried out without protection.
+6. **OpenAPI** is generated from the code with `utoipa`. The file is committed, and a test compares them, so every change of the API is visible in review.
 
 ## Consequences
 
 - A browser asks for permission before another website can send such requests, because they are JSON (ADR-0069).
+- Two JSON bodies that mean the same but are written differently count as different requests.
 - Deploying with `curl` needs the XML as a JSON text; the CLI makes this easy.
 - `/engine-rest` keeps the formats of Camunda and does not follow these rules.
-- `utoipa` is a new dependency, named in the architecture before.
+- `utoipa` is a new dependency that the architecture already names.
 
 ## Alternatives considered
 
 - **File upload with `multipart/form-data`:** convenient in `curl`, but a second format with its own limits, and other websites can send it without asking.
 - **Pages by number:** entries appear twice or get lost while others are added.
-- **Total counts:** expensive for large tables. An own endpoint can come with the UI.
+- **Store the key first:** the second request would wait or fail while the first one runs, and a crash could leave a key without an answer.
+- **Total counts and sorting by any field:** expensive for large tables. They can come with the UI that needs them.
