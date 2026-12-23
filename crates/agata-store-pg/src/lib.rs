@@ -3,6 +3,8 @@
 //! All tables live in a dedicated schema (default `agata`, ADO-9). It is set as
 //! the connection's `search_path`, so SQL in this crate is written unqualified.
 
+pub mod instance;
+
 use std::fmt;
 use std::pin::pin;
 use std::str::FromStr;
@@ -29,6 +31,9 @@ pub enum StoreError {
         "the connection does not use the schema {0:?}: a pooler in between must pass on the startup parameter `options`"
     )]
     SettingsLost(String),
+    /// Something has changed the instance without locking it.
+    #[error("rows of the process instance {0} that a command changes do not exist")]
+    RowsMissing(sqlx::types::Uuid),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
     #[error(transparent)]

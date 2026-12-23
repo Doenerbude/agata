@@ -70,20 +70,20 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 
 | Table | Change |
 |---|---|
-| `process_instance` | new `stuck`, `variables_size` |
+| `process_instance` | new `stuck`, `variables_size`, `variables_json_size`: the sums of the two sizes of its variables |
 | `element_instance` | `kind` (`async_before`, `async_after`, `join`, `external_task`, `user_task`) replaces `state`; new `flow_id`; index on `parent_id` where it is set. `join_arrivals` stays: BPMN IDs in the order of arrival |
 | `external_task`, `user_task` | `id` is the ID of the element instance, `element_instance_id` goes; new `not_set` |
 | `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
-| `variable` | new `size` (`Variable::written`), to add up without loading |
+| `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
 | `job` | new `compiled_format`, `lost_leases` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`) |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition |
 
-- **Hot tables** (`process_instance`, `job`, `external_task`) get a lower `fillfactor` and an earlier autovacuum; the values are measured in feature 6. `lock_expires_at` gets no index, so changing a lock stays cheap.
+- **Hot tables** (`process_instance`, `job`, `external_task`) get, in a migration of feature 6, a lower `fillfactor` and an earlier autovacuum; the values are measured in feature 6. `lock_expires_at` gets no index, so changing a lock stays cheap.
 - Each list of the API has an index for the filters that it offers, and for no others.
-- The core counts at least 64 bytes for each token at a join, but an ID can be 255 bytes long. It will count the length of the ID.
+- The core counts the length of the ID of the flow for each token at a join, and at least 64 bytes, because the row has these IDs.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
 - **Migrations** run on a connection of their own without `statement_timeout`. Creating the schema happens under the same lock.
 - Before the first migration that changes a table with data: a short `lock_timeout` for its DDL, with repetition, so that waiting for the table does not block others.
@@ -127,7 +127,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Entries per page, tasks per fetch | 100 | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 
-- The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write, and the memory budget for loading uses a factor or the escaped length (features 4, 8 and 9).
+- The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).
 - The other 8 connections serve reads, fetching and acquiring. All limits can be changed; more slots than connections, or a budget below the limit for one instance, is an error at startup.
 - `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
 - `statement_timeout` counts for each statement, so the command shell (feature 6) needs a total time limit of its own.
@@ -220,8 +220,13 @@ The migration of section 2.4; loading, and the combined statement for changes. L
 - a finished or canceled instance leaves no row in any runtime table
 - **a `Cancel` of 10,000 waiting elements among 100,000 other instances** uses an index for every table
 - damaged rows: unknown element, flow, kind, type, arrivals that do not fit
-- `Cancel` needs only the keys and sizes of the variables, and works with a damaged row
+- `Cancel` needs no variables, and works with a damaged variable and with one deeper than the limit of the node
 - the memory for loading, with texts that JSON writes longer than they count
+
+Done in #110. Loading and writing are one statement each. A write also checks that it has changed as many rows as expected. For feature 6:
+- The budget counts `loading_memory`, which is several times the size of the variables. Its default and the one for the variables of an instance have to be chosen together.
+- Dropping a `Transaction` of `sqlx` frees the lock only when the connection is used again, so the shell has to roll back explicitly.
+- Names of tasks are not stored yet: the core does not evaluate them.
 
 ### Feature 5: deployment and cache (DEP-1, DEP-2, DEP-3, DEP-6)
 - several files and processes; one with an error stores nothing and reports every diagnostic; limits for a whole document

@@ -14,6 +14,7 @@ pub mod clock;
 pub mod core;
 pub mod expr;
 pub mod id;
+pub mod runtime;
 pub mod variable;
 
 /// The FEEL crate, whose types are part of this API.

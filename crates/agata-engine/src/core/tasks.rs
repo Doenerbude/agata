@@ -316,10 +316,7 @@ impl Run<'_> {
     /// Adds a waiting element with one path, if there is room for one more.
     pub(super) fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
         self.add_waiting_path()?;
-        self.charge(match &kind {
-            Kind::Join { arrivals } => arrivals.iter().map(|flow| self.flow_id_len(*flow)).sum(),
-            _ => 0,
-        })?;
+        self.charge(self.arrivals_len(&kind))?;
         let instance = ElementInstance {
             element,
             parent: None,

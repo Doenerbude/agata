@@ -24,6 +24,8 @@ async fn jsonb_returns_every_sample() {
     let deepest =
         (0..MAX_STORED_DEPTH).fold(V::Null, |inner, _| V::Object(vec![("k".into(), inner)]));
     values.push(deepest);
+    let control = (0x01..0x20).filter_map(char::from_u32);
+    values.push(V::String(control.collect::<String>().into()));
     values.push(V::Double(-0.0));
     values.push(V::List(vec![V::Double(1e300); 10_000]));
     let mut connection = plain_connection().await;
@@ -39,5 +41,11 @@ async fn jsonb_returns_every_sample() {
         assert!(loaded == variable, "{kind}");
         assert_eq!(loaded.written("x"), variable.written("x"), "{kind}");
         assert_eq!(loaded.to_stored(), sent, "{kind}");
+        assert_eq!(
+            variable.json_len(),
+            back.len(),
+            "{kind}: {}",
+            &back[..back.len().min(80)]
+        );
     }
 }
