@@ -221,7 +221,7 @@ Built in #87:
 - `Cause::DamagedJoin`: the arrivals in the state do not fit the process or each other. `ContinueAsync` checks the flow of an `asyncBefore` boundary, too. An instance with such a state can still be canceled.
 - **Terminate and `Cancel`** remove everything that waits, with its variables. `HistoryEvent::ElementCanceled` names tasks and joins, `BoundaryCanceled` async boundaries, whose ID no other step has. The outputs of canceled tasks do not run (ADR-0058); Camunda 7 runs them unless `skipOutputMappingOnCanceledActivities` is set (`PvmAtomicOperationDeleteCascadeFireActivityEnd`).
 - A terminate end event cancels everything else before it starts, and before its `asyncBefore` boundary, as in Camunda 7 (`BpmnParse`, `PvmAtomicOperationsTransitionInterruptFlowScope`). Until M5 brings subprocesses, that is the whole instance.
-- The steps of a cancellation, and `InstanceEnded` in the same command, do not count towards the bytes written, so that every instance can be canceled, also above a lowered limit (note in ADR-0059, not yet confirmed).
+- The steps of a cancellation, and `InstanceEnded` in the same command, do not count towards the bytes written, so that every instance can be canceled, also above a lowered limit (note in ADR-0059).
 - For M4: `element_instance.join_arrivals` has a place for the flows. It stores the BPMN IDs as text, while the core counts an index of 4 bytes for each: M4 has to decide whether to count the length of the IDs or to store something smaller. `ElementCanceled` ends the history row of the element, `BoundaryCanceled` has none; both delete the row in `Changes::elements`, and with a boundary its job. For M6: `Outcome::stuck` becomes the incident.
 
 ### Feature 8: scenarios and random processes (NFR-10)
