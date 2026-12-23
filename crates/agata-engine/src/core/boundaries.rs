@@ -3,8 +3,10 @@
 //!
 //! A boundary is not a part of the element instance, as in Camunda 7.24.0
 //! (`PvmAtomicOperationActivityInstanceStart`,
-//! `PvmAtomicOperationTransitionNotifyListenerEnd`): it has an ID of its own, and
-//! the history does not show it. The element starts after the boundary before
+//! `PvmAtomicOperationTransitionNotifyListenerEnd`, and without an outgoing flow
+//! `PvmAtomicOperationActivityNotifyListenerEnd` and
+//! `PvmAtomicOperationActivityEnd`): it has an ID of its own, and the history
+//! does not show it. The element starts after the boundary before
 //! it, and ends before the one after it.
 
 use agata_model::model::{ElementIdx, FlowIdx};
@@ -50,6 +52,11 @@ impl Run<'_> {
                 self.enter(idx)
             }
             Kind::AsyncAfter { flow: None } => {
+                if !self.definition.process().element(idx).outgoing.is_empty() {
+                    // A state of another process: the path would be lost.
+                    self.current = None;
+                    return Err(Cause::NoSuchElementInstance(id));
+                }
                 self.remove_waiting(id);
                 Ok(())
             }

@@ -467,6 +467,25 @@ fn only_a_boundary_can_be_continued() {
     ));
 }
 
+/// A flow from one boundary to the next: the second one keeps the flow.
+#[test]
+fn a_boundary_after_leads_to_a_boundary_before() {
+    let body = format!(
+        "{S}{}{}{}",
+        element("task", "A", AFTER),
+        element("task", "B", BEFORE),
+        flows("S>A A>B")
+    );
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    let outcome = resume(&definition, &state, only(&state));
+    assert_eq!(steps(&definition, &outcome), "");
+    assert_eq!(waits(&definition, &outcome.state), ">B");
+    let arrived_by = Some(FlowIdx(1));
+    let waiting = &outcome.state.elements[&only(&outcome.state)];
+    assert_eq!(waiting.kind, Kind::AsyncBefore { arrived_by });
+}
+
 /// A state of another process ends with an error, not with a panic.
 #[test]
 fn a_boundary_of_another_process_is_not_continued() {
@@ -487,6 +506,15 @@ fn a_boundary_of_another_process_is_not_continued() {
             "{error}"
         );
     }
+    // Without a flow, although the element has one: the path would be lost.
+    let last = format!("{S}{}{}", element("task", "A", AFTER), flows("S>A"));
+    let state = start(&definition(&last)).state;
+    let error = run(&definition(&body), state.clone(), go_on(only(&state)));
+    let error = error.expect_err("another one");
+    assert!(
+        matches!(error.cause, Cause::NoSuchElementInstance(_)),
+        "{error}"
+    );
 }
 
 /// ADR-0056 point 3: the boundary still waits and can be continued again.
