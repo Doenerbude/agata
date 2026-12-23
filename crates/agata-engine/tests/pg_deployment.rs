@@ -277,6 +277,16 @@ async fn waiting_has_an_end_and_needs_one_connection() {
         }
         assert_eq!(count(&pool).await, (0, 0, 0));
 
+        // The time limit for statements can be the shorter one.
+        let mut transaction = pool.begin().await.expect("a transaction");
+        sqlx::raw_sql("SET LOCAL statement_timeout = '100ms'")
+            .execute(&mut *transaction)
+            .await
+            .expect("set");
+        let locked = lock_deployments(&mut transaction, limit).await;
+        assert!(!locked.expect("only too late"));
+        transaction.rollback().await.expect("the end");
+
         holder.rollback().await.expect("free");
         node.deploy(new()).await.expect("deployed");
         other.close().await;

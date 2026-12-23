@@ -39,8 +39,12 @@ pub async fn lock_deployments(
             .await;
     match locked {
         Ok(_) => Ok(true),
-        // `lock_not_available`
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => Ok(false),
+        // `lock_not_available`, or `query_canceled` if `statement_timeout` is shorter.
+        Err(sqlx::Error::Database(error))
+            if matches!(error.code().as_deref(), Some("55P03" | "57014")) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
