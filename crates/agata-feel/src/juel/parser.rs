@@ -50,7 +50,7 @@ pub(super) enum Selector {
     /// `['key']`
     Text(String),
     /// `[0]`, from 0
-    Index(u64),
+    Index(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,8 +319,15 @@ impl<'s> Parser<'s> {
         self.expect("]")?;
         match index {
             Node::String(key) => Ok(Selector::Text(key)),
-            // A literal has no sign.
-            Node::Integer(index) => Ok(Selector::Index(index.unsigned_abs())),
+            // A literal has no sign. Java keeps the lower 32 bits of a larger
+            // position, so `a[4294967296]` would be the first element.
+            Node::Integer(index) => match i32::try_from(index) {
+                Ok(index) => Ok(Selector::Index(index.unsigned_abs())),
+                Err(_) => {
+                    let message = "JUEL has no position beyond 32 bits";
+                    Err(Untranslated::new(Reason::Number, span, message))
+                }
+            },
             _ => {
                 let message = "only a string or a whole number is translated in `[…]`: FEEL counts positions from 1";
                 Err(Untranslated::new(Reason::ComputedIndex, span, message))
@@ -603,6 +610,7 @@ mod tests {
                 Reason::Number,
                 "9223372036854775808",
             ),
+            ("${list[2147483648]}", Reason::Number, "2147483648"),
             ("${1e999}", Reason::Number, "1e999"),
             ("${1e-999}", Reason::Number, "1e-999"),
         ] {

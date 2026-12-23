@@ -205,7 +205,7 @@ impl Writer {
                     self.push(")")?;
                 }
                 // JUEL counts from 0 and FEEL from 1.
-                Selector::Index(index) => self.push(&format!("[{}]", index.saturating_add(1)))?,
+                Selector::Index(index) => self.push(&format!("[{}]", u64::from(*index) + 1))?,
             }
         }
         Ok(())

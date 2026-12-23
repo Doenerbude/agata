@@ -144,7 +144,7 @@ pub enum Reason {
     Name,
     /// `a + b`, where FEEL could join two strings.
     Addition,
-    /// A number that JUEL cannot hold.
+    /// A number that JUEL cannot hold, also as a position.
     Number,
     /// The translation is no valid FEEL: a mistake in Agata.
     Internal,
