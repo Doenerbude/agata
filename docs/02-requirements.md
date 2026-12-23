@@ -15,6 +15,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 - **P5 – Operability first**: observability, safe upgrades, history retention and horizontal scaling are core features.
 - **P6 – Modern UX**: one web app for operations, tasks and admin.
 - **P7 – Easy to adopt anywhere**: runs on every major OS, CPU architecture and platform (bare metal, Docker, Kubernetes, PaaS). Any tech stack can integrate it in minutes: REST from any language, official SDKs, framework starters and an embeddable library. A first process runs within 5 minutes of download.
+- **P8 – Better, not a copy**: Agata keeps the behavior of Camunda 7 that existing models and external-task workers depend on. Everywhere else it looks for the better, more modern solution, and documents each deliberate difference with its reason.
 
 ## 2. Scope
 

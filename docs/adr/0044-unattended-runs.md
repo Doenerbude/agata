@@ -1,6 +1,6 @@
 # ADR-0044: Unattended runs over several issues with one approval
 
-- **Status:** Accepted
+- **Status:** Accepted. Note 2026-12-23, confirmed by the project owner: technical details that follow from an accepted ADR or plan are decided during a run and reported afterwards. The owner still decides what users notice, security, compatibility with Camunda 7, and what is hard to undo
 - **Date:** 2026-12-22
 - **Source:** Project owner's request to take over `/autorun` from another project, issue #14. Extends ADR-0041 and ADR-0043.
 
