@@ -94,3 +94,7 @@ New contributors are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Rep
 ## License
 
 [Apache-2.0](LICENSE.md)
+
+## Trademarks
+
+Agata is an independent project. It is not connected to, sponsored by or endorsed by Camunda or Operaton. "Camunda", "Operaton" and other product names belong to their owners. They are used here only to say what Agata is compatible with or compared to.
