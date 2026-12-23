@@ -42,6 +42,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- The README says that Agata is an independent project and not connected to Camunda or Operaton (#128).
 - A new guiding principle (P8): Agata keeps the behavior of Camunda 7 that existing models and workers depend on, and otherwise looks for the better solution. `/autorun` has a checklist for developers and reviewers, checks the machine and its scripts at the start, and decides technical details itself and reports them (ADR-0044, #124).
 - Building Agata needs Rust 1.94 instead of 1.85, because of `sqlx` 0.9. Existing databases need no change. The security checks of the dependencies have no exceptions any more (ADR-0028, ADR-0035, #107).
 - Every database connection uses `READ COMMITTED`, ends a statement after 30 s and an idle transaction after 60 s, whatever the defaults of the database are. Migrations run on a connection of their own without a limit for statements and locks. A node that stops during a migration loses its lock after 60 s, and one that waits for the lock logs a warning. A pooler needs session mode and must pass on the startup parameter `options`; Agata stops with an error if it does not. No pooler has been tested yet (ADR-0064, #107).
