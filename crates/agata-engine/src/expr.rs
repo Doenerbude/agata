@@ -201,8 +201,9 @@ pub enum ExprError {
     #[error("the expression was not compiled, because the expressions are too long in total")]
     Skipped,
     /// A condition, an expression from JUEL or a field that is `null` reads a
-    /// variable that does not exist (ADR-0053, ADR-0060, ADR-0061). Holds the warning about the first one; the
-    /// other warnings of the evaluation are not kept.
+    /// variable that does not exist (ADR-0053, ADR-0060, ADR-0061). Holds the
+    /// warning about the first one; the other warnings of the evaluation are not
+    /// kept.
     #[error("the expression reads a variable that does not exist")]
     UnknownVariable(Box<Warning>),
     /// An operation of a JUEL expression has no result (ADR-0053). The other

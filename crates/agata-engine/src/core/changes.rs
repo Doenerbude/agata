@@ -102,6 +102,13 @@ pub enum HistoryEvent {
         field: Field,
         warnings: Vec<Warning>,
     },
+    /// The model has a `field` for the new task of the element `id`, but its
+    /// expression is `null`, or its candidates are an empty list. The row of the
+    /// task names it too (ADR-0061).
+    FieldNotSet {
+        id: Uuid,
+        field: Field,
+    },
     /// The element `id` waits for a worker from now on. It is completed by its
     /// [`ElementEnded`](Self::ElementEnded).
     ExternalTaskCreated {
