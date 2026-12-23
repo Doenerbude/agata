@@ -21,6 +21,8 @@ In Camunda 7, `camunda:taskPriority` on a process is the priority of its externa
 - Models that set the priority once for the process keep their order of work.
 - A mistake in the priority of the process, which was ignored before, is now reported at deployment or ends the command that creates the task. That includes JUEL without a translation, which is only a warning at deployment (ADR-0054).
 - Camunda 7 rejects a priority that is no number at deployment. Agata finds it when a task is created, as for the priority of a task.
+- **Deviation:** in Camunda 7, a priority of the task that is `null` is an error and does not fall back to the process.
+- **Deviation:** a priority of the process that is `null` is an error there too, and not 0.
 - **Deviation:** a user task shows `Approve ${orderId}` as it is written in the model.
 
 ## Alternatives considered
