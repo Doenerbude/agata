@@ -1,6 +1,6 @@
 # ADR-0058: Variable scopes and mappings work as in Camunda 7
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m3-engine-core.md` (issue #19); ENG-13, VAR-2; ADR-0036, ADR-0048
 

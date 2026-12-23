@@ -1,6 +1,6 @@
 # ADR-0057: A parallel join waits for one token on each incoming flow
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m3-engine-core.md` (issue #19); ENG-4; ADR-0004
 

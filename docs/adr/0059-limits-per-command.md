@@ -1,6 +1,6 @@
 # ADR-0059: Limits for one engine command
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m3-engine-core.md` (issue #19); NFR-15, ENG-1; ADR-0013, ADR-0037
 

@@ -1,6 +1,6 @@
 # ADR-0060: An unknown variable in a condition is an error
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m3-engine-core.md` (issue #19); ENG-12, ENG-4; changes ADR-0036 points 2 and 3 for conditions
 
