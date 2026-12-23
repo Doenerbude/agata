@@ -136,6 +136,8 @@ pub enum HistoryEvent {
     /// after it has not started.
     BoundaryCanceled {
         id: Uuid,
+        /// As in the state. If that is damaged or of another process, the process
+        /// may have no such element: look it up with `get_element`.
         element: ElementIdx,
     },
     /// The last step. The ID of the instance is not used again.

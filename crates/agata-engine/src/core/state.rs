@@ -105,6 +105,19 @@ pub struct ElementInstance {
     pub kind: Kind,
 }
 
+impl ElementInstance {
+    /// How many paths wait here: at a join, one for each flow that has arrived.
+    pub(super) fn paths(&self) -> usize {
+        match &self.kind {
+            Kind::Join { arrivals } => arrivals.len(),
+            Kind::AsyncBefore { .. }
+            | Kind::AsyncAfter { .. }
+            | Kind::ExternalTask
+            | Kind::UserTask => 1,
+        }
+    }
+}
+
 /// What an element waits for, with what it needs to go on. For a task that is
 /// nothing: its fields are only in the [`Changes`](super::Changes).
 #[derive(Debug, Clone, PartialEq, Eq)]

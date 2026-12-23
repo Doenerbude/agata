@@ -23,7 +23,7 @@ Literal values in mappings count as writes, too. The limits for a single express
 
 **Note (2026-12-23, #84; confirmed by the project owner):** towards the bytes written, every value and every key inside a variable counts at least 64 bytes, too, not only the entry as a whole. The size limit of a single value (ADR-0048) does not change. One command can therefore write about 500,000 small values at most. What is left for the command also limits a value while it is built.
 
-**Note (2026-12-23, #87; not yet confirmed by the project owner):** the steps that name canceled elements in the history do not count towards the bytes written. There are at most as many as waiting elements, and so an instance can be canceled under any limits.
+**Note (2026-12-23, #87; not yet confirmed by the project owner):** the steps that name canceled elements in the history, and the end of the instance in the same command, do not count towards the bytes written, so an instance can be canceled under any limits; there are at most as many as elements that wait in the loaded state or began to wait in the command, and one more. The limit for waiting elements counts paths: each task, each async boundary, and each path that has arrived at a parallel join, except the one that completes a round.
 
 Large values are shared in memory instead of copied when they are read or passed on.
 

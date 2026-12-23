@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::changes::RowChange;
 use super::execute::{Cause, Run};
-use super::state::{InstanceState, Kind};
+use super::state::{ElementInstance, InstanceState, Kind};
 
 /// Nothing but joins waits in the instance, so nothing can ever move it. It can
 /// only be canceled (ADR-0057 point 2).
@@ -135,6 +135,7 @@ impl Run<'_> {
             let arrivals = vec![flow];
             return self.wait(idx, id, Kind::Join { arrivals });
         };
+        // The token that completes the round does not wait, so it needs no room.
         if self.arrivals(id) + 1 < incoming.len() {
             return self.add_arrival(id, flow);
         }
@@ -151,15 +152,14 @@ impl Run<'_> {
 
     /// How many tokens have arrived at the join `id`.
     fn arrivals(&self, id: Uuid) -> usize {
-        match self.state.elements.get(&id).map(|instance| &instance.kind) {
-            Some(Kind::Join { arrivals }) => arrivals.len(),
-            _ => 0,
-        }
+        let instance = self.state.elements.get(&id);
+        instance.map_or(0, ElementInstance::paths)
     }
 
     /// Adds a token to a join that goes on waiting. Its row is copied only once
     /// per command.
     fn add_arrival(&mut self, id: Uuid, flow: FlowIdx) -> Result<(), Cause> {
+        self.add_waiting_path()?;
         let changed = self.changes.elements.get_mut(&id);
         let is_copied = changed.is_some();
         let row = match changed {
