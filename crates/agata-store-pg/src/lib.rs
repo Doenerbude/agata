@@ -91,7 +91,21 @@ pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
         .max_connections(cfg.max_connections)
         .connect_with(opts)
         .await?;
+    check_settings(&mut *pool.acquire().await?, &cfg.schema).await?;
     Ok(pool)
+}
+
+/// Finds out whether something in between, such as a pooler, has dropped the
+/// startup options.
+async fn check_settings(connection: &mut PgConnection, schema: &str) -> Result<(), StoreError> {
+    let used: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(connection)
+        .await?;
+    if used == schema {
+        Ok(())
+    } else {
+        Err(StoreError::SettingsLost(schema.to_owned()))
+    }
 }
 
 /// How long a node waits for a server that is starting, as the pool does.
@@ -146,12 +160,7 @@ pub async fn migrate(cfg: &StoreConfig) -> Result<(), StoreError> {
 }
 
 async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), StoreError> {
-    let used: String = sqlx::query_scalar("SELECT current_setting('search_path')")
-        .fetch_one(&mut *connection)
-        .await?;
-    if used != schema {
-        return Err(StoreError::SettingsLost(schema.to_owned()));
-    }
+    check_settings(connection, schema).await?;
     warn_if_slow(connection.lock(), QUIET_WAIT, schema).await?;
     let mut migrator = migrations();
     migrator.set_locking(false);

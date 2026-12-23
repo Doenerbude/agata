@@ -5,7 +5,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use agata_store_pg::{StoreConfig, StoreError, migrate, migrations};
+use agata_store_pg::{StoreConfig, StoreError, connect, migrate, migrations};
 use common::{forward, plain_connection, schema_exists, with_options, with_schema};
 use sqlx::migrate::{Migrate, MigrateError};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
@@ -234,13 +234,17 @@ async fn lost_settings_are_an_error_before_anything_is_created() {
     with_schema(async |config| {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let config = through(config, listener.local_addr().expect("an address"));
-        let result = tokio::select! {
-            result = migrate(&config) => result,
+        let (migrated, connected) = tokio::select! {
+            results = async { (migrate(&config).await, connect(&config).await) } => results,
             () = forward(listener, "-c search_path", "-c other.value") => panic!("the server has ended"),
         };
         assert!(
-            matches!(result, Err(StoreError::SettingsLost(_))),
-            "{result:?}"
+            matches!(migrated, Err(StoreError::SettingsLost(_))),
+            "{migrated:?}"
+        );
+        assert!(
+            matches!(connected, Err(StoreError::SettingsLost(_))),
+            "{connected:?}"
         );
         assert!(!schema_exists(&mut plain_connection().await, &config.schema).await);
     })
