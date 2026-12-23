@@ -8,7 +8,7 @@ use std::fmt;
 use agata_feel::{Value, Warning};
 use agata_model::expr::ExprId;
 use agata_model::identifier;
-use agata_model::model::{Behavior, BusinessRule, Element, IoParam, MappingValue};
+use agata_model::model::{Behavior, BusinessRule, Element, ElementIdx, IoParam, MappingValue};
 use uuid::Uuid;
 
 use super::changes::{HistoryEvent, RowChange};
@@ -68,7 +68,60 @@ impl Parameter<'_> {
     }
 }
 
+/// The bytes of all variables of the instance while a command runs, see
+/// [`max_instance_variables`](super::CommandLimits::max_instance_variables).
+pub(super) struct VariablesSize {
+    now: usize,
+    /// The limit, or what the instance had before the command if that is more.
+    most: usize,
+    /// The variable with which `now` has become more than `most`, and the element
+    /// that has set it. `None` while `now` is not more.
+    exceeded_by: Option<(Option<ElementIdx>, String)>,
+}
+
+impl VariablesSize {
+    pub(super) fn new(now: usize, max: usize) -> Self {
+        Self {
+            now,
+            most: max.max(now),
+            exceeded_by: None,
+        }
+    }
+
+    fn remove(&mut self, bytes: usize) {
+        self.now = self.now.saturating_sub(bytes);
+        if self.now <= self.most {
+            self.exceeded_by = None;
+        }
+    }
+
+    fn add(&mut self, bytes: usize, element: Option<ElementIdx>, name: &str) {
+        self.now = self.now.saturating_add(bytes);
+        if self.now > self.most && self.exceeded_by.is_none() {
+            self.exceeded_by = Some((element, name.to_owned()));
+        }
+    }
+
+    /// The instance has ended.
+    pub(super) fn clear(&mut self) {
+        self.remove(self.now);
+    }
+}
+
 impl Run<'_> {
+    /// Fails if the command has made the variables larger than they may be. Only
+    /// the end counts, so variables of a task that has ended do not.
+    pub(super) fn check_size(&mut self) -> Result<(), Cause> {
+        let Some((element, variable)) = self.size.exceeded_by.take() else {
+            return Ok(());
+        };
+        self.current = element;
+        Err(Cause::TooManyVariables {
+            variable,
+            max: self.ctx.limits.max_instance_variables,
+        })
+    }
+
     /// The scopes of the element instance `id`: it has one of its own if it is a
     /// user or external task or has parameters (ADR-0058 point 1).
     pub(super) fn scopes(&self, element: &Element, id: Uuid) -> Vec<Uuid> {
@@ -140,18 +193,22 @@ impl Run<'_> {
     ) -> Result<(), Cause> {
         let options = self.definition.options();
         identifier::check_exact(&name, options.max_identifier_len).map_err(Cause::VariableName)?;
-        let size = value.stored().size();
         let max = options.max_variable_size;
-        if size > max {
+        if value.size() > max {
             return Err(Cause::Variable {
                 name,
                 error: VariableError::TooLarge { max },
             });
         }
-        let written = value.stored().written().saturating_add(name.len());
+        let written = value.written(&name);
         self.charge(written)?;
         let key = (scope, name.clone());
         let earlier = self.state.variables.insert(key.clone(), value.clone());
+        // First, so that only what the variable grows by can be too much.
+        if let Some(earlier) = &earlier {
+            self.size.remove(earlier.written(&name));
+        }
+        self.size.add(written, self.current, &name);
         let change = match earlier {
             None => RowChange::Insert(value.clone()),
             Some(_) => RowChange::Update(value.clone()),
@@ -167,7 +224,9 @@ impl Run<'_> {
             && key.0 == scope
         {
             let key = key.clone();
-            self.state.variables.remove(&key);
+            if let Some(variable) = self.state.variables.remove(&key) {
+                self.size.remove(variable.written(&key.1));
+            }
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
     }
