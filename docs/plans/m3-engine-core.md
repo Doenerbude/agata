@@ -16,7 +16,7 @@ The engine executes a process in memory: it starts an instance, follows the flow
 | ENG-13 | applying inputs and outputs | – |
 | VAR-2 | scopes of the process and of activities | subprocess scopes: M5 |
 | NFR-10 | repeatable scenarios with a fixed clock and fixed IDs | a public test harness, coverage reports |
-| NFR-15 | limits per command | size limits for variables: M4 |
+| NFR-15 | limits per command | limit for all variables of an instance: M4 |
 
 **Out of scope:** retries, failures and locks of external tasks (M4), BPMN errors (M5), incidents and history tables (M6).
 
@@ -86,7 +86,7 @@ In `agata-feel` and `agata_engine::expr`: one step budget for several evaluation
 
 Tests:
 - an unknown variable in `not(…)`, `!=` and `if`, for FEEL and JUEL; after many other warnings; in a part that is skipped
-- the same variable with the value `null`; a filter over items without the key, and over an empty list
+- the same variable with the value `null`; filters over contexts, `null`, numbers and an empty list; nested filters; `some` and `every`
 - many expressions share one budget; the measured worst cases stay as they are
 
 ### Feature 2: start, follow, end (ENG-1, ENG-2, ENG-3, NFR-15)
@@ -131,6 +131,7 @@ Tests:
 - completing an unknown, finished or wrong kind of element instance
 - a condition after the task fails: the task is still there
 - an invalid topic, assignee or date
+- the limits for waiting elements and for bytes written, with many tasks that have many candidates
 
 ### Feature 6: async boundaries (ENG-10)
 
@@ -160,5 +161,5 @@ Tests:
 ## 5. Risks
 
 1. **Subprocesses and multi-instance (M5) need nested scopes.** `ElementInstance` has a `parent` from the start, variables belong to a scope ID, and `Kind` gets an entry for open scopes, so M5 adds levels instead of changing the shape.
-2. **Changes and history are designed before the store exists.** M4 may need more fields. Nothing is persisted or public before that, so changes are cheap.
+2. **Changes and history are designed before the store exists.** M4 may need more fields. Nothing is persisted or public before that, so changes are cheap. Known already: `element_instance` has no column for the flow of an async boundary.
 3. **Compatibility is checked against the source of Camunda 7.24.0**, not against a running engine. Running the same scenarios in both is worth an issue of its own after M4.
