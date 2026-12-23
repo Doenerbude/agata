@@ -213,8 +213,8 @@ impl Variable {
 pub(crate) struct Writer {
     left: usize,
     max: usize,
-    /// What is left of the bytes that the command may write, counted like
-    /// [`VariableValue::written`].
+    /// What is left of the bytes that the command may write. The value takes
+    /// [`VariableValue::written`] twice, for its row and for its history.
     command_left: usize,
     /// The part of [`MIN_WRITTEN`] that the last value or key has paid for, but
     /// not used yet.
@@ -241,7 +241,7 @@ impl Writer {
         self.command_exceeded
     }
 
-    /// Takes room of the command for something else.
+    /// Takes room of the command for something else, which counts once.
     pub(crate) fn reserve(&mut self, bytes: usize) {
         self.command_left = self.command_left.saturating_sub(bytes);
     }
@@ -257,7 +257,7 @@ impl Writer {
     }
 
     fn charge_command(&mut self, bytes: usize) -> Result<(), VariableError> {
-        let left = self.command_left.checked_sub(bytes);
+        let left = self.command_left.checked_sub(bytes.saturating_mul(2));
         self.command_exceeded = left.is_none();
         self.command_left = left.ok_or(VariableError::TooLarge { max: self.max })?;
         Ok(())
@@ -500,7 +500,8 @@ mod tests {
                 let result = writer.store(&value, limits.max_value_depth);
                 (result.is_ok(), writer.command_exceeded())
             };
-            let (size, written) = (stored.size(), stored.written());
+            // Once for its row and once for its history.
+            let (size, written) = (stored.size(), 2 * stored.written());
             assert_eq!(store(size, written), (true, false), "{stored:?}");
             assert_eq!(store(size - 1, written), (false, false), "{stored:?}");
             assert_eq!(store(size, written - 1), (false, true), "{stored:?}");

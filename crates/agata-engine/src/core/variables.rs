@@ -8,7 +8,7 @@ use std::fmt;
 use agata_feel::{Value, Warning};
 use agata_model::expr::ExprId;
 use agata_model::identifier;
-use agata_model::model::{Element, IoParam, MappingValue};
+use agata_model::model::{Behavior, BusinessRule, Element, IoParam, MappingValue};
 use uuid::Uuid;
 
 use super::changes::{HistoryEvent, RowChange};
@@ -69,13 +69,19 @@ impl Parameter<'_> {
 }
 
 impl Run<'_> {
-    /// The scopes of the element instance `id`: it has one of its own only if it
-    /// has parameters (ADR-0058 point 1).
+    /// The scopes of the element instance `id`: it has one of its own if it is a
+    /// user or external task or has parameters (ADR-0058 point 1).
     pub(super) fn scopes(&self, element: &Element, id: Uuid) -> Vec<Uuid> {
-        if element.io.inputs.is_empty() && element.io.outputs.is_empty() {
-            vec![self.state.id]
-        } else {
+        let is_task = matches!(
+            element.behavior,
+            Behavior::ServiceTask(_)
+                | Behavior::BusinessRuleTask(BusinessRule::External(_))
+                | Behavior::UserTask(_)
+        );
+        if is_task || !element.io.inputs.is_empty() || !element.io.outputs.is_empty() {
             vec![id, self.state.id]
+        } else {
+            vec![self.state.id]
         }
     }
 
@@ -109,7 +115,7 @@ impl Run<'_> {
 
     /// Sets a variable in the nearest scope that has it, or else in the process
     /// instance (ADR-0058 point 3).
-    fn set_variable(
+    pub(super) fn set_variable(
         &mut self,
         scopes: &[Uuid],
         name: String,
@@ -181,10 +187,11 @@ impl Run<'_> {
             direction,
             name: &parameter.name,
             scopes,
-            // The value and its name count for the row and for the history.
+            // Like the value, its name counts for the row and for the history.
             writer: Writer::new(
                 options,
-                (self.left_to_write() / 2).saturating_sub(parameter.name.len()),
+                self.left_to_write()
+                    .saturating_sub(parameter.name.len().saturating_mul(2)),
             ),
         };
         let stored = self.part(&mut target, &parameter.value, limits.max_value_depth)?;
@@ -278,8 +285,7 @@ impl Run<'_> {
         }
         warnings.shrink_to_fit();
         let size = warnings_size(&warnings).saturating_add(target.name.len());
-        // The value counts twice, the warnings once.
-        target.writer.reserve(size.div_ceil(2));
+        target.writer.reserve(size);
         self.record(
             size,
             HistoryEvent::MappingWarnings {

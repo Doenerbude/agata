@@ -45,7 +45,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-2 | Start events: none, message, timer, signal | M (none/message/timer), S (signal) |
 | ENG-3 | End events: none, terminate, error, message, escalation, signal | M (none/terminate/error), S (rest) |
 | ENG-4 | Gateways: exclusive, parallel, inclusive, event-based | M (excl/par), S (incl/event) |
-| ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none | M (service/user/receive/none/BR), S (script/send) |
+| ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory)* | M (service/user/receive/none/BR), S (script/send) |
 | ENG-6 | Intermediate catch/throw events: timer, message, signal, link, error, escalation, conditional, compensation | M (timer/message), S (signal/link/escalation/compensation), C (conditional) |
 | ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
