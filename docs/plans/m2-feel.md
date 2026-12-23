@@ -240,7 +240,7 @@ Built in #72, in `agata_feel::juel`:
 - Among the measured expressions of the longest allowed size, translating takes at most about 35 ms and evaluating about 70 ms (release build, 2 cores).
 
 Built in #73, in `agata_engine::expr`:
-- `compile_processes` translates JUEL, with `strict_expressions` and the diagnostics `juel-untranslatable` and `juel-text-format` (ADR-0054). JUEL sources and their FEEL texts count towards `max_total_source`.
+- `compile_processes` translates JUEL, with `strict_expressions` and the diagnostics `juel-syntax`, `juel-untranslatable` and `juel-text-format` (ADR-0054). JUEL sources and their FEEL texts count towards `max_total_source`.
 - `CompiledExpression::Juel` keeps the FEEL text for `migrate check`. Escape it where it is shown.
 - `ExprError::Failed` keeps the kind of the failed operation. Conditional events (not parsed yet) must treat `UnknownVariable` as `false`.
 - In the fixture, `${payments.charge(order)}` is a `camunda:expression`, so the parser reports it as `java-delegate-as-external-task`. In other fields it is `juel-untranslatable`.

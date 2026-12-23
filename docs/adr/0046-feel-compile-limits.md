@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-22
 - **Source:** Issue #24; requirement NFR-15; extends ADR-0037
+- **Refined** by ADR-0054 (Proposed), points 5 and 6: the last two limits of the table also cover JUEL, its translations and warnings.
 
 ## Context
 
