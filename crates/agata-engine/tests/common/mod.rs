@@ -1,5 +1,8 @@
 //! Running commands of the core on small models.
 
+// Not every test file uses all of it.
+#![allow(dead_code)]
+
 use std::cell::Cell;
 
 use agata_engine::Clock;
@@ -136,7 +139,7 @@ fn apply_rows<K: Ord + Clone, T: Clone>(
 }
 
 /// The history in short: `+A` and `-A` for the start and end of element `A`,
-/// `name=` for a variable, `start` and `end` for the instance.
+/// `name=` for a variable, `?flow` for the warnings of a condition, `start` and `end` for the instance.
 pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
     let mut open = std::collections::HashMap::new();
     let steps: Vec<String> = outcome
@@ -152,6 +155,9 @@ pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
             }
             HistoryEvent::ElementEnded { id } => {
                 format!("-{}", open[id])
+            }
+            HistoryEvent::ConditionWarnings { flow, .. } => {
+                format!("?{}", definition.process().flow(*flow).id)
             }
             HistoryEvent::InstanceEnded => "end".into(),
         })
