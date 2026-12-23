@@ -58,5 +58,10 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0052 | [Unattended runs choose the model by complexity](0052-model-by-complexity.md) | Accepted |
 | 0053 | [In expressions from JUEL, `null` behaves as in Camunda 7](0053-juel-mode-for-null.md) | Accepted |
 | 0054 | [Which JUEL problems stop a deployment](0054-juel-problems-at-deployment.md) | Accepted |
+| 0056 | [How the engine core executes a command](0056-engine-core-execution.md) | Proposed |
+| 0057 | [A parallel join waits for one token on each incoming flow](0057-parallel-join-per-path.md) | Proposed |
+| 0058 | [Variable scopes and mappings work as in Camunda 7](0058-variable-scopes-and-mappings.md) | Proposed |
+| 0059 | [Limits for one engine command](0059-limits-per-command.md) | Proposed |
+| 0060 | [An unknown variable in a condition is an error](0060-unknown-variable-in-conditions.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
