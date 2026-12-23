@@ -63,5 +63,7 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0058 | [Variable scopes and mappings work as in Camunda 7](0058-variable-scopes-and-mappings.md) | Accepted |
 | 0059 | [Limits for one engine command](0059-limits-per-command.md) | Accepted |
 | 0060 | [An unknown variable in a condition is an error](0060-unknown-variable-in-conditions.md) | Accepted |
+| 0061 | [A task field that is `null` is not set](0061-null-in-task-fields.md) | Accepted |
+| 0062 | [The task priority of a process is used, and names of tasks stay text](0062-process-task-priority-and-names.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

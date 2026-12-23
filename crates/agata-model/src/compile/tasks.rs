@@ -66,10 +66,11 @@ pub(super) enum Content {
     FreeText,
 }
 
-/// Compiles one element; shared with `extensions.rs`.
+/// Compiles one element, or the value fields of a process; shared with
+/// `extensions.rs`.
 pub(super) struct Tc<'a, 'i, 'c, 'l> {
     pub(super) node: Node<'a, 'i>,
-    pub(super) idx: ElementIdx,
+    pub(super) owner: Owner,
     pub(super) ctx: &'c mut Context<'l>,
     pub(super) sink: &'c mut Sink,
     pub(super) process: &'c mut CompiledProcess,
@@ -105,7 +106,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         safe
     }
 
-    /// Adds an expression owned by this element, enforcing `max_expressions`.
+    /// Adds an expression of this element or process, enforcing `max_expressions`.
     fn push_expr(&mut self, dialect: Dialect, source: &str, offset: usize) -> Option<ExprId> {
         let at = self.at();
         let id = add_expression(
@@ -113,7 +114,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             self.sink,
             self.process,
             NewExpression {
-                owner: Owner::Element(self.idx),
+                owner: self.owner,
                 element_id: self.node.attribute("id"),
                 at,
                 dialect,
@@ -674,6 +675,24 @@ fn delegate_topic<'t>(attribute: &str, value: &'t str) -> (TopicOrigin, &'t str)
     }
 }
 
+/// `camunda:taskPriority` of a process (ADR-0062).
+pub(super) fn process_priority(
+    node: Node<'_, '_>,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Option<ExprId> {
+    let mut tc = Tc {
+        node,
+        owner: Owner::Process,
+        ctx,
+        sink,
+        process,
+        ok: true,
+    };
+    tc.value("taskPriority")
+}
+
 pub(super) fn compile_start_event(
     node: Node<'_, '_>,
     idx: ElementIdx,
@@ -683,7 +702,7 @@ pub(super) fn compile_start_event(
 ) -> Behavior {
     let mut tc = Tc {
         node,
-        idx,
+        owner: Owner::Element(idx),
         ctx,
         sink,
         process,
@@ -706,7 +725,7 @@ pub(super) fn compile_task(
 ) -> Behavior {
     let mut tc = Tc {
         node,
-        idx,
+        owner: Owner::Element(idx),
         ctx,
         sink,
         process,
