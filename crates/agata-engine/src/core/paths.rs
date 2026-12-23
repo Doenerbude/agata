@@ -73,7 +73,7 @@ mod tests {
         assert_eq!(rest, list(&[3, 4, 2]));
     }
 
-    /// ADR-0059: the memory for paths is limited, also if a loop chooses some
+    /// NFR-15: the memory for paths is limited, also if a loop chooses some
     /// flows of an element again and again.
     #[test]
     fn only_lists_of_their_own_are_limited() {

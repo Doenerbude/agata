@@ -26,7 +26,8 @@ pub enum DefinitionError {
     StartEvent { process: String },
     #[error("element '{element}': a DMN decision cannot be executed yet")]
     Decision { element: String },
-    /// Every error and warning, in document order.
+    /// The errors and warnings, at most `max_diagnostics` of
+    /// [`ExprOptions`].
     #[error("the process has expressions with mistakes")]
     Expressions(Vec<Diagnostic>),
     /// Not possible for a process that comes from the parser.

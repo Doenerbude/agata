@@ -37,7 +37,7 @@ pub enum Command {
 pub struct Start {
     /// At most `max_identifier_len` bytes of
     /// [`ExprOptions`](crate::expr::ExprOptions), without control and invisible
-    /// characters, as every identifier. It can be empty, as in Camunda 7
+    /// characters, as every identifier. It can be empty or blank, as in Camunda 7
     /// (`ProcessDefinitionEntity.createProcessInstance`, 7.24.0).
     pub business_key: Option<String>,
     /// The variables of the process instance.
@@ -115,7 +115,8 @@ pub enum Cause {
     NotSupported(&'static str),
     #[error("the process instance has already started")]
     AlreadyStarted,
-    /// The element is the first one that was too many.
+    /// The element is the first one that was too many, or the one that is left
+    /// if too many chosen flows wait to be followed.
     #[error("the command enters more than {max} elements without a wait state")]
     TooManyElements { max: usize },
     #[error("the command writes more than {max} bytes")]
