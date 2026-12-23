@@ -196,6 +196,8 @@ pub struct Variable {
     /// [`VariableValue::size`] and [`VariableValue::written`], counted once.
     size: usize,
     written: usize,
+    /// See [`Variable::json_len`].
+    json_len: usize,
 }
 
 impl fmt::Debug for Variable {
@@ -222,6 +224,7 @@ impl Variable {
         Ok(Self {
             size: stored.size(),
             written: stored.written(),
+            json_len: stored::json_len(&stored),
             stored,
             value,
         })
@@ -237,6 +240,16 @@ impl Variable {
     /// The column `size` has this number.
     pub fn written(&self, name: &str) -> usize {
         self.written.saturating_add(name.len())
+    }
+
+    /// The bytes of the column `value` when PostgreSQL returns it as text, which
+    /// is not what [`to_stored`](Self::to_stored) has written: `jsonb` writes
+    /// numbers out and adds blanks. It can be far more than
+    /// [`written`](Self::written), as a control character takes 6 bytes. The
+    /// column `json_size` has this number, so that the memory for loading is known
+    /// before.
+    pub fn json_len(&self) -> usize {
+        self.json_len
     }
 
     pub fn stored(&self) -> &Arc<VariableValue> {

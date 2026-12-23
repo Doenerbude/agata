@@ -22,6 +22,7 @@ mod variables;
 pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 pub use definition::{Definition, DefinitionError};
 pub use execute::{Cause, Command, CommandLimits, Ctx, ExecutionError, Outcome, Start, execute};
+pub(crate) use joins::check_joins;
 pub use joins::{Stuck, StuckJoin};
 pub use state::{ElementInstance, InstanceState, Kind};
 pub use stored::{DecodeError, EncodeError, MAX_STORED_LEN, STORED_FORMAT, StoredDefinition};

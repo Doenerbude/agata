@@ -21,7 +21,9 @@
 use std::fmt::{self, Write};
 
 use super::json::{Cursor, JsonError, integer, unquote};
-use super::{MAX_STORED_DEPTH, Variable, VariableValue, deeper, exact_double, parse_decimal};
+use super::{
+    MAX_STORED_DEPTH, Variable, VariableValue, deeper, exact_double, parse_decimal, plain_len,
+};
 
 impl Variable {
     /// The JSON for the column `value`. The column `type` has the
@@ -116,12 +118,71 @@ fn push_all<T>(json: &mut String, items: &[T], push: impl Fn(&mut String, &T)) {
     json.push(']');
 }
 
+/// See [`Variable::json_len`]. Recursive, as deep as a `Variable` can be.
+pub(super) fn json_len(value: &VariableValue) -> usize {
+    match value {
+        VariableValue::Decimal(text)
+        | VariableValue::Date(text)
+        | VariableValue::DateTime(text) => string_len(text),
+        value => nested_len(value),
+    }
+}
+
+/// The length of what [`push`] writes, after `jsonb` has read it.
+fn nested_len(value: &VariableValue) -> usize {
+    let tag = |tag: &str, content: usize| "{\"\": }".len() + tag.len() + content;
+    match value {
+        VariableValue::Null | VariableValue::Bool(true) => 4,
+        VariableValue::Bool(false) => 5,
+        VariableValue::Integer(integer) => integer_len(*integer),
+        // See `push_double`.
+        VariableValue::Double(double) if has_point(*double) => plain_len(*double) + ".0".len(),
+        VariableValue::Double(double) => plain_len(*double),
+        VariableValue::String(text) => string_len(text),
+        VariableValue::Decimal(text) => tag("decimal", string_len(text)),
+        VariableValue::Date(text) => tag("date", string_len(text)),
+        VariableValue::DateTime(text) => tag("datetime", string_len(text)),
+        VariableValue::List(items) => all_len(items, nested_len),
+        VariableValue::Object(entries) => {
+            let pair = |(key, value): &(String, VariableValue)| {
+                "[, ]".len() + string_len(key) + nested_len(value)
+            };
+            tag("object", all_len(entries, pair))
+        }
+    }
+}
+
+/// `[a, b, c]`
+fn all_len<T>(items: &[T], len: impl Fn(&T) -> usize) -> usize {
+    let blanks = 2 * items.len().saturating_sub(1);
+    2 + blanks + items.iter().map(len).sum::<usize>()
+}
+
+fn string_len(text: &str) -> usize {
+    let byte = |byte: u8| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+        0..b' ' => 6,
+        _ => 1,
+    };
+    2 + text.bytes().map(byte).sum::<usize>()
+}
+
+fn integer_len(integer: i64) -> usize {
+    let digits = integer.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+    digits + usize::from(integer < 0)
+}
+
+/// Whether [`push_double`] writes a point behind a whole number.
+fn has_point(double: f64) -> bool {
+    double.fract() == 0.0 && double.abs() < 1e19
+}
+
 /// The shortest text. A whole number that could fit `i64` gets a point and no
 /// exponent, because `jsonb` writes `1e16` like an integer.
 fn push_double(json: &mut String, double: f64) {
     // `-0.0` becomes `0.0`.
     let double = double + 0.0;
-    if double.fract() == 0.0 && double.abs() < 1e19 {
+    if has_point(double) {
         put(json, format_args!("{double}.0"));
     } else {
         put(json, format_args!("{double:?}"));

@@ -97,6 +97,15 @@ fn load(process: &CompiledProcess, state: &InstanceState) -> Result<Joins, Eleme
     Ok(joins)
 }
 
+/// Whether the core can have left the arrivals at every join like this. An error
+/// is the element of one where it cannot.
+pub(crate) fn check_joins(
+    process: &CompiledProcess,
+    state: &InstanceState,
+) -> Result<(), ElementIdx> {
+    load(process, state).map(|_| ())
+}
+
 impl Run<'_> {
     /// Loads the joins once per command, when they are needed first.
     fn load_joins(&mut self) -> Result<&mut Joins, Cause> {
@@ -175,19 +184,23 @@ impl Run<'_> {
         if is_copied {
             return self.charge(self.flow_id_len(flow));
         }
-        let Some(Kind::Join { arrivals }) = self.state.elements.get(&id).map(|e| &e.kind) else {
-            return Ok(());
-        };
-        let ids = arrivals.iter().map(|flow| self.flow_id_len(*flow)).sum();
-        self.charge(ids)?;
+        let waiting = self.state.elements.get(&id);
+        self.charge(waiting.map_or(0, |instance| self.arrivals_len(&instance.kind)))?;
         if let Some(instance) = self.state.elements.get(&id) {
             RowChange::Update(instance.clone()).add_to(&mut self.changes.elements, id);
         }
         Ok(())
     }
 
-    /// What a token counts: the row has the ID of its flow.
-    pub(super) fn flow_id_len(&self, flow: FlowIdx) -> usize {
+    /// What the tokens at a join count: its row has the IDs of their flows.
+    pub(super) fn arrivals_len(&self, kind: &Kind) -> usize {
+        match kind {
+            Kind::Join { arrivals } => arrivals.iter().map(|flow| self.flow_id_len(*flow)).sum(),
+            _ => 0,
+        }
+    }
+
+    fn flow_id_len(&self, flow: FlowIdx) -> usize {
         let flow = self.definition.process().get_flow(flow);
         flow.map_or(0, |flow| flow.id.len())
     }

@@ -16,6 +16,8 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
 4. The job or external task of the command is locked next, with `FOR UPDATE` and a check of its owner and `lock_expires_at`. The order is always instance first. Nothing that holds a task or job waits for an instance.
 5. **Slots:** a command first takes a database slot, then a computing slot, then a connection. The computing slot is given back after the core has run, so writing and `COMMIT` do not hold it. The number of computing slots follows the number of cores.
 6. **Memory:** all loaded variables of a node share a budget. The size is known from the locked row, before anything is loaded. Without room, the command gives back everything and tries again.
+
+   **Note (2026-12-23, #110; decided during the implementation, not yet reported to the owner):** the row has two sums, the size as ADR-0059 counts it and the length of the variables as JSON text. The budget counts the memory that is computed from both. Loading stops with an error if the variables are longer than recorded. `Cancel` loads no variables, so it needs no room and works with damaged ones.
 7. **Few round trips:** all changes, the history, tasks and jobs are written by one statement.
 8. One deadline covers all waiting. A command that has started to compute is finished, also if the client is gone. Time limits of the database end the transaction of a node that has disappeared.
 9. Only errors that surely changed nothing are repeated: serialization errors and deadlocks, up to 3 times. If the result of `COMMIT` is unknown, the client is told so.
