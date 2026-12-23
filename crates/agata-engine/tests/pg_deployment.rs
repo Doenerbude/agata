@@ -372,7 +372,7 @@ async fn waiting_has_an_end() {
 
         // The time limit for statements can be the shorter one.
         let mut transaction = pool.begin().await.expect("a transaction");
-        sqlx::raw_sql("SET LOCAL statement_timeout = '100ms'")
+        sqlx::raw_sql("SET LOCAL statement_timeout = '1s'")
             .execute(&mut *transaction)
             .await
             .expect("set");

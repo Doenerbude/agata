@@ -1033,10 +1033,11 @@ impl<'a> Compiler<'a> {
         let work = &mut self.budget.name_work;
         match agata_feel::compile_within(&expression.source, &self.names, limits, work) {
             Ok(compiled) => CompiledExpression::Feel(compiled),
-            Err(error) => {
+            Err(mut error) => {
                 // The shared budget was the smaller limit, so this can be its end.
                 if error.kind == CompileErrorKind::Limit && before < limits.max_name_work {
                     self.budget.source = None;
+                    error.message.push_str(": the rest are not checked");
                 }
                 self.failed(process, expression, &error, error.span.start)
             }

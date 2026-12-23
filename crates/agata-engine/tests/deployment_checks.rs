@@ -179,14 +179,16 @@ async fn what_cannot_run_yet_is_refused() {
 }
 
 #[tokio::test]
-async fn a_history_time_of_more_than_100_years_is_an_error() {
+async fn a_history_time_beyond_all_dates_is_an_error() {
     let with = |days: &str| {
         let attribute = format!("<bpmn:process camunda:historyTimeToLive=\"{days}\"");
         let xml = simple("P").replace("<bpmn:process", &attribute);
         deployment(vec![file("f", xml)])
     };
-    assert_accepted(&deploy(with("36500")).await);
-    let files = rejected(deploy(with("36501")).await);
+    // Some models say "keep it forever" with a large number.
+    assert_accepted(&deploy(with("999999")).await);
+    assert_accepted(&deploy(with("1000000")).await);
+    let files = rejected(deploy(with("1000001")).await);
     assert_eq!(
         errors(&files),
         [("f", Code::InvalidAttribute, Some("P"), Some(2))]
@@ -225,6 +227,9 @@ async fn all_files_share_the_work_for_names() {
         errors(&files),
         [("B", Code::FeelLimit, Some("T_B"), Some(2))]
     );
+    let messages = files.iter().flat_map(|file| &file.diagnostics);
+    let mut messages = messages.map(|diagnostic| &diagnostic.message);
+    assert!(messages.any(|m| m.ends_with("the rest are not checked")));
 }
 
 /// 200 warnings before it hide the one of the parser.
