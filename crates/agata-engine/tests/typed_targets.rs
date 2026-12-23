@@ -10,7 +10,8 @@ use agata_engine::expr::{
     compile_expressions,
 };
 use agata_feel::{
-    Context, Date, DateTime, LimitExceeded, List, TemporalError, Value, Warning, WarningKind,
+    Context, Date, DateTime, LimitExceeded, List, StepBudget, TemporalError, Value, Warning,
+    WarningKind,
 };
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::identifier::IdentifierError;
@@ -768,6 +769,90 @@ fn the_keys_of_a_map_share_one_budget() {
         error.error,
         ExprError::Limit(LimitExceeded::Budget)
     ));
+}
+
+/// NFR-15: literal keys count as well.
+#[test]
+fn the_keys_of_a_map_are_limited_in_size() {
+    let keys = ["ab", "=\"cd\"", "ef"];
+    let run = |max_variable_size: usize| {
+        let options = ExprOptions {
+            max_variable_size,
+            ..ExprOptions::default()
+        };
+        map_keys_with(&keys, 0, &options, &clock())
+    };
+    assert_eq!(run(6).unwrap().value, ["ab", "cd", "ef"]);
+    let error = run(5).unwrap_err();
+    assert_eq!(error.index, 2);
+    assert!(matches!(
+        error.error,
+        ExprError::KeysTooLarge { max: 5, .. }
+    ));
+    assert_eq!(run(3).unwrap_err().index, 1);
+}
+
+/// NFR-15: a text is paid for before it is trimmed, split or parsed.
+#[test]
+fn converting_a_long_text_takes_steps() {
+    let long = |text: &str| with(format!("{}{text}", " ".repeat(64 * 1000)).as_str());
+    let clock = clock();
+    let kinds: [(&str, Convert); 4] = [
+        ("name", |t, v, e| t.identifier(ExprId(0), v, e).map(drop)),
+        ("name", |t, v, e| {
+            t.identifier_list(&[ExprId(0)], v, e).map(drop)
+        }),
+        ("7", |t, v, e| t.priority(ExprId(0), v, e).map(drop)),
+        ("2026-01-15", |t, v, e| {
+            t.timestamp(ExprId(0), v, e).map(drop)
+        }),
+    ];
+    for source in ["=x", "${x}"] {
+        let table = table(source);
+        for (i, (text, convert)) in kinds.iter().enumerate() {
+            let run = |variables: &Context, steps: u64| {
+                let mut evaluation = on(&clock);
+                evaluation.budget = StepBudget::new(steps);
+                let result = convert(&table, variables, &mut evaluation);
+                (result, steps - evaluation.budget.left())
+            };
+            let (result, short) = run(&with(*text), 100);
+            assert!(result.is_ok(), "{source} {i}: {result:?}");
+            assert!(short <= 2, "{source} {i}: {short}");
+            let (result, used) = run(&long(text), 100_000);
+            assert!(result.is_ok(), "{source} {i}: {result:?}");
+            assert!(used >= 1000, "{source} {i}: {used}");
+            let (result, used) = run(&long(text), 1000);
+            let budget = matches!(result, Err(ExprError::Limit(LimitExceeded::Budget)));
+            assert!(budget, "{source} {i}: {result:?}");
+            assert_eq!(used, 1000);
+        }
+    }
+}
+
+type Convert = fn(&CompiledExpressions, &Context, &mut Evaluation<'_>) -> Result<(), ExprError>;
+
+#[test]
+fn the_texts_of_a_list_field_share_the_budget() {
+    let padded = format!("a{}", " ".repeat(20_000));
+    let clock = clock();
+    let table = table("=x");
+    let items = Value::List(List::new(vec![Value::from(padded.as_str()); 256]));
+    for (ids, value) in [
+        (vec![ExprId(0); 256], Value::from(padded.as_str())),
+        (vec![ExprId(0)], items),
+    ] {
+        let mut evaluation = on(&clock);
+        let result = table.identifier_list(&ids, &with(value.clone()), &mut evaluation);
+        assert_eq!(result.unwrap().value.len(), 256);
+        evaluation.budget = StepBudget::new(10_000);
+        let result = table.identifier_list(&ids, &with(value), &mut evaluation);
+        assert!(matches!(
+            result,
+            Err(ExprError::Limit(LimitExceeded::Budget))
+        ));
+        assert_eq!(evaluation.budget.left(), 0);
+    }
 }
 
 /// An evaluation without a result has no warnings of the ones before it.

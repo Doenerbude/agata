@@ -11,7 +11,7 @@
 //! results, but `null` behaves as in Camunda 7 and every other operation
 //! without a result is an error (ADR-0053).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
@@ -54,6 +54,7 @@ pub struct ExprOptions {
     /// Largest value that is stored in a variable, counted like
     /// [`Limits::max_value_weight`] with numbers written out; 16 MiB by
     /// default (ADR-0048). Shared parts count every time.
+    /// The keys of one map are not longer than this together either.
     pub max_variable_size: usize,
     /// Whether JUEL without a safe translation to FEEL is an error instead of
     /// a warning; off by default (ADR-0039).
@@ -80,7 +81,9 @@ impl Default for ExprOptions {
     }
 }
 
-/// The compiled form of one expression.
+/// The compiled form of one expression, to inspect or show it. To evaluate it,
+/// use the functions of [`CompiledExpressions`]: an [`Expr`] that is evaluated
+/// directly has its own step limit, but takes nothing from an [`Evaluation`].
 #[derive(Debug, Clone)]
 pub enum CompiledExpression {
     /// A constant string.
@@ -106,10 +109,14 @@ pub struct CompiledExpressions {
     default_zone: DefaultZone,
     max_identifier_len: usize,
     max_list_items: usize,
+    max_variable_size: usize,
 }
 
 /// What the evaluations of one command share: the clock and the steps that they
-/// may take together (ADR-0059). Literals take none.
+/// may take together (ADR-0059). Create one per command.
+///
+/// Converting a text to an identifier, a priority, a date or a key takes one
+/// step per 64 bytes. A literal takes no other steps.
 pub struct Evaluation<'a> {
     pub clock: &'a dyn Clock,
     pub budget: StepBudget,
@@ -168,6 +175,10 @@ pub enum ExprError {
     /// The entries of a field are more than the limit.
     #[error("the list has more than {max} entries")]
     TooManyEntries { max: usize, warnings: Vec<Warning> },
+    /// The keys of a map are longer than [`ExprOptions::max_variable_size`]
+    /// together.
+    #[error("the keys of the map are longer than {max} bytes in total")]
+    KeysTooLarge { max: usize, warnings: Vec<Warning> },
     /// Two keys of a map are the same.
     #[error("the map has the same key twice")]
     DuplicateKey { warnings: Vec<Warning> },
@@ -227,6 +238,7 @@ impl ExprError {
             Self::WrongType { warnings, .. }
             | Self::Identifier { warnings, .. }
             | Self::TooManyEntries { warnings, .. }
+            | Self::KeysTooLarge { warnings, .. }
             | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
@@ -323,13 +335,16 @@ impl CompiledExpressions {
             value, warnings, ..
         } = self.evaluate(id, variables, evaluation)?;
         match value {
-            Value::String(text) => match identifier::check(&text, self.max_identifier_len) {
-                Ok(checked) => Ok(Typed {
-                    value: checked.to_owned(),
-                    warnings,
-                }),
-                Err(problem) => Err(ExprError::Identifier { problem, warnings }),
-            },
+            Value::String(text) => {
+                evaluation.budget.pay_text(&text)?;
+                match identifier::check(&text, self.max_identifier_len) {
+                    Ok(checked) => Ok(Typed {
+                        value: checked.to_owned(),
+                        warnings,
+                    }),
+                    Err(problem) => Err(ExprError::Identifier { problem, warnings }),
+                }
+            }
             other => Err(wrong_type("string", &other, warnings)),
         }
     }
@@ -368,7 +383,9 @@ impl CompiledExpressions {
         for &id in ids {
             let evaluated = self.evaluate_at(id, variables, instant, &mut evaluation.budget)?;
             warnings.extend(evaluated.warnings);
-            if let Err(problem) = self.add_entries(&evaluated.value, &mut entries) {
+            if let Err(problem) =
+                self.add_entries(&evaluated.value, &mut evaluation.budget, &mut entries)
+            {
                 return Err(problem.into_error(max, warnings.finish()));
             }
         }
@@ -380,7 +397,12 @@ impl CompiledExpressions {
 
     /// Appends the identifiers that `value` names to `entries`, which never
     /// gets longer than `max_list_items`.
-    fn add_entries(&self, value: &Value, entries: &mut Vec<String>) -> Result<(), EntryError> {
+    fn add_entries(
+        &self,
+        value: &Value,
+        budget: &mut StepBudget,
+        entries: &mut Vec<String>,
+    ) -> Result<(), EntryError> {
         let mut add = |text: &str| {
             if entries.len() >= self.max_list_items {
                 return Err(EntryError::TooMany);
@@ -398,6 +420,7 @@ impl CompiledExpressions {
                 if text.len() > max_bytes {
                     return Err(EntryError::TooMany);
                 }
+                budget.pay_text(text).map_err(EntryError::Limit)?;
                 // Lazy: an error from `add` ends the splitting.
                 let mut parts = text
                     .split(',')
@@ -409,7 +432,10 @@ impl CompiledExpressions {
                 parts.try_for_each(add)
             }
             Value::List(list) => list.items().iter().try_for_each(|item| match item {
-                Value::String(text) => add(text),
+                Value::String(text) => {
+                    budget.pay_text(text).map_err(EntryError::Limit)?;
+                    add(text)
+                }
                 other => Err(EntryError::WrongType(other.type_name())),
             }),
             other => Err(EntryError::WrongType(other.type_name())),
@@ -424,14 +450,15 @@ impl CompiledExpressions {
     /// Camunda 7 keeps a number as a key of its own type, and silently drops an
     /// entry if its key becomes equal to another one. Both are errors here.
     ///
-    /// The keys share the budget of the command, and each is at most
-    /// `max_identifier_len` bytes long. The warnings are limited to those of
+    /// The keys share the budget of the command. Each is at most
+    /// `max_identifier_len` bytes long, and all of them together
+    /// [`ExprOptions::max_variable_size`], literal ones included. The warnings are limited to those of
     /// one evaluation.
     ///
     /// # Errors
     ///
-    /// As [`identifier`](Self::identifier), and [`ExprError::DuplicateKey`].
-    /// The first error ends the evaluation. If a result is not accepted, the
+    /// As [`identifier`](Self::identifier), and [`ExprError::KeysTooLarge`] and
+    /// [`ExprError::DuplicateKey`]. The first error ends the evaluation. If a result is not accepted, the
     /// error carries the warnings of the keys up to it; if there is no result
     /// at all, the warnings of the keys before it are lost.
     pub fn map_keys(
@@ -442,27 +469,39 @@ impl CompiledExpressions {
     ) -> Result<Typed<Vec<String>>, MapKeyError> {
         let instant = evaluation.clock.now();
         let mut warnings = FieldWarnings::default();
-        let mut seen = HashSet::new();
-        let mut keys = Vec::new();
+        // Each key with its position.
+        let mut seen = HashMap::new();
+        let mut bytes_left = self.max_variable_size;
         for (index, (key, _)) in entries.iter().enumerate() {
-            let key = self
-                .map_key(
-                    key,
-                    variables,
-                    instant,
-                    &mut evaluation.budget,
-                    &mut warnings,
-                )
-                .and_then(|key| {
-                    if seen.insert(key.clone()) {
-                        Ok(key)
-                    } else {
-                        let warnings = std::mem::take(&mut warnings).finish();
-                        Err(ExprError::DuplicateKey { warnings })
+            self.map_key(
+                key,
+                variables,
+                instant,
+                &mut evaluation.budget,
+                &mut warnings,
+            )
+            .and_then(|key| {
+                let mut warnings = || std::mem::take(&mut warnings).finish();
+                let max = self.max_variable_size;
+                match bytes_left.checked_sub(key.len()) {
+                    Some(left) => bytes_left = left,
+                    None => {
+                        let warnings = warnings();
+                        return Err(ExprError::KeysTooLarge { max, warnings });
                     }
-                })
-                .map_err(|error| MapKeyError { index, error })?;
-            keys.push(key);
+                }
+                match seen.insert(key, index) {
+                    None => Ok(()),
+                    Some(_) => Err(ExprError::DuplicateKey {
+                        warnings: warnings(),
+                    }),
+                }
+            })
+            .map_err(|error| MapKeyError { index, error })?;
+        }
+        let mut keys = vec![String::new(); seen.len()];
+        for (key, index) in seen {
+            keys[index] = key;
         }
         Ok(Typed {
             value: keys,
@@ -497,7 +536,10 @@ impl CompiledExpressions {
             }
         };
         match identifier::check_exact(text, self.max_identifier_len) {
-            Ok(()) => Ok(text.to_owned()),
+            Ok(()) => {
+                budget.pay_text(text)?;
+                Ok(text.to_owned())
+            }
             Err(problem) => Err(ExprError::Identifier {
                 problem,
                 warnings: std::mem::take(warnings).finish(),
@@ -524,7 +566,10 @@ impl CompiledExpressions {
         } = self.evaluate(id, variables, evaluation)?;
         let priority = match &value {
             Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
-            Value::String(text) => text.trim().parse().ok(),
+            Value::String(text) => {
+                evaluation.budget.pay_text(text)?;
+                text.trim().parse().ok()
+            }
             other => return Err(wrong_type("number", other, warnings)),
         };
         match priority {
@@ -555,7 +600,13 @@ impl CompiledExpressions {
         let date_time = match &value {
             Value::DateTime(date_time) => Ok(date_time.clone()),
             Value::Date(date) => Ok(date.midnight()),
-            Value::String(text) => text.trim().parse::<DateTime>(),
+            Value::String(text) => {
+                evaluation.budget.pay_text(text)?;
+                match text.trim() {
+                    text if text.len() > MAX_DATE_LEN => Err(TemporalError::Invalid),
+                    text => text.parse::<DateTime>(),
+                }
+            }
             other => return Err(wrong_type("date and time", other, warnings)),
         };
         let timestamp = date_time.and_then(|date_time| {
@@ -640,6 +691,9 @@ impl CompiledExpressions {
     }
 }
 
+/// Longer than every date and time, also with a zone name.
+const MAX_DATE_LEN: usize = 256;
+
 /// 0001-01-01T00:00:00Z, the earliest date that is accepted (ADR-0047).
 const YEAR_ONE: Timestamp = Timestamp::constant(-62_135_596_800, 0);
 
@@ -677,6 +731,7 @@ enum EntryError {
     TooMany,
     WrongType(&'static str),
     Identifier(IdentifierError),
+    Limit(LimitExceeded),
 }
 
 impl EntryError {
@@ -689,6 +744,7 @@ impl EntryError {
                 warnings,
             },
             Self::Identifier(problem) => ExprError::Identifier { problem, warnings },
+            Self::Limit(limit) => ExprError::Limit(limit),
         }
     }
 }
@@ -762,6 +818,7 @@ impl<'a> Compiler<'a> {
             default_zone: self.options.default_zone.clone(),
             max_identifier_len: self.options.max_identifier_len,
             max_list_items: self.options.max_list_items,
+            max_variable_size: self.options.max_variable_size,
         }
     }
 

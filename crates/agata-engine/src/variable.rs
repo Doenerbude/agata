@@ -7,6 +7,7 @@
 //! reading has no size limit, as input variables do not count in ADR-0037.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 
 use agata_feel::{
@@ -21,9 +22,8 @@ use crate::expr::ExprOptions;
 /// [`to_value`](Self::to_value), not here. A decoder of untrusted input must
 /// limit the depth of what it builds: dropping and comparing are recursive.
 ///
-/// `Debug` prints the contents. Do not log values of this type once variables
-/// can be sensitive (VAR-5).
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` shows only the type, because a variable can be sensitive (VAR-5).
+#[derive(Clone, PartialEq)]
 pub enum VariableValue {
     Null,
     Bool(bool),
@@ -79,6 +79,12 @@ const MAX_DECIMAL_LEN: usize = 6200;
 /// The size of a value without its contents, as in `agata-feel`.
 const BASE_SIZE: usize = 16;
 
+impl fmt::Debug for VariableValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VariableValue({})", self.type_tag())
+    }
+}
+
 impl VariableValue {
     /// The type tag of architecture §3.4.
     pub fn type_tag(&self) -> &'static str {
@@ -121,10 +127,19 @@ impl VariableValue {
 
 /// A process variable that expressions can read again and again: it is converted
 /// once, and reading or cloning it copies nothing (ADR-0059).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` shows only the type, as for [`VariableValue`]. That of
+/// [`value`](Self::value) shows everything.
+#[derive(Clone, PartialEq)]
 pub struct Variable {
     stored: Arc<VariableValue>,
     value: Value,
+}
+
+impl fmt::Debug for Variable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Variable({})", self.stored.type_tag())
+    }
 }
 
 impl Variable {

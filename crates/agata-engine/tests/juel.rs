@@ -7,7 +7,7 @@ use agata_engine::expr::{
     CompiledExpression, CompiledExpressions, Evaluation, ExprError, ExprOptions,
     compile_expressions,
 };
-use agata_feel::{Context, LimitExceeded, List, Value, WarningKind};
+use agata_feel::{Context, LimitExceeded, List, StepBudget, Value, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::model::{CompiledProcess, MapKey, MappingValue};
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
@@ -267,6 +267,22 @@ fn an_exceeded_limit_of_the_evaluation_is_a_limit() {
     assert!(matches!(
         table.condition(FIRST, &x(1), &mut on(&clock())),
         Err(ExprError::Limit(LimitExceeded::Steps))
+    ));
+}
+
+/// ADR-0059.
+#[test]
+fn juel_takes_from_the_budget() {
+    let table = table("${1 == 1}");
+    let clock = clock();
+    let mut evaluation = on(&clock);
+    let before = evaluation.budget.left();
+    assert!(table.condition(FIRST, &x(1), &mut evaluation).is_ok());
+    assert!(evaluation.budget.left() < before);
+    evaluation.budget = StepBudget::new(0);
+    assert!(matches!(
+        table.condition(FIRST, &x(1), &mut evaluation),
+        Err(ExprError::Limit(LimitExceeded::Budget))
     ));
 }
 

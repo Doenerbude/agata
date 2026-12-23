@@ -43,10 +43,11 @@ pub fn check(value: &str, max_len: usize) -> Result<&str, IdentifierError> {
 ///
 /// An [`IdentifierError`] for the first of these rules that is broken.
 pub fn check_exact(value: &str, max_len: usize) -> Result<(), IdentifierError> {
-    if value.trim().is_empty() {
-        Err(IdentifierError::Empty)
-    } else if value.len() > max_len {
+    // First, so that a long text is not read.
+    if value.len() > max_len {
         Err(IdentifierError::TooLong { max: max_len })
+    } else if value.trim().is_empty() {
+        Err(IdentifierError::Empty)
     } else if unsafe_char(value).is_some() {
         Err(IdentifierError::UnsafeCharacter)
     } else {

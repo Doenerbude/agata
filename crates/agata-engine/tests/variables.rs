@@ -354,6 +354,18 @@ fn a_variable_is_shared_and_not_copied() {
     assert!(matches!(invalid, Err(VariableError::InvalidDate(_))));
 }
 
+/// VAR-5: a value cannot reach a log this way.
+#[test]
+fn debug_shows_the_type_and_not_the_value() {
+    let text = V::String("secret".into());
+    let object = V::Object(vec![("secret".to_owned(), text.clone())]);
+    for (value, tag) in [(text, "string"), (object, "json")] {
+        assert_eq!(format!("{value:?}"), format!("VariableValue({tag})"));
+        let variable = Variable::new(value, &Limits::default()).unwrap();
+        assert_eq!(format!("{variable:?}"), format!("Variable({tag})"));
+    }
+}
+
 /// ADR-0037: input variables do not count towards `max_value_weight`.
 #[test]
 fn reading_has_no_size_limit() {
