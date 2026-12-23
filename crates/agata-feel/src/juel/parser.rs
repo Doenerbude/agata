@@ -583,6 +583,8 @@ mod tests {
             ("${JSON(a)}", Reason::Function, "JSON"),
             ("${now(1)}", Reason::Function, "now"),
             ("${fn:trim(a)}", Reason::Function, "fn:trim"),
+            // Camunda 7 reads a function with a prefix here too.
+            ("${a ? b : now()}", Reason::Function, "b : now"),
             ("${a % 2}", Reason::Remainder, "%"),
             ("${a mod 2}", Reason::Remainder, "mod"),
             ("${list[i]}", Reason::ComputedIndex, "i"),
