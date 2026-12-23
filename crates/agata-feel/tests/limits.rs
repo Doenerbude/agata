@@ -308,8 +308,8 @@ fn comparing_contexts_counts_towards_the_step_limit() {
         };
         expr.evaluate(&cx).map(|result| result.value)
     };
-    assert_eq!(run(4_000), Err(LimitExceeded::Steps));
-    assert_eq!(run(20_000), Ok(Value::from(true)));
+    assert_eq!(run(150), Err(LimitExceeded::Steps));
+    assert_eq!(run(300), Ok(Value::from(true)));
     assert_eq!(
         evaluate(&build("{x: 1, y: \"a\"} = {y: \"a\", x: 1}"), &variables),
         Ok(Value::from(true))
@@ -417,8 +417,64 @@ fn comparing_contexts_counts_comparisons_exactly() {
         };
         build("a = b").evaluate(&cx).map(|result| result.value)
     };
-    assert_eq!(run(18_000), Err(LimitExceeded::Steps));
-    assert_eq!(run(21_000), Ok(Value::from(true)));
+    // Three steps for the expression and one for the contexts. For each key
+    // one for the value and one for the search, and 15 for each comparison of
+    // 1,000 bytes.
+    let needed = 4 + 5 * (1 + 1 + 4 * 15);
+    assert_eq!(run(needed - 1), Err(LimitExceeded::Steps));
+    assert_eq!(run(needed), Ok(Value::from(true)));
+}
+
+/// Every way to find a key costs more in a wide context than in a small one.
+#[test]
+fn lookups_pay_for_the_size_of_the_context() {
+    let context = |entries: i64| {
+        Value::from(Context::new(
+            (0..entries).map(|i| (format!("k{i}").into(), Value::from(i))),
+        ))
+    };
+    let run = |source: &str, variables: &Context| {
+        let limits = Limits {
+            max_steps: 5_000,
+            ..Limits::default()
+        };
+        build(source)
+            .evaluate(&EvalContext {
+                variables,
+                limits: &limits,
+                now: &epoch(),
+            })
+            .map(|_| ())
+    };
+    let many = |lookup: &str| format!("[{}]", vec![lookup; 1_000].join(", "));
+    for source in [
+        many("c.k1"),
+        format!("c[{} = null]", many("k1")),
+        format!(
+            "c instance of context<{}>",
+            (0..1_000)
+                .map(|i| format!("k{i}: Any"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let of = |entries| run(&source, &Context::new([("c".into(), context(entries))]));
+        assert_eq!(of(4), Ok(()), "{}", &source[..30]);
+        assert_eq!(of(100_000), Err(LimitExceeded::Steps), "{}", &source[..30]);
+    }
+    let Value::Context(variables) = context(100_000) else {
+        unreachable!()
+    };
+    let limit = Limits {
+        max_steps: 4_000,
+        ..Limits::default()
+    };
+    let result = build(&many("k1")).evaluate(&EvalContext {
+        variables: &variables,
+        limits: &limit,
+        now: &epoch(),
+    });
+    assert_eq!(result.err(), Some(LimitExceeded::Steps));
 }
 
 /// Extreme arguments end in a value or in `null`, in bounded time.
@@ -480,14 +536,56 @@ fn expensive_operations_cost_more_steps() {
     }
 }
 
-/// A quotient is computed to 100 digits before it is rounded.
-#[test]
-fn a_division_costs_more_steps_than_other_arithmetic() {
-    assert_eq!(with_steps("1 / 7", 30), Err(LimitExceeded::Steps));
-    assert!(with_steps("1 * 7", 8).is_ok());
+/// The steps an expression needs.
+fn steps(source: &str) -> u64 {
+    (1..1_000)
+        .find(|n| with_steps(source, *n) != Err(LimitExceeded::Steps))
+        .unwrap()
 }
 
-/// A whole exponent costs by its size.
+/// Numbers have 34 digits to align and to round, so they cost more than the
+/// operators of the logic, and a quotient costs most.
+#[test]
+fn arithmetic_costs_what_its_digits_need() {
+    let of_numbers = ["1 + 7", "1 - 7", "1 * 7"].map(steps);
+    assert_eq!(of_numbers, [5; 3]);
+    assert_eq!(steps("1 + null"), 4);
+    assert!(steps("1 / 7") > steps("1 * 7"));
+}
+
+/// What a match settles costs as much as what stays open.
+#[test]
+fn undecided_elements_before_a_match_cost_steps() {
+    let test = |undecided: usize| {
+        let range = r#"[@"2026-01-01T10:00:00Z"..@"2026-01-02T10:00:00Z"], "#;
+        steps(&format!(
+            r#"@"2026-01-01T10:00:00" in [{}@"2026-01-01T10:00:00"]"#,
+            range.repeat(undecided)
+        ))
+    };
+    // Three for the range and its ends, two comparisons and two warnings.
+    assert_eq!(test(5) - test(4), 7);
+}
+
+/// ADR-0037: the limits must leave room for ordinary expressions.
+#[test]
+fn an_ordinary_condition_works_on_a_long_list() {
+    let order = |i: i64| -> Value {
+        Context::new(
+            [
+                ("amount".into(), Value::from(i)),
+                ("status".into(), Value::from("open")),
+            ]
+            .into_iter()
+            .chain((0..18).map(|i| (format!("further entry {i}").into(), Value::from(i)))),
+        )
+        .into()
+    };
+    let source = r#"count(orders[amount * 1.19 / 2 > 5900 and status = "open"])"#;
+    let variables = Context::new([("orders".into(), List::new((0..10_000).map(order)).into())]);
+    assert_eq!(evaluate(&build(source), &variables), Ok(Value::from(84)));
+}
+
 #[test]
 fn pattern_flags_are_paid_by_their_length() {
     for last in ["i", "q"] {
@@ -502,6 +600,7 @@ fn pattern_flags_are_paid_by_their_length() {
     }
 }
 
+/// A whole exponent costs by its size.
 #[test]
 fn powers_are_charged_by_the_size_of_the_exponent() {
     let large = "1.000000000000000001 ** 9000000000000000000";
@@ -509,11 +608,12 @@ fn powers_are_charged_by_the_size_of_the_exponent() {
     assert!(with_steps(large, 1000).is_ok());
     assert_eq!(with_steps("2 ** 10", 30), Ok(Value::from(1024)));
     // A negative one also divides.
-    assert_eq!(with_steps("7 ** -1", 30), Err(LimitExceeded::Steps));
-    assert!(with_steps("7 ** -1", 50).is_ok());
+    assert_eq!(steps("7 ** -1") - steps("7 ** 1"), 11);
     // A fractional power is a logarithm and an exponential.
     assert_eq!(with_steps("2 ** 0.5", 200), Err(LimitExceeded::Steps));
     assert!(with_steps("2 ** 0.5", 210).is_ok());
+    // Each bit costs the same.
+    assert_eq!(steps("1 ** 3") - steps("1 ** 1"), 6);
 }
 
 #[test]
@@ -876,7 +976,7 @@ fn with_context(source: &str, count: usize, length: usize) -> Result<Value, Limi
 /// Keys pay as in the comparison of contexts, for a lookup and for a copy.
 #[test]
 fn context_functions_pay_for_their_keys() {
-    let loops = |call: &str| format!("for i in 1..20 return count([{call}])");
+    let loops = |call: &str| format!("for i in 1..100 return count([{call}])");
     for call in [
         "get entries(c)",
         "context(get entries(c))",
@@ -905,7 +1005,7 @@ fn context_functions_pay_for_their_keys() {
         format!(r#"context put({{}}, "{key}", 1)"#),
         format!(r#"context put({{a: 1}}, ["{key}", "a"], 1)"#),
     ] {
-        assert_eq!(with_steps(&call, 10_000), Err(LimitExceeded::Steps));
+        assert_eq!(with_steps(&call, 300), Err(LimitExceeded::Steps));
     }
 }
 
