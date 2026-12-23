@@ -1,6 +1,7 @@
 //! Configuration: defaults ← `agata.toml` ← `AGATA_*` environment variables (NFR-9).
 //! Only `database_url` normally needs to be set.
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -8,7 +9,7 @@ use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub database_url: String,
     pub schema: String,
@@ -18,6 +19,29 @@ pub struct Config {
     pub node_id: Option<String>,
     /// `pretty` or `json`
     pub log_format: String,
+}
+
+/// Leaves out the database URL.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            database_url: _,
+            schema,
+            max_connections,
+            auto_migrate,
+            bind,
+            node_id,
+            log_format,
+        } = self;
+        f.debug_struct("Config")
+            .field("schema", schema)
+            .field("max_connections", max_connections)
+            .field("auto_migrate", auto_migrate)
+            .field("bind", bind)
+            .field("node_id", node_id)
+            .field("log_format", log_format)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Config {
@@ -53,5 +77,19 @@ impl Config {
             auto_migrate: self.auto_migrate,
             node_id: self.node_id.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn debug_output_leaves_out_the_database_url() {
+        let text = format!("{:?}", Config::default());
+        assert!(
+            text.contains("schema") && !text.contains("postgres:"),
+            "{text}"
+        );
     }
 }

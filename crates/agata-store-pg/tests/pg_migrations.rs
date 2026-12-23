@@ -2,12 +2,14 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use agata_store_pg::{StoreConfig, migrate, migrations};
-use common::{plain_connection, schema_exists, with_schema};
-use sqlx::migrate::Migrate;
+use agata_store_pg::{StoreConfig, StoreError, migrate, migrations};
+use common::{forward, plain_connection, schema_exists, with_options, with_schema};
+use sqlx::migrate::{Migrate, MigrateError};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
+use tokio::net::TcpListener;
 
 /// The checksum that `sqlx` 0.8 has stored for `20261221000001_init.sql`. If
 /// it changes, no existing database starts any more (ADR-0017).
@@ -169,8 +171,89 @@ async fn a_database_of_sqlx_0_8_still_starts() {
     .await;
 }
 
-/// Adds parameters to a database URL.
-fn with_options(url: &str, options: &str) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}{options}")
+/// A stored checksum that does not fit is an error, and frees the lock.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_next_start_works_after_a_failed_one() {
+    with_schema(async |config| {
+        let schema = &config.schema;
+        migrate(&config).await.expect("the first time");
+        let mut connection = plain_connection().await;
+        let set_checksum = |value: &str| {
+            AssertSqlSafe(format!(
+                "UPDATE {schema}._sqlx_migrations SET checksum = decode('{value}', 'hex')
+                 WHERE version = 20261221000001"
+            ))
+        };
+        connection.execute(set_checksum("00")).await.expect("wrong");
+        let error = migrate(&config).await.expect_err("a wrong checksum");
+        assert!(matches!(
+            error,
+            StoreError::Migrate(MigrateError::VersionMismatch(20261221000001))
+        ));
+
+        connection
+            .execute(set_checksum(INIT_CHECKSUM))
+            .await
+            .expect("repaired");
+        tokio::time::timeout(Duration::from_secs(5), migrate(&config))
+            .await
+            .expect("no lock is left")
+            .expect("the next start");
+    })
+    .await;
+}
+
+/// The first `docker compose up`: the server is not there yet.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_waits_for_a_server_that_is_starting() {
+    with_schema(async |config| {
+        let address = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            listener.local_addr().expect("an address")
+        };
+        let config = through(config, address);
+        let server = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let listener = TcpListener::bind(address).await.expect("the same port");
+            forward(listener, "", "").await;
+        };
+        tokio::select! {
+            result = migrate(&config) => result.expect("a start that waited"),
+            () = server => panic!("the server has ended"),
+        }
+    })
+    .await;
+}
+
+/// Something in between, such as a pooler, does not pass the settings on.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn lost_settings_are_an_error_before_anything_is_created() {
+    with_schema(async |config| {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let config = through(config, listener.local_addr().expect("an address"));
+        let result = tokio::select! {
+            result = migrate(&config) => result,
+            () = forward(listener, "-c search_path", "-c other.value") => panic!("the server has ended"),
+        };
+        assert!(
+            matches!(result, Err(StoreError::SettingsLost(_))),
+            "{result:?}"
+        );
+        assert!(!schema_exists(&mut plain_connection().await, &config.schema).await);
+    })
+    .await;
+}
+
+/// The same database, reached through another address.
+fn through(config: StoreConfig, address: SocketAddr) -> StoreConfig {
+    StoreConfig {
+        database_url: with_options(
+            &config.database_url,
+            &format!("host={}&port={}", address.ip(), address.port()),
+        ),
+        ..config
+    }
 }

@@ -219,7 +219,9 @@ RETURNING *;
 - **Observability** [NFR-6]:
   - `tracing` + OpenTelemetry OTLP, with the trace context passed through jobs and external tasks (`traceparent` stored on the job).
   - `/metrics` in Prometheus format, plus `/health/live` and `/health/ready`.
-- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock, on a connection without time limits), or explicitly with `agata db migrate`.
+- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock), or explicitly with `agata db migrate`.
+  - They run on a connection of their own without limits for statements and locks. A node that stops in between loses it after 60 s, and with it the lock. A node that waits for another one logs a warning.
+  - **Poolers:** Agata sets `search_path`, the isolation level and its time limits with the startup parameter `options`, and the lock belongs to the session. So a pooler needs session mode and must pass `options` on. `migrate` stops with an error if `search_path` is lost. No pooler has been tested yet.
   - Migrations only move forward.
   - Schema changes are expand → contract across two minor versions, so rolling upgrades work.
 - **Artifacts**: a static musl binary and a distroless image [NFR-4, NFR-8].

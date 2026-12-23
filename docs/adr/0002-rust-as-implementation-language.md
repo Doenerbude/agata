@@ -1,6 +1,6 @@
 # ADR-0002: Rust as the implementation language
 
-- **Status:** Accepted. Note 2026-12-23, not yet confirmed by the project owner: the oldest supported Rust version is 1.94, because of `sqlx` 0.9 (plan `docs/plans/m4-store-and-api.md`, O5)
+- **Status:** Accepted. Note 2026-12-23, confirmed by the project owner with the M4 plan: the oldest supported Rust version is 1.94, because of `sqlx` 0.9 (plan `docs/plans/m4-store-and-api.md`, O5)
 - **Date:** 2026-12-21
 - **Source:** Initial project brief
 

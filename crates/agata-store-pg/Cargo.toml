@@ -12,8 +12,9 @@ jiff.workspace = true
 jiff-sqlx.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true

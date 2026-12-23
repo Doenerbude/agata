@@ -3,12 +3,15 @@
 //! All tables live in a dedicated schema (default `agata`, ADO-9). It is set as
 //! the connection's `search_path`, so SQL in this crate is written unqualified.
 
+use std::fmt;
+use std::pin::pin;
 use std::str::FromStr;
+use std::time::Duration;
 
 use jiff::{RoundMode, TimestampRound, Unit};
 use jiff_sqlx::ToSqlx;
 use sqlx::Connection;
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 
 pub use sqlx::PgPool as Pool;
@@ -22,17 +25,36 @@ pub fn migrations() -> Migrator {
 pub enum StoreError {
     #[error("invalid schema name {0:?}: use lowercase letters, digits and '_'")]
     InvalidSchema(String),
+    #[error(
+        "the connection does not use the schema {0:?}: a pooler in between must pass on the startup parameter `options`"
+    )]
+    SettingsLost(String),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
     #[error(transparent)]
     Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoreConfig {
     pub database_url: String,
     pub schema: String,
     pub max_connections: u32,
+}
+
+/// Leaves out the database URL.
+impl fmt::Debug for StoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            database_url: _,
+            schema,
+            max_connections,
+        } = self;
+        f.debug_struct("StoreConfig")
+            .field("schema", schema)
+            .field("max_connections", max_connections)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Validates a schema name so it can be safely interpolated into SQL.
@@ -49,7 +71,7 @@ fn check_schema(schema: &str) -> Result<(), StoreError> {
 }
 
 /// Options of every connection. They win over defaults of the database, the
-/// role and the URL. A pooler must work in session mode.
+/// role and the URL. A pooler must keep them (docs/03-architecture.md, §10).
 fn options(cfg: &StoreConfig) -> Result<PgConnectOptions, StoreError> {
     check_schema(&cfg.schema)?;
     Ok(PgConnectOptions::from_str(&cfg.database_url)?
@@ -72,21 +94,70 @@ pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
     Ok(pool)
 }
 
+/// How long a node waits for a server that is starting, as the pool does.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a node waits for the migrations of another one without a word.
+const QUIET_WAIT: Duration = Duration::from_secs(5);
+
+/// The connection for [`migrate`]; public only for tests.
+///
+/// Statements and waiting for locks may take long. But a node that has stopped
+/// between two statements loses the connection, and with it the lock.
+#[doc(hidden)]
+pub async fn migration_connection(
+    cfg: &StoreConfig,
+    limit: Duration,
+) -> Result<PgConnection, StoreError> {
+    let opts = options(cfg)?.options([
+        ("statement_timeout", "0"),
+        ("lock_timeout", "0"),
+        ("idle_session_timeout", "60s"),
+    ]);
+    // Only a pool tries again while the server is starting.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(limit)
+        .connect_lazy_with(opts);
+    Ok(pool.acquire().await?.detach())
+}
+
+/// Waits for a future, and logs a warning if it takes longer than `limit`.
+async fn warn_if_slow<T>(future: impl Future<Output = T>, limit: Duration, schema: &str) -> T {
+    let mut future = pin!(future);
+    if let Ok(value) = tokio::time::timeout(limit, &mut future).await {
+        return value;
+    }
+    tracing::warn!(schema, "waiting for the migrations of another node");
+    future.await
+}
+
 /// Creates the schema if needed and applies pending migrations.
 ///
 /// Both happen under the advisory lock of sqlx, so nodes can start at once.
-/// The connection has no time limits: waiting for another node and changing a
-/// large table can take long.
 pub async fn migrate(cfg: &StoreConfig) -> Result<(), StoreError> {
-    let opts = options(cfg)?.options([("statement_timeout", "0"), ("lock_timeout", "0")]);
-    let mut connection = PgConnection::connect_with(&opts).await?;
-    let mut migrator = migrations();
-    // sqlx puts the name into its SQL as it is: `options` has checked it.
-    migrator.create_schema(cfg.schema.clone());
-    // After an error, the lock goes with the connection.
-    migrator.run(&mut connection).await?;
-    connection.close().await?;
+    let mut connection = migration_connection(cfg, CONNECT_LIMIT).await?;
+    let result = migrate_on(&mut connection, &cfg.schema).await;
+    // This also frees the lock.
+    let _ = connection.close().await;
+    result?;
     tracing::info!(schema = cfg.schema, "database migrations applied");
+    Ok(())
+}
+
+async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), StoreError> {
+    let used: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&mut *connection)
+        .await?;
+    if used != schema {
+        return Err(StoreError::SettingsLost(schema.to_owned()));
+    }
+    warn_if_slow(connection.lock(), QUIET_WAIT, schema).await?;
+    let mut migrator = migrations();
+    migrator.set_locking(false);
+    // sqlx puts the name into its SQL as it is: `options` has checked it.
+    migrator.create_schema(schema.to_owned());
+    migrator.run(connection).await?;
     Ok(())
 }
 
@@ -103,7 +174,88 @@ pub fn timestamptz(at: jiff::Timestamp) -> jiff_sqlx::Timestamp {
 
 #[cfg(test)]
 mod tests {
-    use super::check_schema;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{
+        StoreConfig, StoreError, check_schema, connect, migrate, migration_connection, warn_if_slow,
+    };
+
+    fn config(database_url: &str, schema: &str) -> StoreConfig {
+        StoreConfig {
+            database_url: database_url.into(),
+            schema: schema.into(),
+            max_connections: 1,
+        }
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_database_url() {
+        let text = format!("{:?}", config("postgres://user:pass@host/name", "agata"));
+        assert!(
+            text.contains("agata") && !text.contains("postgres:"),
+            "{text}"
+        );
+    }
+
+    /// The URL cannot be parsed, so the schema was checked before it was used.
+    #[tokio::test]
+    async fn a_wrong_schema_name_fails_before_connecting() {
+        let config = config("no url", "x; DROP TABLE y");
+        let migrated = migrate(&config).await;
+        assert!(matches!(migrated, Err(StoreError::InvalidSchema(_))));
+        let connected = connect(&config).await;
+        assert!(matches!(connected, Err(StoreError::InvalidSchema(_))));
+    }
+
+    /// A server that takes the connection and never says anything.
+    #[tokio::test]
+    async fn a_silent_server_ends_with_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let config = config(&format!("postgres://a:a@127.0.0.1:{port}/a"), "agata");
+        let attempt = migration_connection(&config, Duration::from_millis(200));
+        let result = tokio::time::timeout(Duration::from_secs(5), attempt).await;
+        assert!(matches!(result, Ok(Err(StoreError::Db(_)))));
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").extend(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_long_wait_is_logged_and_only_once() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let text = || String::from_utf8(log.0.lock().expect("the log").clone()).expect("text");
+
+        assert_eq!(
+            warn_if_slow(async { 1 }, Duration::from_secs(5), "a").await,
+            1
+        );
+        assert_eq!(text(), "");
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            2
+        };
+        assert_eq!(warn_if_slow(slow, Duration::from_millis(20), "a").await, 2);
+        assert_eq!(text().matches("WARN").count(), 1, "{}", text());
+    }
 
     #[test]
     fn schema_names() {

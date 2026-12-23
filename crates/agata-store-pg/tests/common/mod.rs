@@ -8,10 +8,14 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
+use std::str::FromStr;
 use std::task::Poll;
 
 use agata_store_pg::StoreConfig;
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const VARIABLE: &str = "AGATA_TEST_DATABASE_URL";
 
@@ -40,11 +44,72 @@ pub async fn plain_connection() -> PgConnection {
         .fetch_one(&mut connection)
         .await
         .expect("the name of the database");
-    assert_ne!(
-        name, "agata",
-        "{VARIABLE} must not be the database of Agata"
+    assert!(
+        is_test_database(&name),
+        "{VARIABLE} names the database {name:?}, but its name must contain the word `test`, such as in `agata_test`"
     );
     connection
+}
+
+/// Whether `test` is a word of the name, as in `agata_test`.
+pub fn is_test_database(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "test")
+}
+
+/// Whether the helper gives out such names.
+pub fn is_test_schema(name: &str) -> bool {
+    name.strip_prefix("test_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
+/// Lets only one test at a time change defaults of the database, also among
+/// several runs. The lock goes with the connection.
+pub async fn lock_database_defaults(connection: &mut PgConnection) {
+    sqlx::query("SELECT pg_advisory_lock($1, 1)")
+        .bind(LOCKS)
+        .execute(connection)
+        .await
+        .expect("the lock for the defaults of the database");
+}
+
+/// Adds parameters to a database URL.
+pub fn with_options(url: &str, options: &str) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}{options}")
+}
+
+/// Passes connections on to the test database, and replaces text of the client
+/// by other text of the same length.
+pub async fn forward(listener: TcpListener, from: &'static str, to: &'static str) {
+    assert_eq!(from.len(), to.len());
+    let target = PgConnectOptions::from_str(&database_url()).expect("a database URL");
+    while let Ok((client, _)) = listener.accept().await {
+        let server = TcpStream::connect((target.get_host(), target.get_port()))
+            .await
+            .expect("the test database");
+        tokio::spawn(async move {
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let mut buffer = vec![0; 64 * 1024];
+            while let Ok(length @ 1..) = from_client.read(&mut buffer).await {
+                let bytes = &mut buffer[..length];
+                if !from.is_empty()
+                    && let Some(at) = bytes.windows(from.len()).position(|w| w == from.as_bytes())
+                {
+                    bytes[at..at + from.len()].copy_from_slice(to.as_bytes());
+                }
+                if to_server.write_all(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Runs a test with a schema name that nobody else uses. The schema does not
@@ -139,6 +204,10 @@ async fn unlock(owner: &mut PgConnection, schema: &str) {
 }
 
 pub async fn remove(owner: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
+    assert!(
+        is_test_schema(schema),
+        "{schema:?} is not a schema of a test"
+    );
     // A connection that the test has left open must not block this forever.
     owner.execute("SET lock_timeout = '10s'").await?;
     owner
