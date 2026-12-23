@@ -452,15 +452,16 @@ impl CompiledExpressions {
     ///
     /// The keys share the budget of the command. Each is at most
     /// `max_identifier_len` bytes long, and all of them together
-    /// [`ExprOptions::max_variable_size`], literal ones included. The warnings are limited to those of
-    /// one evaluation.
+    /// [`ExprOptions::max_variable_size`], literal ones included. The warnings
+    /// are limited to those of one evaluation.
     ///
     /// # Errors
     ///
     /// As [`identifier`](Self::identifier), and [`ExprError::KeysTooLarge`] and
-    /// [`ExprError::DuplicateKey`]. The first error ends the evaluation. If a result is not accepted, the
-    /// error carries the warnings of the keys up to it; if there is no result
-    /// at all, the warnings of the keys before it are lost.
+    /// [`ExprError::DuplicateKey`]. The first error ends the evaluation. If a
+    /// result is not accepted, the error carries the warnings of the keys up to
+    /// it; if there is no result at all, the warnings of the keys before it are
+    /// lost.
     pub fn map_keys(
         &self,
         entries: &[(MapKey, MappingValue)],
