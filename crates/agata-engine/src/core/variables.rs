@@ -421,7 +421,7 @@ mod tests {
         );
         with_process(&body, |run| {
             let task = run.definition.process().by_id["A"];
-            run.enter(task).expect("it runs");
+            run.enter(task, None).expect("it runs");
             let state: Vec<_> = run.state.variables.keys().cloned().collect();
             let kept = ["a", "b", "out"].map(|name| (INSTANCE, name.to_owned()));
             assert_eq!(state, kept);

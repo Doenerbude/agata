@@ -15,8 +15,9 @@ use uuid::Uuid;
 
 use super::changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 use super::definition::Definition;
+use super::joins::{Joins, Stuck, is_join};
 use super::paths::Paths;
-use super::state::{InstanceState, Kind, hidden};
+use super::state::{ElementInstance, InstanceState, Kind, hidden};
 use super::tasks::Field;
 use super::variables::{Direction, MappingError};
 use crate::Clock;
@@ -51,6 +52,9 @@ pub enum Command {
         /// The ID of the boundary, which is not that of the element.
         element_instance: Uuid,
     },
+    /// Ends the instance at once: nothing that waits goes on. The history names
+    /// each element that was waiting.
+    Cancel,
 }
 
 /// `Debug` does not show the business key and the user, which can be personal
@@ -94,14 +98,16 @@ pub struct CommandLimits {
     /// Elements that are entered; 10,000 by default. Also the most chosen flows
     /// that may wait to be followed, if not all flows of an element are chosen.
     /// An element with `asyncBefore` counts in the command that continues it.
+    /// A parallel join counts once for all its paths; each path counts as written.
     pub max_elements: usize,
     /// Bytes written to rows and to the history, each at least 64; 64 MiB by
     /// default. A variable counts for its row and for its history, with at
     /// least 64 for every value and every key in it. So does a task, with at
     /// least 64 for every text and every candidate.
     pub max_written: usize,
-    /// Waiting elements in the instance, also those of earlier commands; 10,000
-    /// by default.
+    /// Paths that wait in the instance, also those of earlier commands; 10,000
+    /// by default. Each task and each async boundary is one, and each path that
+    /// has arrived at a parallel join. The last path of a round does not wait.
     pub max_waiting: usize,
 }
 
@@ -122,6 +128,8 @@ pub struct Outcome {
     pub changes: Changes,
     /// Every step in order.
     pub history: Vec<HistoryEvent>,
+    /// Set if the instance runs but can never go on (ADR-0057).
+    pub stuck: Option<Stuck>,
     /// The time of the command and of all its steps.
     pub at: Timestamp,
 }
@@ -152,14 +160,17 @@ pub enum Cause {
     NoSuchElementInstance(Uuid),
     #[error("the element does not wait as {expected}")]
     WrongKind { expected: &'static str },
+    /// The state is damaged, or one of another process.
+    #[error("the paths that wait at the parallel join do not fit its incoming flows")]
+    DamagedJoin,
     /// The element is the first one that was too many, or the one that is left
     /// if too many chosen flows wait to be followed.
     #[error("the command enters more than {max} elements without a wait state")]
     TooManyElements { max: usize },
     #[error("the command writes more than {max} bytes")]
     TooMuchWritten { max: usize },
-    /// The element is the first one that was too many.
-    #[error("more than {max} elements of the process instance wait")]
+    /// The element is the one that the first path too many has reached.
+    #[error("more than {max} paths of the process instance wait")]
     TooManyWaiting { max: usize },
     /// Only `true` and `false` are answers. The default flow is not taken.
     #[error("the condition of the flow '{flow}' cannot be used: {error}")]
@@ -227,12 +238,17 @@ pub fn execute(
             BTreeMap::new(),
         ),
         Command::ContinueAsync { element_instance } => run.continue_async(element_instance),
+        Command::Cancel => {
+            run.cancel_all();
+            Ok(())
+        }
     };
     match result.and_then(|()| run.follow_flows()) {
-        Ok(()) => Ok(Outcome {
+        Ok(stuck) => Ok(Outcome {
             state: run.state,
             changes: run.changes,
             history: run.history,
+            stuck,
             at: run.evaluation.clock.now(),
         }),
         Err(cause) => Err(ExecutionError {
@@ -254,10 +270,16 @@ pub(super) struct Run<'a> {
     pub(super) changes: Changes,
     history: Vec<HistoryEvent>,
     not_started: Paths<'a>,
+    /// Loaded when the first path arrives at a join.
+    pub(super) joins: Option<Joins>,
     /// The element that an error names.
     pub(super) current: Option<ElementIdx>,
     entered: usize,
     written: usize,
+    /// The paths that wait now, see [`CommandLimits::max_waiting`].
+    pub(super) waiting: usize,
+    /// Whether [`cancel_all`](Self::cancel_all) has run.
+    canceled: bool,
 }
 
 impl<'a> Run<'a> {
@@ -268,6 +290,8 @@ impl<'a> Run<'a> {
         ctx: &'a Ctx<'a>,
         now: &'a Timestamp,
     ) -> Self {
+        let waiting = state.elements.values().map(ElementInstance::paths);
+        let waiting = waiting.fold(0, usize::saturating_add);
         Self {
             definition,
             ctx,
@@ -276,9 +300,12 @@ impl<'a> Run<'a> {
             changes: Changes::default(),
             history: Vec::new(),
             not_started: Paths::default(),
+            joins: None,
             current: None,
             entered: 0,
             written: 0,
+            waiting,
+            canceled: false,
         }
     }
 
@@ -342,38 +369,34 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Runs every path that has not started, and ends the instance if nothing waits then.
-    fn follow_flows(&mut self) -> Result<(), Cause> {
+    /// Runs every path that has not started, and ends the instance if nothing
+    /// waits then. Returns the joins if nothing else waits.
+    fn follow_flows(&mut self) -> Result<Option<Stuck>, Cause> {
         while let Some(flow) = self.not_started.next() {
             self.arrive(self.definition.process().flow(flow).target, Some(flow))?;
         }
         if self.state.elements.is_empty() {
             self.end_instance()?;
+            return Ok(None);
         }
-        Ok(())
+        self.stuck()
     }
 
-    /// Starts an element, and leaves it unless it is a task that waits. The path
-    /// has already passed a boundary before it, see [`arrive`](Self::arrive).
-    pub(super) fn enter(&mut self, idx: ElementIdx) -> Result<(), Cause> {
+    /// Starts an element, and leaves it unless it is a task or a join that waits.
+    /// The path came by the flow `arrived_by` and has already passed a boundary
+    /// before the element, see [`arrive`](Self::arrive).
+    pub(super) fn enter(
+        &mut self,
+        idx: ElementIdx,
+        arrived_by: Option<FlowIdx>,
+    ) -> Result<(), Cause> {
         self.current = Some(idx);
-        let max = self.ctx.limits.max_elements;
-        if self.entered >= max {
-            return Err(Cause::TooManyElements { max });
-        }
-        self.entered += 1;
-
-        self.check_supported(idx)?;
         let element = self.definition.process().element(idx);
+        if is_join(element) {
+            return self.arrive_at_join(idx, arrived_by);
+        }
         let id = (self.ctx.new_id)();
-        self.record(
-            0,
-            HistoryEvent::ElementStarted {
-                id,
-                parent: None,
-                element: idx,
-            },
-        )?;
+        self.begin(idx, id)?;
         let scopes = self.scopes(element, id);
         self.run_inputs(&element.io.inputs, id, &scopes)?;
         match &element.behavior {
@@ -383,6 +406,54 @@ impl<'a> Run<'a> {
             }
             Behavior::UserTask(def) => self.create_user_task(idx, id, def, &scopes),
             _ => self.leave(idx, id),
+        }
+    }
+
+    /// Starts the element instance `id`.
+    pub(super) fn begin(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
+        let max = self.ctx.limits.max_elements;
+        if self.entered >= max {
+            return Err(Cause::TooManyElements { max });
+        }
+        self.entered += 1;
+
+        self.check_supported(idx)?;
+        self.record(
+            0,
+            HistoryEvent::ElementStarted {
+                id,
+                parent: None,
+                element: idx,
+            },
+        )
+    }
+
+    /// Cancels everything that waits, and drops the paths that have not started.
+    /// The steps, and the end of the instance after them, do not count as
+    /// written, so that an instance can be canceled under any limits. There are
+    /// at most as many as elements that wait, and one more.
+    pub(super) fn cancel_all(&mut self) {
+        self.canceled = true;
+        self.not_started.clear();
+        self.joins = None;
+        let waiting: Vec<_> = self
+            .state
+            .elements
+            .iter()
+            .map(|(id, instance)| match instance.kind {
+                Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
+                    let element = instance.element;
+                    (*id, HistoryEvent::BoundaryCanceled { id: *id, element })
+                }
+                Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask => {
+                    (*id, HistoryEvent::ElementCanceled { id: *id })
+                }
+            })
+            .collect();
+        for (id, event) in waiting {
+            self.remove_scope(id);
+            self.remove_waiting(id);
+            self.record_charged(event);
         }
     }
 
@@ -426,6 +497,9 @@ impl<'a> Run<'a> {
     ) -> Result<Cow<'a, [FlowIdx]>, Cause> {
         let element = self.definition.process().element(idx);
         let outgoing = element.outgoing.as_slice();
+        if matches!(element.behavior, Behavior::Gateway(GatewayKind::Parallel)) {
+            return Ok(Cow::Borrowed(outgoing));
+        }
         let default = element.default_flow;
         let only_first = matches!(element.behavior, Behavior::Gateway(GatewayKind::Exclusive));
         if !only_first && default.is_none() && !self.definition.has_conditions(idx) {
@@ -492,6 +566,10 @@ impl<'a> Run<'a> {
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
         self.changes.instance = RowChange::Delete.after(self.changes.instance.take());
+        if self.canceled {
+            self.record_charged(HistoryEvent::InstanceEnded);
+            return Ok(());
+        }
         self.record(0, HistoryEvent::InstanceEnded)
     }
 
@@ -502,7 +580,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// Adds a step that was counted while it was built.
+    /// Adds a step that was counted while it was built, or that does not count.
     pub(super) fn record_charged(&mut self, event: HistoryEvent) {
         self.history.push(event);
     }
@@ -551,9 +629,6 @@ fn check_business_key(key: &str, max_len: usize) -> Result<(), IdentifierError> 
 /// The part of `element` that cannot be executed yet, if there is one.
 fn unsupported(element: &Element) -> Option<&'static str> {
     match &element.behavior {
-        Behavior::EndEvent(EndResult::Terminate) => Some("a terminate end event"),
-        Behavior::Gateway(GatewayKind::Exclusive) => None,
-        Behavior::Gateway(GatewayKind::Parallel) => Some("a parallel gateway"),
         // The parser refuses them.
         Behavior::Gateway(GatewayKind::Inclusive | GatewayKind::EventBased) => {
             Some("this kind of gateway")
@@ -561,7 +636,8 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         // `Definition::new` refuses it.
         Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => Some("a DMN decision"),
         Behavior::StartEvent(_)
-        | Behavior::EndEvent(EndResult::None)
+        | Behavior::EndEvent(EndResult::None | EndResult::Terminate)
+        | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Parallel)
         | Behavior::IntermediateThrowEvent
         | Behavior::ServiceTask(_)
         | Behavior::BusinessRuleTask(BusinessRule::External(_))
