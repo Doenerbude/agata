@@ -235,7 +235,7 @@ Tests:
 Built in #88:
 - **Scenario** (`tests/core_scenarios.rs`): the fixture with one difference. `Activity_Shipping` is an external task, because its DMN decision cannot be executed yet. Every way through the process is tested, the parallel tasks in both orders.
 - **Random processes** (`tests/core_random.rs`): any graph of the elements that the core executes, and structured processes with some flows and terminate end events more. They have loops, joins at any place, boundaries (also at the start event), conditions and mappings. Every command is tried, also with unknown and used IDs, under small random limits.
-- **Replay:** the default run has 1,000 cases for each test and always the same ones. `PROPTEST_CASES` and `PROPTEST_RNG_SEED` set others. A failure prints both and the smallest case that fails, which can become a normal test. Another test counts what the cases reach, such as loops, completed joins and terminate with open tasks, and fails if that is too little.
+- **Replay:** the default run has 1,000 cases for each test and always the same ones. `PROPTEST_CASES` and `PROPTEST_RNG_SEED` set others. A failure prints both and the smallest case that fails, which can become a normal test. Another test counts what the cases reach, such as loops, completed joins and terminate with open tasks, and fails if that is too little; if a check fails there, it prints the case as it is.
 - **Checked after every command:**
   - the changes fit a model of the tables and lead to the new state; the same input gives the same result; a limit that is not exceeded changes nothing
   - every element that starts ends once or is canceled once; no ID is used twice; the history alone gives the same open elements and variables as the state
