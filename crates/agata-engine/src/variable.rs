@@ -95,12 +95,16 @@ const MAX_DECIMAL_LEN: usize = 6200;
 pub const MAX_STORED_DEPTH: u32 = 256;
 const _: () = assert!(MAX_STORED_DEPTH >= 256, "rows with 256 levels exist");
 
-/// The size of a value without its contents, as in `agata-feel`.
+/// The size of a value without its contents, as in `agata-feel`. Rows record the
+/// sizes, and loading refuses larger ones, so this may shrink, but never grow.
 const BASE_SIZE: usize = 16;
+const _: () = assert!(BASE_SIZE <= 16, "rows with this size exist");
 
 /// What a row, a step, and every value and key in a variable count at least
-/// towards the bytes that a command writes (ADR-0059).
+/// towards the bytes that a command writes (ADR-0059). It may shrink, but never
+/// grow, as `BASE_SIZE`.
 pub(crate) const MIN_WRITTEN: usize = 64;
+const _: () = assert!(MIN_WRITTEN <= 64, "rows with this size exist");
 
 impl fmt::Debug for VariableValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
