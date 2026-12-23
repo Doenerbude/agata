@@ -905,7 +905,7 @@ impl Checker {
             let all = process.element(idx).incoming.len() - 1;
             let now = arrivals(&outcome.state).unwrap_or(all);
             begin += now - arrivals(&self.state).unwrap_or(0);
-            // The first change of a row copies its arrivals, with 4 bytes for each.
+            // The first change of a row counts its arrivals, whose IDs are short.
             texts += now / 16;
         }
         match cause {
