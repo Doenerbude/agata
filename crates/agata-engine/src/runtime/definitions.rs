@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::cache::{Cache, Failure};
+use super::slots::ComputingSlots;
 use crate::core::{DecodeError, Definition, MAX_STORED_LEN};
 use crate::expr::ExprOptions;
 
@@ -28,7 +29,8 @@ pub const MAX_DEFINITION_MEMORY: usize = 16 * 1024 * 1024;
 /// How many definitions are read at once: a large one needs a lot of memory.
 const LOADS: usize = 2;
 
-/// How long a definition may wait for others, and then for the database.
+/// How long a definition may wait for others, then for the database, and then
+/// for a computing slot.
 const LOAD_LIMIT: Duration = Duration::from_secs(30);
 
 /// How many definitions the log remembers, so that it names each only once.
@@ -95,9 +97,22 @@ impl Definitions {
                 pool,
                 options: Arc::new(options),
                 loads: Arc::new(Semaphore::new(LOADS)),
+                slots: ComputingSlots::default(),
                 logged: Arc::default(),
             },
         }
+    }
+
+    /// Reads definitions in these computing slots, which the node shares.
+    #[must_use]
+    pub fn with_slots(mut self, slots: ComputingSlots) -> Self {
+        self.source.slots = slots;
+        self
+    }
+
+    /// The definition, if it is in the cache.
+    pub(super) fn cached(&self, id: Uuid) -> Option<Arc<Definition>> {
+        self.cache.peek(id)
     }
 
     /// The definition, from the cache or the database. Many callers at once load
@@ -139,6 +154,7 @@ struct Source {
     pool: Pool,
     options: Arc<ExprOptions>,
     loads: Arc<Semaphore>,
+    slots: ComputingSlots,
     logged: Arc<Mutex<HashSet<Uuid>>>,
 }
 
@@ -172,7 +188,14 @@ impl Source {
         } = row;
         let options = self.options.clone();
         let name = key.clone();
+        // No connection is held here, and whoever has a slot never waits for a
+        // definition.
+        let slot = match tokio::time::timeout(LOAD_LIMIT, self.slots.acquire()).await {
+            Ok(slot) => slot,
+            Err(_) => return Err(LoadError::Timeout),
+        };
         let decoded = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let Some(compiled) = compiled else {
                 let len = usize::try_from(len).unwrap_or_default();
                 return Err(DecodeError::TooLarge { len });

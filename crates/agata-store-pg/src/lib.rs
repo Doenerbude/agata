@@ -49,6 +49,13 @@ impl fmt::Debug for StoreError {
     }
 }
 
+/// The SQLSTATE of an error that the server has reported. Unlike its details, it
+/// never has a value of a row, so it can be logged.
+pub fn sqlstate(error: &sqlx::Error) -> Option<String> {
+    let code = error.as_database_error()?.code()?;
+    Some(code.into_owned())
+}
+
 #[derive(Clone)]
 pub struct StoreConfig {
     pub database_url: String,
