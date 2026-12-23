@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use agata_engine::Clock;
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
-    CompiledExpressions, ExprError, ExprOptions, MapKeyError, Typed, compile_expressions,
+    CompiledExpressions, Evaluation, ExprError, ExprOptions, MapKeyError, Typed,
+    compile_expressions,
 };
-use agata_feel::{Context, Date, DateTime, List, TemporalError, Value, Warning, WarningKind};
+use agata_feel::{
+    Context, Date, DateTime, LimitExceeded, List, StepBudget, TemporalError, Value, Warning,
+    WarningKind,
+};
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::identifier::IdentifierError;
 use agata_model::model::MappingValue;
@@ -48,6 +52,11 @@ fn clock() -> ManualClock {
     ManualClock::new("2026-01-15T12:00:00Z".parse().expect("a timestamp"))
 }
 
+/// The evaluations of one command with the default budget.
+fn on(clock: &dyn Clock) -> Evaluation<'_> {
+    Evaluation::new(clock, &ExprOptions::default())
+}
+
 fn with(value: impl Into<Value>) -> Context {
     Context::new([("x".into(), value.into())])
 }
@@ -58,13 +67,13 @@ fn list(items: &[&str]) -> Value {
 
 fn identifier(source: &str, value: impl Into<Value>) -> Result<String, ExprError> {
     table(source)
-        .identifier(ExprId(0), &with(value), &clock())
+        .identifier(ExprId(0), &with(value), &mut on(&clock()))
         .map(|typed| typed.value)
 }
 
 fn candidates(source: &str, value: impl Into<Value>) -> Result<Vec<String>, ExprError> {
     table(source)
-        .identifier_list(&[ExprId(0)], &with(value), &clock())
+        .identifier_list(&[ExprId(0)], &with(value), &mut on(&clock()))
         .map(|typed| typed.value)
 }
 
@@ -85,18 +94,18 @@ fn field_at(
     let ids: Vec<_> = (0..count).map(|i| ExprId(i as u32)).collect();
     let (table, found) = compile_expressions(&parsed.processes[0], &ExprOptions::default());
     assert_eq!(found, []);
-    table.identifier_list(&ids, &with(value), clock)
+    table.identifier_list(&ids, &with(value), &mut on(clock))
 }
 
 fn priority(source: &str, value: impl Into<Value>) -> Result<i32, ExprError> {
     table(source)
-        .priority(ExprId(0), &with(value), &clock())
+        .priority(ExprId(0), &with(value), &mut on(&clock()))
         .map(|typed| typed.value)
 }
 
 fn instant(source: &str, value: impl Into<Value>) -> Result<Timestamp, ExprError> {
     table(source)
-        .timestamp(ExprId(0), &with(value), &clock())
+        .timestamp(ExprId(0), &with(value), &mut on(&clock()))
         .map(|typed| typed.value)
 }
 
@@ -171,7 +180,8 @@ fn the_identifier_limit_is_an_option() {
         ..ExprOptions::default()
     };
     for source in ["=\"abcd\"", "abcd"] {
-        let result = table_with(source, &options).identifier(ExprId(0), &with(0), &clock());
+        let result =
+            table_with(source, &options).identifier(ExprId(0), &with(0), &mut on(&clock()));
         assert_eq!(problem(result), IdentifierError::TooLong { max: 3 });
     }
 }
@@ -189,7 +199,7 @@ fn an_identifier_must_be_a_string() {
 #[test]
 fn warnings_are_kept_on_success() {
     let Typed { value, warnings } = table("=if typo = 1 then \"a\" else \"b\"")
-        .identifier(ExprId(0), &with(0), &clock())
+        .identifier(ExprId(0), &with(0), &mut on(&clock()))
         .unwrap();
     assert_eq!(value, "b");
     assert_eq!(warnings[0].kind, WarningKind::UnknownVariable);
@@ -199,18 +209,20 @@ fn warnings_are_kept_on_success() {
 #[test]
 fn an_expression_without_a_result_never_yields_its_source() {
     let juel = table("${demo()}");
-    let error = juel.identifier(ExprId(0), &with(0), &clock()).unwrap_err();
+    let error = juel
+        .identifier(ExprId(0), &with(0), &mut on(&clock()))
+        .unwrap_err();
     assert!(matches!(error, ExprError::NotTranslated), "{error:?}");
     assert!(matches!(
-        juel.identifier_list(&[ExprId(0)], &with(0), &clock()),
+        juel.identifier_list(&[ExprId(0)], &with(0), &mut on(&clock())),
         Err(ExprError::NotTranslated)
     ));
     assert!(matches!(
-        table("=demo +").identifier(ExprId(0), &with(0), &clock()),
+        table("=demo +").identifier(ExprId(0), &with(0), &mut on(&clock())),
         Err(ExprError::NotCompiled)
     ));
     assert!(matches!(
-        table("=demo +").priority(ExprId(0), &with(0), &clock()),
+        table("=demo +").priority(ExprId(0), &with(0), &mut on(&clock())),
         Err(ExprError::NotCompiled)
     ));
     let parsed = parse_bpmn(model("${demo()}").as_bytes(), &ParseOptions::default()).unwrap();
@@ -266,7 +278,7 @@ fn the_entries_of_a_field_are_collected_in_order() {
     assert_eq!(typed.value, ["a", "b", "c", "d"]);
     assert_eq!(typed.warnings[0].kind, WarningKind::UnknownVariable);
     let none = table("demo")
-        .identifier_list(&[], &with(0), &clock())
+        .identifier_list(&[], &with(0), &mut on(&clock()))
         .unwrap();
     assert!(none.value.is_empty());
 }
@@ -376,7 +388,7 @@ fn a_local_date_is_in_the_default_zone() {
         // A skipped time moves forward (ADR-0035).
         ("2026-03-29T02:30:00", "2026-03-29T01:30:00Z"),
     ] {
-        let result = table_with(source, &berlin).timestamp(ExprId(0), &with(0), &clock());
+        let result = table_with(source, &berlin).timestamp(ExprId(0), &with(0), &mut on(&clock()));
         assert_eq!(result.unwrap().value, at(expected), "{source}");
     }
     assert_eq!(
@@ -459,7 +471,7 @@ fn a_local_date_follows_the_default_zone_through_offsets_and_overlaps() {
             default_zone: zone.parse().unwrap(),
             ..ExprOptions::default()
         };
-        let result = table_with(source, &options).timestamp(ExprId(0), &with(0), &clock());
+        let result = table_with(source, &options).timestamp(ExprId(0), &with(0), &mut on(&clock()));
         assert_eq!(result.unwrap().value, at(expected), "{source}");
     }
 }
@@ -545,10 +557,16 @@ fn the_expressions_of_a_field_are_limited() {
     let table = table("=if now() = now() then [] else []");
     let clock = CountingClock(AtomicUsize::new(0));
     let ids = vec![ExprId(0); 256];
-    assert!(table.identifier_list(&ids, &with(0), &clock).is_ok());
+    assert!(
+        table
+            .identifier_list(&ids, &with(0), &mut on(&clock))
+            .is_ok()
+    );
     assert_eq!(clock.0.load(Ordering::SeqCst), 1);
     let ids = vec![ExprId(0); 257];
-    let error = table.identifier_list(&ids, &with(0), &clock).unwrap_err();
+    let error = table
+        .identifier_list(&ids, &with(0), &mut on(&clock))
+        .unwrap_err();
     assert!(matches!(error, ExprError::TooManyEntries { max: 256, .. }));
     assert!(error.warnings().is_empty());
     assert_eq!(clock.0.load(Ordering::SeqCst), 1);
@@ -568,7 +586,8 @@ fn the_length_of_a_candidate_text_is_limited() {
         max_identifier_len: usize::MAX,
         ..ExprOptions::default()
     };
-    let result = table_with("a", &options).identifier_list(&[ExprId(0)], &with(0), &clock());
+    let result =
+        table_with("a", &options).identifier_list(&[ExprId(0)], &with(0), &mut on(&clock()));
     assert_eq!(result.unwrap().value, ["a"]);
 }
 
@@ -611,7 +630,7 @@ fn map_keys_with(
     };
     assert_eq!(keys.len(), entries.len());
     let (table, _) = compile_expressions(process, options);
-    table.map_keys(entries, &with(value), clock)
+    table.map_keys(entries, &with(value), &mut Evaluation::new(clock, options))
 }
 
 fn map_keys(keys: &[&str], value: impl Into<Value>) -> Result<Vec<String>, ExprError> {
@@ -646,7 +665,7 @@ fn a_map_key_must_be_a_string() {
     }
     assert!(matches!(
         map_keys(&["a", "${typo}"], 0),
-        Err(ExprError::Failed(_))
+        Err(ExprError::UnknownVariable(_))
     ));
     let error = map_keys(&["=typo"], 0).unwrap_err();
     assert_eq!(error.warnings()[0].kind, WarningKind::UnknownVariable);
@@ -707,11 +726,7 @@ fn the_keys_of_a_map_share_the_clock_and_the_warnings() {
         .map(|i| format!("=if typo = now() then \"\" else \"{i}\""))
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let options = ExprOptions {
-        max_map_key_expressions: 60,
-        ..ExprOptions::default()
-    };
-    let typed = map_keys_with(&keys, 0, &options, &clock).unwrap();
+    let typed = map_keys_with(&keys, 0, &ExprOptions::default(), &clock).unwrap();
     assert_eq!(typed.value.len(), 60);
     assert_eq!(clock.0.load(Ordering::SeqCst), 1);
     assert_eq!(typed.warnings.len(), agata_feel::MAX_WARNINGS + 1);
@@ -735,24 +750,109 @@ fn an_error_of_map_keys_names_the_entry() {
     }
 }
 
-/// NFR-15: every expression has its own step limit, so their number is limited.
+/// NFR-15, ADR-0059: their number is not limited, but their steps are.
 #[test]
-fn the_expressions_in_the_keys_of_a_map_are_limited() {
-    let expressions = |n: usize| -> Vec<String> { (0..n).map(|i| format!("=\"{i}\"")).collect() };
-    let run = |keys: &[String], clock: &dyn Clock| {
-        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        map_keys_with(&keys, 0, &ExprOptions::default(), clock)
+fn the_keys_of_a_map_share_one_budget() {
+    let keys: Vec<_> = (0..500).map(|i| format!("=\"{i}\"")).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let run = |max_command_steps: u64| {
+        let options = ExprOptions {
+            max_command_steps,
+            ..ExprOptions::default()
+        };
+        map_keys_with(&keys, 0, &options, &clock())
     };
-    // Literal keys do not count.
-    let mut keys: Vec<_> = (0..500).map(|i| format!("k{i}")).collect();
-    keys.extend(expressions(32));
-    assert_eq!(run(&keys, &clock()).unwrap().value.len(), 532);
-    let clock = CountingClock(AtomicUsize::new(0));
-    let error = run(&expressions(33), &clock).unwrap_err();
-    assert_eq!(error.index, 32);
-    assert!(matches!(error.error, ExprError::TooManyKeys { max: 32 }));
-    // Nothing was evaluated.
-    assert_eq!(clock.0.load(Ordering::SeqCst), 0);
+    assert_eq!(run(500).unwrap().value.len(), 500);
+    let error = run(499).unwrap_err();
+    assert_eq!(error.index, 499);
+    assert!(matches!(
+        error.error,
+        ExprError::Limit(LimitExceeded::Budget)
+    ));
+}
+
+/// NFR-15: literal keys count as well.
+#[test]
+fn the_keys_of_a_map_are_limited_in_size() {
+    let keys = ["ab", "=\"cd\"", "ef"];
+    let run = |max_variable_size: usize| {
+        let options = ExprOptions {
+            max_variable_size,
+            ..ExprOptions::default()
+        };
+        map_keys_with(&keys, 0, &options, &clock())
+    };
+    assert_eq!(run(6).unwrap().value, ["ab", "cd", "ef"]);
+    let error = run(5).unwrap_err();
+    assert_eq!(error.index, 2);
+    assert!(matches!(
+        error.error,
+        ExprError::KeysTooLarge { max: 5, .. }
+    ));
+    assert_eq!(run(3).unwrap_err().index, 1);
+}
+
+/// NFR-15: a text is paid for before it is trimmed, split or parsed.
+#[test]
+fn converting_a_long_text_takes_steps() {
+    let long = |text: &str| with(format!("{}{text}", " ".repeat(64 * 1000)).as_str());
+    let clock = clock();
+    let kinds: [(&str, Convert); 4] = [
+        ("name", |t, v, e| t.identifier(ExprId(0), v, e).map(drop)),
+        ("name", |t, v, e| {
+            t.identifier_list(&[ExprId(0)], v, e).map(drop)
+        }),
+        ("7", |t, v, e| t.priority(ExprId(0), v, e).map(drop)),
+        ("2026-01-15", |t, v, e| {
+            t.timestamp(ExprId(0), v, e).map(drop)
+        }),
+    ];
+    for source in ["=x", "${x}"] {
+        let table = table(source);
+        for (i, (text, convert)) in kinds.iter().enumerate() {
+            let run = |variables: &Context, steps: u64| {
+                let mut evaluation = on(&clock);
+                evaluation.budget = StepBudget::new(steps);
+                let result = convert(&table, variables, &mut evaluation);
+                (result, steps - evaluation.budget.left())
+            };
+            let (result, short) = run(&with(*text), 100);
+            assert!(result.is_ok(), "{source} {i}: {result:?}");
+            assert!(short <= 2, "{source} {i}: {short}");
+            let (result, used) = run(&long(text), 100_000);
+            assert!(result.is_ok(), "{source} {i}: {result:?}");
+            assert!(used >= 1000, "{source} {i}: {used}");
+            let (result, used) = run(&long(text), 1000);
+            let budget = matches!(result, Err(ExprError::Limit(LimitExceeded::Budget)));
+            assert!(budget, "{source} {i}: {result:?}");
+            assert_eq!(used, 1000);
+        }
+    }
+}
+
+type Convert = fn(&CompiledExpressions, &Context, &mut Evaluation<'_>) -> Result<(), ExprError>;
+
+#[test]
+fn the_texts_of_a_list_field_share_the_budget() {
+    let padded = format!("a{}", " ".repeat(20_000));
+    let clock = clock();
+    let table = table("=x");
+    let items = Value::List(List::new(vec![Value::from(padded.as_str()); 256]));
+    for (ids, value) in [
+        (vec![ExprId(0); 256], Value::from(padded.as_str())),
+        (vec![ExprId(0)], items),
+    ] {
+        let mut evaluation = on(&clock);
+        let result = table.identifier_list(&ids, &with(value.clone()), &mut evaluation);
+        assert_eq!(result.unwrap().value.len(), 256);
+        evaluation.budget = StepBudget::new(10_000);
+        let result = table.identifier_list(&ids, &with(value), &mut evaluation);
+        assert!(matches!(
+            result,
+            Err(ExprError::Limit(LimitExceeded::Budget))
+        ));
+        assert_eq!(evaluation.budget.left(), 0);
+    }
 }
 
 /// An evaluation without a result has no warnings of the ones before it.
@@ -768,6 +868,6 @@ fn the_warnings_before_a_failed_evaluation_are_not_kept() {
         let parsed = parse_bpmn(model.as_bytes(), &ParseOptions::default()).expect("valid");
         compile_expressions(&parsed.processes[0], &ExprOptions::default()).0
     };
-    let result = table.identifier_list(&[ExprId(0), ExprId(1)], &with(0), &clock());
+    let result = table.identifier_list(&[ExprId(0), ExprId(1)], &with(0), &mut on(&clock()));
     assert!(result.unwrap_err().warnings().is_empty());
 }

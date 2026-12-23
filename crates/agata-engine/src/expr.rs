@@ -11,12 +11,12 @@
 //! results, but `null` behaves as in Camunda 7 and every other operation
 //! without a result is an error (ADR-0053).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
-    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, TemporalError, Value, Variables, Warning,
-    WarningKind, juel,
+    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, StepBudget, TemporalError, Value, Variables,
+    Warning, WarningKind, juel,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
@@ -54,13 +54,14 @@ pub struct ExprOptions {
     /// Largest value that is stored in a variable, counted like
     /// [`Limits::max_value_weight`] with numbers written out; 16 MiB by
     /// default (ADR-0048). Shared parts count every time.
+    /// The keys of one map are not longer than this together either.
     pub max_variable_size: usize,
     /// Whether JUEL without a safe translation to FEEL is an error instead of
     /// a warning; off by default (ADR-0039).
     pub strict_expressions: bool,
-    /// Most keys of one map that are expressions; 32 by default. Each is
-    /// evaluated with its own [`Limits::max_steps`]. Literal keys do not count.
-    pub max_map_key_expressions: usize,
+    /// Evaluation steps of all expressions of one command together, see
+    /// [`Evaluation`]; 5,000,000 by default (ADR-0059).
+    pub max_command_steps: u64,
 }
 
 impl Default for ExprOptions {
@@ -75,12 +76,14 @@ impl Default for ExprOptions {
             max_list_items: model.max_list_items,
             max_variable_size: 16 * 1024 * 1024,
             strict_expressions: false,
-            max_map_key_expressions: 32,
+            max_command_steps: 5_000_000,
         }
     }
 }
 
-/// The compiled form of one expression.
+/// The compiled form of one expression, to inspect or show it. To evaluate it,
+/// use the functions of [`CompiledExpressions`]: an [`Expr`] that is evaluated
+/// directly has its own step limit, but takes nothing from an [`Evaluation`].
 #[derive(Debug, Clone)]
 pub enum CompiledExpression {
     /// A constant string.
@@ -106,7 +109,27 @@ pub struct CompiledExpressions {
     default_zone: DefaultZone,
     max_identifier_len: usize,
     max_list_items: usize,
-    max_map_key_expressions: usize,
+    max_variable_size: usize,
+}
+
+/// What the evaluations of one command share: the clock and the steps that they
+/// may take together (ADR-0059). Create one per command.
+///
+/// Converting a text to an identifier, a priority, a date or a key takes one
+/// step per 64 bytes. A literal takes no other steps.
+pub struct Evaluation<'a> {
+    pub clock: &'a dyn Clock,
+    pub budget: StepBudget,
+}
+
+impl<'a> Evaluation<'a> {
+    /// With a budget of [`ExprOptions::max_command_steps`].
+    pub fn new(clock: &'a dyn Clock, options: &ExprOptions) -> Self {
+        Self {
+            clock,
+            budget: StepBudget::new(options.max_command_steps),
+        }
+    }
 }
 
 /// The result of a typed target.
@@ -121,8 +144,8 @@ pub struct Typed<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
     pub holds: bool,
-    /// Kept also on success: with `typo = "x"`, a warning is the only sign
-    /// of the mistake (ADR-0036).
+    /// Kept also on success: with `order.totl = 1`, a warning is the only sign
+    /// of the mistake (ADR-0060).
     pub warnings: Vec<Warning>,
 }
 
@@ -152,9 +175,10 @@ pub enum ExprError {
     /// The entries of a field are more than the limit.
     #[error("the list has more than {max} entries")]
     TooManyEntries { max: usize, warnings: Vec<Warning> },
-    /// More keys of a map are expressions than the limit.
-    #[error("the map has more than {max} keys that are expressions")]
-    TooManyKeys { max: usize },
+    /// The keys of a map are longer than [`ExprOptions::max_variable_size`]
+    /// together.
+    #[error("the keys of the map are longer than {max} bytes in total")]
+    KeysTooLarge { max: usize, warnings: Vec<Warning> },
     /// Two keys of a map are the same.
     #[error("the map has the same key twice")]
     DuplicateKey { warnings: Vec<Warning> },
@@ -173,15 +197,20 @@ pub enum ExprError {
     /// [`ExprOptions::max_total_source`] was reached before the expression.
     #[error("the expression was not compiled, because the expressions are too long in total")]
     Skipped,
-    /// An operation of a JUEL expression has no result (ADR-0053). The kind is
-    /// [`WarningKind::UnknownVariable`] for a variable that does not exist. The
+    /// A condition or an expression from JUEL reads a variable that does not
+    /// exist (ADR-0053, ADR-0060). Holds the warning about the first one; the
     /// other warnings of the evaluation are not kept.
+    #[error("the expression reads a variable that does not exist")]
+    UnknownVariable(Box<Warning>),
+    /// An operation of a JUEL expression has no result (ADR-0053). The other
+    /// warnings of the evaluation are not kept.
     #[error("an operation of the JUEL expression has no result")]
     Failed(Box<Warning>),
     /// [`compile_expressions`] reported a mistake in the expression.
     #[error("the expression has a mistake and was not compiled")]
     NotCompiled,
-    /// One of the [`Limits`] was exceeded (ADR-0037).
+    /// One of the [`Limits`] (ADR-0037) or the budget of the command (ADR-0059)
+    /// was exceeded.
     #[error(transparent)]
     Limit(#[from] LimitExceeded),
     /// The time of the clock cannot be expressed in the default zone. This is
@@ -209,10 +238,11 @@ impl ExprError {
             Self::WrongType { warnings, .. }
             | Self::Identifier { warnings, .. }
             | Self::TooManyEntries { warnings, .. }
+            | Self::KeysTooLarge { warnings, .. }
             | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
-            Self::Failed(warning) => std::slice::from_ref(warning),
+            Self::UnknownVariable(warning) | Self::Failed(warning) => std::slice::from_ref(warning),
             _ => &[],
         }
     }
@@ -241,15 +271,25 @@ impl CompiledExpressions {
     ///
     /// # Errors
     ///
-    /// [`ExprError::WrongType`] for any result but `true` and `false`; the
-    /// other variants if there is no result at all.
+    /// [`ExprError::UnknownVariable`] if it reads one, whatever the result.
+    /// Names that may be a missing key are not found, see
+    /// [`Evaluated::unknown_variable`]. [`ExprError::WrongType`] for any other
+    /// result but `true` and `false`; the other variants if there is no result
+    /// at all.
     pub fn condition(
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Condition, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value,
+            warnings,
+            unknown_variable,
+        } = self.evaluate(id, variables, evaluation)?;
+        if let Some(warning) = unknown_variable {
+            return Err(ExprError::UnknownVariable(Box::new(warning)));
+        }
         match value {
             Value::Boolean(holds) => Ok(Condition { holds, warnings }),
             other => Err(wrong_type("boolean", &other, warnings)),
@@ -268,9 +308,9 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Evaluated, ExprError> {
-        self.evaluate(id, variables, clock)
+        self.evaluate(id, variables, evaluation)
     }
 
     /// Evaluates an identifier: a topic, assignee, key, reference or tenant.
@@ -289,17 +329,22 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<String>, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value, warnings, ..
+        } = self.evaluate(id, variables, evaluation)?;
         match value {
-            Value::String(text) => match identifier::check(&text, self.max_identifier_len) {
-                Ok(checked) => Ok(Typed {
-                    value: checked.to_owned(),
-                    warnings,
-                }),
-                Err(problem) => Err(ExprError::Identifier { problem, warnings }),
-            },
+            Value::String(text) => {
+                evaluation.budget.pay_text(&text)?;
+                match identifier::check(&text, self.max_identifier_len) {
+                    Ok(checked) => Ok(Typed {
+                        value: checked.to_owned(),
+                        warnings,
+                    }),
+                    Err(problem) => Err(ExprError::Identifier { problem, warnings }),
+                }
+            }
             other => Err(wrong_type("string", &other, warnings)),
         }
     }
@@ -326,19 +371,21 @@ impl CompiledExpressions {
         &self,
         ids: &[ExprId],
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Vec<String>>, ExprError> {
         let max = self.max_list_items;
         let mut warnings = FieldWarnings::default();
         if ids.len() > max {
             return Err(EntryError::TooMany.into_error(max, warnings.finish()));
         }
-        let instant = clock.now();
+        let instant = evaluation.clock.now();
         let mut entries = Vec::new();
         for &id in ids {
-            let evaluated = self.evaluate_at(id, variables, instant)?;
+            let evaluated = self.evaluate_at(id, variables, instant, &mut evaluation.budget)?;
             warnings.extend(evaluated.warnings);
-            if let Err(problem) = self.add_entries(&evaluated.value, &mut entries) {
+            if let Err(problem) =
+                self.add_entries(&evaluated.value, &mut evaluation.budget, &mut entries)
+            {
                 return Err(problem.into_error(max, warnings.finish()));
             }
         }
@@ -350,7 +397,12 @@ impl CompiledExpressions {
 
     /// Appends the identifiers that `value` names to `entries`, which never
     /// gets longer than `max_list_items`.
-    fn add_entries(&self, value: &Value, entries: &mut Vec<String>) -> Result<(), EntryError> {
+    fn add_entries(
+        &self,
+        value: &Value,
+        budget: &mut StepBudget,
+        entries: &mut Vec<String>,
+    ) -> Result<(), EntryError> {
         let mut add = |text: &str| {
             if entries.len() >= self.max_list_items {
                 return Err(EntryError::TooMany);
@@ -368,6 +420,7 @@ impl CompiledExpressions {
                 if text.len() > max_bytes {
                     return Err(EntryError::TooMany);
                 }
+                budget.pay_text(text).map_err(EntryError::Limit)?;
                 // Lazy: an error from `add` ends the splitting.
                 let mut parts = text
                     .split(',')
@@ -379,7 +432,10 @@ impl CompiledExpressions {
                 parts.try_for_each(add)
             }
             Value::List(list) => list.items().iter().try_for_each(|item| match item {
-                Value::String(text) => add(text),
+                Value::String(text) => {
+                    budget.pay_text(text).map_err(EntryError::Limit)?;
+                    add(text)
+                }
                 other => Err(EntryError::WrongType(other.type_name())),
             }),
             other => Err(EntryError::WrongType(other.type_name())),
@@ -394,49 +450,59 @@ impl CompiledExpressions {
     /// Camunda 7 keeps a number as a key of its own type, and silently drops an
     /// entry if its key becomes equal to another one. Both are errors here.
     ///
-    /// The limits are per map: [`ExprOptions::max_map_key_expressions`], so at
-    /// most that many times `max_identifier_len` bytes of evaluated keys, and
-    /// the warnings of at most one evaluation.
+    /// The keys share the budget of the command. Each is at most
+    /// `max_identifier_len` bytes long, and all of them together
+    /// [`ExprOptions::max_variable_size`], literal ones included. The warnings
+    /// are limited to those of one evaluation.
     ///
     /// # Errors
     ///
-    /// As [`identifier`](Self::identifier), [`ExprError::TooManyKeys`] before
-    /// anything is evaluated, and [`ExprError::DuplicateKey`]. The first error
-    /// ends the evaluation. If a result is not accepted, the error carries the
-    /// warnings of the keys up to it; if there is no result at all, the
-    /// warnings of the keys before it are lost.
+    /// As [`identifier`](Self::identifier), and [`ExprError::KeysTooLarge`] and
+    /// [`ExprError::DuplicateKey`]. The first error ends the evaluation. If a
+    /// result is not accepted, the error carries the warnings of the keys up to
+    /// it; if there is no result at all, the warnings of the keys before it are
+    /// lost.
     pub fn map_keys(
         &self,
         entries: &[(MapKey, MappingValue)],
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Vec<String>>, MapKeyError> {
-        let max = self.max_map_key_expressions;
-        let mut expressions = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, (key, _))| matches!(key, MapKey::Expr(_)));
-        if let Some((index, _)) = expressions.nth(max) {
-            let error = ExprError::TooManyKeys { max };
-            return Err(MapKeyError { index, error });
-        }
-        let instant = clock.now();
+        let instant = evaluation.clock.now();
         let mut warnings = FieldWarnings::default();
-        let mut seen = HashSet::new();
-        let mut keys = Vec::new();
+        // Each key with its position.
+        let mut seen = HashMap::new();
+        let mut bytes_left = self.max_variable_size;
         for (index, (key, _)) in entries.iter().enumerate() {
-            let key = self
-                .map_key(key, variables, instant, &mut warnings)
-                .and_then(|key| {
-                    if seen.insert(key.clone()) {
-                        Ok(key)
-                    } else {
-                        let warnings = std::mem::take(&mut warnings).finish();
-                        Err(ExprError::DuplicateKey { warnings })
+            self.map_key(
+                key,
+                variables,
+                instant,
+                &mut evaluation.budget,
+                &mut warnings,
+            )
+            .and_then(|key| {
+                let mut warnings = || std::mem::take(&mut warnings).finish();
+                let max = self.max_variable_size;
+                match bytes_left.checked_sub(key.len()) {
+                    Some(left) => bytes_left = left,
+                    None => {
+                        let warnings = warnings();
+                        return Err(ExprError::KeysTooLarge { max, warnings });
                     }
-                })
-                .map_err(|error| MapKeyError { index, error })?;
-            keys.push(key);
+                }
+                match seen.insert(key, index) {
+                    None => Ok(()),
+                    Some(_) => Err(ExprError::DuplicateKey {
+                        warnings: warnings(),
+                    }),
+                }
+            })
+            .map_err(|error| MapKeyError { index, error })?;
+        }
+        let mut keys = vec![String::new(); seen.len()];
+        for (key, index) in seen {
+            keys[index] = key;
         }
         Ok(Typed {
             value: keys,
@@ -451,13 +517,14 @@ impl CompiledExpressions {
         key: &MapKey,
         variables: &dyn Variables,
         instant: Timestamp,
+        budget: &mut StepBudget,
         warnings: &mut FieldWarnings,
     ) -> Result<String, ExprError> {
         let value;
         let text: &str = match key {
             MapKey::Literal(text) => text,
             MapKey::Expr(id) => {
-                let evaluated = self.evaluate_at(*id, variables, instant)?;
+                let evaluated = self.evaluate_at(*id, variables, instant, budget)?;
                 warnings.extend(evaluated.warnings);
                 value = evaluated.value;
                 match &value {
@@ -470,7 +537,10 @@ impl CompiledExpressions {
             }
         };
         match identifier::check_exact(text, self.max_identifier_len) {
-            Ok(()) => Ok(text.to_owned()),
+            Ok(()) => {
+                budget.pay_text(text)?;
+                Ok(text.to_owned())
+            }
             Err(problem) => Err(ExprError::Identifier {
                 problem,
                 warnings: std::mem::take(warnings).finish(),
@@ -490,12 +560,17 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<i32>, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value, warnings, ..
+        } = self.evaluate(id, variables, evaluation)?;
         let priority = match &value {
             Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
-            Value::String(text) => text.trim().parse().ok(),
+            Value::String(text) => {
+                evaluation.budget.pay_text(text)?;
+                text.trim().parse().ok()
+            }
             other => return Err(wrong_type("number", other, warnings)),
         };
         match priority {
@@ -518,13 +593,21 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Timestamp>, ExprError> {
-        let Evaluated { value, warnings } = self.evaluate(id, variables, clock)?;
+        let Evaluated {
+            value, warnings, ..
+        } = self.evaluate(id, variables, evaluation)?;
         let date_time = match &value {
             Value::DateTime(date_time) => Ok(date_time.clone()),
             Value::Date(date) => Ok(date.midnight()),
-            Value::String(text) => text.trim().parse::<DateTime>(),
+            Value::String(text) => {
+                evaluation.budget.pay_text(text)?;
+                match text.trim() {
+                    text if text.len() > MAX_DATE_LEN => Err(TemporalError::Invalid),
+                    text => text.parse::<DateTime>(),
+                }
+            }
             other => return Err(wrong_type("date and time", other, warnings)),
         };
         let timestamp = date_time.and_then(|date_time| {
@@ -546,9 +629,14 @@ impl CompiledExpressions {
         &self,
         id: ExprId,
         variables: &dyn Variables,
-        clock: &dyn Clock,
+        evaluation: &mut Evaluation<'_>,
     ) -> Result<Evaluated, ExprError> {
-        self.evaluate_at(id, variables, clock.now())
+        self.evaluate_at(
+            id,
+            variables,
+            evaluation.clock.now(),
+            &mut evaluation.budget,
+        )
     }
 
     fn evaluate_at(
@@ -556,22 +644,28 @@ impl CompiledExpressions {
         id: ExprId,
         variables: &dyn Variables,
         instant: Timestamp,
+        budget: &mut StepBudget,
     ) -> Result<Evaluated, ExprError> {
         match self.get(id).ok_or(ExprError::NoSuchExpression(id))? {
             CompiledExpression::Literal(text) => Ok(Evaluated {
                 value: Value::from(text.as_str()),
                 warnings: Vec::new(),
+                unknown_variable: None,
             }),
             CompiledExpression::Feel(expr) => {
                 let now = self.now(instant)?;
-                Ok(expr.evaluate(&self.context(variables, &now))?)
+                Ok(expr.evaluate_within(&self.context(variables, &now), budget)?)
             }
             CompiledExpression::Juel(translation) => {
                 let now = self.now(instant)?;
-                let result = translation.expr.evaluate(&self.context(variables, &now));
+                let cx = self.context(variables, &now);
+                let result = translation.expr.evaluate_within(&cx, budget);
                 result.map_err(|error| match error {
                     juel::EvalError::Limit(limit) => ExprError::Limit(limit),
-                    juel::EvalError::Failed(warning) => ExprError::Failed(warning),
+                    juel::EvalError::Failed(warning) => match warning.kind {
+                        WarningKind::UnknownVariable => ExprError::UnknownVariable(warning),
+                        _ => ExprError::Failed(warning),
+                    },
                 })
             }
             CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
@@ -597,6 +691,9 @@ impl CompiledExpressions {
         }
     }
 }
+
+/// Longer than every date and time, also with a zone name.
+const MAX_DATE_LEN: usize = 256;
 
 /// 0001-01-01T00:00:00Z, the earliest date that is accepted (ADR-0047).
 const YEAR_ONE: Timestamp = Timestamp::constant(-62_135_596_800, 0);
@@ -635,6 +732,7 @@ enum EntryError {
     TooMany,
     WrongType(&'static str),
     Identifier(IdentifierError),
+    Limit(LimitExceeded),
 }
 
 impl EntryError {
@@ -647,6 +745,7 @@ impl EntryError {
                 warnings,
             },
             Self::Identifier(problem) => ExprError::Identifier { problem, warnings },
+            Self::Limit(limit) => ExprError::Limit(limit),
         }
     }
 }
@@ -720,7 +819,7 @@ impl<'a> Compiler<'a> {
             default_zone: self.options.default_zone.clone(),
             max_identifier_len: self.options.max_identifier_len,
             max_list_items: self.options.max_list_items,
-            max_map_key_expressions: self.options.max_map_key_expressions,
+            max_variable_size: self.options.max_variable_size,
         }
     }
 

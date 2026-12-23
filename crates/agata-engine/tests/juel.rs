@@ -1,11 +1,13 @@
 //! JUEL expressions of a process model (ENG-21, DEP-5, NFR-15; ADR-0039,
 //! ADR-0053, ADR-0054).
 
+use agata_engine::Clock;
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
-    CompiledExpression, CompiledExpressions, ExprError, ExprOptions, compile_expressions,
+    CompiledExpression, CompiledExpressions, Evaluation, ExprError, ExprOptions,
+    compile_expressions,
 };
-use agata_feel::{Context, LimitExceeded, List, Value, WarningKind};
+use agata_feel::{Context, LimitExceeded, List, StepBudget, Value, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::model::{CompiledProcess, MapKey, MappingValue};
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
@@ -72,6 +74,11 @@ fn clock() -> ManualClock {
     ManualClock::new(at("2026-01-15T12:00:00Z"))
 }
 
+/// The evaluations of one command with the default budget.
+fn on(clock: &dyn Clock) -> Evaluation<'_> {
+    Evaluation::new(clock, &ExprOptions::default())
+}
+
 fn at(instant: &str) -> Timestamp {
     instant.parse().expect("a timestamp")
 }
@@ -104,7 +111,10 @@ fn the_conditions_of_the_camunda_7_fixture_work() {
     let id = ExprId(u32::try_from(index).unwrap());
     let holds = |amount: i64| {
         let variables = Context::new([("amount".into(), amount.into())]);
-        table.condition(id, &variables, &clock()).unwrap().holds
+        table
+            .condition(id, &variables, &mut on(&clock()))
+            .unwrap()
+            .holds
     };
     assert!(holds(999));
     assert!(!holds(1000));
@@ -185,7 +195,7 @@ fn values_in_text_give_a_warning_even_with_strict_expressions() {
     }
     let (_, diagnostics) = compile(&["order-${id}"], &strict());
     assert_eq!(diagnostics[0].column, Some(SOURCE_COLUMN));
-    let result = table("order-${x}").identifier(FIRST, &x(7), &clock());
+    let result = table("order-${x}").identifier(FIRST, &x(7), &mut on(&clock()));
     assert_eq!(result.unwrap().value, "order-7");
 }
 
@@ -204,17 +214,25 @@ fn an_unknown_variable_is_an_error_in_every_target() {
     let table = table("${typo != 'x'}");
     let (variables, clock) = (x(1), clock());
     let errors = [
-        table.condition(FIRST, &variables, &clock).unwrap_err(),
-        table.value(FIRST, &variables, &clock).unwrap_err(),
-        table.identifier(FIRST, &variables, &clock).unwrap_err(),
         table
-            .identifier_list(&[FIRST], &variables, &clock)
+            .condition(FIRST, &variables, &mut on(&clock))
             .unwrap_err(),
-        table.priority(FIRST, &variables, &clock).unwrap_err(),
-        table.timestamp(FIRST, &variables, &clock).unwrap_err(),
+        table.value(FIRST, &variables, &mut on(&clock)).unwrap_err(),
+        table
+            .identifier(FIRST, &variables, &mut on(&clock))
+            .unwrap_err(),
+        table
+            .identifier_list(&[FIRST], &variables, &mut on(&clock))
+            .unwrap_err(),
+        table
+            .priority(FIRST, &variables, &mut on(&clock))
+            .unwrap_err(),
+        table
+            .timestamp(FIRST, &variables, &mut on(&clock))
+            .unwrap_err(),
     ];
     for error in errors {
-        let ExprError::Failed(warning) = &error else {
+        let ExprError::UnknownVariable(warning) = &error else {
             panic!("{error:?}");
         };
         assert_eq!(warning.kind, WarningKind::UnknownVariable);
@@ -225,7 +243,7 @@ fn an_unknown_variable_is_an_error_in_every_target() {
 
 #[test]
 fn null_and_failed_operations_follow_camunda_7() {
-    let run = |source, value| table(source).condition(FIRST, &x(value), &clock());
+    let run = |source, value| table(source).condition(FIRST, &x(value), &mut on(&clock()));
     assert!(run("${x + 1 == 1}", Value::Null).unwrap().holds);
     assert!(run("${!(x > 5)}", Value::Null).unwrap().holds);
     assert!(matches!(
@@ -247,14 +265,35 @@ fn an_exceeded_limit_of_the_evaluation_is_a_limit() {
     options.limits.max_steps = 1;
     let (table, _) = compile(&["${x == 1 && x == 2}"], &options);
     assert!(matches!(
-        table.condition(FIRST, &x(1), &clock()),
+        table.condition(FIRST, &x(1), &mut on(&clock())),
         Err(ExprError::Limit(LimitExceeded::Steps))
+    ));
+}
+
+/// ADR-0059.
+#[test]
+fn juel_takes_from_the_budget() {
+    let table = table("${1 == 1}");
+    let clock = clock();
+    let mut evaluation = on(&clock);
+    let before = evaluation.budget.left();
+    assert!(table.condition(FIRST, &x(1), &mut evaluation).is_ok());
+    assert!(evaluation.budget.left() < before);
+    evaluation.budget = StepBudget::new(0);
+    assert!(matches!(
+        table.condition(FIRST, &x(1), &mut evaluation),
+        Err(ExprError::Limit(LimitExceeded::Budget))
     ));
 }
 
 #[test]
 fn a_mapping_takes_any_value() {
-    let value = |v| table("${x}").value(FIRST, &x(v), &clock()).unwrap().value;
+    let value = |v| {
+        table("${x}")
+            .value(FIRST, &x(v), &mut on(&clock()))
+            .unwrap()
+            .value
+    };
     for expected in [Value::Null, number("5.0"), Value::from("a")] {
         assert_eq!(value(expected.clone()), expected);
     }
@@ -267,11 +306,11 @@ fn a_number_never_becomes_an_identifier() {
     let table = table("${x}");
     for value in [number("5.0"), number("5"), Value::Null] {
         assert!(matches!(
-            table.identifier(FIRST, &x(value.clone()), &clock()),
+            table.identifier(FIRST, &x(value.clone()), &mut on(&clock())),
             Err(ExprError::WrongType { .. })
         ));
         assert!(matches!(
-            table.identifier_list(&[FIRST], &x(value), &clock()),
+            table.identifier_list(&[FIRST], &x(value), &mut on(&clock())),
             Err(ExprError::WrongType { .. })
         ));
     }
@@ -281,14 +320,14 @@ fn a_number_never_becomes_an_identifier() {
 fn candidates_and_priorities_convert_as_in_feel() {
     let candidates = |value| {
         table("${x}")
-            .identifier_list(&[FIRST], &x(value), &clock())
+            .identifier_list(&[FIRST], &x(value), &mut on(&clock()))
             .unwrap()
             .value
     };
     let list = List::new([Value::from("a"), Value::from("b")]);
     assert_eq!(candidates(Value::List(list)), ["a", "b"]);
     assert_eq!(candidates(Value::from("a, b")), ["a", "b"]);
-    let priority = |value| table("${x + 1}").priority(FIRST, &x(value), &clock());
+    let priority = |value| table("${x + 1}").priority(FIRST, &x(value), &mut on(&clock()));
     assert_eq!(priority(number("7")).unwrap().value, 8);
     assert!(matches!(
         priority(number("7.5")),
@@ -306,7 +345,7 @@ fn dates_name_the_same_instant_or_fail() {
         ..ExprOptions::default()
     };
     let (table, _) = compile(&["${x}"], &options);
-    let date = |text: &str| table.timestamp(FIRST, &x(text), &clock());
+    let date = |text: &str| table.timestamp(FIRST, &x(text), &mut on(&clock()));
     for (text, instant) in [
         ("2026-07-01T10:00:00+02:00", "2026-07-01T08:00:00Z"),
         ("2026-07-01T10:00:00.5Z", "2026-07-01T10:00:00.5Z"),
@@ -332,7 +371,10 @@ fn dates_name_the_same_instant_or_fail() {
         );
     }
     let now = compile(&["${now()}"], &options).0;
-    let now = now.timestamp(FIRST, &x(0), &clock()).unwrap().value;
+    let now = now
+        .timestamp(FIRST, &x(0), &mut on(&clock()))
+        .unwrap()
+        .value;
     assert_eq!(now, at("2026-01-15T12:00:00Z"));
 }
 
@@ -371,7 +413,7 @@ fn juel_and_its_translation_count_towards_the_total_length() {
         for i in 0..4 {
             let skipped = matches!(entry(i), CompiledExpression::Skipped);
             assert_eq!(skipped, i >= compiled, "{max}: {i}");
-            let result = table.value(ExprId(i), &Context::new([]), &clock());
+            let result = table.value(ExprId(i), &Context::new([]), &mut on(&clock()));
             let error = matches!(result, Err(ExprError::Skipped));
             assert_eq!(error, skipped, "{max}: {i}");
         }
@@ -464,11 +506,13 @@ fn an_expression_on_a_line_of_its_own_keeps_its_type() {
             let (table, diagnostics) = compile_expressions(&process, &strict());
             assert_eq!(diagnostics, [], "{kind}");
             for value in &values {
-                let result = table.value(FIRST, &x(value.clone()), &clock()).unwrap();
+                let result = table
+                    .value(FIRST, &x(value.clone()), &mut on(&clock()))
+                    .unwrap();
                 assert_eq!(result.value, *value, "{kind}");
             }
             assert!(matches!(
-                table.identifier(FIRST, &x(5), &clock()),
+                table.identifier(FIRST, &x(5), &mut on(&clock())),
                 Err(ExprError::WrongType { .. })
             ));
         }
@@ -539,7 +583,7 @@ fn an_expression_in_a_map_key_is_compiled_or_reported() {
     let (table, _) = check("${f()}", &ExprOptions::default());
     let entries = [(MapKey::Expr(FIRST), MappingValue::Null)];
     let fails = |table: &CompiledExpressions| {
-        let result = table.map_keys(&entries, &x(0), &clock());
+        let result = table.map_keys(&entries, &x(0), &mut on(&clock()));
         result.unwrap_err().error
     };
     assert!(matches!(fails(&table), ExprError::NotTranslated));
@@ -558,7 +602,10 @@ fn an_expression_in_a_map_key_is_compiled_or_reported() {
 fn text_around_an_expression_is_trimmed_only_in_elements() {
     let value = |process: &CompiledProcess| {
         let (table, _) = compile_expressions(process, &ExprOptions::default());
-        table.value(FIRST, &x("7"), &clock()).unwrap().value
+        table
+            .value(FIRST, &x("7"), &mut on(&clock()))
+            .unwrap()
+            .value
     };
     let element = with_text(0, "\n Order ${x} \n");
     assert_eq!(value(&element), Value::from("Order 7"));
