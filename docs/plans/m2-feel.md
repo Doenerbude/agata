@@ -265,7 +265,7 @@ Tests:
 | [0037](../adr/0037-feel-resource-limits.md) | Deterministic limits |
 | [0038](../adr/0038-feel-scope-and-conformance.md) | Scope, names, TCK |
 | [0039](../adr/0039-juel-to-feel-translation.md) | JUEL translation rules |
-| [0054](../adr/0054-juel-problems-at-deployment.md) | Which JUEL problems stop a deployment (Proposed) |
+| [0054](../adr/0054-juel-problems-at-deployment.md) | Which JUEL problems stop a deployment |
 
 Doc changes (done): architecture §3.4 (decimal results), §3.5 (where compilation happens, "AST rewriter" → FEEL text), §12 (M2 row without DSNTK); requirements §5 (FEEL/DMN row).
 
