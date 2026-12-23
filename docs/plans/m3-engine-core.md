@@ -91,12 +91,12 @@ Tests:
 - many expressions share one budget; the measured worst cases stay as they are
 
 Built in #81:
-- `Evaluation` (clock and `StepBudget`) is passed to every function of `agata_engine::expr`; `Ctx` creates one per command from `max_command_steps`. `LimitExceeded::Budget` is the error of the command, `Steps` that of one expression. Literals take no steps; they count as bytes written (feature 4).
+- `Evaluation` (clock and `StepBudget`) is passed to every function of `agata_engine::expr`; `Ctx` creates one per command from `max_command_steps`. `LimitExceeded::Budget` is the error of the command, `Steps` that of one expression. Literals take no evaluation steps; they count as bytes written (feature 4). Converting a text to an identifier, priority, date or key takes one step per 64 bytes, also for the split at commas.
 - `condition` fails with `ExprError::UnknownVariable`. What is not found is described at `Evaluated::unknown_variable`: keys in paths, and names in a filter that looks at a context, at `null` or at an empty list.
 - `Variable` holds the stored form and its FEEL value. It is converted, and checked, when it is created.
-- The keys of a map have no limit of their own. The budget limits the work, and the text of a key comes from the model, from a variable or from an operation that pays for it.
+- The number of keys of a map that are expressions has no limit of its own: the budget limits the work. All keys of a map together are at most `max_variable_size` long.
 
-Measured (2026-12-23, release build, 2 cores): 1,000 reads of a variable of 16 MiB take about 0.6 ms in total, while converting it once takes 2 ms (one text) or 130 ms (150,000 small entries). 45,000 keys of 1 KiB, each an expression, take 0.45 s and 225,000 steps. 5,000,000 of the smallest evaluations use up the budget in 1.0 s. No case of `bench worst all` takes more than 0.6 s.
+Measured (2026-12-23, release build, 2 cores): 1,000 reads of a variable of 16 MiB take about 0.6 ms in total, while converting it once takes 2 ms (one text) or 130 ms (150,000 small entries). 45,000 keys of 1 KiB, each an expression, take 0.45 s and 225,000 steps. 5,000,000 of the smallest evaluations use up the budget in 1.0 s. No case of `bench worst all` takes more than 0.6 s. Converting texts takes at most about 0.4 µs per step (a full list of candidates), so 1.8 s for the whole budget.
 
 ### Feature 2: start, follow, end (ENG-1, ENG-2, ENG-3, NFR-15)
 

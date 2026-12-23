@@ -35,6 +35,18 @@ impl StepBudget {
         self.0
     }
 
+    /// Takes the price of reading `text` once, one step per 64 bytes, for work
+    /// outside of an evaluation. Call it before the work.
+    ///
+    /// # Errors
+    ///
+    /// [`LimitExceeded::Budget`] if fewer steps are left.
+    pub fn pay_text(&mut self, text: &str) -> Result<(), LimitExceeded> {
+        let left = self.0.checked_sub((text.len() / BYTES_PER_STEP) as u64);
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(LimitExceeded::Budget)
+    }
+
     /// Runs an evaluation with at most `max` steps and takes what it used.
     pub(crate) fn run<T>(
         &mut self,
