@@ -74,7 +74,7 @@ Benefits:
 
 ### 3.2 Concurrency rule: one transaction mutates one process instance
 
-1. A command first takes `SELECT … FROM process_instance WHERE id = $1 FOR UPDATE` *(proposed, ADR-0064: with `SKIP LOCKED`, and repeated for a few seconds without holding a connection)*. Commands on the same instance therefore run one after another (exclusive jobs, [JOB-4]). Different instances run in parallel without coordination.
+1. A command first takes `SELECT … FROM process_instance WHERE id = $1 FOR UPDATE` *(ADR-0064: with `SKIP LOCKED`, and repeated for a few seconds without holding a connection)*. Commands on the same instance therefore run one after another (exclusive jobs, [JOB-4]). Different instances run in parallel without coordination.
 2. Anything that affects **another** instance is not applied directly. Instead, a **job** is written in the same transaction. Examples: a child completes and the parent continues; a call activity starts its child; a signal goes to many instances. This prevents deadlocks and keeps lock scopes small, and the transactional outbox keeps it atomic.
 3. `revision` on `process_instance` adds optimistic locking for API paths that do not hold a lock. A conflict returns HTTP 409 [API-3].
 
@@ -88,7 +88,7 @@ A waiting parallel join has one `element_instance` for each round that is not co
 
 - Values are stored as `jsonb` with a type tag (`null`, `string`, `number`, `decimal`, `bool`, `date`, `datetime`, `json`, `bytes-ref`) [VAR-1]. Precision is kept: `decimal` is stored as a string. The entries of a `json` value keep their own tags; a date and time is stored with an offset instead of a zone name (ADR-0048). `agata_engine::variable` converts between these values and FEEL, with the depth limit of ADR-0037 and the size limit of ADR-0048 for stored values.
 - The scope is either the instance or an element instance. Lookup goes up the scope chain [VAR-2].
-- *(Proposed, ADR-0065.)* The `jsonb` form has tags only where JSON has no type of its own, and all variables of an instance together have a limit.
+- *(ADR-0065)* The `jsonb` form has tags only where JSON has no type of its own, and all variables of an instance together have a limit.
 - Binary data goes into `blob` (or S3 later). The variable only holds a reference [VAR-3].
 - Sensitive variables are encrypted with AES-GCM using a key from the configuration, and masked in history [VAR-5].
 - Expressions are FEEL. All visible variables form the FEEL context. FEEL results are stored as `number` if that loses nothing, otherwise as `decimal`; times and durations are stored as ISO 8601 strings (ADR-0034).
@@ -96,7 +96,7 @@ A waiting parallel join has one `element_instance` for each round that is not co
 
 ### 3.5 Model compilation
 
-At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023; `agata-engine` compiles it into a parallel table and reports errors at deployment, ADR-0036), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (the byte format is decided in M4, see ADR-0022; *proposed, ADR-0063: versioned JSON that is authoritative over the XML, with the translations of JUEL and the time zone*) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
+At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023; `agata-engine` compiles it into a parallel table and reports errors at deployment, ADR-0036), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (*ADR-0063: versioned JSON that is authoritative over the XML, with the translations of JUEL and the time zone*) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
 
 Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL source text where a difference in behavior cannot go unnoticed (ADR-0039). In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when `strict_expressions` is on; a syntax error (`juel-syntax`) is always an error (ADR-0054). `agata_engine::expr` keeps the FEEL text of each translation for `migrate check`.
 
@@ -129,20 +129,20 @@ RETURNING *;
 ```
 
 **Wake-up.**
-- An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(Proposed, ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*
+- An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*
 - The loop also sleeps until the next known `due_at`, with a maximum poll interval of 5 s as a safety net.
 - This gives latency in milliseconds instead of Camunda's backoff polling.
 
 **Execution.**
 - A Tokio task pool with a semaphore controls concurrency [JOB-7].
 - Each job runs `execute(...)` in its own transaction and deletes the job when it succeeds.
-- A job for a locked instance (`FOR UPDATE NOWAIT` fails; *proposed, ADR-0064: `SKIP LOCKED`*) is released and acquired again after a short delay. No worker thread is blocked while it waits.
+- A job for a locked instance (`FOR UPDATE NOWAIT` fails; *ADR-0064: `SKIP LOCKED`*) is released and acquired again after a short delay. No worker thread is blocked while it waits.
 
 **Failure.**
 - In a separate transaction, `retries` is decremented, the error is stored and `due_at` is pushed out by the retry policy (ISO `R3/PT5M` or exponential).
 - At `retries = 0`, the job creates an incident [JOB-5, INC-1].
 
-**Node crash.** The lease expires and another node takes over the job [JOB-3]. *(Proposed, ADR-0066: lost leases are counted apart from failed attempts, and such a job then runs alone.)* Delivery is therefore at-least-once, so the shell makes every handler idempotent: the instance revision and the job ID are checked.
+**Node crash.** The lease expires and another node takes over the job [JOB-3]. *(ADR-0066: lost leases are counted apart from failed attempts, and such a job then runs alone.)* Delivery is therefore at-least-once, so the shell makes every handler idempotent: the instance revision and the job ID are checked.
 
 **Singleton tasks** (partition maintenance, history cleanup, metrics roll-up) are guarded by `pg_try_advisory_lock`, so only one node runs each of them.
 
@@ -150,7 +150,7 @@ RETURNING *;
 
 - The `external_task` table is filled with `topic`, `priority`, `lock_owner`/`worker_id` and `lock_expires_at`.
 - **fetch-and-lock** uses the same `SKIP LOCKED` pattern, filtered by `topic = ANY($topics)` and the tenant.
-- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). On insert, `pg_notify('agata_ext_task', topic)` is sent. Every node listens, wakes its waiters for that topic, and they try to acquire again. *(Proposed, ADR-0066 and ADR-0067: sent after the commit with a hash of the topic, and one waiter wakes at a time.)* Timeouts follow the client's `asyncResponseTimeout`.
+- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). On insert, `pg_notify('agata_ext_task', topic)` is sent. Every node listens, wakes its waiters for that topic, and they try to acquire again. *(ADR-0066 and ADR-0067: sent after the commit with a hash of the topic, and one waiter wakes at a time.)* Timeouts follow the client's `asyncResponseTimeout`.
 - **complete / failure / bpmnError / extendLock / unlock** check `worker_id` and the lock. Then they run the matching `Command` on the instance.
 - **In-process Rust handlers** (library mode, D3) use the same mechanism through a local worker. The semantics stay identical whether embedded or remote, durability included.
 - **gRPC streaming** (S): the server pushes activated tasks over the stream, using the same broker underneath.
@@ -168,7 +168,7 @@ RETURNING *;
 
 ## 7. History and retention [HIS-*]
 
-- History is written synchronously in the same transaction as the runtime change. Each history level filters which effects are recorded [HIS-1]. *(Proposed, ADR-0070: M4 writes instances, their final variables, elements and warnings, M6 the rest.)*
+- History is written synchronously in the same transaction as the runtime change. Each history level filters which effects are recorded [HIS-1]. *(ADR-0070: M4 writes instances, their final variables, elements and warnings, M6 the rest.)*
 - Tables: `hist_process_instance`, `hist_element_instance`, `hist_variable_update`, `hist_user_task`, `hist_incident`, `hist_job_log`, `hist_external_task_log`, `hist_decision`, `user_operation_log`.
 - **Partitioning by `removal_time`** (monthly range partitions) [HIS-4]:
   - While the root instance runs, `removal_time` is `NULL`, so the rows sit in the **DEFAULT partition**. A `CHECK (removal_time IS NULL)` constraint on it means creating new partitions needs no scan.
@@ -185,7 +185,7 @@ RETURNING *;
   - An `Idempotency-Key` header is stored in `idempotency_key` with a 24 h TTL [API-4].
 - **Compat `/engine-rest`** [API-7]: thin adapters onto the same services. Camunda's field names and DTOs (`variables: {x: {value, type}}`), its error format and its paging (`firstResult`/`maxResults`) are replicated. It is built by priority: external-task → process-definition start → message → task → deployment → rest.
 - **MCP** [API-10]: an endpoint for AI assistants on the same services and checks as `/api/v1`. Off by default, read-only until M7 (ADR-0051).
-- **Without sign-in** (until M7) *(proposed, ADR-0069)*: the server only listens on `127.0.0.1`, unless `allow_unauthenticated` is set.
+- **Without sign-in** (until M7) *(ADR-0069)*: the server only listens on `127.0.0.1`, unless `allow_unauthenticated` is set.
 - **Auth** [IAM-*]:
   - OIDC JWT is checked against a cached JWKS. Group and tenant claims are mapped through the configuration.
   - API keys are stored as Argon2 hashes in `api_key` for workers.

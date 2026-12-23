@@ -1,6 +1,6 @@
 # ADR-0068: Conventions of the REST API
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); API-1 to API-4, NFR-15; ADR-0024, ADR-0050
 

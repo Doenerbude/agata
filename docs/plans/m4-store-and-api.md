@@ -149,7 +149,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 
 ## 3. Decisions
 
-All are `Proposed`.
+All were accepted by the project owner on 2026-12-23.
 
 | ADR | Question | Decision |
 |---|---|---|
@@ -163,6 +163,8 @@ All are `Proposed`.
 | [0070](../adr/0070-history-before-m6.md) | What history does M4 write? | instances, their final variables, elements and warnings |
 
 ## 4. Decisions for the owner
+
+The owner accepted all recommendations on 2026-12-23.
 
 | # | Question and options | Recommendation and consequence |
 |---|---|---|

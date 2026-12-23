@@ -1,6 +1,6 @@
 # ADR-0064: A command runs in one transaction and never waits for a lock
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); ENG-1, JOB-7, NFR-1, NFR-3, NFR-15, ADO-10; refines ADR-0012 and ADR-0013; ADR-0059
 

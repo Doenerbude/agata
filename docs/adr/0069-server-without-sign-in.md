@@ -1,6 +1,6 @@
 # ADR-0069: Without sign-in, the server only listens on this computer
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); NFR-7, IAM-3, ADO-3; ADR-0051
 

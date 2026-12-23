@@ -1,6 +1,6 @@
 # ADR-0066: Jobs: attempts, lost leases and waking up
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); JOB-1 to JOB-7, ENG-10; refines ADR-0014. Checked against the source of Camunda 7.24.0
 

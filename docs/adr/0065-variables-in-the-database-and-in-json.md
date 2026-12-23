@@ -1,6 +1,6 @@
 # ADR-0065: How variables are stored and how clients see them
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); VAR-1, NFR-15; ADR-0034, ADR-0048, ADR-0059
 
