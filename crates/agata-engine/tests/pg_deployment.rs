@@ -9,23 +9,27 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agata_engine::SystemClock;
 use agata_engine::core::{DecodeError, Definition};
 use agata_engine::expr::ExprOptions;
 use agata_engine::runtime::{
-    DefinitionVersion, Definitions, DeployError, Deployed, DeploymentOptions, Deployments,
-    LoadError, MAX_CACHED_MEMORY,
+    DefinitionVersion, Definitions, DeployError, DeploymentOptions, Deployments, LoadError,
+    MAX_CACHED_MEMORY, MAX_DEFINITION_MEMORY, NewDeployment,
 };
+use agata_engine::{Clock, SystemClock};
 use agata_model::{ParseOptions, parse_bpmn};
 use agata_store_pg::definition::{INSERT, lock_deployments};
 use agata_store_pg::{Pool, StoreConfig, connect, migrate};
 use database::{forward, plain_connection, with_schema};
-use models::{body, deployment, document, file, simple};
+use models::{body, deployment, document, file, large, simple};
 use sqlx::migrate::Migrate;
 use sqlx::{AssertSqlSafe, Connection};
 use uuid::Uuid;
 
-/// Runs a test with all tables and a pool of two connections.
+/// For what has to happen at some time, also on a busy machine. Only a mistake
+/// takes this long.
+const PATIENT: Duration = Duration::from_secs(60);
+
+/// Runs a test with all tables and a pool of two connections, both of them open.
 async fn with_store(test: impl AsyncFnOnce(Pool, StoreConfig)) {
     with_schema(async |config| {
         let config = StoreConfig {
@@ -33,15 +37,64 @@ async fn with_store(test: impl AsyncFnOnce(Pool, StoreConfig)) {
             ..config
         };
         migrate(&config).await.expect("the tables");
-        let pool = connect(&config).await.expect("a pool");
+        let pool = open(&config).await;
         test(pool.clone(), config).await;
         pool.close().await;
     })
     .await;
 }
 
+/// A pool with all its connections open, so that no test measures how long it
+/// takes to open one.
+async fn open(config: &StoreConfig) -> Pool {
+    let pool = connect(config).await.expect("a pool");
+    let mut all = Vec::new();
+    for _ in 0..config.max_connections {
+        all.push(pool.acquire().await.expect("a connection"));
+    }
+    pool
+}
+
+fn patient() -> DeploymentOptions {
+    DeploymentOptions {
+        max_wait: PATIENT,
+        ..DeploymentOptions::default()
+    }
+}
+
 fn node(pool: &Pool) -> Deployments {
-    node_with(pool, DeploymentOptions::default())
+    node_with(pool, patient())
+}
+
+/// Waits until `count` transactions wait for the lock of deployments.
+async fn until_waiting(pool: &Pool, count: i64) {
+    until(
+        pool,
+        count,
+        "locktype = 'advisory' AND classid = 174750209
+         AND objid = current_schema()::regnamespace::oid",
+    )
+    .await;
+}
+
+/// Waits until `count` locks of this kind are asked for and not there.
+async fn until(pool: &Pool, count: i64, lock: &str) {
+    let query = format!("SELECT count(*) FROM pg_locks WHERE NOT granted AND {lock}");
+    let start = std::time::Instant::now();
+    loop {
+        let waiting: i64 = sqlx::query_scalar(AssertSqlSafe(query.clone()))
+            .fetch_one(pool)
+            .await
+            .expect("a number");
+        if waiting == count {
+            return;
+        }
+        assert!(
+            start.elapsed() < PATIENT,
+            "{waiting} instead of {count} wait"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn node_with(pool: &Pool, options: DeploymentOptions) -> Deployments {
@@ -205,8 +258,15 @@ async fn an_unchanged_file_is_a_new_version() {
 #[ignore = "needs PostgreSQL"]
 async fn deployments_at_once_get_different_versions() {
     with_store(async |pool, config| {
-        let other = connect(&config).await.expect("a pool");
-        let nodes = [node(&pool), node(&other)];
+        let other = open(&config).await;
+        let options = DeploymentOptions {
+            max_waiting: 25,
+            ..patient()
+        };
+        let nodes = [
+            node_with(&pool, options.clone()),
+            node_with(&other, options),
+        ];
         let all: Vec<_> = (0..50)
             .map(|i| {
                 let node = nodes[i % 2].clone();
@@ -220,7 +280,7 @@ async fn deployments_at_once_get_different_versions() {
         // Everybody else still gets a connection.
         for _ in 0..20 {
             let ask = sqlx::query("SELECT 1").execute(&pool);
-            let answer = tokio::time::timeout(Duration::from_secs(2), ask).await;
+            let answer = tokio::time::timeout(PATIENT, ask).await;
             answer.expect("in time").expect("an answer");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -247,34 +307,67 @@ async fn deployments_at_once_get_different_versions() {
     .await;
 }
 
+fn one() -> NewDeployment {
+    deployment(vec![file("f", simple("P"))])
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn waiting_has_an_end_and_needs_one_connection() {
+async fn waiting_deployments_need_one_connection_and_have_a_limit() {
     with_store(async |pool, config| {
-        let other = connect(&config).await.expect("a pool");
+        let other = open(&config).await;
         let mut holder = other.begin().await.expect("a transaction");
-        let limit = Duration::from_secs(5);
-        assert!(lock_deployments(&mut holder, limit).await.expect("a lock"));
+        assert!(
+            lock_deployments(&mut holder, PATIENT)
+                .await
+                .expect("a lock")
+        );
+
+        let node = node(&pool);
+        // One has its turn, and four wait for theirs.
+        let waiting: Vec<_> = (0..5)
+            .map(|_| {
+                let node = node.clone();
+                tokio::spawn(async move { node.deploy(one()).await })
+            })
+            .collect();
+        until_waiting(&other, 1).await;
+        let result = node.deploy(one()).await;
+        assert!(matches!(result, Err(DeployError::Busy)), "{result:?}");
+        // One of two is free, or this waits until the end.
+        let free = tokio::time::timeout(PATIENT, pool.acquire()).await;
+        drop(free.expect("in time").expect("a connection"));
+
+        holder.rollback().await.expect("free");
+        for result in waiting {
+            result.await.expect("no panic").expect("deployed");
+        }
+        // Their places are free again.
+        let deployed = node.deploy(one()).await.expect("deployed");
+        assert_eq!(deployed.definitions[0].version, 6);
+        other.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn waiting_has_an_end() {
+    with_store(async |pool, config| {
+        let other = open(&config).await;
+        let mut holder = other.begin().await.expect("a transaction");
+        assert!(
+            lock_deployments(&mut holder, PATIENT)
+                .await
+                .expect("a lock")
+        );
 
         let options = DeploymentOptions {
             max_wait: Duration::from_millis(300),
             ..DeploymentOptions::default()
         };
-        let node = node_with(&pool, options);
-        let new = || deployment(vec![file("f", simple("P"))]);
-        let waiting: Vec<_> = (0..5)
-            .map(|_| {
-                let (node, new) = (node.clone(), new());
-                tokio::spawn(async move { node.deploy(new).await })
-            })
-            .collect();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let free = tokio::time::timeout(Duration::from_millis(100), pool.acquire()).await;
-        drop(free.expect("one of two is free").expect("a connection"));
-        for result in waiting {
-            let result = result.await.expect("no panic");
-            assert!(matches!(result, Err(DeployError::Busy)), "{result:?}");
-        }
+        let result = node_with(&pool, options).deploy(one()).await;
+        assert!(matches!(result, Err(DeployError::Busy)), "{result:?}");
         assert_eq!(count(&pool).await, (0, 0, 0));
 
         // The time limit for statements can be the shorter one.
@@ -283,13 +376,68 @@ async fn waiting_has_an_end_and_needs_one_connection() {
             .execute(&mut *transaction)
             .await
             .expect("set");
-        let locked = lock_deployments(&mut transaction, limit).await;
+        let locked = lock_deployments(&mut transaction, PATIENT).await;
         assert!(!locked.expect("only too late"));
         transaction.rollback().await.expect("the end");
 
         holder.rollback().await.expect("free");
-        node.deploy(new()).await.expect("deployed");
+        node(&pool).deploy(one()).await.expect("deployed");
         other.close().await;
+    })
+    .await;
+}
+
+/// The limit for waiting does not reach the statements after it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_lock_leaves_no_time_limit_behind() {
+    with_store(async |pool, _| {
+        let mut transaction = pool.begin().await.expect("a transaction");
+        assert!(
+            lock_deployments(&mut transaction, PATIENT)
+                .await
+                .expect("a lock")
+        );
+        let limit: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("a setting");
+        assert_eq!(limit, "0");
+        transaction.rollback().await.expect("the end");
+    })
+    .await;
+}
+
+/// Something else has locked a table: once the server ends the statement, and
+/// once the node does not wait for the server any more.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn storing_has_a_time_limit() {
+    with_store(async |pool, config| {
+        let options: sqlx::postgres::PgConnectOptions =
+            config.database_url.parse().expect("a database URL");
+        let options = options.options([
+            ("search_path", config.schema.as_str()),
+            ("statement_timeout", "1s"),
+        ]);
+        let short = Pool::connect_with(options).await.expect("a pool");
+        let silent = DeploymentOptions {
+            max_wait: Duration::from_secs(5),
+            max_store: Duration::from_millis(100),
+            ..DeploymentOptions::default()
+        };
+        for node in [node(&short), node_with(&pool, silent)] {
+            let mut holder = plain_connection().await;
+            let lock = format!("BEGIN; LOCK TABLE {}.resource", config.schema);
+            let lock = sqlx::raw_sql(AssertSqlSafe(lock));
+            lock.execute(&mut holder).await.expect("locked");
+            let result = node.deploy(one()).await;
+            assert!(matches!(result, Err(DeployError::Timeout)), "{result:?}");
+            holder.close().await.expect("free");
+        }
+        let deployed = self::node(&pool).deploy(one()).await.expect("deployed");
+        assert_eq!(deployed.definitions[0].version, 1, "nothing was stored");
+        short.close().await;
     })
     .await;
 }
@@ -299,22 +447,49 @@ async fn waiting_has_an_end_and_needs_one_connection() {
 #[ignore = "needs PostgreSQL"]
 async fn a_caller_that_gives_up_does_not_stop_the_queue() {
     with_store(async |pool, config| {
-        let other = connect(&config).await.expect("a pool");
+        let other = open(&config).await;
         let mut holder = other.begin().await.expect("a transaction");
-        let limit = Duration::from_secs(5);
-        assert!(lock_deployments(&mut holder, limit).await.expect("a lock"));
+        assert!(
+            lock_deployments(&mut holder, PATIENT)
+                .await
+                .expect("a lock")
+        );
         let node = node(&pool);
-        for _ in 0..2 {
-            // The first one waits for the lock, the second one for its turn.
-            let attempt = node.deploy(deployment(vec![file("f", simple("P"))]));
-            let attempt = tokio::time::timeout(Duration::from_millis(100), attempt).await;
-            assert!(attempt.is_err(), "it waits");
-        }
+        // The first one waits for the lock, the second one for its turn.
+        let first = node.clone();
+        let first = tokio::spawn(async move { first.deploy(one()).await });
+        until_waiting(&other, 1).await;
+        first.abort();
+        let second = tokio::time::timeout(Duration::from_millis(50), node.deploy(one())).await;
+        assert!(second.is_err(), "it waits");
         holder.rollback().await.expect("free");
-        let new = deployment(vec![file("f", simple("P"))]);
-        let deployed = node.deploy(new).await.expect("deployed");
+        let deployed = node.deploy(one()).await.expect("deployed");
         assert_eq!(deployed.definitions[0].version, 2);
         other.close().await;
+    })
+    .await;
+}
+
+/// The clock is read under the lock.
+struct BrokenClock;
+
+impl Clock for BrokenClock {
+    fn now(&self) -> jiff::Timestamp {
+        panic!("on purpose")
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_panic_frees_the_lock_and_the_turn() {
+    with_store(async |pool, _| {
+        let broken = Deployments::new(pool.clone(), Arc::new(BrokenClock), patient());
+        for _ in 0..2 {
+            let result = broken.deploy(one()).await;
+            assert!(matches!(result, Err(DeployError::Lost)), "{result:?}");
+        }
+        let deployed = node(&pool).deploy(one()).await.expect("deployed");
+        assert_eq!(deployed.definitions[0].version, 1);
     })
     .await;
 }
@@ -325,10 +500,13 @@ async fn a_caller_that_gives_up_does_not_stop_the_queue() {
 async fn the_lock_belongs_to_the_schema() {
     with_store(async |pool, _| {
         let mut holder = pool.begin().await.expect("a transaction");
-        let limit = Duration::from_secs(5);
-        assert!(lock_deployments(&mut holder, limit).await.expect("a lock"));
+        assert!(
+            lock_deployments(&mut holder, PATIENT)
+                .await
+                .expect("a lock")
+        );
         let mut migrating = plain_connection().await;
-        let lock = tokio::time::timeout(limit, migrating.lock()).await;
+        let lock = tokio::time::timeout(PATIENT, migrating.lock()).await;
         lock.expect("in time").expect("the lock of sqlx");
         // The lock of sqlx is for the whole database, so others wait for it here.
         migrating.unlock().await.expect("free");
@@ -422,16 +600,104 @@ async fn a_definition_is_cached_unless_it_is_too_large() {
         let shared = cached.clone();
         assert!(Arc::ptr_eq(&first, &shared.get(id).await.expect("loaded")));
 
-        // Used, but not kept.
-        let memory = first.memory();
-        let small = Definitions::new(pool.clone(), ExprOptions::default(), memory - 1);
+        // However small it should be, there is room for one of every size that can
+        // be deployed.
+        let small = Definitions::new(pool.clone(), ExprOptions::default(), 0);
         let first = small.get(id).await.expect("loaded");
+        assert!(Arc::ptr_eq(&first, &small.get(id).await.expect("loaded")));
+
+        // One that is stored all the same is used, but not kept.
+        store_large(&pool, id, "${user}").await;
+        let small = Definitions::new(pool, ExprOptions::default(), 0);
+        let first = small.get(id).await.expect("loaded");
+        assert!(first.memory() > MAX_DEFINITION_MEMORY);
         let second = small.get(id).await.expect("loaded");
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(first.process(), second.process());
-        let exact = Definitions::new(pool, ExprOptions::default(), memory);
-        let first = exact.get(id).await.expect("loaded");
-        assert!(Arc::ptr_eq(&first, &exact.get(id).await.expect("loaded")));
+    })
+    .await;
+}
+
+/// Replaces the definition by one that no deployment accepts.
+async fn store_large(pool: &Pool, id: Uuid, assignee: &str) {
+    let nodes = large("P", 900_000).replace("${user}", assignee);
+    let json = compiled(&document(&[("P", &nodes)]))
+        .encode()
+        .expect("stored")
+        .json;
+    sqlx::query("UPDATE process_definition SET compiled = $2 WHERE id = $1")
+        .bind(id)
+        .bind(json)
+        .execute(pool)
+        .await
+        .expect("changed");
+}
+
+/// The zone and other settings of the deployment, not those of this node.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_definition_keeps_the_time_zone_of_its_deployment() {
+    with_store(async |pool, _| {
+        let mut options = patient();
+        options.expressions.default_zone = "Europe/Berlin".parse().expect("a zone");
+        options.expressions.strict_expressions = true;
+        let zone = options.expressions.default_zone.clone();
+        let deployed = node_with(&pool, options)
+            .deploy(one())
+            .await
+            .expect("deployed");
+        let mut options = ExprOptions {
+            default_zone: "+05:00".parse().expect("a zone"),
+            max_total_source: 1,
+            ..ExprOptions::default()
+        };
+        options.limits.max_steps = 77;
+        let definitions = Definitions::new(pool, options, MAX_CACHED_MEMORY);
+        let id = deployed.definitions[0].id;
+        let loaded = definitions.get(id).await.expect("loaded");
+        assert_eq!(loaded.options().default_zone, zone);
+        assert_eq!(loaded.options().limits.max_steps, 77);
+        assert_eq!(loaded.process(), compiled(&simple("P")).process());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn at_most_two_definitions_are_loaded_at_once() {
+    with_store(async |pool, config| {
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(deploy_one(&pool, &simple("P")).await);
+        }
+        let config = StoreConfig {
+            max_connections: 4,
+            ..config
+        };
+        let node = open(&config).await;
+        let definitions = definitions(&node);
+        let mut holder = plain_connection().await;
+        let table = format!("{}.process_definition", config.schema);
+        let lock = sqlx::raw_sql(AssertSqlSafe(format!("BEGIN; LOCK TABLE {table}")));
+        lock.execute(&mut holder).await.expect("locked");
+        let loads: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let definitions = definitions.clone();
+                tokio::spawn(async move { definitions.get(id).await })
+            })
+            .collect();
+        let lock = format!("relation = '{table}'::regclass");
+        until(&pool, 2, &lock).await;
+        // A third one would come now.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        until(&pool, 2, &lock).await;
+        assert_eq!(node.num_idle(), 2);
+        holder.close().await.expect("free");
+        for load in loads {
+            load.await.expect("no panic").expect("loaded");
+        }
+        node.close().await;
     })
     .await;
 }
@@ -499,6 +765,8 @@ async fn an_expression_that_does_not_compile_is_logged_once() {
         let first = cached.get(id).await.expect("loaded");
         assert!(Arc::ptr_eq(&first, &cached.get(id).await.expect("kept")));
         // One that is loaded again and again is also named once.
+        store_large(&pool, id, "= secret_name").await;
+        change(&pool, id, "secret_name\"", "secret_name +\"").await;
         let uncached = Definitions::new(pool, ExprOptions::default(), 0);
         for _ in 0..3 {
             uncached.get(id).await.expect("loaded");
@@ -564,12 +832,17 @@ async fn a_definition_that_cannot_be_loaded_stops_no_other() {
                 DecodeError::TooLarge { len: 67_108_865 }
             ));
             definitions.get(good).await.expect("still works");
+            for result in &results {
+                let shown = format!("{result} {result:?}");
+                assert!(!shown.contains("secret"), "{shown}");
+            }
         }
         let unknown = definitions.get(Uuid::nil()).await;
         assert!(matches!(unknown, Err(LoadError::NotFound(_))));
 
         let lines = log.lines("ERROR");
-        assert_eq!(lines.len(), 5, "each one once: {lines:#?}");
+        assert_eq!(lines.len(), 6, "each one once: {lines:#?}");
+        assert!(lines[4].contains("tenant"), "{lines:#?}");
         assert!(lines[1].contains(&broken[1].to_string()), "{lines:#?}");
         assert!(!lines[1].contains("secret"), "{lines:#?}");
 
@@ -580,10 +853,9 @@ async fn a_definition_that_cannot_be_loaded_stops_no_other() {
     .await;
 }
 
-/// While the database is gone, there are errors, and afterwards it works again.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn a_lost_connection_is_an_error_only_once() {
+async fn the_lock_of_a_node_that_is_gone_is_free() {
     with_store(async |pool, _| {
         let id = deploy_one(&pool, &simple("P")).await;
         let mut killer = plain_connection().await;
@@ -592,21 +864,13 @@ async fn a_lost_connection_is_an_error_only_once() {
             .fetch_one(&mut *held)
             .await
             .expect("a number");
-        assert!(
-            lock_deployments(&mut held, Duration::from_secs(1))
-                .await
-                .expect("a lock")
-        );
+        assert!(lock_deployments(&mut held, PATIENT).await.expect("a lock"));
         sqlx::query("SELECT pg_terminate_backend($1)")
             .bind(pid)
             .execute(&mut killer)
             .await
             .expect("ended");
-        // The lock of a node that is gone is free.
-        let deployed: Deployed = node(&pool)
-            .deploy(deployment(vec![file("f", simple("P"))]))
-            .await
-            .expect("deployed");
+        let deployed = node(&pool).deploy(one()).await.expect("deployed");
         assert_eq!(deployed.definitions[0].version, 2);
         definitions(&pool).get(id).await.expect("loaded");
         drop(held);

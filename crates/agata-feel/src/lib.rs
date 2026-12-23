@@ -49,7 +49,7 @@ pub use eval::{EvalContext, Evaluated, Expr, MAX_WARNINGS, Variables, Warning, W
 pub use limits::{LimitExceeded, Limits};
 pub use names::Names;
 pub use number::Number;
-pub use parser::{CompileError, CompileErrorKind, compile};
+pub use parser::{CompileError, CompileErrorKind, compile, compile_within};
 pub use steps::StepBudget;
 pub use temporal::{
     Date, DateTime, DaysTimeDuration, DefaultZone, Now, TemporalError, Time, YearsMonthsDuration,

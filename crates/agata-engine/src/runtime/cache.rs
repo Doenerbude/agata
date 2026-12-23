@@ -87,8 +87,12 @@ where
             };
             tokio::spawn(async move {
                 let loaded = load.await;
-                let loaded = entry.finish(loaded);
+                let (loaded, evicted) = entry.finish(loaded);
                 let _ = sender.send(Some(loaded));
+                if !evicted.is_empty() {
+                    // Large values take a while.
+                    tokio::task::spawn_blocking(move || drop(evicted));
+                }
             });
         }
         match result.wait_for(Option::is_some).await {
@@ -119,9 +123,11 @@ impl<T, E> State<T, E> {
         Some(value.value.clone())
     }
 
-    fn insert(&mut self, id: Uuid, value: Arc<T>, size: usize) {
+    /// Returns what has to go, so that nobody waits while it is dropped.
+    fn insert(&mut self, id: Uuid, value: Arc<T>, size: usize) -> Vec<Value<T>> {
+        let mut evicted = Vec::new();
         if size > self.max_size {
-            return;
+            return evicted;
         }
         while self.size > self.max_size - size {
             let Some((_, oldest)) = self.order.pop_first() else {
@@ -129,6 +135,7 @@ impl<T, E> State<T, E> {
             };
             if let Some(gone) = self.values.remove(&oldest) {
                 self.size -= gone.size;
+                evicted.push(gone);
             }
         }
         self.uses += 1;
@@ -136,6 +143,7 @@ impl<T, E> State<T, E> {
         self.order.insert(used, id);
         self.size += size;
         self.values.insert(id, Value { value, size, used });
+        evicted
     }
 }
 
@@ -149,16 +157,20 @@ struct Loading<T, E> {
 
 impl<T, E> Loading<T, E> {
     /// Keeps the value and removes the entry in one step, so nobody loads it
-    /// again in between.
-    fn finish(&mut self, loaded: Result<(T, usize), E>) -> Loaded<T, E> {
+    /// again in between. Also returns the values that had to go for it.
+    fn finish(&mut self, loaded: Result<(T, usize), E>) -> (Loaded<T, E>, Vec<Value<T>>) {
         let mut state = lock(&self.state);
         // From now on, the entry may be one of somebody else.
         self.done = true;
         state.loading.remove(&self.id);
-        let (value, size) = loaded.map_err(Failure::Load)?;
-        let value = Arc::new(value);
-        state.insert(self.id, value.clone(), size);
-        Ok(value)
+        match loaded {
+            Ok((value, size)) => {
+                let value = Arc::new(value);
+                let evicted = state.insert(self.id, value.clone(), size);
+                (Ok(value), evicted)
+            }
+            Err(error) => (Err(Failure::Load(error)), Vec::new()),
+        }
     }
 }
 

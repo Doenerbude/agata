@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::{Document, Node};
 
-use super::content::{check_names, is_bpmn, namespace, reject_child};
+use super::content::{Open, check_names, is_bpmn, namespace, reject_child};
 use super::flows::compile_flows;
 use super::nodes::{FLOW_ELEMENTS, compile_nodes};
 use super::tasks::process_priority;
@@ -94,13 +94,12 @@ pub(super) fn compile_document(
             },
         }
     }
-    for node in misplaced {
+    for (node, id) in misplaced {
         // Not again if it was reported, or if it is in an element that was.
         let reported = node
             .ancestors()
             .any(|n| sink.is_unsupported(n.range().start));
         if !reported {
-            let id = node.ancestors().find_map(|n| n.attribute("id"));
             reject_child(sink, id, node);
         }
     }
@@ -120,24 +119,31 @@ pub(super) fn compile_document(
 /// the diagram interchange.
 ///
 /// Returns the flow nodes, flows and conditions that do not stand where BPMN
-/// has them. Skipped processes and `extensionElements` are not searched.
-fn check_ids_and_places<'a, 'i>(doc: &'a Document<'i>, sink: &mut Sink) -> Vec<Node<'a, 'i>> {
+/// has them, each with the nearest ID. Skipped processes and `extensionElements` are not searched.
+fn check_ids_and_places<'a, 'i>(
+    doc: &'a Document<'i>,
+    sink: &mut Sink,
+) -> Vec<(Node<'a, 'i>, Option<&'a str>)> {
     let mut first: HashMap<&str, usize> = HashMap::new();
     let mut misplaced = Vec::new();
     let mut skip_to = 0;
+    let mut open = Open::new();
     for node in doc.descendants().filter(|n| n.is_element()) {
+        let own = node.attribute("id");
+        let id = own.or(open.parent(node).flatten());
+        open.enter(node, id);
         if node.range().start >= skip_to {
             if is_bpmn(node, "extensionElements") || is_skipped_process(node) {
                 skip_to = node.range().end;
             } else if is_misplaced(node) {
-                misplaced.push(node);
+                misplaced.push((node, id));
             }
         }
         let namespace = node.tag_name().namespace();
         if namespace != Some(ns::BPMN) && namespace != Some(BPMNDI) {
             continue;
         }
-        let Some(id) = node.attribute("id") else {
+        let Some(id) = own else {
             continue;
         };
         let at = node.range().start;

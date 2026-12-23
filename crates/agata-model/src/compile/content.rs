@@ -18,6 +18,35 @@ pub(super) fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
         && node.tag_name().name() == local
 }
 
+/// The open elements during a walk in document order, so that nobody has to go
+/// through the ancestors of each element.
+pub(super) struct Open<T> {
+    /// Each with the offset where it ends.
+    elements: Vec<(usize, T)>,
+}
+
+impl<T: Copy> Open<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            elements: Vec::new(),
+        }
+    }
+
+    /// What was noted for the parent of `node`, the next element of the walk.
+    pub(super) fn parent(&mut self, node: Node<'_, '_>) -> Option<T> {
+        let start = node.range().start;
+        while self.elements.last().is_some_and(|(end, _)| *end <= start) {
+            self.elements.pop();
+        }
+        self.elements.last().map(|(_, note)| *note)
+    }
+
+    /// Notes something for `node`, after [`Self::parent`].
+    pub(super) fn enter(&mut self, node: Node<'_, '_>, note: T) {
+        self.elements.push((node.range().end, note));
+    }
+}
+
 /// The namespace of `node`; `xmlns=""` means none.
 pub(super) fn namespace<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     node.tag_name().namespace().filter(|uri| !uri.is_empty())

@@ -4,7 +4,7 @@
 
 mod common;
 
-use agata_model::{Code, Severity};
+use agata_model::{Code, ParseOptions, Severity, parse_bpmn};
 use common::*;
 
 const START: &str = r#"<bpmn:startEvent id="S"/>"#;
@@ -161,4 +161,31 @@ fn many_unread_extensions_are_cut() {
     assert_eq!(parsed.warnings.len(), 201);
     let last = parsed.warnings.last().expect("a marker");
     assert_eq!(last.code, Code::TooManyDiagnostics);
+}
+
+/// Finding the element of each one must not look at its ancestors again.
+#[test]
+fn many_unread_attributes_under_many_ancestors_take_little_work() {
+    let attributes = |count| -> String {
+        (0..count)
+            .map(|n| format!(r#" activiti:a{n}="""#))
+            .collect()
+    };
+    // Elements of BPMN without an ID, down to one far above.
+    let outer = format!("<bpmn:message{}>", attributes(2_000)).repeat(55);
+    let leaves = format!("<bpmn:x{}/>", attributes(250)).repeat(500);
+    let nested = format!("{outer}{leaves}{}", "</bpmn:message>".repeat(55));
+    let xml = definitions(&format!(
+        r#"<bpmn:category xmlns:activiti="http://activiti.org/bpmn">{nested}</bpmn:category>
+<bpmn:process id="P" isExecutable="true">{START}</bpmn:process>"#
+    ));
+    let parsed = guarded(None, move || {
+        let mut options = ParseOptions::default();
+        options.limits.max_attributes_per_element = 2_000;
+        parse_bpmn(xml.as_bytes(), &options)
+    })
+    .expect("valid");
+    assert_eq!(parsed.warnings.len(), 201);
+    let first = &parsed.warnings[0];
+    assert_eq!(first.element_id.as_deref(), Some("Definitions_1"));
 }

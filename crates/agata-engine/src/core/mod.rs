@@ -26,6 +26,8 @@ pub use execute::{Cause, Command, CommandLimits, Ctx, ExecutionError, Outcome, S
 pub(crate) use joins::check_joins;
 pub use joins::{Stuck, StuckJoin};
 pub use state::{ElementInstance, InstanceState, Kind};
-pub use stored::{DecodeError, EncodeError, MAX_STORED_LEN, STORED_FORMAT, StoredDefinition};
+pub use stored::{
+    DecodeError, EncodeError, MAX_STORED_LEN, MAX_STORED_SOURCE, STORED_FORMAT, StoredDefinition,
+};
 pub use tasks::{ExternalTaskRow, Field, Form, FormBinding, UserTaskRow};
 pub use variables::{Direction, MappingError};

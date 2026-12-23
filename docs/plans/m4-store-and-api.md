@@ -259,6 +259,7 @@ Start, complete both kinds of tasks, cancel.
 - `NotCompiled` means that this node cannot evaluate an expression: everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause of up to 1 min and without a failed attempt, so another node can take it. It keeps the reason as its error. If no node could run it for a day, it gets `retries = 0`, like after its last attempt, and can be started again. The log names the definition and the element. All other errors of expressions are errors of the model or its data
 - a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
 - **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
+- compiling a deployment and loading a definition count in the computing slots
 
 ### Feature 7: history (ADR-0070, HIS-2)
 - the history of the random processes gives the same elements and end states as `Outcome::history`
@@ -310,6 +311,8 @@ Instances, user tasks, external tasks and jobs, with their filters.
 
 ### Feature 14: definitions over HTTP
 - all versions and only the latest; the XML byte for byte
+- the budget for requests that are being read is held until the deployment has ended, because its files stay in memory
+- a file name is cleaned before it is the name of a download, and the UI escapes all names of files and processes
 
 ### Feature 15: `camunda:jobPriority` (JOB-6)
 On activities and processes, by the rules of ADR-0061 and ADR-0062. It changes ADR-0024 point 4, so it brings its own ADR. Until then all jobs have priority 0 and the parser warns.
