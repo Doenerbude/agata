@@ -7,7 +7,7 @@ use agata_engine::expr::{
 };
 use agata_feel::{Context, LimitExceeded, List, Value, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
-use agata_model::model::CompiledProcess;
+use agata_model::model::{CompiledProcess, MapKey, MappingValue};
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
 use jiff::Timestamp;
 
@@ -491,6 +491,66 @@ fn positions_in_element_text_count_the_lines_before_it() {
         };
         assert_eq!((d.line, d.column), (Some(5), Some(5)), "{kind}");
     }
+}
+
+/// DEP-3, #77: a key is compiled and reported like the other expressions.
+#[test]
+fn an_expression_in_a_map_key_is_compiled_or_reported() {
+    let check = |key: &str, options: &ExprOptions| {
+        let process = document(&format!(
+            "<bpmn:userTask id=\"T\" xmlns:camunda=\"http://camunda.org/schema/1.0/bpmn\"><bpmn:extensionElements><camunda:inputOutput><camunda:inputParameter name=\"v\"><camunda:map>\n<camunda:entry key=\"{key}\"/></camunda:map></camunda:inputParameter></camunda:inputOutput></bpmn:extensionElements></bpmn:userTask>"
+        ));
+        assert_eq!(process.expressions.len(), 1, "{key}");
+        compile_expressions(&process, options)
+    };
+    let (table, diagnostics) = check("${x}", &strict());
+    assert_eq!(diagnostics, []);
+    assert!(matches!(
+        table.get(FIRST),
+        Some(CompiledExpression::Juel(_))
+    ));
+
+    let (warning, error) = (Severity::Warning, Severity::Error);
+    // The first character of the key is in column 21.
+    for (key, severity, code, column) in [
+        (
+            "${a &amp;&amp; b.f()}",
+            warning,
+            Code::JuelUntranslatable,
+            None,
+        ),
+        ("${f()}", warning, Code::JuelUntranslatable, Some(23)),
+        ("k-${x}", warning, Code::JuelTextFormat, Some(21)),
+        ("${x", error, Code::JuelSyntax, None),
+        ("=(", error, Code::FeelSyntax, Some(23)),
+    ] {
+        let (_, diagnostics) = check(key, &ExprOptions::default());
+        let [d] = &diagnostics[..] else {
+            panic!("{key}: {diagnostics:?}");
+        };
+        assert_eq!((d.severity, d.code), (severity, code), "{key}");
+        assert_eq!(d.element_id.as_deref(), Some("T"));
+        assert_eq!(d.line, Some(5), "{key}");
+        assert!(d.column >= Some(21), "{key}: {d:?}");
+        if column.is_some() {
+            assert_eq!(d.column, column, "{key}");
+        }
+    }
+    let (table, _) = check("${f()}", &ExprOptions::default());
+    let entries = [(MapKey::Expr(FIRST), MappingValue::Null)];
+    let fails = |table: &CompiledExpressions| {
+        let result = table.map_keys(&entries, &x(0), &clock());
+        result.unwrap_err().error
+    };
+    assert!(matches!(fails(&table), ExprError::NotTranslated));
+    // The key counts towards the total length.
+    let options = ExprOptions {
+        max_total_source: 3,
+        ..ExprOptions::default()
+    };
+    let (table, diagnostics) = check("${x}", &options);
+    assert_eq!(diagnostics[0].code, Code::FeelLimit);
+    assert!(matches!(fails(&table), ExprError::Skipped));
 }
 
 /// Camunda 7 trims the text of a parameter, but not an attribute.
