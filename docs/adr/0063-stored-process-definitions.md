@@ -22,6 +22,16 @@ A deployed process can run for years, while the parser and the translation from 
 5. If a newer version refuses an expression, the definition still loads, and only evaluating this expression is an error. `strict_expressions` applies only at deployment.
 6. Each node caches definitions, limited by their stored size.
 
+### Details from the implementation (#108, not yet confirmed by the owner)
+
+- What follows from the rest is not stored: the lookups by ID, the elements outside of any scope, and the incoming and outgoing flows of each element. Loading makes them from the elements and flows, so they always fit.
+- `line`, `offset` and `column` are stored: messages about a deployed process name the same place as at the deployment, and the loaded process equals the deployed one.
+- `CompiledProcess` and `Expression` can no longer be read with `serde` on their own (ADR-0022 point 5), because reading needs these checks.
+- The time zone is always written, also if it is the default.
+- An expression has to belong to the element or flow that uses it, and an ID can exist only once. A stored form is at most 64 MiB long.
+- Storing reads the result back and compares it. A definition that no node could load is refused at the deployment.
+- The limits of the node for expressions, including their total length, also apply when a definition is loaded. An expression above them is treated as in point 5.
+
 ## Consequences
 
 - **An update does not change** the elements and flows, the topics of Java delegates, the translation of JUEL or the time zone of a deployed process.

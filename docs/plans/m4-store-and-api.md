@@ -52,6 +52,12 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 ### 2.3 Definitions (ADR-0063)
 
 - `process_definition.compiled` is authoritative: the `CompiledProcess`, the FEEL text of each translated JUEL expression, and the default time zone at the deployment, as JSON. The XML stays in `resource`, for the diagram and for deploying it again.
+- The document is written with the names of the model types: `camelCase`, enums tagged with the name of their variant, defaults left out. One element and one expression:
+  ```json
+  {"id": "Task_1", "behavior": {"userTask": {"assignee": 0}}, "async": {"before": true}, "offset": 194, "line": 2}
+  {"dialect": "juel", "source": "${user}", "translation": "user", "owner": {"element": 1}, "offset": 234, "line": 2, "column": 108}
+  ```
+  Expressions, elements and flows are named by their position in their lists. The lookups by ID and the incoming and outgoing flows are not stored, because loading makes them again.
 - `compiled_format` is the oldest format that a reader must know. A definition gets a higher number only if it uses something new. Jobs have a copy, so older nodes leave them alone.
 - An expression that a newer version refuses does not stop the definition: only evaluating it is an error.
 - The cache keeps definitions up to 64 MiB of stored bytes per node, and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
@@ -192,6 +198,8 @@ Each feature is one issue and one pull request. The bullets are the tests that i
 - the deepest mapping that the parser accepts can be stored and read
 - a stored translation is used even if the translator would now give another one; the zone of the node does not matter
 - an expression that no longer compiles fails only when it is evaluated
+
+Measured without a database on 2 shared cores: the order process of the tests takes 4.5 KB, and storing or loading it about 0.05 ms. A process with 1,000 user tasks and 2,000 expressions takes 0.5 MB, 6 ms to store and 8 ms to load. So the cache of 64 MiB has room for thousands of normal definitions.
 
 ### Feature 3: variables (ADR-0065)
 The stored form, the JSON of clients (reading moves from `agata feel` to the engine), the limit per instance in the core.

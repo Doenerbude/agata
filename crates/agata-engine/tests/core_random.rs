@@ -1679,6 +1679,19 @@ proptest! {
         check_case(&case);
     }
 
+    /// What is loaded later is the process that was deployed (ADR-0063).
+    #[test]
+    fn a_stored_process_stays_the_same(model in prop_oneof![any_model(), tangled_model()]) {
+        let definition = model.definition();
+        let stored = definition.encode().expect("it can be stored");
+        let options = definition.options();
+        let (loaded, problems) = Definition::decode(stored.format, &stored.json, options)
+            .expect("it can be read");
+        assert_eq!(loaded.process(), definition.process());
+        assert_eq!(problems, []);
+        assert_eq!(loaded.encode().expect("it can be stored"), stored);
+    }
+
     /// Whatever the order, such a process has no error, is never stuck and ends.
     #[test]
     fn a_structured_process_ends_when_its_work_is_done(case in structured()) {
