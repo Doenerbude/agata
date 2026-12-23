@@ -59,6 +59,14 @@ impl InstanceState {
         !self.elements.is_empty()
     }
 
+    /// The bytes of all variables, see [`Variable::written`].
+    pub fn variables_size(&self) -> usize {
+        self.variables
+            .iter()
+            .map(|((_, name), variable)| variable.written(name))
+            .fold(0, usize::saturating_add)
+    }
+
     /// The variables that an expression sees in `scopes`, the innermost one
     /// first. A variable hides those with its name in the scopes after it, also
     /// if it is `null`.

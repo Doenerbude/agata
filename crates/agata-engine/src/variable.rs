@@ -5,6 +5,10 @@
 //! inside a list or context. `max_value_depth` (ADR-0037) applies in both
 //! directions. A stored value may be `max_variable_size` large (ADR-0048);
 //! reading has no size limit, as input variables do not count in ADR-0037.
+//!
+//! Outside of the engine, a variable has two separate forms (ADR-0065): the one
+//! in the database ([`Variable::to_stored`]) and the one of clients
+//! ([`Variable::to_client`]).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -15,6 +19,13 @@ use agata_feel::{
 };
 
 use crate::expr::ExprOptions;
+
+mod client;
+mod json;
+mod stored;
+
+pub use client::{ClientError, ClientVariable, Numbers, read_variables};
+pub use json::{JsonError, read_context};
 
 /// The value of a process variable, with its type.
 ///
@@ -174,6 +185,9 @@ impl VariableValue {
 pub struct Variable {
     stored: Arc<VariableValue>,
     value: Value,
+    /// [`VariableValue::size`] and [`VariableValue::written`], counted once.
+    size: usize,
+    written: usize,
 }
 
 impl fmt::Debug for Variable {
@@ -194,7 +208,24 @@ impl Variable {
     ) -> Result<Self, VariableError> {
         let stored = stored.into();
         let value = stored.to_value(limits)?;
-        Ok(Self { stored, value })
+        Ok(Self {
+            size: stored.size(),
+            written: stored.written(),
+            stored,
+            value,
+        })
+    }
+
+    /// As [`VariableValue::size`], without counting again.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The bytes that the variable takes in its process instance under `name`:
+    /// at least 64 for every value and every key in it, and the name (ADR-0059).
+    /// The column `size` has this number.
+    pub fn written(&self, name: &str) -> usize {
+        self.written.saturating_add(name.len())
     }
 
     pub fn stored(&self) -> &Arc<VariableValue> {
@@ -351,14 +382,30 @@ impl Writer {
         // Plain notation can be thousands of digits long.
         let text = number.to_string();
         self.charge(text.len())?;
-        let double = text.parse::<f64>().ok().filter(|double| {
-            double.is_finite() && format!("{double:e}").parse::<Number>().as_ref() == Ok(number)
-        });
-        Ok(match double {
+        Ok(match exact_double(number, &text) {
             Some(double) => VariableValue::Double(double),
             None => VariableValue::Decimal(text),
         })
     }
+
+    /// What is left of the bytes that the command may write.
+    fn command_left(&self) -> usize {
+        self.command_left
+    }
+}
+
+/// The `f64` whose shortest text is `number`, which is written as `text`.
+fn exact_double(number: &Number, text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|double| {
+        double.is_finite() && format!("{double:e}").parse::<Number>().as_ref() == Ok(number)
+    })
+}
+
+fn parse_decimal(text: &str) -> Result<Number, VariableError> {
+    if text.len() > MAX_DECIMAL_LEN {
+        return Err(VariableError::InvalidDecimal);
+    }
+    Number::parse_exact(text).map_err(|_| VariableError::InvalidDecimal)
 }
 
 /// The length of a finite `double` in plain notation, without writing it: it can
@@ -405,14 +452,7 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
                 .map_err(|_| VariableError::InvalidDecimal)?
                 .into()
         }
-        V::Decimal(text) => {
-            if text.len() > MAX_DECIMAL_LEN {
-                return Err(VariableError::InvalidDecimal);
-            }
-            Number::parse_exact(text)
-                .map_err(|_| VariableError::InvalidDecimal)?
-                .into()
-        }
+        V::Decimal(text) => parse_decimal(text)?.into(),
         V::Date(text) => text
             .parse::<Date>()
             .map_err(VariableError::InvalidDate)?
