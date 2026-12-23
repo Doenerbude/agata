@@ -1,8 +1,8 @@
 # ADR-0062: The task priority of a process is used, and names of tasks stay text
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-23)
 - **Date:** 2026-12-23
-- **Source:** Issue #96; ENG-5, DEP-5. Would change ADR-0024 point 4 for `taskPriority` of a process. Checked against the source of Camunda 7.24.0
+- **Source:** Issue #96; ENG-5, DEP-5. Changes ADR-0024 point 4 for `taskPriority` of a process. Checked against the source of Camunda 7.24.0
 
 ## Context
 
