@@ -94,8 +94,11 @@ pub(super) fn compile_document(
         }
     }
     for node in misplaced {
-        // Not again if the check of its parent reported it.
-        if !sink.is_unsupported(node.range().start) {
+        // Not again if it was reported, or if it is in an element that was.
+        let reported = node
+            .ancestors()
+            .any(|n| sink.is_unsupported(n.range().start));
+        if !reported {
             let id = node.ancestors().find_map(|n| n.attribute("id"));
             reject_child(sink, id, node);
         }

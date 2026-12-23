@@ -916,3 +916,34 @@ fn extension_elements_in_a_foreign_namespace_warn() {
     let got: Vec<_> = p.warnings.iter().map(|d| d.code).collect();
     assert_eq!(got, [Code::UnknownExtension]);
 }
+
+/// NFR-15: many pieces of blank text in one element are read once each.
+#[test]
+fn many_blank_pieces_of_text_are_read_quickly() {
+    let blank = " ".repeat(70);
+    let run = format!("{blank}<!---->").repeat(900) + "<bpmn:documentation/>";
+    let blanks = run.repeat(90);
+    for condition in [
+        format!("{blanks}true"),
+        format!("true{blanks}"),
+        blanks.clone(),
+    ] {
+        let xml = one_flow(
+            "",
+            &format!("<bpmn:conditionExpression>{condition}</bpmn:conditionExpression>"),
+        );
+        let _ = guarded(None, || parse(xml));
+    }
+}
+
+/// DEP-3: what stands in an element that was reported is not reported again.
+#[test]
+fn the_content_of_an_unknown_container_is_not_reported_again() {
+    let xml = process(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>{}
+<bpmn:subProces id="C"><bpmn:userTask id="A"/><bpmn:userTask id="B"/>{}</bpmn:subProces>"#,
+        flow("F", "S", "E"),
+        flow("G", "A", "B"),
+    ));
+    assert_only_error_at(&xml, Code::UnsupportedElement, "C", "<bpmn:subProces ");
+}

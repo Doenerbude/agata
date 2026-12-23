@@ -257,11 +257,15 @@ fn text_of(node: roxmltree::Node<'_, '_>) -> (String, Option<usize>) {
     let mut text = String::new();
     // Where the text node with the first non-blank character starts.
     let mut start = None;
+    let mut found = false;
     for t in node.children().filter(|n| n.is_text()) {
-        if text.trim().is_empty() {
+        // Only this piece: comments can split a text into thousands of them.
+        let piece = t.text().unwrap_or_default();
+        if !found {
             start = Some(t.range().start);
+            found = !piece.trim().is_empty();
         }
-        text.push_str(t.text().unwrap_or_default());
+        text.push_str(piece);
     }
     let text = text.trim_matches(|c| c <= ' ').to_owned();
     let blank = text.len() - text.trim_start().len();

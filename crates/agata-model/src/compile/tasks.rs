@@ -479,7 +479,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         let id = self.node.attribute("id");
         check_attributes(self.sink, id, node, EXPRESSION_ATTRS, &[]);
         let (text, start) = expression_text(self.sink, id, node);
-        if let Some(language) = node.attribute("language") {
+        if let Some(language) = node.attribute("language").filter(|_| !text.is_empty()) {
             let feel = text.starts_with('=') || text.contains("(=");
             let message = match language_dialect(language) {
                 Some(Dialect::Feel) if !feel => "FEEL in a performer starts with '='".to_owned(),
