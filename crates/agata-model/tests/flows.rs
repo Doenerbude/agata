@@ -578,6 +578,7 @@ fn unexpected_content_of_a_flow_is_an_error() {
         ),
         ("<camunda:executionListener/>".to_owned(), "<camunda:exec"),
         ("<other/>".to_owned(), "<other"),
+        (r#"<other xmlns=""/>"#.to_owned(), "<other"),
         (
             format!("{condition}{second}"),
             r#"<bpmn:conditionExpression id="C2""#,

@@ -15,27 +15,30 @@ pub(super) fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
         && node.tag_name().name() == local
 }
 
+/// The namespace of `node`; `xmlns=""` means none.
+fn namespace<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    node.tag_name().namespace().filter(|uri| !uri.is_empty())
+}
+
 /// Whether `node` is an extension of another tool, which is skipped. An
 /// element with a name in `reserved` is not: it is a BPMN element with a wrong
 /// namespace.
 pub(super) fn is_foreign(node: Node<'_, '_>, reserved: &[&str]) -> bool {
-    let tag = node.tag_name();
-    tag.namespace()
-        .is_some_and(|uri| uri != ns::BPMN && VendorNs::from_uri(uri).is_none())
-        && !reserved.contains(&tag.name())
+    namespace(node).is_some_and(|uri| uri != ns::BPMN && VendorNs::from_uri(uri).is_none())
+        && !reserved.contains(&node.tag_name().name())
 }
 
 /// Reports `child`, which is not allowed in its parent.
 pub(super) fn reject_child(sink: &mut Sink, element_id: Option<&str>, child: Node<'_, '_>) {
     let tag = child.tag_name();
-    let namespace = match tag.namespace() {
+    let origin = match namespace(child) {
         None => " without a namespace".to_owned(),
         Some(ns::BPMN) => String::new(),
         Some(uri) => format!(" of the namespace '{}'", quote(uri)),
     };
     let parent = child.parent_element().map_or("", |p| p.tag_name().name());
     let message = format!(
-        "<{}>{namespace} is not allowed in <{}>",
+        "<{}>{origin} is not allowed in <{}>",
         quote(tag.name()),
         quote(parent)
     );
