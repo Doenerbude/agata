@@ -211,7 +211,9 @@ struct ContextInner {
 impl Context {
     /// If a key appears twice, its last value wins at its first position.
     pub fn new(entries: impl IntoIterator<Item = (Arc<str>, Value)>) -> Self {
-        let mut unique: Vec<(Arc<str>, Value)> = Vec::new();
+        let entries = entries.into_iter();
+        // Exact in most cases: many small contexts would waste much otherwise.
+        let mut unique: Vec<(Arc<str>, Value)> = Vec::with_capacity(entries.size_hint().0);
         let mut position = std::collections::HashMap::<Arc<str>, usize>::new();
         for (key, value) in entries {
             match position.get(&key) {
