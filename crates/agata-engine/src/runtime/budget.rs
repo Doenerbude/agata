@@ -70,7 +70,10 @@ impl Budget {
 
 impl Room {
     fn blocks(&self) -> u32 {
-        let blocks = self.permit.as_ref().map_or(0, |permit| permit.num_permits());
+        let blocks = self
+            .permit
+            .as_ref()
+            .map_or(0, |permit| permit.num_permits());
         u32::try_from(blocks).unwrap_or(u32::MAX)
     }
 

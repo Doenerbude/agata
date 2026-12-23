@@ -82,8 +82,14 @@ pub async fn lock(
 /// Whether there is such an instance or task, locked or not.
 pub async fn exists(connection: &mut PgConnection, target: Target) -> Result<bool, sqlx::Error> {
     let (statement, id) = match target {
-        Target::Instance(id) => ("SELECT EXISTS (SELECT FROM process_instance WHERE id = $1)", id),
-        Target::ExternalTask(id) => ("SELECT EXISTS (SELECT FROM external_task WHERE id = $1)", id),
+        Target::Instance(id) => (
+            "SELECT EXISTS (SELECT FROM process_instance WHERE id = $1)",
+            id,
+        ),
+        Target::ExternalTask(id) => (
+            "SELECT EXISTS (SELECT FROM external_task WHERE id = $1)",
+            id,
+        ),
         Target::UserTask(id) => ("SELECT EXISTS (SELECT FROM user_task WHERE id = $1)", id),
     };
     sqlx::query_scalar(statement)

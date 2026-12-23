@@ -103,7 +103,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         .await
         .context("starting engine")?;
 
-    let app = api::router(engine)
+    let app = api::router(engine.clone())
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive()); // TODO(M7): restrict once auth lands
 
@@ -114,6 +114,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    engine.shutdown().await;
     Ok(())
 }
 
