@@ -1,6 +1,6 @@
 # ADR-0067: External tasks follow the lock rules of Camunda 7
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); EXT-1 to EXT-4, ADR-0004, ADR-0010. Checked against the source of Camunda 7.24.0
 

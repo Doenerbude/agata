@@ -1,6 +1,6 @@
 # ADR-0063: The compiled process is stored as versioned JSON and is authoritative
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); DEP-2, DEP-6, NFR-5; answers the questions of ADR-0022 point 5; ADR-0025, ADR-0036, ADR-0053
 

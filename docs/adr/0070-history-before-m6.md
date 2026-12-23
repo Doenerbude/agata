@@ -1,6 +1,6 @@
 # ADR-0070: M4 stores the history of instances, their final variables, elements and warnings
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); HIS-1, HIS-2; ADR-0015, ADR-0056, ADR-0061
 
