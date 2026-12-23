@@ -899,6 +899,8 @@ impl Checker {
             let all = process.element(idx).incoming.len() - 1;
             let now = arrivals(&outcome.state).unwrap_or(all);
             begin += now - arrivals(&self.state).unwrap_or(0);
+            // The first change of a row copies its arrivals, with 4 bytes for each.
+            texts += now / 16;
         }
         match cause {
             Cause::TooManyElements { max } => {
@@ -1686,13 +1688,27 @@ proptest! {
 
 const REACH_CASES: usize = 1_000;
 
+/// Prints the case if a check of it fails: `reach` does not use the runner of
+/// proptest, which does that otherwise.
+struct PrintOnFailure<'a, T: std::fmt::Debug>(&'a T);
+
+impl<T: std::fmt::Debug> Drop for PrintOnFailure<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("The case that fails: {:#?}", self.0);
+        }
+    }
+}
+
 /// What [`REACH_CASES`] cases reach. They are always the same.
 fn reach<S: Strategy>(strategy: S, check: impl Fn(&S::Value) -> Reached) -> Reached {
     let mut runner = TestRunner::deterministic();
     let mut reached = Reached::default();
     for _ in 0..REACH_CASES {
         let tree = strategy.new_tree(&mut runner).expect("a case");
-        for (what, count) in check(&tree.current()).0 {
+        let case = tree.current();
+        let _print = PrintOnFailure(&case);
+        for (what, count) in check(&case).0 {
             *reached.0.entry(what).or_default() += count;
         }
     }
