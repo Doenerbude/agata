@@ -105,7 +105,7 @@ Details and the release steps are in `CONTRIBUTING.md` (ADR-0040, ADR-0041).
 ## Docs
 
 - `CHANGELOG.md`: every change, mandatory.
-- `docs/adr/`: **every significant decision gets its own ADR**, in the same change as the code (`template.md`, index in `README.md`). `Proposed` until the owner confirms it. A changed decision supersedes the old ADR; none is ever deleted.
+- `docs/adr/`: **every significant decision gets its own ADR**, in the same change as the code (`template.md`, index in `README.md`). `Proposed` until the owner confirms it; in `/autorun`, technical details of an accepted ADR are decided during the work and reported (ADR-0044). A changed decision supersedes the old ADR; none is ever deleted.
 - `docs/learnings.md`: what cost time and is not obvious. Check it before researching a tool or library problem, and add to it.
 - `docs/plans/`: plans and reports of larger work.
 
@@ -118,6 +118,7 @@ Details and the release steps are in `CONTRIBUTING.md` (ADR-0040, ADR-0041).
 
 ## Ways of working
 
+- **Better than Camunda 7, not a copy of it** (P8): keep the behavior that existing models and external-task workers depend on. Everywhere else, choose the better solution and say why.
 - Follow the order of the roadmap. Do not pull work from later milestones forward without asking.
 - Justify new dependencies briefly.
 - Untrusted input (BPMN, DMN, expressions) always has limits, with tests for them.
