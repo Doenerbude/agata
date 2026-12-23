@@ -10,7 +10,7 @@ use super::lexer::{Lexer, Token};
 use super::{Reason, Untranslated};
 use crate::limits::Limits;
 use crate::parser::RESERVED;
-use crate::quote::quote_name;
+use crate::quote::{is_unsafe_char, quote_name};
 
 /// A part of an expression source.
 #[derive(Debug)]
@@ -427,6 +427,8 @@ fn checked_name(name: &str, span: Range<usize>) -> Parsed<String> {
         "is a keyword in FEEL"
     } else if name.contains('$') {
         "contains `$`"
+    } else if name.contains(is_unsafe_char) {
+        "contains an invisible character"
     } else {
         return Ok(name.to_owned());
     };

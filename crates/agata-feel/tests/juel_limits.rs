@@ -31,7 +31,18 @@ fn evaluate(translation: &Translation, limits: &Limits) -> Result<Evaluated, Eva
 fn deep_nesting_is_an_error() {
     on_small_stack(|| {
         for unit in [
-            "(", "!", "-", "not ", "empty ", "a[", "a?", "a?a:", "1+(", "a==(", "(a?a:",
+            "(",
+            "!",
+            "-",
+            "not ",
+            "empty ",
+            "a[",
+            "a?",
+            "a?a:",
+            "1+(",
+            "a==(",
+            "(a?a:",
+            "a||a&&a==a<1+1*(",
         ] {
             let source = format!("${{{}", unit.repeat(60_000 / unit.len()));
             let e = run(&source).unwrap_err();
@@ -50,13 +61,15 @@ fn deep_nesting_is_an_error() {
 #[test]
 fn the_deepest_allowed_nesting_works() {
     on_small_stack(|| {
-        for (open, close) in [
-            ("(", ")"),
-            ("!(", ")"),
-            ("-", ""),
-            ("a - (", ")"),
-            ("a ? 1 : ", ""),
-            ("empty ", ""),
+        for (open, close, at_least) in [
+            ("(", ")", 25),
+            ("!(", ")", 25),
+            ("-", "", 25),
+            ("a - (", ")", 25),
+            ("a ? 1 : ", "", 25),
+            // One of each precedence, so several levels in FEEL.
+            ("a||a&&a==a<1+1*(", ")", 10),
+            ("empty ", "", 25),
         ] {
             let deepest = (1..100)
                 .take_while(|n| {
@@ -67,7 +80,7 @@ fn the_deepest_allowed_nesting_works() {
                         .is_ok()
                 })
                 .count();
-            assert!(deepest >= 25, "{open}: {deepest}");
+            assert!(deepest >= at_least, "{open}: {deepest}");
         }
     });
 }
