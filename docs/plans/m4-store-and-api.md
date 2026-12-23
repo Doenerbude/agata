@@ -227,6 +227,7 @@ The migration of section 2.4; loading, and the combined statement for changes. L
 Done in #110. Loading and writing are one statement each. A write also checks that it has changed as many rows as expected. For feature 6:
 - The budget counts `loading_memory`, which is several times the size of the variables. Its default and the one for the variables of an instance have to be chosen together.
 - Dropping a `Transaction` of `sqlx` frees the lock only when the connection is used again, so the shell has to roll back explicitly.
+- Errors show only the message of PostgreSQL. The log also needs its error code (SQLSTATE).
 - Names of tasks are not stored yet: the core does not evaluate them.
 - What can be stored can be loaded again: a command fails if `loading_memory` of the new sizes is above a maximum, which is not above the budget.
 - Writing needs a known amount of memory, too, reserved before `store`.

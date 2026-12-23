@@ -22,7 +22,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 
 - **sqlx: a dropped `Transaction` is rolled back only when its connection is used again or returns to the pool in the background.** Until then its locks stay, and `SKIP LOCKED` skips the row. Call `rollback().await`.
 - **sqlx: while it receives one large value, its buffers take several times the size of the value.** Measure memory with an allocator that counts (`tests/pg_memory.rs`), not from the length of the value.
-- **sqlx: a connection of a pool keeps its largest buffers.** `connect` calls `shrink_buffers()` in `after_release`; a pool built in another way has to do the same.
+- **sqlx: a connection of a pool keeps its largest buffers.** `connect` calls `shrink_buffers()` in `after_release`; a pool built in another way has to do the same. A transaction that was dropped is rolled back only after that, so its unread rows can fill the buffers again.
 - **PostgreSQL: a check that is not meant to find rows can still ruin a plan.** With `process_instance_id = $1` or `IS NOT DISTINCT FROM $1`, it estimates one row and compares every row of a large instance with the whole `UNNEST` list. In `coalesce(… = $1, false)` it estimates half of the table. Test with `plan_cache_mode = force_generic_plan` and the `loops` of `EXPLAIN ANALYZE`, for small and large tables.
 - **jiff-sqlx: nanoseconds are cut off towards the year 2000**, so earlier times move forward by up to 1 µs. Bind `agata_store_pg::timestamptz(…)`, which always rounds down.
 - **jiff: many constructors and operators panic outside their range**, for example `Span::months`, `SignedDuration::from_hours` and `+`. For input from outside, use the `try_*` and `checked_*` variants.

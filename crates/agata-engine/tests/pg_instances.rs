@@ -243,6 +243,7 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
             .expect("loaded");
         assert!(state == outcome.state, "{state:?}, not {:?}", outcome.state);
         check_other_rows(&mut transaction).await;
+        reached.add("compared");
         for change in outcome.changes.elements.values() {
             if let RowChange::Update(_) = change {
                 reached.add("changed join");
@@ -352,6 +353,7 @@ async fn random_instances_are_loaded_as_they_were_stored() {
         ("changed join", 70),
         ("variables of a task", 150),
         ("canceled", 1_800),
+        ("compared", 1_800),
         ("boundary before the start", 70),
         ("boundary at a join", 150),
         ("stuck", 70),
@@ -367,6 +369,7 @@ async fn structured_instances_are_loaded_as_they_were_stored() {
         ("ended by itself", 1_000),
         ("three wait", 1_000),
         ("join completed", 400),
+        ("compared", 1_000),
     ];
     assert_reached(
         &replay_all(structured(), run_structured, false).await,
@@ -1241,6 +1244,9 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
                 let once = list.contains("loops=1)") || list.contains("never executed");
                 assert!(once, "{instances} instances: {list}\n{plan}");
             }
+            // In large tables, rows are found by an index.
+            let sequential = plan.contains("Seq Scan");
+            assert!(instances != "50000" || !sequential, "{plan}");
             let left: [i64; 8] = rows(&mut connection).await;
             let instances: i64 = instances.parse().expect("a number");
             assert_eq!(left[1], instances + 1 + 1_000, "elements");
