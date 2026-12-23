@@ -298,17 +298,14 @@ fn what_is_not_supported_yet_fails_with_its_element() {
             r#"<bpmn:task id="X"><bpmn:extensionElements><camunda:inputOutput>{parameter}</camunda:inputOutput></bpmn:extensionElements></bpmn:task>"#
         )
     };
-    let gateway = |kind: &str| {
-        format!(
-            r#"<bpmn:{kind}Gateway id="X"/>{}<bpmn:sequenceFlow id="g" sourceRef="X" targetRef="A"/>"#,
-            tasks("A")
-        )
-    };
+    let gateway = format!(
+        r#"<bpmn:parallelGateway id="X"/>{}<bpmn:sequenceFlow id="g" sourceRef="X" targetRef="A"/>"#,
+        tasks("A")
+    );
     let input = io(r#"<camunda:inputParameter name="a">1</camunda:inputParameter>"#);
     let output = io(r#"<camunda:outputParameter name="a">1</camunda:outputParameter>"#);
     for (element, what) in [
-        (gateway("exclusive").as_str(), "a gateway"),
-        (&gateway("parallel"), "a gateway"),
+        (gateway.as_str(), "a parallel gateway"),
         (r#"<bpmn:userTask id="X"/>"#, "a user task"),
         (
             r#"<bpmn:serviceTask id="X" camunda:type="external" camunda:topic="t"/>"#,
@@ -343,28 +340,13 @@ fn what_is_not_supported_yet_fails_with_its_element() {
 }
 
 #[test]
-fn conditions_default_flows_and_the_initiator_are_not_supported_yet() {
-    let conditional = format!(
-        r#"{S}{}<bpmn:sequenceFlow id="a" sourceRef="S" targetRef="X"/><bpmn:sequenceFlow id="b" sourceRef="X" targetRef="A"/><bpmn:sequenceFlow id="c" sourceRef="X" targetRef="A"><bpmn:conditionExpression>= true</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
-        tasks("X A")
+fn an_initiator_is_not_supported_yet() {
+    let body = r#"<bpmn:startEvent id="X" camunda:initiator="who"/>"#;
+    let error = start(&definition(body)).expect_err("an initiator");
+    assert_eq!(
+        error.to_string(),
+        "element 'X': an initiator cannot be executed yet"
     );
-    let default = format!(
-        r#"{S}<bpmn:task id="X" default="f1"/>{}{}"#,
-        tasks("A"),
-        flows("S>X X>A X>A")
-    );
-    let initiator = r#"<bpmn:startEvent id="X" camunda:initiator="who"/>"#.to_owned();
-    for (body, what) in [
-        (conditional, "a condition"),
-        (default, "a default flow"),
-        (initiator, "an initiator"),
-    ] {
-        let error = start(&definition(&body)).expect_err(what);
-        assert_eq!(
-            error.to_string(),
-            format!("element 'X': {what} cannot be executed yet")
-        );
-    }
 }
 
 /// ENG-1: nothing stays behind, but the history has the variables.
