@@ -9,7 +9,7 @@
 //! does not show it. The element starts after the boundary before
 //! it, and ends before the one after it.
 
-use agata_model::model::{ElementIdx, FlowIdx};
+use agata_model::model::{Behavior, ElementIdx, EndResult, FlowIdx};
 use uuid::Uuid;
 
 use super::execute::{Cause, Run};
@@ -23,10 +23,16 @@ impl Run<'_> {
         idx: ElementIdx,
         arrived_by: Option<FlowIdx>,
     ) -> Result<(), Cause> {
-        if !self.definition.process().element(idx).asynchrony.before {
-            return self.enter(idx);
-        }
+        let element = self.definition.process().element(idx);
         self.current = Some(idx);
+        if matches!(element.behavior, Behavior::EndEvent(EndResult::Terminate)) {
+            // As in Camunda 7.24.0, also before a boundary
+            // (`PvmAtomicOperationsTransitionInterruptFlowScope`).
+            self.cancel_all();
+        }
+        if !element.asynchrony.before {
+            return self.enter(idx, arrived_by);
+        }
         // The error belongs to this command, not to the one that continues.
         self.check_supported(idx)?;
         self.wait_at_boundary(idx, Kind::AsyncBefore { arrived_by })
@@ -47,9 +53,19 @@ impl Run<'_> {
     pub(super) fn continue_async(&mut self, id: Uuid) -> Result<(), Cause> {
         let (idx, kind) = self.waiting(id)?;
         match *kind {
-            Kind::AsyncBefore { .. } => {
+            Kind::AsyncBefore { arrived_by } => {
+                let process = self.definition.process();
+                let fits = match arrived_by {
+                    Some(flow) => process.get_flow(flow).is_some_and(|f| f.target == idx),
+                    None => idx == self.definition.start(),
+                };
+                if !fits {
+                    // A state of another process.
+                    self.current = None;
+                    return Err(Cause::NoSuchElementInstance(id));
+                }
                 self.remove_waiting(id);
-                self.enter(idx)
+                self.enter(idx, arrived_by)
             }
             Kind::AsyncAfter { flow: None } => {
                 if !self.definition.process().element(idx).outgoing.is_empty() {

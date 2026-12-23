@@ -107,8 +107,6 @@ pub struct ElementInstance {
 
 /// What an element waits for, with what it needs to go on. For a task that is
 /// nothing: its fields are only in the [`Changes`](super::Changes).
-///
-/// The core creates no joins so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     /// The boundary of `asyncBefore`. The element has not started: it gets an ID
@@ -123,8 +121,11 @@ pub enum Kind {
         /// The flow to take; `None` if the element has no outgoing flow.
         flow: Option<FlowIdx>,
     },
-    /// A parallel join that needs more paths.
+    /// One round of a parallel join that needs more paths. A join has several if
+    /// a flow delivers again before the others (ADR-0057).
     Join {
+        /// The flows that have delivered, in the order of their arrival; each one
+        /// once, and never all. An earlier round has all flows of a later one.
         arrivals: Vec<FlowIdx>,
     },
     ExternalTask,

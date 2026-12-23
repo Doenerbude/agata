@@ -67,7 +67,8 @@ pub enum HistoryEvent {
         value: Variable,
     },
     /// Also for an element that is only passed through. With `asyncBefore`, only
-    /// after that boundary.
+    /// after that boundary. A parallel join starts with the first path and ends
+    /// with the last one, once for all of them.
     ElementStarted {
         id: Uuid,
         parent: Option<Uuid>,
@@ -123,6 +124,19 @@ pub enum HistoryEvent {
     /// With `asyncAfter`, before that boundary.
     ElementEnded {
         id: Uuid,
+    },
+    /// The element `id` was waiting when a terminate end event or
+    /// [`Cancel`](super::Command::Cancel) ended everything. Its outputs do not
+    /// run (ADR-0058).
+    ElementCanceled {
+        id: Uuid,
+    },
+    /// As [`ElementCanceled`](Self::ElementCanceled), for an async boundary: no
+    /// other step has its `id`. The element before it has ended, and the one
+    /// after it has not started.
+    BoundaryCanceled {
+        id: Uuid,
+        element: ElementIdx,
     },
     /// The last step. The ID of the instance is not used again.
     InstanceEnded,
