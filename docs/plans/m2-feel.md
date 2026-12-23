@@ -226,11 +226,14 @@ Recorded (2026-12-22, release build, 2 cores): 1,000 conditions of the form `if 
 
 ### Feature 5
 
-**JUEL translation** (ENG-21, NFR-14, DEP-5; ADR-0039)
+**JUEL translation** (ENG-21, NFR-14, DEP-5; ADR-0039, ADR-0053; evidence and result pairs: [juel-table.md](juel-table.md))
 
 Scope: the JUEL parser, the translator, composite text, `strict_expressions`, the diagnostics, the FEEL text for `migrate check`. Needs `string join` and `get value` from feature 3.
 
+The translator (#72) includes the JUEL mode in the evaluator (ADR-0053).
+
 Tests:
+- the result pairs of juel-table.md
 - one test per row of the ADR-0039 table, and one per untranslatable construct
 - result pairs (JUEL in Camunda 7 vs Agata) for null, strings holding numbers and `empty`: equal, or an error
 - an unknown variable is an error for JUEL and a warning for FEEL
@@ -259,7 +262,7 @@ Doc changes (done): architecture §3.4 (decimal results), §3.5 (where compilati
 
 1. **Effort of the built-in functions.** The TCK list shows progress; feature 4 does not depend on feature 3.
 2. **Limits are measured on samples** (feature 3); they are configurable.
-3. **JUEL behavior** is written down from knowledge of Camunda 7 and has not been checked against a running engine. Feature 5 starts by checking the ADR-0039 table against the Camunda 7 source.
+3. **JUEL behavior** is written down from knowledge of Camunda 7 and has not been checked against a running engine. The ADR-0039 table was checked against the Camunda 7 source (#71, [juel-table.md](juel-table.md)).
 4. **`bigdecimal` edge cases** (`exp`, `log`, large powers): `log` may need our own code. Feature 3 decides from TCK 0052 and 0053.
 5. **TCK license**: the README and the license file disagree, so CI downloads the cases instead of copying them (ADR-0038).
 
