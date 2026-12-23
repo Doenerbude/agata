@@ -241,24 +241,15 @@ impl Run<'_> {
         variables: BTreeMap<String, Variable>,
         local_variables: BTreeMap<String, Variable>,
     ) -> Result<(), Cause> {
-        let process = self.definition.process();
-        let unknown = Cause::NoSuchElementInstance(id);
-        let Some(instance) = self.state.elements.get(&id) else {
-            return Err(unknown);
-        };
-        let idx = instance.element;
-        let Some(element) = process.get_element(idx) else {
-            return Err(unknown);
-        };
-        self.current = Some(idx);
-        if instance.kind != *kind {
+        let (idx, found) = self.waiting(id)?;
+        if found != kind {
             let expected = match kind {
                 Kind::ExternalTask => "an external task",
                 _ => "a user task",
             };
             return Err(Cause::WrongKind { expected });
         }
-        let scopes = self.scopes(element, id);
+        let scopes = self.scopes(self.definition.process().element(idx), id);
         for (name, value) in variables {
             self.set_variable(&scopes, name, value)?;
         }
@@ -268,8 +259,22 @@ impl Run<'_> {
         self.leave(idx, id)
     }
 
+    /// The element that waits with the ID `id`, and for what. An error names it
+    /// from now on.
+    pub(super) fn waiting(&mut self, id: Uuid) -> Result<(ElementIdx, &Kind), Cause> {
+        let process = self.definition.process();
+        match self.state.elements.get(&id) {
+            // The state can be one of another process.
+            Some(instance) if process.get_element(instance.element).is_some() => {
+                self.current = Some(instance.element);
+                Ok((instance.element, &instance.kind))
+            }
+            _ => Err(Cause::NoSuchElementInstance(id)),
+        }
+    }
+
     /// Adds a waiting element, if there is room for one more.
-    fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
+    pub(super) fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
         let max = self.ctx.limits.max_waiting;
         if self.state.elements.len() >= max {
             return Err(Cause::TooManyWaiting { max });

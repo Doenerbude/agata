@@ -46,6 +46,11 @@ pub enum Command {
         /// As for an external task.
         variables: BTreeMap<String, Variable>,
     },
+    /// Goes on behind an async boundary, before or after an element.
+    ContinueAsync {
+        /// The ID of the boundary, which is not that of the element.
+        element_instance: Uuid,
+    },
 }
 
 /// `Debug` does not show the business key and the user, which can be personal
@@ -88,6 +93,7 @@ pub struct Ctx<'a> {
 pub struct CommandLimits {
     /// Elements that are entered; 10,000 by default. Also the most chosen flows
     /// that may wait to be followed, if not all flows of an element are chosen.
+    /// An element with `asyncBefore` counts in the command that continues it.
     pub max_elements: usize,
     /// Bytes written to rows and to the history, each at least 64; 64 MiB by
     /// default. A variable counts for its row and for its history, with at
@@ -220,6 +226,7 @@ pub fn execute(
             variables,
             BTreeMap::new(),
         ),
+        Command::ContinueAsync { element_instance } => run.continue_async(element_instance),
     };
     match result.and_then(|()| run.follow_flows()) {
         Ok(()) => Ok(Outcome {
@@ -307,7 +314,7 @@ impl<'a> Run<'a> {
         for (name, value) in initiator.into_iter().chain(variables) {
             self.set_local(self.state.id, name, value)?;
         }
-        self.enter(self.definition.start())
+        self.arrive(self.definition.start(), None)
     }
 
     /// The variable that `camunda:initiator` names. Without a start user it is
@@ -338,7 +345,7 @@ impl<'a> Run<'a> {
     /// Runs every path that has not started, and ends the instance if nothing waits then.
     fn follow_flows(&mut self) -> Result<(), Cause> {
         while let Some(flow) = self.not_started.next() {
-            self.enter(self.definition.process().flow(flow).target)?;
+            self.arrive(self.definition.process().flow(flow).target, Some(flow))?;
         }
         if self.state.elements.is_empty() {
             self.end_instance()?;
@@ -346,7 +353,8 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// Starts an element, and leaves it unless it is a task that waits.
+    /// Starts an element, and leaves it unless it is a task that waits. The path
+    /// has already passed a boundary before it, see [`arrive`](Self::arrive).
     pub(super) fn enter(&mut self, idx: ElementIdx) -> Result<(), Cause> {
         self.current = Some(idx);
         let max = self.ctx.limits.max_elements;
@@ -355,10 +363,8 @@ impl<'a> Run<'a> {
         }
         self.entered += 1;
 
+        self.check_supported(idx)?;
         let element = self.definition.process().element(idx);
-        if let Some(part) = unsupported(element) {
-            return Err(Cause::NotSupported(part));
-        }
         let id = (self.ctx.new_id)();
         self.record(
             0,
@@ -380,6 +386,13 @@ impl<'a> Run<'a> {
         }
     }
 
+    pub(super) fn check_supported(&self, idx: ElementIdx) -> Result<(), Cause> {
+        match unsupported(self.definition.process().element(idx)) {
+            Some(part) => Err(Cause::NotSupported(part)),
+            None => Ok(()),
+        }
+    }
+
     /// Ends the element instance `id` in the order of ADR-0058 point 5: the
     /// conditions of its flows do not see its outputs.
     pub(super) fn leave(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
@@ -392,6 +405,9 @@ impl<'a> Run<'a> {
         }
         self.remove_waiting(id);
         self.record(0, HistoryEvent::ElementEnded { id })?;
+        if element.asynchrony.after {
+            return self.wait_after(idx, &flows);
+        }
         let max = self.ctx.limits.max_elements;
         if !self.not_started.add(flows, max) {
             return Err(Cause::TooManyElements { max });
@@ -534,7 +550,7 @@ fn check_business_key(key: &str, max_len: usize) -> Result<(), IdentifierError> 
 
 /// The part of `element` that cannot be executed yet, if there is one.
 fn unsupported(element: &Element) -> Option<&'static str> {
-    let behavior = match &element.behavior {
+    match &element.behavior {
         Behavior::EndEvent(EndResult::Terminate) => Some("a terminate end event"),
         Behavior::Gateway(GatewayKind::Exclusive) => None,
         Behavior::Gateway(GatewayKind::Parallel) => Some("a parallel gateway"),
@@ -552,12 +568,5 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         | Behavior::UserTask(_)
         | Behavior::ManualTask
         | Behavior::Task => None,
-    };
-    if behavior.is_some() {
-        behavior
-    } else if element.asynchrony.before || element.asynchrony.after {
-        Some("an async boundary")
-    } else {
-        None
     }
 }

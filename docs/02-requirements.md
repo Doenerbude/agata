@@ -50,7 +50,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
-| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(M1a: model only)* | M |
+| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(M1a: model; M3: wait states in the engine core, in memory)* | M |
 | ENG-11 | Compensation and cancel semantics | C |
 | ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2 features 1–2: FEEL core, dates and durations)* | M (FEEL), S (JS), C (WASM) |
 | ENG-21 | Camunda JUEL compatibility: translate the common JUEL patterns (`${var}`, comparisons, boolean logic, method-free expressions) to FEEL at deploy time, warn on the rest | S |

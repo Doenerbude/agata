@@ -194,6 +194,16 @@ Tests:
 - after: two of three flows are chosen, each waits on its own, no condition is evaluated again
 - an activity without outgoing flows
 
+Built in #86:
+- Both boundaries work on every element that the core can execute, also on start, end and throw events and exclusive gateways. With `asyncBefore` on the start event, the instance and its variables are there, and it waits.
+- **IDs:** a boundary has an ID of its own, before and after the element. The element gets its ID when it is entered, as in Camunda 7.24.0 (`PvmExecutionImpl.enterActivityInstance`, called by `PvmAtomicOperationActivityInstanceStart`). After an element, there can be several boundaries, so none of them could keep its ID.
+- **History:** `ElementStarted` comes after the boundary before the element, `ElementEnded` before the one after it (`PvmAtomicOperationTransitionNotifyListenerEnd`). The boundary itself is only in the `Changes`.
+- **Limits:** an element counts towards `max_elements` once, in the command that enters it. A boundary counts towards `max_waiting` and as one row of 64 bytes.
+- An element that cannot be executed yet fails when the path arrives, not behind its boundary.
+- `ContinueAsync` has the errors of the task commands. If anything fails, the boundary still waits.
+- For feature 7: `AsyncBefore` keeps `arrived_by`, but `Run::enter` does not take it yet. A parallel join needs it.
+- For M4: every new `AsyncBefore` or `AsyncAfter` row in `Changes::elements` needs a job, and its deletion ends the job. `exclusive` and the retry cycle are in the model, at the element of the row; `camunda:jobPriority` is not, the parser only reports it. `element_instance` needs columns for the flow and for the kind of boundary (before or after).
+
 ### Feature 7: parallel gateways, terminate, cancel (ENG-3, ENG-4)
 
 Tests:
