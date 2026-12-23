@@ -11,7 +11,9 @@ use agata_feel::{Context, Value};
 use agata_model::identifier::IdentifierError;
 use serde::de::IgnoredAny;
 
-use super::{BASE_SIZE, VariableError, VariableValue, Writer, check_text, deeper, parse_decimal};
+use super::{
+    BASE_SIZE, VariableError, VariableValue, Writer, check_text, deeper, max_depth, parse_decimal,
+};
 use crate::expr::ExprOptions;
 
 /// Why JSON cannot be read. The messages contain no values.
@@ -75,7 +77,7 @@ pub fn read_context(json: &[u8], options: &ExprOptions) -> Result<Context, JsonE
         return Err(JsonError::NotAnObject);
     }
     let mut room = Room::Text { left: max, max };
-    let object = cursor.value(&mut room, options.limits.max_value_depth)?;
+    let object = cursor.value(&mut room, max_depth(&options.limits))?;
     match object.to_value(&options.limits)? {
         Value::Context(context) => Ok(context),
         _ => Err(JsonError::NotAnObject),
@@ -292,6 +294,14 @@ fn read_number(json: &str, room: &mut Room<'_>) -> Result<VariableValue, JsonErr
         Room::Text { .. } => VariableValue::Decimal(json.to_owned()),
         Room::Variable(writer) => writer.number(&parse_decimal(json)?)?,
     })
+}
+
+/// Whether `text` is a number as JSON writes it.
+pub(super) fn is_number(text: &str) -> bool {
+    // Neither blanks nor another value.
+    text.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+        && text.ends_with(|c: char| c.is_ascii_digit())
+        && serde_json::from_str::<IgnoredAny>(text).is_ok()
 }
 
 /// A JSON number that is written as a whole number and fits `i64`.

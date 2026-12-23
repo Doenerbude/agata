@@ -6,7 +6,8 @@ use agata_engine::core::CommandLimits;
 use agata_engine::expr::ExprOptions;
 use agata_engine::feel::{LimitExceeded, Limits};
 use agata_engine::variable::{
-    ClientError, JsonError, Numbers, Variable, VariableError, VariableValue as V, read_variables,
+    ClientError, JsonError, Numbers, ReadBudget, Variable, VariableError, VariableValue as V,
+    read_variables,
 };
 use serde_json::json;
 
@@ -14,7 +15,7 @@ fn read(json: &str) -> Result<BTreeMap<String, Variable>, ClientError> {
     read_variables(
         json,
         &ExprOptions::default(),
-        CommandLimits::default().max_written,
+        &mut ReadBudget::new(CommandLimits::default().max_written),
     )
 }
 
@@ -253,7 +254,7 @@ fn sizes_are_limited() {
             max_variable_size,
             ..ExprOptions::default()
         };
-        read_variables(json, &options, max_written)
+        read_variables(json, &options, &mut ReadBudget::new(max_written))
     };
     for content in [
         json!("a\u{1}\"é"),
@@ -279,6 +280,59 @@ fn sizes_are_limited() {
     assert!(read_with(two, 100, 2 * 65 * 2).is_ok());
     let error = read_with(two, 100, 2 * 65 * 2 - 1).expect_err("too much");
     assert_eq!(error.variable.as_deref(), Some("b"));
+}
+
+/// The result and the local variables of a task belong to one command.
+#[test]
+fn several_objects_share_a_budget() {
+    let options = ExprOptions::default();
+    let both = |max_written| {
+        let mut budget = ReadBudget::new(max_written);
+        let json = r#"{"a":{"value":1}}"#;
+        read_variables(json, &options, &mut budget)?;
+        read_variables(json, &options, &mut budget)
+    };
+    assert!(both(2 * 65 * 2).is_ok());
+    let error = both(2 * 65 * 2 - 1).expect_err("too much");
+    assert!(matches!(
+        error.cause,
+        JsonError::TooMuchWritten { max: 259 }
+    ));
+}
+
+/// A public contract: easier to relax than to tighten.
+#[test]
+fn a_decimal_is_written_as_a_json_number() {
+    let read = |text: &str| {
+        let fields = json!({ "type": "decimal", "value": text }).to_string();
+        read_x(&fields)
+    };
+    for text in ["0", "-0.10", "1e3", "1.5E-3", "12345678901234567890.5"] {
+        assert_eq!(read(text).expect(text), V::Decimal(text.into()));
+    }
+    for text in [
+        "", "-", "+1", "+.5", ".5", "5.", "007", "-01", "1e", " 1", "1 ", "1 2", "0x1", "1_0",
+        "null", "[1]", "NaN", "1,5", "1\n",
+    ] {
+        let error = read(text).expect_err(text);
+        assert!(
+            matches!(
+                error.cause,
+                JsonError::Variable(VariableError::InvalidDecimal)
+            ),
+            "{text}: {error}"
+        );
+    }
+}
+
+/// What a client gets with `numbers=text` is not what it may send.
+#[test]
+fn numbers_as_text_do_not_return() {
+    let alone = written(V::Integer(5), Numbers::Text);
+    let error = read_x(&alone).expect_err("a text is no number");
+    assert!(matches!(error.cause, JsonError::WrongType("number")));
+    let nested = written(V::List(vec![V::Integer(5)]), Numbers::Text);
+    assert_eq!(read_x(&nested).expect("JSON"), V::List(vec![text("5")]));
 }
 
 #[test]

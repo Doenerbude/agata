@@ -3,7 +3,8 @@
 //!
 //! Nothing is lost silently: what cannot be converted is an error, also deep
 //! inside a list or context. `max_value_depth` (ADR-0037) applies in both
-//! directions. A stored value may be `max_variable_size` large (ADR-0048);
+//! directions, but not to what comes from the database, see
+//! [`MAX_STORED_DEPTH`]. A stored value may be `max_variable_size` large (ADR-0048);
 //! reading has no size limit, as input variables do not count in ADR-0037.
 //!
 //! Outside of the engine, a variable has two separate forms (ADR-0065): the one
@@ -24,7 +25,7 @@ mod client;
 mod json;
 mod stored;
 
-pub use client::{ClientError, ClientVariable, Numbers, read_variables};
+pub use client::{ClientError, ClientVariable, Numbers, ReadBudget, read_variables};
 pub use json::{JsonError, read_context};
 
 /// The value of a process variable, with its type.
@@ -86,6 +87,12 @@ pub enum VariableError {
 /// Longer than the plain text of every FEEL number. Longer decimals are not
 /// parsed, because that takes quadratic time.
 const MAX_DECIMAL_LEN: usize = 6200;
+
+/// The lists and objects in each other that a variable can have, whatever
+/// [`max_value_depth`](Limits::max_value_depth) is. Every node can load such a
+/// variable, so this may grow, but never shrink (ADR-0065). It leaves room on the
+/// stack of 2 MiB of a thread, also in a debug build.
+pub const MAX_STORED_DEPTH: u32 = 256;
 
 /// The size of a value without its contents, as in `agata-feel`.
 const BASE_SIZE: usize = 16;
@@ -161,7 +168,7 @@ impl VariableValue {
     /// [`VariableError`] if the value or a part of it cannot be stored, or
     /// exceeds `max_value_depth` or `max_variable_size`.
     pub fn from_value(value: &Value, options: &ExprOptions) -> Result<Self, VariableError> {
-        Writer::new(options, usize::MAX).store(value, options.limits.max_value_depth)
+        Writer::new(options, usize::MAX).store(value, max_depth(&options.limits))
     }
 
     /// The FEEL value of the variable. Its size is not limited: the caller
@@ -172,7 +179,7 @@ impl VariableValue {
     /// [`VariableError`] if the variable or a part of it is no valid value, or
     /// exceeds `max_value_depth`.
     pub fn to_value(&self, limits: &Limits) -> Result<Value, VariableError> {
-        read(self, limits.max_value_depth)
+        read(self, max_depth(limits))
     }
 }
 
@@ -206,8 +213,11 @@ impl Variable {
         stored: impl Into<Arc<VariableValue>>,
         limits: &Limits,
     ) -> Result<Self, VariableError> {
-        let stored = stored.into();
-        let value = stored.to_value(limits)?;
+        Self::with_depth(stored.into(), max_depth(limits))
+    }
+
+    fn with_depth(stored: Arc<VariableValue>, depth: u32) -> Result<Self, VariableError> {
+        let value = read(&stored, depth)?;
         Ok(Self {
             size: stored.size(),
             written: stored.written(),
@@ -411,8 +421,9 @@ fn parse_decimal(text: &str) -> Result<Number, VariableError> {
 /// The length of a finite `double` in plain notation, without writing it: it can
 /// have more than 300 zeros.
 fn plain_len(double: f64) -> usize {
-    // At most 17 digits, such as `-1.5e-10`.
-    let short = format!("{double:e}");
+    // At most 17 digits, such as `-1.5e-10`. `-0.0` counts as the 0 that is
+    // stored.
+    let short = format!("{:e}", double + 0.0);
     let Some((digits, exponent)) = short.split_once('e') else {
         return short.len();
     };
@@ -488,6 +499,11 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
             Context::new(values).into()
         }
     })
+}
+
+/// The depth of a new value: never one that other nodes could not load.
+pub(crate) fn max_depth(limits: &Limits) -> u32 {
+    limits.max_value_depth.min(MAX_STORED_DEPTH)
 }
 
 /// PostgreSQL stores no U+0000 in `jsonb`.

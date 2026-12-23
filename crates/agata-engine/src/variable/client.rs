@@ -12,8 +12,8 @@ use agata_model::identifier;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
-use super::json::{Cursor, JsonError, Room, unquote};
-use super::{Variable, VariableError, VariableValue, Writer};
+use super::json::{Cursor, JsonError, Room, is_number, unquote};
+use super::{Variable, VariableError, VariableValue, Writer, max_depth};
 use crate::expr::ExprOptions;
 
 /// How clients get numbers.
@@ -128,12 +128,34 @@ pub struct ClientError {
     pub cause: JsonError,
 }
 
+/// What all variables for one command may take together. One command can get
+/// several objects with variables, such as the result and the local variables of
+/// a task; they share it.
+#[derive(Debug)]
+pub struct ReadBudget {
+    left: usize,
+    max: usize,
+}
+
+impl ReadBudget {
+    /// `max_written` of the [`CommandLimits`](crate::core::CommandLimits) for the
+    /// command.
+    pub fn new(max_written: usize) -> Self {
+        Self {
+            left: max_written,
+            max: max_written,
+        }
+    }
+}
+
 /// Reads `{"name": {"type": …, "value": …}}`. Without `type`, a number is
 /// converted without rounding and a text stays a text. `converted` is accepted,
-/// so that a client can send back what it got, and has no effect.
+/// so that a client can send back what it got, and has no effect. A `decimal` is
+/// a text in the form of a JSON number. Numbers from [`Numbers::Text`] cannot be
+/// sent back: alone they do not fit their type, and nested ones stay text.
 ///
-/// `max_written` is that of the command which gets the variables. What is
-/// refused here because of its size would be refused there, too.
+/// What is refused here because of its size would be refused by the command, too.
+/// After an error, `budget` is of no use.
 ///
 /// # Errors
 ///
@@ -141,7 +163,7 @@ pub struct ClientError {
 pub fn read_variables(
     json: &str,
     options: &ExprOptions,
-    max_written: usize,
+    budget: &mut ReadBudget,
 ) -> Result<BTreeMap<String, Variable>, ClientError> {
     let general = |cause| ClientError {
         variable: None,
@@ -152,12 +174,11 @@ pub fn read_variables(
         return Err(general(JsonError::NotAnObject));
     }
     let mut variables = BTreeMap::new();
-    let mut left = max_written;
     while cursor.more(b'}') {
         let name = unquote(cursor.raw_string()).map_err(|error| general(error.into()))?;
         cursor.eat(b':');
         let fields = cursor.skip();
-        let mut writer = Writer::new(options, left);
+        let mut writer = Writer::new(options, budget.left);
         // Like the value, the name counts for the row and for the history.
         writer.reserve(name.len().saturating_mul(2));
         let result = if variables.contains_key(&name) {
@@ -168,12 +189,12 @@ pub fn read_variables(
         let variable = result.map_err(|cause| ClientError {
             variable: Some(quote(&name)),
             cause: if writer.command_exceeded() {
-                JsonError::TooMuchWritten { max: max_written }
+                JsonError::TooMuchWritten { max: budget.max }
             } else {
                 cause
             },
         })?;
-        left = writer.command_left();
+        budget.left = writer.command_left();
         variables.insert(name, variable);
     }
     Ok(variables)
@@ -212,11 +233,18 @@ fn read_variable(
     let kind = kind.map(|mut kind| read_type(&mut kind)).transpose()?;
     let mut value = value.ok_or(JsonError::MissingValue)?;
     let stored = match kind {
-        Some("decimal") => VariableValue::Decimal(read_text("decimal", &mut value, writer)?),
+        Some("decimal") => {
+            let text = read_text("decimal", &mut value, writer)?;
+            // FEEL also reads `+.5` and `007`, but clients would get them back.
+            if !is_number(&text) {
+                return Err(VariableError::InvalidDecimal.into());
+            }
+            VariableValue::Decimal(text)
+        }
         Some("date") => VariableValue::Date(read_text("date", &mut value, writer)?),
         Some("datetime") => VariableValue::DateTime(read_text("datetime", &mut value, writer)?),
         kind => {
-            let depth = options.limits.max_value_depth;
+            let depth = max_depth(&options.limits);
             let stored = value.value(&mut Room::Variable(writer), depth)?;
             match kind {
                 Some(kind) if kind != stored.type_tag() => return Err(JsonError::WrongType(kind)),

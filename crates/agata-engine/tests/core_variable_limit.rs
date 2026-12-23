@@ -5,10 +5,13 @@ mod common;
 use std::collections::BTreeMap;
 
 use agata_engine::core::{
-    Cause, Command, CommandLimits, Definition, ExecutionError, InstanceState, Outcome, Start,
+    Cause, Command, CommandLimits, Definition, DefinitionError, ExecutionError, InstanceState,
+    MappingError, Outcome, Start,
 };
-use agata_engine::variable::{Variable, VariableValue};
-use common::{INSTANCE, definition, flows, run_with};
+use agata_engine::expr::{ExprError, ExprOptions};
+use agata_engine::variable::{MAX_STORED_DEPTH, Variable, VariableValue};
+use agata_feel::LimitExceeded;
+use common::{INSTANCE, definition, flows, parse, run_with};
 use uuid::Uuid;
 
 /// A text that takes `written` bytes under a name with one letter.
@@ -36,6 +39,10 @@ fn limit(max_instance_variables: usize) -> CommandLimits {
 
 /// Two external tasks, `A` and then `B`, with `parameters` of `A`.
 fn two_tasks(parameters: &str) -> Definition {
+    definition(&two_tasks_body(parameters))
+}
+
+fn two_tasks_body(parameters: &str) -> String {
     let task = |id, io| {
         format!(
             r#"<bpmn:serviceTask id="{id}" camunda:type="external" camunda:topic="t"><bpmn:extensionElements><camunda:inputOutput>{io}</camunda:inputOutput></bpmn:extensionElements></bpmn:serviceTask>"#
@@ -43,9 +50,7 @@ fn two_tasks(parameters: &str) -> Definition {
     };
     let (a, b) = (task("A", parameters), task("B", ""));
     let flows = flows("S>A A>B B>E");
-    definition(&format!(
-        r#"<bpmn:startEvent id="S"/>{a}{b}<bpmn:endEvent id="E"/>{flows}"#
-    ))
+    format!(r#"<bpmn:startEvent id="S"/>{a}{b}<bpmn:endEvent id="E"/>{flows}"#)
 }
 
 fn start(
@@ -192,4 +197,111 @@ fn an_instance_above_the_limit_can_shrink_and_be_canceled() {
     exceeded(run(&[("a", 499), ("c", 100)]), Some("A"), "c", 100);
     let canceled = run_with(&definition, state, Command::Cancel, &limit(0));
     assert!(!canceled.expect("it is canceled").state.is_running());
+}
+
+/// The error helps only if it names what has made the instance larger.
+#[test]
+fn the_variable_that_grew_is_named() {
+    let definition = two_tasks("");
+    let first = start(&definition, &[("a", 100), ("m", 100)], 1000).expect("it starts");
+    let run =
+        |result: &[_], local: &[_], max| complete(&definition, &first.state, result, local, max);
+    // `0new` is set first, and `a` keeps its size.
+    let new = [("0new", 103), ("a", 100)];
+    exceeded(run(&new, &[], 250), Some("A"), "0new", 250);
+    // Crosses the limit on the way, but shrinks in the end.
+    let output = r#"<camunda:outputParameter name="a">1</camunda:outputParameter>"#;
+    let shrinks = two_tasks(output);
+    let result = [("a", 300), ("n", 200)];
+    let state = start(&shrinks, &[("a", 100)], 1000)
+        .expect("it starts")
+        .state;
+    let error = complete(&shrinks, &state, &result, &[], 150);
+    exceeded(error, Some("A"), "n", 150);
+    // The one that has grown most.
+    exceeded(
+        run(&[("a", 101), ("m", 200)], &[], 200),
+        Some("A"),
+        "m",
+        200,
+    );
+}
+
+/// `camunda:initiator` is a variable like the others.
+#[test]
+fn the_initiator_can_exceed_the_limit() {
+    let flows = flows("S>A");
+    let definition = definition(&format!(
+        r#"<bpmn:startEvent id="S" camunda:initiator="who"/><bpmn:userTask id="A"/>{flows}"#
+    ));
+    let run = |max| {
+        let start = Command::Start(Start {
+            start_user: Some("u".repeat(100)),
+            ..Start::default()
+        });
+        let state = InstanceState::new(INSTANCE);
+        run_with(&definition, state, start, &limit(max))
+    };
+    assert_eq!(run(119).expect("the limit").state.variables_size(), 119);
+    exceeded(run(118), None, "who", 118);
+}
+
+fn shallow(max_value_depth: u32) -> ExprOptions {
+    let mut options = ExprOptions::default();
+    options.limits.max_value_depth = max_value_depth;
+    options
+}
+
+/// Another node, or an earlier setting, can have allowed deeper values.
+#[test]
+fn an_instance_with_a_deeper_variable_goes_on() {
+    let with = |parameters, max_value_depth| {
+        let process = parse(&two_tasks_body(parameters));
+        Definition::new(process, &shallow(max_value_depth))
+            .expect("a definition")
+            .0
+    };
+    let definition = with("", 2);
+    let depth = MAX_STORED_DEPTH as usize;
+    let json = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let deep = Variable::from_stored("json", &json).expect("it is loaded");
+    let mut state = start(&definition, &[], 1000).expect("it starts").state;
+    state
+        .variables
+        .insert((INSTANCE, "deep".into()), deep.clone());
+    let max = CommandLimits::default().max_instance_variables;
+
+    // It is kept, and can be replaced.
+    let next = complete(&definition, &state, &[("a", 100)], &[], max).expect("it goes on");
+    assert!(next.state.variables[&(INSTANCE, "deep".into())] == deep);
+    let next = complete(&definition, &state, &[("deep", 100)], &[], max).expect("it goes on");
+    assert_eq!(next.state.variables_size(), 103);
+    let canceled = run_with(&definition, state.clone(), Command::Cancel, &limit(0));
+    assert!(!canceled.expect("it is canceled").state.is_running());
+
+    // An expression that reads it fails, others do not.
+    let output = r#"<camunda:outputParameter name="o">${deep}</camunda:outputParameter>"#;
+    let error = complete(&with(output, 2), &state, &[], &[], max).expect_err("too deep");
+    assert_eq!(error.element.as_deref(), Some("A"));
+    assert!(
+        matches!(
+            &error.cause,
+            Cause::Mapping {
+                error: MappingError::Expression(ExprError::Limit(LimitExceeded::ValueDepth)),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // A node with the highest limit can read it and pass it on.
+    let next = complete(&with(output, MAX_STORED_DEPTH), &state, &[], &[], max);
+    assert!(next.expect("not too deep").state.variables[&(INSTANCE, "o".into())] == deep);
+}
+
+#[test]
+fn a_limit_above_the_depth_of_rows_is_refused() {
+    let new = |depth| Definition::new(parse(&two_tasks_body("")), &shallow(depth));
+    assert!(new(MAX_STORED_DEPTH).is_ok());
+    let error = new(MAX_STORED_DEPTH + 1).expect_err("too deep");
+    assert_eq!(error, DefinitionError::MaxValueDepth(MAX_STORED_DEPTH + 1));
 }
