@@ -176,7 +176,7 @@ fn apply_rows<K: Ord + Clone, T: Clone>(
 
 /// The history in short: `+A` and `-A` for the start and end of element `A`,
 /// `name=` for a variable, `!A` for the new task of element `A`, `?flow`, `?name` or `?field` for the warnings
-/// of a condition, a parameter or a field, `start` and `end` for the instance.
+/// of a condition, a parameter or a field, `~field` for a field that is not set, `start` and `end` for the instance.
 /// An element of an earlier command is `-`.
 pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
     let mut open = std::collections::HashMap::new();
@@ -201,6 +201,7 @@ pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
             HistoryEvent::ExternalTaskCreated { id, .. }
             | HistoryEvent::UserTaskCreated { id, .. } => format!("!{}", open[id]),
             HistoryEvent::FieldWarnings { field, .. } => format!("?{field}"),
+            HistoryEvent::FieldNotSet { field, .. } => format!("~{field}"),
             HistoryEvent::InstanceEnded => "end".into(),
         })
         .collect();

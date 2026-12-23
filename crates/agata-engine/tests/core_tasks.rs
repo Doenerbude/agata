@@ -155,6 +155,7 @@ fn an_external_task_waits_and_goes_on() {
     let row = ExternalTaskRow {
         topic: "mail".into(),
         priority: 0,
+        not_set: Vec::new(),
     };
     assert_eq!(external_row(&first), &row);
     assert!(
@@ -348,6 +349,7 @@ fn a_user_task_needs_no_fields() {
         follow_up_at: None,
         priority: 50,
         form: None,
+        not_set: Vec::new(),
     };
     assert_eq!(user_row(&outcome), &expected);
 }
@@ -483,11 +485,12 @@ fn nullable(value: &str) -> Vec<(String, Field)> {
     ]
 }
 
-/// Starts a process with the task `A`, the number `n` and the variable `none`,
-/// which is `null`.
+/// Starts a process with the task `A`, the number `n`, the empty `list`, and the
+/// variable `none`, which is `null`.
 fn start_with_null(process: &str) -> Result<Outcome, ExecutionError> {
     let mut variables = numbers(&[("n", 5)]);
     variables.insert("none".into(), variable(VariableValue::Null));
+    variables.insert("list".into(), variable(VariableValue::List(Vec::new())));
     let start = Start {
         variables,
         ..Start::default()
@@ -518,7 +521,7 @@ fn field_error(process: &str) -> (Field, ExprError) {
 /// is an error there (`DefaultPriorityProvider`).
 #[test]
 fn a_field_that_is_null_is_not_set() {
-    let nothing = UserTaskRow {
+    let nothing = |field| UserTaskRow {
         assignee: None,
         candidate_users: Vec::new(),
         candidate_groups: Vec::new(),
@@ -526,18 +529,75 @@ fn a_field_that_is_null_is_not_set() {
         follow_up_at: None,
         priority: 50,
         form: None,
+        not_set: vec![field],
     };
-    for value in ["= null", "= none", "${null}", "${none}", "${none.name}"] {
-        for (task, _) in nullable(value) {
+    for value in [
+        "= null",
+        "= none",
+        "= if none = null then null else none",
+        "${null}",
+        "${none}",
+        "${none.name}",
+        "${empty none ? null : none}",
+    ] {
+        for (task, field) in nullable(value) {
             let outcome = start_with_null(&format!("{S}{task}{}", flows("S>A")))
                 .unwrap_or_else(|error| panic!("{task}: {error}"));
             if task.contains("serviceTask") {
-                assert_eq!(external_row(&outcome).priority, 0, "{task}");
+                let row = external_row(&outcome);
+                assert_eq!(
+                    (row.priority, &row.not_set[..]),
+                    (0, &[field][..]),
+                    "{task}"
+                );
             } else {
-                assert_eq!(user_row(&outcome), &nothing, "{task}");
+                assert_eq!(user_row(&outcome), &nothing(field), "{task}");
             }
+            assert_eq!(fields_not_set(&outcome), [field], "{task}");
         }
     }
+}
+
+/// The fields that the history names as not set.
+fn fields_not_set(outcome: &Outcome) -> Vec<Field> {
+    let not_set = |event: &HistoryEvent| match event {
+        HistoryEvent::FieldNotSet { field, .. } => Some(*field),
+        _ => None,
+    };
+    outcome.history.iter().filter_map(not_set).collect()
+}
+
+/// ADR-0061: without a trace, the task would look like one without the fields.
+#[test]
+fn every_field_that_is_not_set_is_in_the_row_and_the_history() {
+    let task = user(
+        "A",
+        r#"camunda:formKey="= null" camunda:candidateGroups="= []" camunda:candidateUsers="= [], ann" camunda:assignee="= null" camunda:priority="3" camunda:dueDate="= null""#,
+    );
+    let definition = definition(&format!("{S}{task}{}", flows("S>A")));
+    let outcome = start(&definition);
+    assert_eq!(
+        steps(&definition, &outcome),
+        "start n= +S -S +A ~due date ~assignee ~candidate groups ~form key !A"
+    );
+    let row = user_row(&outcome);
+    assert_eq!(row.not_set, fields_not_set(&outcome));
+    assert_eq!(row.candidate_users, ["ann"]);
+}
+
+/// The input is an error in JUEL. In FEEL it is `null` with a warning
+/// (ADR-0036 point 4), and the field that reads it is not set.
+#[test]
+fn a_failed_input_leaves_two_traces() {
+    let io = io(&["who: = 1 / 0"]);
+    let task = format!(r#"<bpmn:userTask id="A" camunda:assignee="= who">{io}</bpmn:userTask>"#);
+    let definition = definition(&format!("{S}{task}{}", flows("S>A")));
+    let outcome = start(&definition);
+    assert_eq!(
+        steps(&definition, &outcome),
+        "start n= +S -S +A ?who who= ~assignee !A"
+    );
+    assert_eq!(user_row(&outcome).assignee, None);
 }
 
 /// ADR-0061: a typo is not "not set".
@@ -568,10 +628,12 @@ fn a_failed_calculation_in_a_field_that_may_be_null_is_an_error() {
         "= date(&quot;soon&quot;)",
         "= {a: 1}.b",
         "= none + 1",
+        "= none.name",
         // Perhaps a missing key (ADR-0060 point 3), but still a warning.
         "= [{a: 1}][missing = 1][1]",
         "${n / 0}",
         "${n > &apos;a&apos;}",
+        "${list[0]}",
     ] {
         for (task, field) in nullable(value) {
             let (found, error) = field_error(&format!("{S}{task}{}", flows("S>A")));
@@ -646,7 +708,9 @@ fn start_with_priority(priority: &str, task: &str) -> Result<Outcome, ExecutionE
     try_start(&definition, &CommandLimits::default())
 }
 
-/// ADR-0062, as in Camunda 7.24.0 (`DefaultPriorityProvider.determinePriority`).
+/// ADR-0062, as in Camunda 7.24.0 (`DefaultPriorityProvider.determinePriority`),
+/// except for `null`: there, it is an error on the task, without a look at the
+/// process, and on the process too.
 #[test]
 fn the_priority_of_the_process_is_that_of_its_external_tasks() {
     let task = |attribute: &str| {
@@ -656,28 +720,32 @@ fn the_priority_of_the_process_is_that_of_its_external_tasks() {
         )
     };
     let own = |value: &str| task(&format!(r#"camunda:taskPriority="{value}""#));
-    for (process, task, expected) in [
-        ("7", task(""), 7),
-        ("= n + 1", task(""), 6),
-        ("${n}", task(""), 5),
+    for (process, task, expected, not_set) in [
+        ("7", task(""), 7, &[][..]),
+        ("= n + 1", task(""), 6, &[][..]),
+        ("${n}", task(""), 5, &[][..]),
         // It sees the inputs of the task.
-        ("= inner", task(""), 10),
-        ("${inner}", task(""), 10),
-        ("7", own("3"), 3),
-        ("7", own("= null"), 7),
-        ("${n}", own("${null}"), 5),
-        ("= null", task(""), 0),
-        ("${null}", own("= null"), 0),
+        ("= inner", task(""), 10, &[][..]),
+        ("${inner}", task(""), 10, &[][..]),
+        ("7", own("3"), 3, &[][..]),
+        ("7", own("= null"), 7, &[Field::Priority][..]),
+        ("${n}", own("${null}"), 5, &[Field::Priority][..]),
+        ("= null", task(""), 0, &[Field::ProcessPriority][..]),
+        (
+            "${null}",
+            own("= null"),
+            0,
+            &[Field::Priority, Field::ProcessPriority][..],
+        ),
         // It is not evaluated if the task has a priority.
-        ("= missing", own("3"), 3),
+        ("= missing", own("3"), 3, &[][..]),
     ] {
         let outcome = start_with_priority(process, &task)
             .unwrap_or_else(|error| panic!("{process}, {task}: {error}"));
-        assert_eq!(
-            external_row(&outcome).priority,
-            expected,
-            "{process}, {task}"
-        );
+        let row = external_row(&outcome);
+        assert_eq!(row.priority, expected, "{process}, {task}");
+        assert_eq!(row.not_set, not_set, "{process}, {task}");
+        assert_eq!(fields_not_set(&outcome), not_set, "{process}, {task}");
     }
 }
 
@@ -1070,6 +1138,11 @@ fn the_fields_of_tasks_count_as_bytes_written() {
         ),
         (user("A", &format!(r#"camunda:formKey="{long}""#)), 100),
         (user("A", r#"camunda:formRef="f""#), 64),
+        // One event for each of the two fields.
+        (
+            user("A", r#"camunda:assignee="= null" camunda:dueDate="= null""#),
+            64,
+        ),
     ] {
         let definition = definition(&format!("{S}{task}{}", flows("S>A")));
         let bytes = empty + 2 * texts;
