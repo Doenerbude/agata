@@ -22,6 +22,8 @@ ADR-0048 keeps the type of every nested entry and asks M4 for an encoding and fo
 
    Inside a `json` value, `decimal`, `date` and `datetime` are `{"decimal": "…"}` and so on. An object always has exactly one such key, so data can never look like a tag.
 2. The decoder has a depth limit of its own that follows `max_value_depth`, and reads numbers exactly. `-0.0` is stored as 0, because `jsonb` has no negative zero. U+0000 is refused before the database sees it, also in keys and in every other text, such as worker IDs, error messages and file names.
+
+   **Note (2026-12-23, #109; decided during the implementation, reported to the owner on 2026-12-23):** the depth limit of the decoder does not follow `max_value_depth`, because stored data must not depend on the settings of a node. Every node reads 256 levels. A higher `max_value_depth` is refused at a deployment; for a deployed process it counts as 256. That limit applies only to new values. A command can keep, replace and remove a deeper variable, and cancel its instance; only an expression that reads it fails.
 3. **Clients** send and get `{"name": {"type": "…", "value": …}}`, a shape that Camunda 7 clients know. `value` is plain JSON; `decimal`, `date` and `datetime` are text. This is the only public form and is independent of the stored one.
 4. `type` may be left out in requests. Numbers are then converted by ADR-0034 without rounding, and a text stays a text: dates are not guessed. A value that does not fit its type, and a repeated key, are errors.
 5. **Numbers:** whether a result is a `number` or a `decimal`, and so a JSON number or a text, depends on its value. OpenAPI says so. With `numbers=text`, clients get every number as text, also nested ones.

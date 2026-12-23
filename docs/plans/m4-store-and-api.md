@@ -75,7 +75,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `external_task`, `user_task` | `id` is the ID of the element instance, `element_instance_id` goes; new `not_set` |
 | `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
-| `variable` | new `size`, to add up without loading |
+| `variable` | new `size` (`Variable::written`), to add up without loading |
 | `job` | new `compiled_format`, `lost_leases` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`) |
@@ -121,12 +121,13 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 
 | Other limit | Default | Exceeded |
 |---|---|---|
-| Variables of one instance, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
+| Variables of one instance when a command ends, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
 | One request | 16 MiB | `413` |
-| One answer with variables | 16 MiB | fewer entries |
+| One answer with variables, counted as the bytes that are written | 16 MiB | fewer entries |
 | Entries per page, tasks per fetch | 100 | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 
+- The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write, and the memory budget for loading uses a factor or the escaped length (features 4, 8 and 9).
 - The other 8 connections serve reads, fetching and acquiring. All limits can be changed; more slots than connections, or a budget below the limit for one instance, is an error at startup.
 - `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
 - `statement_timeout` counts for each statement, so the command shell (feature 6) needs a total time limit of its own.
@@ -146,6 +147,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, one, its XML |
 
 - **What does it wait for?** Each waiting element is listed with its reason: a worker or user, a job with its last error and next attempt, or a join with the flows that are missing. `stuck` is true if only joins wait. The missing flows are computed, not stored. `failed=true` lists instances with failed jobs or tasks, and `stuck=true` stuck ones.
+- **Variables in requests:** an unknown field next to `type` and `value` is an error, so a misspelled `type` is not ignored. `converted` is accepted without effect, so an answer with JSON numbers can be sent back. One with `numbers=text` cannot: a text with the type `number` is an error, and a number inside of a `json` value would stay a text. A `decimal` must have the form of a JSON number, so `+.5` and `007` are errors.
 - `notSet` names the fields that the model has, but whose expression gave nothing.
 - **Forms:** a user task returns its form key, or its form reference as evaluated. As in Camunda 7, a reference is resolved when somebody opens the form (M6). The IDs of definition and deployment are there, so every binding can still be resolved.
 - No start user before M7: the API does not accept one, because nobody could check it. `camunda:initiator` is then `null`.
@@ -218,6 +220,8 @@ The migration of section 2.4; loading, and the combined statement for changes. L
 - a finished or canceled instance leaves no row in any runtime table
 - **a `Cancel` of 10,000 waiting elements among 100,000 other instances** uses an index for every table
 - damaged rows: unknown element, flow, kind, type, arrivals that do not fit
+- `Cancel` needs only the keys and sizes of the variables, and works with a damaged row
+- the memory for loading, with texts that JSON writes longer than they count
 
 ### Feature 5: deployment and cache (DEP-1, DEP-2, DEP-3, DEP-6)
 - several files and processes; one with an error stores nothing and reports every diagnostic; limits for a whole document
@@ -242,6 +246,7 @@ Start, complete both kinds of tasks, cancel.
 - the history of the random processes gives the same elements and end states as `Outcome::history`
 - final variables: completed, canceled, started and ended in one command; no variables of tasks
 - warnings, and fields that were not set, also after the task has ended
+- final variables of a command that ends the instance are not checked against the limit per instance, so they can be larger
 
 ### Feature 8: HTTP basis (ADR-0068, ADR-0069)
 Deploy, start, cancel, complete a user task, one instance with its variables.
@@ -250,12 +255,14 @@ Deploy, start, cancel, complete a user task, one instance with its variables.
 - start-up on `0.0.0.0` and `[::]` without the permission; foreign `Host` and `Origin`; the UI on :5173
 - bodies that are too large, not UTF-8, not JSON, without a length, or stop halfway
 - the quickstart with Docker Compose starts a process
+- requests are parsed on a blocking thread, and the memory budget covers the parsed variables, not only the text
+- answers stop at the bytes that are really written
 
 ### Feature 9: external tasks with HTTP (ADR-0067, EXT-1 to EXT-3)
 - a worker in a script completes a process with three tasks; local variables are seen by conditions and then gone
 - 10 workers and 1,000 tasks of several topics and priorities: the right order, no double lock, an index for each topic
 - every operation with a wrong worker, an expired lock, a lock that another one took, a finished task
-- inputs hide process variables; only the variables asked for; an answer at its size limit
+- inputs hide process variables; only the variables asked for; an answer at its size limit, in bytes really written
 - long polling: woken by the same and by another node, a second waiting worker, timeout, client gone, too many
 - a model error after a task: `422` with element and cause, and the task is still there
 

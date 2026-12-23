@@ -512,6 +512,7 @@ const ENOUGH: CommandLimits = CommandLimits {
     max_elements: 200,
     max_written: 1024 * 1024,
     max_waiting: 200,
+    max_instance_variables: 1024 * 1024,
 };
 
 /// The value of a variable. Unlike [`VariableValue`], a failing case shows it.
@@ -558,6 +559,8 @@ fn limits() -> impl Strategy<Value = CommandLimits> {
         max_elements: elements,
         max_written: written * 64,
         max_waiting: waiting,
+        // Small when much can be written, or the other limit is always first.
+        max_instance_variables: (60 - written) * 8,
     })
 }
 
@@ -731,7 +734,10 @@ fn paths(state: &InstanceState) -> usize {
 fn is_limit(cause: &Cause) -> bool {
     matches!(
         cause,
-        Cause::TooManyElements { .. } | Cause::TooMuchWritten { .. } | Cause::TooManyWaiting { .. }
+        Cause::TooManyElements { .. }
+            | Cause::TooMuchWritten { .. }
+            | Cause::TooManyWaiting { .. }
+            | Cause::TooManyVariables { .. }
     )
 }
 
@@ -921,6 +927,12 @@ impl Checker {
                 assert!(most > *max, "{most} bytes are not too many");
                 self.reached.add("checked TooMuchWritten");
             }
+            Cause::TooManyVariables { max, .. } => {
+                let size = outcome.state.variables_size();
+                let most = self.state.variables_size().max(*max);
+                assert!(size > most, "{size} bytes of variables are not too many");
+                self.reached.add("checked TooManyVariables");
+            }
             _ => unreachable!("not a limit"),
         }
     }
@@ -955,6 +967,12 @@ impl Checker {
         let before = paths(&self.state).saturating_sub(1);
         let waiting = paths(&outcome.state);
         assert!(waiting <= limits.max_waiting.max(before), "{waiting} wait");
+        let before = self.state.variables_size();
+        let size = outcome.state.variables_size();
+        assert!(
+            size <= limits.max_instance_variables.max(before),
+            "{size} bytes of variables"
+        );
         let mut entered = 0;
         let mut written = 0;
         for event in &outcome.history {
@@ -1527,6 +1545,7 @@ const NOTHING: CommandLimits = CommandLimits {
     max_elements: 0,
     max_written: 0,
     max_waiting: 0,
+    max_instance_variables: 0,
 };
 
 #[derive(Debug, Clone)]
@@ -1765,6 +1784,7 @@ fn the_random_cases_reach_everything() {
         ("checked TooManyElements", 40),
         ("checked TooManyWaiting", 110),
         ("checked TooMuchWritten", 35),
+        ("checked TooManyVariables", 20),
         ("error AlreadyStarted", 110),
         ("error Condition", 150),
         ("error Mapping", 30),

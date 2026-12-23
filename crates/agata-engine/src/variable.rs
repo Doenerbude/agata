@@ -3,8 +3,13 @@
 //!
 //! Nothing is lost silently: what cannot be converted is an error, also deep
 //! inside a list or context. `max_value_depth` (ADR-0037) applies in both
-//! directions. A stored value may be `max_variable_size` large (ADR-0048);
+//! directions, but not to what comes from the database, see
+//! [`MAX_STORED_DEPTH`]. A stored value may be `max_variable_size` large (ADR-0048);
 //! reading has no size limit, as input variables do not count in ADR-0037.
+//!
+//! Outside of the engine, a variable has two separate forms (ADR-0065): the one
+//! in the database ([`Variable::to_stored`]) and the one of clients
+//! ([`Variable::to_client`]).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -15,6 +20,13 @@ use agata_feel::{
 };
 
 use crate::expr::ExprOptions;
+
+mod client;
+mod json;
+mod stored;
+
+pub use client::{ClientError, ClientVariable, Numbers, ReadBudget, read_variables};
+pub use json::{JsonError, read_context};
 
 /// The value of a process variable, with its type.
 ///
@@ -75,6 +87,13 @@ pub enum VariableError {
 /// Longer than the plain text of every FEEL number. Longer decimals are not
 /// parsed, because that takes quadratic time.
 const MAX_DECIMAL_LEN: usize = 6200;
+
+/// The lists and objects in each other that a variable can have, whatever
+/// [`max_value_depth`](Limits::max_value_depth) is. Every node can load such a
+/// variable, so this may grow, but never shrink (ADR-0065). It leaves room on the
+/// stack of 2 MiB of a thread, also in a debug build.
+pub const MAX_STORED_DEPTH: u32 = 256;
+const _: () = assert!(MAX_STORED_DEPTH >= 256, "rows with 256 levels exist");
 
 /// The size of a value without its contents, as in `agata-feel`.
 const BASE_SIZE: usize = 16;
@@ -150,7 +169,7 @@ impl VariableValue {
     /// [`VariableError`] if the value or a part of it cannot be stored, or
     /// exceeds `max_value_depth` or `max_variable_size`.
     pub fn from_value(value: &Value, options: &ExprOptions) -> Result<Self, VariableError> {
-        Writer::new(options, usize::MAX).store(value, options.limits.max_value_depth)
+        Writer::new(options, usize::MAX).store(value, max_depth(&options.limits))
     }
 
     /// The FEEL value of the variable. Its size is not limited: the caller
@@ -161,7 +180,7 @@ impl VariableValue {
     /// [`VariableError`] if the variable or a part of it is no valid value, or
     /// exceeds `max_value_depth`.
     pub fn to_value(&self, limits: &Limits) -> Result<Value, VariableError> {
-        read(self, limits.max_value_depth)
+        read(self, max_depth(limits))
     }
 }
 
@@ -174,6 +193,9 @@ impl VariableValue {
 pub struct Variable {
     stored: Arc<VariableValue>,
     value: Value,
+    /// [`VariableValue::size`] and [`VariableValue::written`], counted once.
+    size: usize,
+    written: usize,
 }
 
 impl fmt::Debug for Variable {
@@ -192,9 +214,29 @@ impl Variable {
         stored: impl Into<Arc<VariableValue>>,
         limits: &Limits,
     ) -> Result<Self, VariableError> {
-        let stored = stored.into();
-        let value = stored.to_value(limits)?;
-        Ok(Self { stored, value })
+        Self::with_depth(stored.into(), max_depth(limits))
+    }
+
+    fn with_depth(stored: Arc<VariableValue>, depth: u32) -> Result<Self, VariableError> {
+        let value = read(&stored, depth)?;
+        Ok(Self {
+            size: stored.size(),
+            written: stored.written(),
+            stored,
+            value,
+        })
+    }
+
+    /// As [`VariableValue::size`], without counting again.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The bytes that the variable takes in its process instance under `name`:
+    /// at least 64 for every value and every key in it, and the name (ADR-0059).
+    /// The column `size` has this number.
+    pub fn written(&self, name: &str) -> usize {
+        self.written.saturating_add(name.len())
     }
 
     pub fn stored(&self) -> &Arc<VariableValue> {
@@ -351,21 +393,38 @@ impl Writer {
         // Plain notation can be thousands of digits long.
         let text = number.to_string();
         self.charge(text.len())?;
-        let double = text.parse::<f64>().ok().filter(|double| {
-            double.is_finite() && format!("{double:e}").parse::<Number>().as_ref() == Ok(number)
-        });
-        Ok(match double {
+        Ok(match exact_double(number, &text) {
             Some(double) => VariableValue::Double(double),
             None => VariableValue::Decimal(text),
         })
     }
+
+    /// What is left of the bytes that the command may write.
+    fn command_left(&self) -> usize {
+        self.command_left
+    }
+}
+
+/// The `f64` whose shortest text is `number`, which is written as `text`.
+fn exact_double(number: &Number, text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|double| {
+        double.is_finite() && format!("{double:e}").parse::<Number>().as_ref() == Ok(number)
+    })
+}
+
+fn parse_decimal(text: &str) -> Result<Number, VariableError> {
+    if text.len() > MAX_DECIMAL_LEN {
+        return Err(VariableError::InvalidDecimal);
+    }
+    Number::parse_exact(text).map_err(|_| VariableError::InvalidDecimal)
 }
 
 /// The length of a finite `double` in plain notation, without writing it: it can
 /// have more than 300 zeros.
 fn plain_len(double: f64) -> usize {
-    // At most 17 digits, such as `-1.5e-10`.
-    let short = format!("{double:e}");
+    // At most 17 digits, such as `-1.5e-10`. `-0.0` counts as the 0 that is
+    // stored.
+    let short = format!("{:e}", double + 0.0);
     let Some((digits, exponent)) = short.split_once('e') else {
         return short.len();
     };
@@ -405,14 +464,7 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
                 .map_err(|_| VariableError::InvalidDecimal)?
                 .into()
         }
-        V::Decimal(text) => {
-            if text.len() > MAX_DECIMAL_LEN {
-                return Err(VariableError::InvalidDecimal);
-            }
-            Number::parse_exact(text)
-                .map_err(|_| VariableError::InvalidDecimal)?
-                .into()
-        }
+        V::Decimal(text) => parse_decimal(text)?.into(),
         V::Date(text) => text
             .parse::<Date>()
             .map_err(VariableError::InvalidDate)?
@@ -448,6 +500,11 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
             Context::new(values).into()
         }
     })
+}
+
+/// The depth of a new value: never one that other nodes could not load.
+pub(crate) fn max_depth(limits: &Limits) -> u32 {
+    limits.max_value_depth.min(MAX_STORED_DEPTH)
 }
 
 /// PostgreSQL stores no U+0000 in `jsonb`.
