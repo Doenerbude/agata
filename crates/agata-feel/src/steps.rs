@@ -8,9 +8,9 @@ use crate::limits::LimitExceeded;
 use crate::temporal;
 use crate::value::{Bound, Value};
 
-/// Bytes of a name or key that one step pays for hashing and comparing. Loops
-/// repeat this work without limit, so long names are not free.
-const NAME_BYTES_PER_STEP: usize = 64;
+/// Bytes of a name, key or text that one step pays for hashing and comparing.
+/// Loops repeat this work without limit, so long ones are not free.
+const BYTES_PER_STEP: usize = 64;
 
 /// Keys that one step pays for in the search of a context. In a large one, each
 /// of them has to be fetched from memory.
@@ -36,7 +36,7 @@ impl Steps {
     }
 
     pub(crate) fn pay_name(&mut self, name: &str) -> Result<(), LimitExceeded> {
-        self.pay(name.len() / NAME_BYTES_PER_STEP)
+        self.pay(name.len() / BYTES_PER_STEP)
     }
 
     /// Pays for finding `key` among the sorted keys of a context with this many
@@ -44,7 +44,7 @@ impl Steps {
     /// comparison. The step of the operation covers a small one.
     pub(crate) fn pay_lookup(&mut self, key: &str, entries: usize) -> Result<(), LimitExceeded> {
         let comparisons = (usize::BITS - entries.saturating_sub(1).leading_zeros()) as usize + 1;
-        let bytes = (key.len() / NAME_BYTES_PER_STEP).saturating_mul(comparisons);
+        let bytes = (key.len() / BYTES_PER_STEP).saturating_mul(comparisons);
         self.pay(bytes.saturating_add(comparisons / COMPARISONS_PER_STEP))
     }
 
@@ -75,7 +75,10 @@ impl Steps {
             (Value::Boolean(a), Value::Boolean(b)) => Ok(a == b),
             (Value::Number(a), Value::Number(b)) => Ok(a == b),
             (Value::String(a), Value::String(b)) => {
-                self.pay(a.len().min(b.len()))?;
+                // Texts of different lengths are different: nothing is read.
+                if a.len() == b.len() {
+                    self.pay(a.len() / BYTES_PER_STEP)?;
+                }
                 Ok(a == b)
             }
             (Value::List(a), Value::List(b)) => {
@@ -137,7 +140,7 @@ impl Steps {
         Ok(match (a, b) {
             (Value::Number(a), Value::Number(b)) => Ok(a.cmp(b)),
             (Value::String(a), Value::String(b)) => {
-                self.pay(a.len().min(b.len()))?;
+                self.pay(a.len().min(b.len()) / BYTES_PER_STEP)?;
                 Ok(a.cmp(b))
             }
             _ => match temporal::order(a, b) {
@@ -175,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_lookup_pays_for_the_size_of_the_context() {
-        let long = "k".repeat(NAME_BYTES_PER_STEP);
+        let long = "k".repeat(BYTES_PER_STEP);
         for (key, entries, steps) in [
             ("k", 0, 0),
             ("k", 4, 0),
