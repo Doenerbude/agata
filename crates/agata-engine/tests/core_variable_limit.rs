@@ -305,3 +305,12 @@ fn a_limit_above_the_depth_of_rows_is_refused() {
     let error = new(MAX_STORED_DEPTH + 1).expect_err("too deep");
     assert_eq!(error, DefinitionError::MaxValueDepth(MAX_STORED_DEPTH + 1));
 }
+
+#[test]
+fn a_deployed_process_loads_with_a_limit_above_the_depth_of_rows() {
+    // As for the other limits, a process must not fail on one node only.
+    let options = shallow(MAX_STORED_DEPTH + 1);
+    let stored = definition(&two_tasks_body("")).encode().expect("storable");
+    let loaded = Definition::decode(stored.format, &stored.json, &options);
+    assert!(loaded.is_ok(), "{:?}", loaded.err());
+}

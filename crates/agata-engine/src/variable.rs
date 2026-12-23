@@ -93,6 +93,7 @@ const MAX_DECIMAL_LEN: usize = 6200;
 /// variable, so this may grow, but never shrink (ADR-0065). It leaves room on the
 /// stack of 2 MiB of a thread, also in a debug build.
 pub const MAX_STORED_DEPTH: u32 = 256;
+const _: () = assert!(MAX_STORED_DEPTH >= 256, "rows with 256 levels exist");
 
 /// The size of a value without its contents, as in `agata-feel`.
 const BASE_SIZE: usize = 16;
