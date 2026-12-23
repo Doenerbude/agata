@@ -107,10 +107,7 @@ impl Number {
         if other.is_zero() {
             return None;
         }
-        // 100 digits, then rounded to 34. The quotient of two 34-digit
-        // integers cannot have the long run of zeros after a tie that would
-        // make rounding twice wrong.
-        Self::new(&self.0 / &other.0)
+        Self::new(sum::divided(&self.0, &other.0))
     }
 
     /// `self` to the power of `exp`. `None` if the result does not exist: it
@@ -150,7 +147,7 @@ impl Number {
             }
         }
         if n < 0 {
-            result = BigDecimal::one() / result;
+            result = sum::divided(&BigDecimal::one(), &result);
         }
         Self::new(result)
     }
@@ -419,6 +416,44 @@ mod tests {
         assert_eq!(n(&format!("{head}4501")).to_string(), format!("{head}5000"));
     }
 
+    /// Compared with the quotient that `bigdecimal` computes to 100 digits.
+    #[test]
+    fn quotients_are_rounded_once() {
+        let texts = [
+            "0",
+            "1",
+            "-3",
+            "7",
+            "8",
+            "0.3",
+            "1e6144",
+            "-1e-6143",
+            "1.000000000000000000000000000000001",
+            "-9.999999999999999999999999999999999",
+            "1234567890123456789012345678901234",
+            "9.876543210987654321098765432109877e6143",
+            "9.876543210987654321098765432109877e-6110",
+            "1.234567890123456789012345678901235e-34",
+        ];
+        for a in texts {
+            for b in texts {
+                let (a, b) = (n(a), n(b));
+                if b.is_zero() {
+                    assert_eq!(a.checked_div(&b), None);
+                    continue;
+                }
+                assert_eq!(a.checked_div(&b), Number::new(&a.0 / &b.0), "{a:?} / {b:?}");
+            }
+        }
+        // A tie in the 35th digit goes to the even neighbor, whatever the signs.
+        let tie = n("2469135780246913578024691357802469");
+        for (a, b) in [("1", "2"), ("-1", "2"), ("1", "-2"), ("-1", "-2")] {
+            let (a, b) = (tie.checked_mul(&n(a)).unwrap(), n(b));
+            let half = Number::new(&a.0 / &b.0);
+            assert_eq!(a.checked_div(&b), half);
+        }
+    }
+
     #[test]
     fn decimal_fractions_are_exact() {
         assert_eq!(n("0.1").checked_add(&n("0.2")).unwrap().to_string(), "0.3");
@@ -490,6 +525,11 @@ mod tests {
         assert_eq!(pow("2", "10"), Some(n("1024")));
         assert_eq!(pow("2", "-2"), Some(n("0.25")));
         assert_eq!(pow("-3", "3"), Some(n("-27")));
+        assert_eq!(pow("-3", "-3"), n("-1").checked_div(&n("27")));
+        assert_eq!(
+            pow("1.234567890123456789012345678901234", "-3"),
+            Some(n("0.5314410143489072597152206260044985"))
+        );
         assert_eq!(pow("0", "0"), Some(n("1")));
         assert_eq!(pow("0", "-1"), None);
         assert_eq!(pow("4", "0.5"), Some(n("2")));

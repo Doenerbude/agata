@@ -1,5 +1,9 @@
 //! Rough timings of typical and hostile expressions:
-//! `cargo run --release -p agata-feel --example bench`.
+//! `cargo run --release -p agata-feel --example bench`. With `worst <group>`
+//! or `worst all`, the most expensive use of every operator and function; with
+//! `compile`, the longest expressions; with `memory`, the largest values.
+
+mod worst;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -9,6 +13,21 @@ use agata_feel::{
 };
 
 fn main() {
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => typical(),
+        ["worst", group] if group == "all" || worst::GROUPS.contains(&group) => worst::run(group),
+        ["compile"] => worst::compiling(),
+        ["memory"] => worst::peaks(),
+        ["memory", case, copies] => worst::peak(case, copies),
+        _ => println!(
+            "usage: bench [compile|memory|worst all|{}]",
+            worst::GROUPS.join("|")
+        ),
+    }
+}
+
+fn typical() {
     let limits = Limits::default();
     let names = Names::default();
     let variables = Context::new([
