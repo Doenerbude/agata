@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use agata_engine::core::{CommandLimits, Start};
 use agata_engine::expr::ExprOptions;
 use agata_engine::runtime::{
-    CommandError, CommandOptions, Commands, Completed, ComputingSlots, Definitions,
+    CommandError, CommandOptions, Commands, Completed, ComputingSlots, Definitions, DeployError,
     DeploymentOptions, Deployments, LoadError, MAX_CACHED_MEMORY,
 };
 use agata_engine::variable::{Variable, VariableValue};
