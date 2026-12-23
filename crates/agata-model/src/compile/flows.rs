@@ -4,7 +4,8 @@
 use roxmltree::Node;
 
 use super::content::{
-    check_attributes, expression_text, is_bpmn, is_foreign, reject_child, reject_text,
+    EXPRESSION_ATTRS, check_attributes, expression_text, is_bpmn, is_foreign, reject_child,
+    reject_text,
 };
 use super::extensions::report_unread;
 use super::nodes::Graph;
@@ -19,7 +20,6 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 const CONDITION: &str = "conditionExpression";
 const FLOW_ATTRS: &[&str] = &["id", "name", "sourceRef", "targetRef", "isImmediate"];
-const CONDITION_ATTRS: &[&str] = &["id", "language", "evaluatesToTypeRef"];
 
 /// Elements of a flow that have no effect, also not in Camunda 7.
 const NO_EFFECT: &[&str] = &[
@@ -30,17 +30,21 @@ const NO_EFFECT: &[&str] = &[
 ];
 
 /// Checks the attributes and the content of a flow and returns its condition.
-/// A condition in a wrong namespace is reported and still returned, so that no
-/// rule reports it as missing.
+/// A condition in a wrong namespace is reported and only returned if there is no
+/// other one, so that no rule reports it as missing.
 fn check_flow<'a, 'i>(node: Node<'a, 'i>, id: &str, sink: &mut Sink) -> Option<Node<'a, 'i>> {
     check_attributes(sink, Some(id), node, FLOW_ATTRS, &[]);
     reject_text(sink, Some(id), node);
     let mut condition: Option<Node<'a, 'i>> = None;
+    let mut wrong = None;
     for child in node.children().filter(|n| n.is_element()) {
         if child.tag_name().name() == CONDITION {
             if !is_bpmn(child, CONDITION) {
                 reject_child(sink, Some(id), child);
-            } else if let Some(first) = condition {
+                wrong = Some(child);
+                continue;
+            }
+            if let Some(first) = condition {
                 sink.error_related(
                     Code::UnsupportedElement,
                     "the sequence flow has more than one <conditionExpression>".into(),
@@ -56,7 +60,7 @@ fn check_flow<'a, 'i>(node: Node<'a, 'i>, id: &str, sink: &mut Sink) -> Option<N
             reject_child(sink, Some(id), child);
         }
     }
-    condition
+    condition.or(wrong)
 }
 
 pub(super) fn compile_flows<'a>(
@@ -269,7 +273,7 @@ fn compile_condition(
     process: &mut CompiledProcess,
 ) -> Option<ExprId> {
     let at = cond.range().start;
-    check_attributes(sink, Some(flow_id), cond, CONDITION_ATTRS, &["resource"]);
+    check_attributes(sink, Some(flow_id), cond, EXPRESSION_ATTRS, &["resource"]);
     let (text, first) = expression_text(sink, Some(flow_id), cond);
     let mut invalid = |code: Code, message: String| {
         sink.error(code, message, Some(flow_id), at);

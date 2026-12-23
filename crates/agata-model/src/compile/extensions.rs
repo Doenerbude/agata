@@ -83,6 +83,7 @@ pub(super) fn compile(
             "inputOutput" => tc.input_output(child, inputs, outputs, &mut out.io),
             "properties" => tc.properties(child, &mut out.properties),
             "failedJobRetryTimeCycle" => {
+                // Camunda 7 refuses the model too (`Element.elementNS`).
                 if retry_seen {
                     tc.error_at(
                         Code::ConflictingExtension,
@@ -253,12 +254,29 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         }
     }
 
+    /// Warns about an unknown element in an extension, unless another tool
+    /// wrote it.
+    fn skipped(&mut self, node: Node<'a, 'i>) {
+        if is_foreign(node, &[]) {
+            return;
+        }
+        let name = quote(node.tag_name().name());
+        let message = if vendor_of(node).is_some() {
+            format!("<{name}> is unknown and is ignored")
+        } else {
+            format!("<{name}> lacks the vendor namespace, such as camunda:, and is ignored")
+        };
+        self.warning(Code::UnknownExtension, message, node.range().start);
+    }
+
     /// `camunda:properties`: the properties in document order.
     fn properties(&mut self, node: Node<'a, 'i>, out: &mut Vec<(String, String)>) {
-        for property in node.children().filter(|n| {
-            n.is_element() && n.tag_name().name() == "property" && vendor_of(*n).is_some()
-        }) {
+        for property in node.children().filter(|n| n.is_element()) {
             let at = property.range().start;
+            if vendor_of(property).is_none() || property.tag_name().name() != "property" {
+                self.skipped(property);
+                continue;
+            }
             let name = property
                 .attribute("name")
                 .map(str::trim)
@@ -293,9 +311,6 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     ) {
         let mut reported = (false, false);
         for param in node.children().filter(|n| n.is_element()) {
-            if is_foreign(param, &[]) {
-                continue;
-            }
             // Without the vendor namespace, Camunda 7 skips a parameter too.
             let name = param.tag_name().name();
             let known = if vendor_of(param).is_some() { name } else { "" };
@@ -303,11 +318,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 "inputParameter" => (inputs, &mut reported.0, "input"),
                 "outputParameter" => (outputs, &mut reported.1, "output"),
                 _ => {
-                    self.warning(
-                        Code::UnknownExtension,
-                        format!("<{}> is unknown and is ignored", quote(name)),
-                        param.range().start,
-                    );
+                    self.skipped(param);
                     continue;
                 }
             };
@@ -524,6 +535,17 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         let name = node.tag_name().name();
         // Every other element is an error, also one of another tool.
         let known = if vendor_of(node).is_some() { name } else { "" };
+        if matches!(known, "list" | "map") {
+            // Camunda 7 reads only the elements.
+            let (text, at) = text_of(node);
+            if !text.is_empty() {
+                self.warning(
+                    Code::InvalidIoMapping,
+                    format!("text in <{name}> is ignored"),
+                    at.unwrap_or_else(|| node.range().start),
+                );
+            }
+        }
         match known {
             "list" => Step::Open(Frame::new(node, true)),
             "map" => Step::Open(Frame::new(node, false)),
