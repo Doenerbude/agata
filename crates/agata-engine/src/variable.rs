@@ -103,7 +103,9 @@ impl VariableValue {
     /// The size in bytes, counted as for
     /// [`max_variable_size`](ExprOptions::max_variable_size): what
     /// [`from_value`](Self::from_value) returns has the size that it was
-    /// charged. Recursive, so the depth must be limited, as that of a
+    /// charged. A [`Decimal`](Self::Decimal) that comes from elsewhere counts
+    /// its text as stored, so `1e300` is short here, but long when a mapping
+    /// copies it. Recursive, so the depth must be limited, as that of a
     /// [`Variable`] is.
     pub fn size(&self) -> usize {
         let content = match self {
