@@ -21,7 +21,7 @@ One command has these limits. All are configurable, and exceeding one is an erro
 
 Literal values in mappings count as writes, too. The limits for a single expression (ADR-0037) and a single value (ADR-0048) still apply.
 
-**Note (2026-12-23, #84; not yet confirmed by the project owner):** towards the bytes written, every value and every key inside a variable counts at least 64 bytes, too, not only the entry as a whole. The size limit of a single value (ADR-0048) does not change. One command can therefore write about 500,000 small values at most. What is left for the command also limits a value while it is built.
+**Note (2026-12-23, #84; confirmed by the project owner):** towards the bytes written, every value and every key inside a variable counts at least 64 bytes, too, not only the entry as a whole. The size limit of a single value (ADR-0048) does not change. One command can therefore write about 500,000 small values at most. What is left for the command also limits a value while it is built.
 
 Large values are shared in memory instead of copied when they are read or passed on.
 
