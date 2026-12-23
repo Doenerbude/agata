@@ -100,6 +100,11 @@ impl Expr {
         Self { root }
     }
 
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> &Node {
+        &self.root
+    }
+
     /// Evaluates the expression.
     pub fn evaluate(&self, cx: &EvalContext<'_>) -> Result<Evaluated, LimitExceeded> {
         match self.run(cx, Mode::Feel) {
