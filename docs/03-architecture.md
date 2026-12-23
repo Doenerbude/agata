@@ -58,14 +58,14 @@ The engine core is a **deterministic function**:
 
 ```rust
 fn execute(state: InstanceState, cmd: Command, ctx: &Ctx /* clock, ids, defs */)
-    -> Result<(InstanceState, Vec<Effect>), EngineError>
+    -> Result<Outcome, ExecutionError> // state, changes, history (ADR-0056)
 ```
 
 - `InstanceState` holds the process instance row, its active element instances (the token/scope tree) and its variables.
 - `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, …
-- `Effect` is a list of persistence and side-effect instructions. Examples: create a job, external task, user task or subscription; record a history event; send an outbox event; start a child instance.
+- `Outcome` holds the new state, the changes (rows to write, for example a job, an external task, a user task or a subscription; an outbox event; the start of a child instance) and the history events in order.
 
-The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then applies state and effects in **one PostgreSQL transaction**.
+The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then writes changes and history in **one PostgreSQL transaction**.
 
 Benefits:
 - **Testability**: the core runs without a database, using a fake clock and fixed IDs [NFR-10].
@@ -82,7 +82,7 @@ Benefits:
 
 `element_instance` contains **only active** entries. Each has a `parent_id`, which is its scope: a process, subprocess or multi-instance body. Completed elements are removed from the runtime and kept in history. The runtime tables therefore stay small and fast, no matter how much history accumulates.
 
-Parallel joins use a counter on the join's scope (`element_instance` of type `join_waiting` with `arrived_flows`). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
+A waiting parallel join is an `element_instance` that stores the flows that have arrived (`join_arrivals`, ADR-0057). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
 
 ### 3.4 Variables
 
@@ -253,7 +253,7 @@ Platform and packaging decisions:
 | M1a | `agata-model`: BPMN parser and validation for the MVP subset (start/end, none throw, exclusive/parallel gateways, tasks), with the camunda: namespace. **Done** |
 | M1b | `agata-model`: events, boundary events, sub-processes, call activities, multi-instance. Planned together with M5 |
 | M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Designed: `docs/plans/m2-feel.md` (five features) |
-| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks |
+| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks. Designed: `docs/plans/m3-engine-core.md` (eight features) |
 | M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API |
 | M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |
 | M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
