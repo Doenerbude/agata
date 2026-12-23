@@ -28,9 +28,9 @@ use crate::core::{DecodeError, Definition, DefinitionError, EncodeError, MAX_STO
 use crate::expr::{CompileBudget, CompiledExpressions, ExprOptions, compile_within};
 use crate::id::new_id;
 
-/// The most days that the history of a process can be kept. Later dates would
-/// get out of range.
-const MAX_HISTORY_DAYS: u32 = 36_500;
+/// The most days that the history of a process can be kept, more than 2,700 years.
+/// Later dates would get out of range.
+const MAX_HISTORY_DAYS: u32 = 1_000_000;
 
 /// How a node checks and stores deployments.
 #[derive(Debug, Clone)]
@@ -312,7 +312,7 @@ impl Deployments {
             }
         };
         // The server itself ends the waiting. This is for one that is gone.
-        match timeout(max_wait + self.options.max_store, inserted).await {
+        match timeout(max_wait.saturating_add(self.options.max_store), inserted).await {
             Ok(Ok((transaction, deployed))) => {
                 match timeout(self.options.max_store, transaction.commit()).await {
                     Ok(Ok(())) => (true, Ok(deployed)),
