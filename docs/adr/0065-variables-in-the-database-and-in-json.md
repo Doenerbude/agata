@@ -21,21 +21,23 @@ ADR-0048 keeps the type of every nested entry and asks M4 for an encoding and fo
 | `json`, object | `{"object": [["key", value], …]}` |
 
    Inside a `json` value, `decimal`, `date` and `datetime` are `{"decimal": "…"}` and so on. An object always has exactly one such key, so data can never look like a tag.
-2. The decoder has a depth limit of its own that follows `max_value_depth`, and reads numbers exactly. U+0000 is refused before the database sees it, also in keys.
-3. **Clients** send and get `{"name": {"type": "…", "value": …}}`, a shape that Camunda 7 clients know. `value` is plain JSON; `decimal`, `date` and `datetime` are text.
+2. The decoder has a depth limit of its own that follows `max_value_depth`, and reads numbers exactly. `-0.0` is stored as 0, because `jsonb` has no negative zero. U+0000 is refused before the database sees it, also in keys and in every other text, such as worker IDs, error messages and file names.
+3. **Clients** send and get `{"name": {"type": "…", "value": …}}`, a shape that Camunda 7 clients know. `value` is plain JSON; `decimal`, `date` and `datetime` are text. This is the only public form and is independent of the stored one.
 4. `type` may be left out in requests. Numbers are then converted by ADR-0034 without rounding, and a text stays a text: dates are not guessed. A value that does not fit its type, and a repeated key, are errors.
-5. If a `json` value has decimals or dates inside, they become text in plain JSON, and the answer says so with `"converted": true`. With `values=typed`, clients get the stored form as `typedValue` and can send it back unchanged.
-6. **All variables of an instance** together have a limit, `max_instance_variables`, 32 MiB by default, counted as bytes written in ADR-0059. A command that ends above it fails, unless the instance was already above it and has not grown. `Cancel` always works.
+5. **Numbers:** whether a result is a `number` or a `decimal`, and so a JSON number or a text, depends on its value. OpenAPI says so. With `numbers=text`, clients get every number as text, also nested ones.
+6. If a `json` value has decimals or dates inside, they become text, and the answer says so with `"converted": true`.
+7. **All variables of an instance** together have a limit, `max_instance_variables`, 32 MiB by default, counted as bytes written in ADR-0059. A command that ends above it fails, unless the instance was already above it and has not grown. `Cancel` always works.
 
 ## Consequences
 
 - Values without dates, decimals and objects look in SQL as they look in JSON.
-- A worker that reads a nested date as plain JSON and writes it back turns it into text. `converted` warns it.
-- `number` can have whole numbers above 2^53, which JavaScript rounds. The API documentation has to say so.
+- A worker that reads a nested date and writes it back turns it into text. `converted` warns it. A public form that keeps nested types can be added later.
+- `number` can have whole numbers above 2^53, which JavaScript rounds unless it asks for `numbers=text`.
 
 ## Alternatives considered
 
 - **A tag on every value:** uniform, but several times larger for lists of numbers.
 - **Plain JSON in the database:** loses types and the order of keys (ADR-0048).
 - **Decimals as JSON numbers, as `agata feel` prints them:** exact in the text, but most workers would round amounts without noticing.
-- **Only the typed form in the API:** nothing is lost, but every simple worker would have to unpack objects.
+- **Offer the stored form in the API, too:** nothing is lost, but it could never be changed again.
+- **Every number as text by default:** never surprising, but inconvenient for every simple client.
