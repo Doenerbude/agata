@@ -16,6 +16,10 @@ const FIRST: ExprId = ExprId(0);
 /// A process with one user task per assignee, `T0` and so on, one per line
 /// from line 4 on.
 fn process(assignees: &[&str]) -> CompiledProcess {
+    document(&user_tasks(assignees))
+}
+
+fn user_tasks(assignees: &[&str]) -> String {
     let tasks: Vec<_> = assignees
         .iter()
         .enumerate()
@@ -24,14 +28,18 @@ fn process(assignees: &[&str]) -> CompiledProcess {
             format!(r#"<bpmn:userTask id="T{i}" agata:assignee="{text}"/>"#)
         })
         .collect();
+    tasks.join("\n")
+}
+
+/// A process whose elements `body` starts on line 4.
+fn document(body: &str) -> CompiledProcess {
     let xml = format!(
         r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:agata="http://agata.dev/schema/1.0/bpmn">
 <bpmn:process id="P" isExecutable="true">
 <bpmn:startEvent id="S"/>
-{}
+{body}
 </bpmn:process>
-</bpmn:definitions>"#,
-        tasks.join("\n")
+</bpmn:definitions>"#
     );
     let mut parsed = parse_bpmn(xml.as_bytes(), &ParseOptions::default()).expect("valid BPMN");
     parsed.processes.remove(0)
@@ -150,7 +158,7 @@ fn a_construct_without_a_translation_is_reported_where_it_is() {
 /// such a mistake (ADR-0054).
 #[test]
 fn a_syntax_error_is_always_an_error() {
-    let expected = [(Severity::Error, Code::JuelUntranslatable)];
+    let expected = [(Severity::Error, Code::JuelSyntax)];
     for source in ["${a +}", "${", "${a} #{b}"] {
         assert_eq!(found(source, &ExprOptions::default()), expected, "{source}");
         assert!(matches!(
@@ -354,13 +362,18 @@ fn juel_and_its_translation_count_towards_the_total_length() {
         assert_eq!(diagnostics.len(), 1, "{max}: {diagnostics:?}");
         assert_eq!(diagnostics[0].code, Code::FeelLimit);
         assert_eq!(diagnostics[0].element_id.as_deref(), Some(failing));
+        assert!(
+            diagnostics[0].message.ends_with("the rest are not checked"),
+            "{}",
+            diagnostics[0].message
+        );
         let entry = |i| table.get(ExprId(i)).unwrap();
         for i in 0..4 {
-            let ok = matches!(
-                entry(i),
-                CompiledExpression::Feel(_) | CompiledExpression::Juel(_)
-            );
-            assert_eq!(ok, i < compiled, "{max}: {i}");
+            let skipped = matches!(entry(i), CompiledExpression::Skipped);
+            assert_eq!(skipped, i >= compiled, "{max}: {i}");
+            let result = table.value(ExprId(i), &Context::new([]), &clock());
+            let error = matches!(result, Err(ExprError::Skipped));
+            assert_eq!(error, skipped, "{max}: {i}");
         }
         assert!(matches!(entry(4), CompiledExpression::Literal(_)));
     }
@@ -372,6 +385,128 @@ fn juel_and_its_translation_count_towards_the_total_length() {
     let (_, diagnostics) = compile(&["${f()}", "=a"], &options);
     let codes: Vec<_> = diagnostics.iter().map(|d| d.code).collect();
     assert_eq!(codes, [Code::JuelUntranslatable, Code::FeelLimit]);
+}
+
+/// NFR-15: a translation that is too long was still made.
+#[test]
+fn a_rejected_translation_counts_towards_the_total_length() {
+    // 10 bytes of JUEL and 20 of the FEEL text, which would be longer.
+    let run = |max_total_source| {
+        let mut options = ExprOptions {
+            max_total_source,
+            ..ExprOptions::default()
+        };
+        options.limits.max_source_len = 20;
+        let (table, diagnostics) = compile(&["${empty a}", "=b"], &options);
+        assert!(matches!(table.get(FIRST), Some(CompiledExpression::Failed)));
+        diagnostics
+            .into_iter()
+            .map(|d| d.element_id.unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(31), ["T0"]);
+    assert_eq!(run(30), ["T0", "T1"]);
+    assert_eq!(run(15), ["T0", "T1"]);
+}
+
+/// One element for each kind of element text that can be an expression, with
+/// `text` on the lines 5 and 6 or later.
+const TEXTS: [(&str, &str); 7] = [
+    (
+        r#"<camunda:inputOutput><camunda:inputParameter name="v">"#,
+        "</camunda:inputParameter></camunda:inputOutput>",
+    ),
+    (
+        r#"<camunda:inputOutput><camunda:outputParameter name="v">"#,
+        "</camunda:outputParameter></camunda:inputOutput>",
+    ),
+    (
+        r#"<camunda:inputOutput><camunda:inputParameter name="v"><camunda:list><camunda:value>"#,
+        "</camunda:value></camunda:list></camunda:inputParameter></camunda:inputOutput>",
+    ),
+    (
+        r#"<camunda:inputOutput><camunda:inputParameter name="v"><camunda:map><camunda:entry key="k">"#,
+        "</camunda:entry></camunda:map></camunda:inputParameter></camunda:inputOutput>",
+    ),
+    (
+        "<camunda:failedJobRetryTimeCycle>",
+        "</camunda:failedJobRetryTimeCycle>",
+    ),
+    ("H", "bpmn:humanPerformer"),
+    ("P", "bpmn:potentialOwner"),
+];
+
+fn with_text(kind: usize, text: &str) -> CompiledProcess {
+    let (open, close) = TEXTS[kind];
+    let body = if open.len() > 1 {
+        format!("<bpmn:extensionElements>{open}{text}{close}</bpmn:extensionElements>")
+    } else {
+        format!(
+            "<{close}><bpmn:resourceAssignmentExpression><bpmn:formalExpression>{text}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></{close}>"
+        )
+    };
+    let process = document(&format!(
+        r#"<bpmn:userTask id="T" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">{body}</bpmn:userTask>"#
+    ));
+    assert_eq!(process.expressions.len(), 1, "{kind}");
+    process
+}
+
+/// `parseParamValueProvider` of Camunda 7 trims the text too. Without that, a
+/// value between line breaks would be a text.
+#[test]
+fn an_expression_on_a_line_of_its_own_keeps_its_type() {
+    let list = Value::List(List::new([Value::from("a")]));
+    let values = [number("5"), list, Value::Boolean(true), Value::Null];
+    for kind in 0..TEXTS.len() {
+        for text in ["\n  ${x}\n", "\r\n\t<![CDATA[ ${x} ]]>\r\n"] {
+            let process = with_text(kind, text);
+            let (table, diagnostics) = compile_expressions(&process, &strict());
+            assert_eq!(diagnostics, [], "{kind}");
+            for value in &values {
+                let result = table.value(FIRST, &x(value.clone()), &clock()).unwrap();
+                assert_eq!(result.value, *value, "{kind}");
+            }
+            assert!(matches!(
+                table.identifier(FIRST, &x(5), &clock()),
+                Err(ExprError::WrongType { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn positions_in_element_text_count_the_lines_before_it() {
+    for kind in 0..TEXTS.len() {
+        let process = with_text(kind, "\n  ${a &amp;&amp;\n   b.f()}\n");
+        let (_, diagnostics) = compile_expressions(&process, &ExprOptions::default());
+        let [d] = &diagnostics[..] else {
+            panic!("{kind}: {diagnostics:?}");
+        };
+        assert_eq!((d.line, d.column), (Some(6), Some(6)), "{kind}");
+        let process = with_text(kind, "\n  ${f()}\n");
+        let (_, diagnostics) = compile_expressions(&process, &ExprOptions::default());
+        let [d] = &diagnostics[..] else {
+            panic!("{kind}: {diagnostics:?}");
+        };
+        assert_eq!((d.line, d.column), (Some(5), Some(5)), "{kind}");
+    }
+}
+
+/// Camunda 7 trims the text of a parameter, but not an attribute.
+#[test]
+fn text_around_an_expression_is_trimmed_only_in_elements() {
+    let value = |process: &CompiledProcess| {
+        let (table, _) = compile_expressions(process, &ExprOptions::default());
+        table.value(FIRST, &x("7"), &clock()).unwrap().value
+    };
+    let element = with_text(0, "\n Order ${x} \n");
+    assert_eq!(value(&element), Value::from("Order 7"));
+    let attribute = process(&[" Order ${x} "]);
+    assert_eq!(value(&attribute), Value::from(" Order 7 "));
+    // Java trims only characters up to the space.
+    let no_break = with_text(0, " \u{A0}${x} ");
+    assert_eq!(value(&no_break), Value::from("\u{A0}7"));
 }
 
 /// Warnings never hide an error, and only a dropped error is one.

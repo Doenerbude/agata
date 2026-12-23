@@ -91,6 +91,7 @@ codes! {
     FeelUnsupported => "feel-unsupported",
     FeelLimit => "feel-limit",
     // JUEL, reported at the same time (ADR-0039)
+    JuelSyntax => "juel-syntax",
     JuelUntranslatable => "juel-untranslatable",
     JuelTextFormat => "juel-text-format",
 }
@@ -367,6 +368,7 @@ mod tests {
             (Code::FeelWrongArguments, "feel-wrong-arguments"),
             (Code::FeelUnsupported, "feel-unsupported"),
             (Code::FeelLimit, "feel-limit"),
+            (Code::JuelSyntax, "juel-syntax"),
             (Code::JuelUntranslatable, "juel-untranslatable"),
             (Code::JuelTextFormat, "juel-text-format"),
         ];
