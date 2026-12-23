@@ -1,5 +1,9 @@
-//! Compiled process model (ADR-0022). Grows with each M1a step; this is the
-//! step 3 shape (processes, start and end events).
+//! Compiled process model (ADR-0022).
+//!
+//! The JSON of these types is stored for years (ADR-0063): the names of fields
+//! and variants are the format. A new field needs a default that is left out, and
+//! a definition that uses anything new needs a higher format. See
+//! `agata_engine::core::Definition::encode`, which stores the whole process.
 
 use std::collections::BTreeMap;
 
@@ -15,8 +19,19 @@ pub struct ElementIdx(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FlowIdx(pub u32);
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// A validated, self-contained executable process.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Its own JSON is only for tests and for showing it. It cannot be read, because
+/// that needs the checks of `agata_engine::core::Definition::decode`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CompiledProcess {
     /// The BPMN process `id`.
     pub key: String,
@@ -72,20 +87,31 @@ impl CompiledProcess {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Element {
     pub id: String,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub parent: Option<ElementIdx>,
     pub behavior: Behavior,
-    /// In `sequenceFlow` document order, not in `<outgoing>` order.
+    /// In `sequenceFlow` document order, not in `<outgoing>` order. Not stored:
+    /// both lists follow from the flows.
+    #[serde(skip)]
     pub incoming: Vec<FlowIdx>,
+    #[serde(skip)]
     pub outgoing: Vec<FlowIdx>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub default_flow: Option<FlowIdx>,
+    #[serde(rename = "async", default, skip_serializing_if = "is_default")]
     pub asynchrony: Async,
     /// `camunda:failedJobRetryTimeCycle` (a value field).
+    #[serde(default, skip_serializing_if = "is_default")]
     pub retry_time_cycle: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub io: IoMapping,
     /// `camunda:properties` in document order.
+    #[serde(default, skip_serializing_if = "is_default")]
     pub properties: Vec<(String, String)>,
     /// Byte offset of the start tag in the source.
     pub offset: u32,
@@ -95,10 +121,14 @@ pub struct Element {
 
 /// Async continuations (`camunda:asyncBefore`, `asyncAfter`, `exclusive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Async {
+    #[serde(skip_serializing_if = "is_default")]
     pub before: bool,
+    #[serde(skip_serializing_if = "is_default")]
     pub after: bool,
     /// Defaults to true, as in Camunda 7.
+    #[serde(skip_serializing_if = "is_true")]
     pub exclusive: bool,
 }
 
@@ -114,12 +144,16 @@ impl Default for Async {
 
 /// `camunda:inputOutput`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IoMapping {
+    #[serde(default, skip_serializing_if = "is_default")]
     pub inputs: Vec<IoParam>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub outputs: Vec<IoParam>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IoParam {
     /// The target variable; literal only, never an expression.
     pub name: String,
@@ -128,6 +162,7 @@ pub struct IoParam {
 
 /// The value of an I/O parameter: text, `camunda:list` or `camunda:map`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MappingValue {
     /// An empty parameter or item.
     Null,
@@ -139,6 +174,7 @@ pub enum MappingValue {
 
 /// The key of a `camunda:entry`. Neither form is trimmed, as in Camunda 7.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MapKey {
     /// Checked by the parser: not blank, limited, no unsafe characters.
     Literal(String),
@@ -147,6 +183,7 @@ pub enum MapKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Behavior {
     StartEvent(StartEventDef),
     EndEvent(EndResult),
@@ -162,6 +199,7 @@ pub enum Behavior {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum GatewayKind {
     Exclusive,
     Parallel,
@@ -172,34 +210,43 @@ pub enum GatewayKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SequenceFlow {
     pub id: String,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub name: Option<String>,
     pub source: ElementIdx,
     pub target: ElementIdx,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub condition: Option<ExprId>,
     pub offset: u32,
     pub line: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartEventDef {
     /// `camunda:initiator`: the variable that receives the starting user.
+    #[serde(default, skip_serializing_if = "is_default")]
     pub initiator: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub form: Option<FormDef>,
 }
 
 /// A task handled by external workers, fetched by `topic`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExternalTaskDef {
     pub topic: ExprId,
     pub origin: TopicOrigin,
     /// `camunda:taskPriority`.
+    #[serde(default, skip_serializing_if = "is_default")]
     pub priority: Option<ExprId>,
 }
 
 /// Where an external task's topic came from (ADR-0025).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TopicOrigin {
     /// `camunda:type="external"` with `camunda:topic`.
     External,
@@ -212,17 +259,30 @@ pub enum TopicOrigin {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserTaskDef {
+    #[serde(default, skip_serializing_if = "is_default")]
     pub assignee: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub candidate_users: Vec<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub candidate_groups: Vec<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub due_date: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub follow_up_date: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub priority: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub form: Option<FormDef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum FormDef {
     /// `camunda:formKey`.
     Key(ExprId),
@@ -232,6 +292,7 @@ pub enum FormDef {
 
 /// Which version of a form or decision is used.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Binding {
     Latest,
     Deployment,
@@ -240,6 +301,7 @@ pub enum Binding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BusinessRule {
     /// `camunda:decisionRef`.
     Decision(DecisionRefDef),
@@ -248,16 +310,21 @@ pub enum BusinessRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecisionRefDef {
     pub decision: ExprId,
     pub binding: Binding,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub tenant_id: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub result_variable: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub map_result: MapDecisionResult,
 }
 
 /// `camunda:mapDecisionResult`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MapDecisionResult {
     SingleEntry,
     SingleResult,
@@ -267,6 +334,7 @@ pub enum MapDecisionResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum EndResult {
     None,
     Terminate,

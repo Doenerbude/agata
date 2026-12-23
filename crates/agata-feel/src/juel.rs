@@ -26,7 +26,7 @@ use std::ops::Range;
 use crate::eval::{self, EvalContext, Evaluated, Mode, Warning};
 use crate::limits::{LimitExceeded, Limits};
 use crate::names::Names;
-use crate::parser::{CompileErrorKind, compile};
+use crate::parser::{CompileError, CompileErrorKind, compile};
 use crate::steps::StepBudget;
 
 /// A JUEL expression as FEEL.
@@ -56,7 +56,7 @@ pub fn translate(source: &str, limits: &Limits) -> Result<Translation, Untransla
         );
         error(Reason::Limit, message, limits.max_source_len)
     })?;
-    let expr = compile(&feel, &Names::default(), limits).map_err(|e| {
+    let expr = Expr::compile(&feel, limits).map_err(|e| {
         let reason = match e.kind {
             CompileErrorKind::Limit => Reason::Limit,
             _ => Reason::Internal,
@@ -70,7 +70,7 @@ pub fn translate(source: &str, limits: &Limits) -> Result<Translation, Untransla
     Ok(Translation {
         feel,
         formats_text: has_values && parts.len() > 1,
-        expr: Expr::new(expr),
+        expr,
     })
 }
 
@@ -97,6 +97,17 @@ impl Expr {
     /// `feel` must be the compiled translation of a JUEL expression.
     pub fn new(feel: eval::Expr) -> Self {
         Self(feel)
+    }
+
+    /// Compiles the FEEL text of a [`Translation`] that was stored, without
+    /// translating its source again (ADR-0063).
+    pub fn compile(feel: &str, limits: &Limits) -> Result<Self, CompileError> {
+        compile(feel, &Names::default(), limits).map(Self)
+    }
+
+    /// See [`crate::Expr::heap_size`].
+    pub fn heap_size(&self) -> usize {
+        self.0.heap_size()
     }
 
     /// Evaluates the expression. The only warnings are about keys and positions

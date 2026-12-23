@@ -202,10 +202,10 @@ fn values_in_text_give_a_warning_even_with_strict_expressions() {
 #[test]
 fn the_feel_text_of_a_translation_is_kept() {
     let table = table("${x == null || !y}");
-    let Some(CompiledExpression::Juel(translation)) = table.get(FIRST) else {
+    let Some(CompiledExpression::Juel { feel, .. }) = table.get(FIRST) else {
         panic!("{table:?}");
     };
-    assert_eq!(translation.feel, "x = null or not(y)");
+    assert_eq!(feel, "x = null or not(y)");
 }
 
 /// In FEEL, `typo != "x"` would be true (ADR-0039).
@@ -551,7 +551,7 @@ fn an_expression_in_a_map_key_is_compiled_or_reported() {
     assert_eq!(diagnostics, []);
     assert!(matches!(
         table.get(FIRST),
-        Some(CompiledExpression::Juel(_))
+        Some(CompiledExpression::Juel { .. })
     ));
 
     let (warning, error) = (Severity::Warning, Severity::Error);

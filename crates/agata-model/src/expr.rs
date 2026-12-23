@@ -12,6 +12,7 @@ use crate::model::{ElementIdx, FlowIdx};
 pub struct ExprId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Dialect {
     Literal,
     Feel,
@@ -20,13 +21,15 @@ pub enum Dialect {
 
 /// What an expression belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Owner {
     Process,
     Element(ElementIdx),
     Flow(FlowIdx),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Stored together with its translation, by `agata_engine::core::Definition`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Expression {
     pub dialect: Dialect,
     /// The source without a leading `=`.

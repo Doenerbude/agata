@@ -20,7 +20,22 @@ A deployed process can run for years, while the parser and the translation from 
 3. **Guard** (c): sample files of every format are committed. A test fails if their bytes or their decoded process change.
 4. **Checks** (d): decoding checks every index and that lists and lookups fit each other. Mistakes are errors, never panics.
 5. If a newer version refuses an expression, the definition still loads, and only evaluating this expression is an error. `strict_expressions` applies only at deployment.
-6. Each node caches definitions, limited by their stored size.
+6. Each node caches definitions, limited by their estimated memory (*changed in #108, confirmed by the project owner on 2026-12-23; before: by their stored size*). Compiled expressions take far more memory than their text, so the stored size says little.
+
+### Details from the implementation (#108, confirmed by the project owner on 2026-12-23)
+
+- What follows from the rest is not stored: the lookups by ID, the elements outside of any scope, and the incoming and outgoing flows of each element. Loading makes them from the elements and flows, so they always fit.
+- `line`, `offset` and `column` are stored: messages about a deployed process name the same place as at the deployment, and the loaded process equals the deployed one.
+- `CompiledProcess` and `Expression` can no longer be read with `serde` on their own (ADR-0022 point 5), because reading needs these checks.
+- The time zone is always written, also if it is the default.
+- An expression has to belong to the element or flow that uses it, and an ID can exist only once. A stored form is at most 64 MiB long.
+- Storing reads the result back and compares it. A definition that no node could load is refused at the deployment.
+- When a definition is loaded, the limits of the node for one expression apply. An expression above them is treated as in point 5. The limit for the total length applies only at the deployment, like `strict_expressions`: otherwise a node with a lower limit would refuse some expressions of running processes, and other nodes would not.
+- One function decides the format of a definition. It names every field and every variant, so a new one does not compile before somebody has decided its format there. A default value never changes.
+- A process with an inclusive or event-based gateway, an element inside another one or a DMN decision cannot be stored, because the engine cannot run it yet. Support for them needs a higher format.
+- New FEEL functions, new syntax and new translations from JUEL do not raise the format. An older node loads such a definition and cannot evaluate only the new expression (point 5). Raising the format would need a list of the version of every function, and would keep the whole process from the node. A text that an older version would compile to something else does need a higher format.
+- The deployment refuses expressions that do not compile. So if an expression of a loaded definition does not compile, the node is the reason and never the model: its version or its limits. The core reports this as `NotCompiled`, apart from all other errors.
+- A time zone that the zone data of an older node does not know makes the definition unloadable on this node, although it knows the format. Nodes with the same version have the same zone data, because it is part of the program.
 
 ## Consequences
 

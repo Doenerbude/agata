@@ -89,9 +89,14 @@ pub enum CompiledExpression {
     /// A constant string.
     Literal(String),
     Feel(Expr),
-    /// JUEL as FEEL (ADR-0039). Its text is for people, such as in a migration
-    /// report. It contains strings of the model, so escape it where it is shown.
-    Juel(juel::Translation),
+    /// JUEL as FEEL (ADR-0039).
+    Juel {
+        /// For people, such as in a migration report, and to store the
+        /// translation (ADR-0063). It contains strings of the model, so escape
+        /// it where it is shown.
+        feel: String,
+        expr: juel::Expr,
+    },
     /// JUEL without a safe translation; `juel-untranslatable` was reported.
     NotTranslated,
     /// FEEL or JUEL that was not checked, because
@@ -110,6 +115,15 @@ pub struct CompiledExpressions {
     max_identifier_len: usize,
     max_list_items: usize,
     max_variable_size: usize,
+}
+
+/// About how many bytes a block of `bytes` takes on the heap, with the
+/// bookkeeping of a common allocator on 64-bit systems.
+pub(crate) fn heap_block(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes.saturating_add(8).next_multiple_of(16).max(32)
 }
 
 /// What the evaluations of one command share: the clock and the steps that they
@@ -270,6 +284,20 @@ impl CompiledExpressions {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// About how many bytes the entries have on the heap.
+    pub(crate) fn heap_size(&self) -> usize {
+        let of_entry = |entry: &CompiledExpression| match entry {
+            CompiledExpression::Literal(text) => heap_block(text.len()),
+            CompiledExpression::Feel(expr) => expr.heap_size(),
+            CompiledExpression::Juel { feel, expr } => heap_block(feel.len()) + expr.heap_size(),
+            CompiledExpression::NotTranslated
+            | CompiledExpression::Skipped
+            | CompiledExpression::Failed => 0,
+        };
+        heap_block(size_of_val(self.entries.as_slice()))
+            + self.entries.iter().map(of_entry).sum::<usize>()
     }
 
     /// Evaluates a gateway condition (ADR-0036 point 3).
@@ -714,10 +742,10 @@ impl CompiledExpressions {
                 let now = self.now(instant)?;
                 Ok(expr.evaluate_within(&self.context(variables, &now), budget)?)
             }
-            CompiledExpression::Juel(translation) => {
+            CompiledExpression::Juel { expr, .. } => {
                 let now = self.now(instant)?;
                 let cx = self.context(variables, &now);
-                let result = translation.expr.evaluate_within(&cx, budget);
+                let result = expr.evaluate_within(&cx, budget);
                 result.map_err(|error| match error {
                     juel::EvalError::Limit(limit) => ExprError::Limit(limit),
                     juel::EvalError::Failed(warning) => match warning.kind {
@@ -885,6 +913,30 @@ pub fn compile_processes(
     (compiled, compiler.report.finish())
 }
 
+/// Compiles the expressions of a process that was deployed earlier. An
+/// expression from JUEL gets its stored translation, one for each expression of
+/// the process, and is not translated again (ADR-0063).
+///
+/// A diagnostic is about an expression that this version or the limits of
+/// `options` for one expression refuse. Only evaluating it is an error. The limit
+/// for all of them was checked at the deployment: here it would refuse some
+/// expressions of a running process, depending on the node.
+pub(crate) fn load_expressions(
+    process: &CompiledProcess,
+    translations: &[Option<String>],
+    options: &ExprOptions,
+) -> (CompiledExpressions, Vec<Diagnostic>) {
+    let mut compiler = Compiler::new(options);
+    compiler.source_left = Some(usize::MAX);
+    let expressions = compiler.table(process, |compiler, index, expression| {
+        match translations.get(index) {
+            Some(Some(feel)) => compiler.stored(process, expression, feel),
+            _ => CompiledExpression::NotTranslated,
+        }
+    });
+    (expressions, compiler.report.finish())
+}
+
 struct Compiler<'a> {
     options: &'a ExprOptions,
     names: Names,
@@ -905,12 +957,24 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile(&mut self, process: &CompiledProcess) -> CompiledExpressions {
+        self.table(process, |compiler, _, expression| {
+            compiler.juel(process, expression)
+        })
+    }
+
+    /// One entry for each expression. `juel` makes those from JUEL.
+    fn table(
+        &mut self,
+        process: &CompiledProcess,
+        juel: impl Fn(&mut Self, usize, &Expression) -> CompiledExpression,
+    ) -> CompiledExpressions {
         let entries = process
             .expressions
             .iter()
-            .map(|expression| match expression.dialect {
+            .enumerate()
+            .map(|(index, expression)| match expression.dialect {
                 Dialect::Literal => CompiledExpression::Literal(expression.source.clone()),
-                Dialect::Juel => self.juel(process, expression),
+                Dialect::Juel => juel(self, index, expression),
                 Dialect::Feel => self.feel(process, expression),
             })
             .collect();
@@ -930,17 +994,38 @@ impl<'a> Compiler<'a> {
         }
         match agata_feel::compile(&expression.source, &self.names, &self.options.limits) {
             Ok(compiled) => CompiledExpression::Feel(compiled),
-            Err(error) => {
-                let code = compile_error_code(&error);
-                self.report.add(
-                    process,
-                    expression,
-                    (Severity::Error, code),
-                    &error.message,
-                    error.span.start,
-                );
-                CompiledExpression::Failed
-            }
+            Err(error) => self.failed(process, expression, &error, error.span.start),
+        }
+    }
+
+    /// Reports a mistake at byte `at` of the source.
+    fn failed(
+        &mut self,
+        process: &CompiledProcess,
+        expression: &Expression,
+        error: &CompileError,
+        at: usize,
+    ) -> CompiledExpression {
+        let kind = (Severity::Error, compile_error_code(error));
+        self.report
+            .add(process, expression, kind, &error.message, at);
+        CompiledExpression::Failed
+    }
+
+    /// The translation `feel` that was stored for the expression.
+    fn stored(
+        &mut self,
+        process: &CompiledProcess,
+        expression: &Expression,
+        feel: &str,
+    ) -> CompiledExpression {
+        match juel::Expr::compile(feel, &self.options.limits) {
+            Ok(expr) => CompiledExpression::Juel {
+                feel: feel.to_owned(),
+                expr,
+            },
+            // Its position is one in the translation.
+            Err(error) => self.failed(process, expression, &error, 0),
         }
     }
 
@@ -962,7 +1047,11 @@ impl<'a> Compiler<'a> {
                         0,
                     );
                 }
-                CompiledExpression::Juel(translation)
+                CompiledExpression::Juel {
+                    // Kept for as long as the definition, see `heap_size`.
+                    feel: translation.feel.into_boxed_str().into_string(),
+                    expr: translation.expr,
+                }
             }
             Err(error) => {
                 // This expression was checked, so the next one reports the limit.

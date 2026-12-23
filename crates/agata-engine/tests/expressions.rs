@@ -254,7 +254,7 @@ fn each_dialect_has_its_entry() {
         .map(|i| table.get(agata_model::expr::ExprId(i)))
         .collect();
     assert!(matches!(entries[0], Some(CompiledExpression::Literal(s)) if s == "alice"));
-    assert!(matches!(entries[1], Some(CompiledExpression::Juel(_))));
+    assert!(matches!(entries[1], Some(CompiledExpression::Juel { .. })));
     assert!(matches!(entries[2], Some(CompiledExpression::Feel(_))));
     assert!(table.get(agata_model::expr::ExprId(3)).is_none());
 }
