@@ -173,13 +173,23 @@ impl Run<'_> {
             }
         }
         if is_copied {
-            return self.charge(0);
+            return self.charge(self.flow_id_len(flow));
         }
-        self.charge(self.arrivals(id).saturating_mul(size_of::<FlowIdx>()))?;
+        let Some(Kind::Join { arrivals }) = self.state.elements.get(&id).map(|e| &e.kind) else {
+            return Ok(());
+        };
+        let ids = arrivals.iter().map(|flow| self.flow_id_len(*flow)).sum();
+        self.charge(ids)?;
         if let Some(instance) = self.state.elements.get(&id) {
             RowChange::Update(instance.clone()).add_to(&mut self.changes.elements, id);
         }
         Ok(())
+    }
+
+    /// What a token counts: the row has the ID of its flow.
+    pub(super) fn flow_id_len(&self, flow: FlowIdx) -> usize {
+        let flow = self.definition.process().get_flow(flow);
+        flow.map_or(0, |flow| flow.id.len())
     }
 
     /// The joins that wait, if nothing else does.
