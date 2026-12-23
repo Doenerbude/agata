@@ -87,6 +87,18 @@ pub fn run_with(
         next.set(next.get() + 1);
         Uuid::from_u128(next.get())
     };
+    run_with_ids(definition, state, command, limits, &new_id)
+}
+
+/// [`run_with`] with IDs from the caller, which can also be new ones over
+/// several commands.
+pub fn run_with_ids(
+    definition: &Definition,
+    state: InstanceState,
+    command: Command,
+    limits: &CommandLimits,
+    new_id: &dyn Fn() -> Uuid,
+) -> Result<Outcome, ExecutionError> {
     let before = state.clone();
     let outcome = execute(
         definition,
@@ -94,7 +106,7 @@ pub fn run_with(
         command,
         &Ctx {
             clock: &OnceClock::new(),
-            new_id: &new_id,
+            new_id,
             limits,
         },
     )?;
