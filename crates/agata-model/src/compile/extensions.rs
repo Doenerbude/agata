@@ -1,16 +1,18 @@
 //! Extensions shared by all flow nodes: async flags, retries, properties and
 //! I/O mappings (plan section 2.8 rule 14, ADR-0023, ADR-0024).
 
+use std::collections::HashSet;
+
 use roxmltree::{Children, Node};
 
 use super::process::Context;
 use super::tasks::{Content, Tc};
 use super::{Sink, text_of};
 use crate::diagnostics::{Code, quote};
-use crate::expr::ExprId;
+use crate::expr::{Dialect, ExprId, classify_value};
 use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
 use crate::model::{
-    Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MappingValue,
+    Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MapKey, MappingValue,
 };
 
 /// Vendor attributes read by [`compile`]; `async` is the legacy alias of
@@ -138,9 +140,11 @@ struct Frame<'a, 'i> {
     children: Children<'a, 'i>,
     list: bool,
     items: Vec<MappingValue>,
-    entries: Vec<(String, MappingValue)>,
+    entries: Vec<(MapKey, MappingValue)>,
     /// The key of the entry being read.
-    key: Option<String>,
+    key: Option<MapKey>,
+    /// The texts of the keys so far.
+    keys: HashSet<&'a str>,
     /// Offset of the container, for diagnostics.
     at: usize,
 }
@@ -153,6 +157,7 @@ impl<'a, 'i> Frame<'a, 'i> {
             items: Vec::new(),
             entries: Vec::new(),
             key: None,
+            keys: HashSet::new(),
             at: container.range().start,
         }
     }
@@ -161,8 +166,7 @@ impl<'a, 'i> Frame<'a, 'i> {
         if self.list {
             self.items.push(value);
         } else {
-            self.entries
-                .push((self.key.take().unwrap_or_default(), value));
+            self.entries.extend(self.key.take().map(|key| (key, value)));
         }
     }
 
@@ -371,27 +375,55 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 continue;
             }
-            let Some(key) = child.attribute("key").filter(|k| !k.trim().is_empty()) else {
-                self.error_at(
-                    Code::InvalidIoMapping,
-                    "a map entry needs a key".into(),
-                    child.range().start,
-                );
+            let Some(key) = self.map_key(child, &mut frame.keys) else {
                 continue;
             };
-            let max = self.ctx.limits.max_name_len;
-            if key.len() > max {
-                self.error_at(
-                    Code::ValueTooLong,
-                    format!("a map key is longer than {max} bytes"),
-                    child.range().start,
-                );
-                continue;
-            }
-            self.check_identifier("a map key", key, child.range().start);
-            frame.key = Some(key.to_owned());
+            frame.key = Some(key);
             return Some(self.content(child));
         }
+    }
+
+    /// The key of a map entry, a value field (ADR-0023). `None` if an error was
+    /// reported. `seen` has the texts of the keys before it: the same text gives
+    /// the same key, and Camunda 7 would silently drop one of the entries.
+    fn map_key(&mut self, entry: Node<'a, 'i>, seen: &mut HashSet<&'a str>) -> Option<MapKey> {
+        const FIELD: &str = "a map key";
+
+        let (text, at) = entry
+            .attribute_node("key")
+            .map_or(("", entry.range().start), |attr| {
+                (attr.value(), attr.range_value().start)
+            });
+        let vendor = vendor_of(entry);
+        let key = match classify_value(text, vendor, self.ctx.limits.max_expr_len) {
+            Ok(None) => {
+                self.error_at(Code::InvalidIoMapping, "a map entry needs a key".into(), at);
+                return None;
+            }
+            // Not `classify`, which trims a literal.
+            Ok(Some(c)) if c.dialect == Dialect::Literal => {
+                let max = self.ctx.limits.max_name_len;
+                if text.len() > max {
+                    self.error_at(
+                        Code::ValueTooLong,
+                        format!("{FIELD} is longer than {max} bytes"),
+                        at,
+                    );
+                    return None;
+                }
+                self.check_identifier(FIELD, text, at);
+                MapKey::Literal(text.to_owned())
+            }
+            _ => MapKey::Expr(self.classify(Content::Identifier, FIELD, text, at, vendor)?),
+        };
+        if !seen.insert(text) {
+            self.error_at(
+                Code::InvalidIoMapping,
+                format!("a map has the key '{}' twice", quote(text)),
+                at,
+            );
+        }
+        Some(key)
     }
 
     /// An item of a list: `value`, or a nested `list`, `map` or `script`.

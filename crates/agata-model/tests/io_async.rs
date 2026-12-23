@@ -2,8 +2,8 @@
 
 mod common;
 
-use agata_model::expr::{Dialect, Owner};
-use agata_model::model::{CompiledProcess, Element, MappingValue};
+use agata_model::expr::{Dialect, ExprId, Owner};
+use agata_model::model::{CompiledProcess, Element, MapKey, MappingValue};
 use agata_model::{
     Code, Diagnostic, Limits, ParseError, ParseOptions, ParsedBpmn, Severity, parse_bpmn,
 };
@@ -54,19 +54,21 @@ fn element<'p>(p: &'p CompiledProcess, id: &str) -> &'p Element {
     &p.elements[p.by_id[id].0 as usize]
 }
 
+fn show_expr(p: &CompiledProcess, id: ExprId) -> String {
+    let e = &p.expressions[id.0 as usize];
+    let d = match e.dialect {
+        Dialect::Literal => "L",
+        Dialect::Feel => "F",
+        Dialect::Juel => "J",
+    };
+    format!("{d}:{}", e.source)
+}
+
 /// A compact rendering: `L:text`, `J:${x}`, `F:x`, `null`, `[a, b]`, `{k=v}`.
 fn show(p: &CompiledProcess, v: &MappingValue) -> String {
     match v {
         MappingValue::Null => "null".into(),
-        MappingValue::Expr(id) => {
-            let e = &p.expressions[id.0 as usize];
-            let d = match e.dialect {
-                Dialect::Literal => "L",
-                Dialect::Feel => "F",
-                Dialect::Juel => "J",
-            };
-            format!("{d}:{}", e.source)
-        }
+        MappingValue::Expr(id) => show_expr(p, *id),
         MappingValue::List(items) => {
             let items: Vec<_> = items.iter().map(|i| show(p, i)).collect();
             format!("[{}]", items.join(", "))
@@ -74,7 +76,10 @@ fn show(p: &CompiledProcess, v: &MappingValue) -> String {
         MappingValue::Map(entries) => {
             let entries: Vec<_> = entries
                 .iter()
-                .map(|(k, v)| format!("{k}={}", show(p, v)))
+                .map(|(k, v)| match k {
+                    MapKey::Literal(k) => format!("{k}={}", show(p, v)),
+                    MapKey::Expr(id) => format!("{}={}", show_expr(p, *id), show(p, v)),
+                })
                 .collect();
             format!("{{{}}}", entries.join(", "))
         }
@@ -269,6 +274,114 @@ fn io_script_value_and_empty_name_rejected() {
         &io(r#"<camunda:inputParameter name="a">oops<camunda:list/></camunda:inputParameter>"#),
     ));
     assert_diag(&res, Code::InvalidIoMapping, Some("T"));
+}
+
+/// A task with a map of `entries`.
+fn map_xml(entries: &str) -> String {
+    let open = r#"<camunda:inputParameter name="a"><camunda:map>"#;
+    let close = "</camunda:map></camunda:inputParameter>";
+    task_xml("task", "", &io(&format!("{open}\n{entries}{close}")))
+}
+
+fn entry(key: &str) -> String {
+    format!(r#"<camunda:entry key="{key}">1</camunda:entry>"#)
+}
+
+/// Where `needle` starts in `xml`: line and column, both from 1.
+fn place(xml: &str, needle: &str) -> (Option<u32>, Option<u32>) {
+    let before = &xml[..xml.find(needle).expect("the text")];
+    let line = before.matches('\n').count() + 1;
+    let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    (u32::try_from(line).ok(), u32::try_from(column).ok())
+}
+
+/// ENG-13, ADR-0023: a map key is a value field (#77). White space stays, as
+/// in an attribute of Camunda 7.
+#[test]
+fn an_expression_in_a_map_key_is_an_expression() {
+    let keys = ["${x}", "k-#{y}", " ${z} ", " lit ", "{x}", r"\${e}", " = f"];
+    let xml = map_xml(&keys.map(entry).concat());
+    let (p, warnings) = ok(parse(xml.clone()));
+    assert_eq!(
+        shown(&p, &element(&p, "T").io.inputs),
+        [r"a: {J:${x}=L:1, J:k-#{y}=L:1, J: ${z} =L:1,  lit =L:1, {x}=L:1, J:\${e}=L:1, F: f=L:1}"]
+    );
+    // The key comes before its value.
+    let first = &p.expressions[0];
+    assert_eq!(first.source, "${x}");
+    assert_eq!(first.owner, Owner::Element(p.by_id["T"]));
+    assert_eq!((Some(first.line), Some(first.column)), place(&xml, "${x}"));
+    let [warning] = &warnings[..] else {
+        panic!("{warnings:#?}");
+    };
+    assert_eq!(warning.code, Code::AmbiguousFeelPrefix);
+    assert_eq!((warning.line, warning.column), place(&xml, " = f"));
+    let agata = xml.replace(
+        "http://camunda.org/schema/1.0/bpmn",
+        "http://agata.dev/schema/1.0/bpmn",
+    );
+    assert_ne!(agata, xml);
+    assert_eq!(ok(parse(agata)).1, []);
+}
+
+#[test]
+fn a_bad_map_key_is_reported_at_its_attribute() {
+    let long = "a".repeat(1025);
+    for (key, code) in [
+        ("", Code::InvalidIoMapping),
+        ("  ", Code::InvalidIoMapping),
+        (" = ", Code::InvalidIoMapping),
+        ("a&#8203;", Code::InvalidAttribute),
+        (&long, Code::ValueTooLong),
+    ] {
+        let xml = map_xml(&entry(key));
+        let res = parse(xml.clone());
+        let d = assert_diag(&res, code, Some("T"));
+        assert_eq!(count(&res, code), 1, "{res:#?}");
+        let (line, column) = place(&xml, r#"key=""#);
+        assert_eq!(
+            (d.line, d.column),
+            (line, column.map(|c| c + 5)),
+            "{key:.9}"
+        );
+        assert_eq!(d.severity, Severity::Error);
+    }
+    // An expression may be longer than a literal.
+    ok(parse(map_xml(&entry(&format!("${{{long}}}")))));
+}
+
+/// The same text gives the same key. Camunda 7 keeps the last entry.
+#[test]
+fn a_repeated_map_key_is_rejected() {
+    for key in ["a", "${x}", "=x"] {
+        let xml = map_xml(&format!("{}\n{}", entry(key), entry(key)));
+        let res = parse(xml.clone());
+        let d = assert_diag(&res, Code::InvalidIoMapping, Some("T"));
+        assert_eq!(count(&res, Code::InvalidIoMapping), 1);
+        let (line, column) = place(&xml, r#"key=""#);
+        let expected = (line.map(|l| l + 1), column.map(|c| c + 5));
+        assert_eq!((d.line, d.column), expected, "{key}");
+    }
+    // Other texts, and the same key in another map.
+    let nested = r#"<camunda:entry key="b"><camunda:map><camunda:entry key="a"/></camunda:map></camunda:entry>"#;
+    let keys = ["a", " a", "A", "${a}", "=a"].map(entry).concat();
+    ok(parse(map_xml(&format!("{keys}{nested}"))));
+}
+
+/// NFR-15: keys with an expression count towards `max_expressions`.
+#[test]
+fn expressions_in_map_keys_are_counted() {
+    let xml = map_xml(&entry("${x}"));
+    let opts = |max_expressions| ParseOptions {
+        limits: Limits {
+            max_expressions,
+            ..Limits::default()
+        },
+        ..ParseOptions::default()
+    };
+    assert!(parse_bpmn(xml.as_bytes(), &opts(2)).is_ok());
+    let res = parse_bpmn(xml.as_bytes(), &opts(1));
+    assert_diag(&res, Code::LimitExpressions, None);
 }
 
 /// `camunda:properties` keep their order and duplicates.
