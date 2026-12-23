@@ -1,7 +1,8 @@
 //! Extensions shared by all flow nodes: async flags, retries, properties and
 //! I/O mappings (plan section 2.8 rule 14, ADR-0023, ADR-0024).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use roxmltree::{Children, Node};
 
@@ -141,10 +142,10 @@ struct Frame<'a, 'i> {
     list: bool,
     items: Vec<MappingValue>,
     entries: Vec<(MapKey, MappingValue)>,
-    /// The key of the entry being read.
-    key: Option<MapKey>,
-    /// The texts of the keys so far.
-    keys: HashSet<&'a str>,
+    /// The key of the entry being read, with its text in the document.
+    key: Option<(&'a str, MapKey)>,
+    /// Where `entries` has the key with a text.
+    positions: HashMap<&'a str, usize>,
     /// Offset of the container, for diagnostics.
     at: usize,
 }
@@ -157,7 +158,7 @@ impl<'a, 'i> Frame<'a, 'i> {
             items: Vec::new(),
             entries: Vec::new(),
             key: None,
-            keys: HashSet::new(),
+            positions: HashMap::new(),
             at: container.range().start,
         }
     }
@@ -166,7 +167,18 @@ impl<'a, 'i> Frame<'a, 'i> {
         if self.list {
             self.items.push(value);
         } else {
-            self.entries.extend(self.key.take().map(|key| (key, value)));
+            let Some((text, key)) = self.key.take() else {
+                return;
+            };
+            match self.positions.entry(text) {
+                // The last entry wins. The expressions of the earlier one stay
+                // in the table, so their problems are reported.
+                Entry::Occupied(at) => self.entries[*at.get()] = (key, value),
+                Entry::Vacant(at) => {
+                    at.insert(self.entries.len());
+                    self.entries.push((key, value));
+                }
+            }
         }
     }
 
@@ -375,7 +387,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 continue;
             }
-            let Some(key) = self.map_key(child, &mut frame.keys) else {
+            let Some(key) = self.map_key(child, &frame.positions) else {
                 continue;
             };
             frame.key = Some(key);
@@ -383,10 +395,15 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         }
     }
 
-    /// The key of a map entry, a value field (ADR-0023). `None` if an error was
-    /// reported. `seen` has the texts of the keys before it: the same text gives
-    /// the same key, and Camunda 7 would silently drop one of the entries.
-    fn map_key(&mut self, entry: Node<'a, 'i>, seen: &mut HashSet<&'a str>) -> Option<MapKey> {
+    /// The key of a map entry, a value field (ADR-0023), with its text. `None`
+    /// if an error was reported. A text that `seen` has is a warning: it gives
+    /// the same key again, also as an expression, and Camunda 7 compares the
+    /// texts too, before it evaluates anything.
+    fn map_key(
+        &mut self,
+        entry: Node<'a, 'i>,
+        seen: &HashMap<&'a str, usize>,
+    ) -> Option<(&'a str, MapKey)> {
         const FIELD: &str = "a map key";
 
         let (text, at) = entry
@@ -416,14 +433,17 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             }
             _ => MapKey::Expr(self.classify(Content::Identifier, FIELD, text, at, vendor)?),
         };
-        if !seen.insert(text) {
-            self.error_at(
-                Code::InvalidIoMapping,
-                format!("a map has the key '{}' twice", quote(text)),
+        if seen.contains_key(text) {
+            self.warning(
+                Code::DuplicateMapKey,
+                format!(
+                    "a map has the key '{}' twice; the last entry is used",
+                    quote(text)
+                ),
                 at,
             );
         }
-        Some(key)
+        Some((text, key))
     }
 
     /// An item of a list: `value`, or a nested `list`, `map` or `script`.
