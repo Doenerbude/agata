@@ -110,6 +110,14 @@ Tests:
 - the same input gives the same result twice
 - a DMN decision is refused with its element
 
+Built in #82:
+- `Command::Start` takes the state `InstanceState::new(id)`; the caller chooses the ID of the instance. When the instance ends, the state is the same as before the start, and `HistoryEvent::InstanceEnded` is the last step.
+- `Changes` holds at most one change per row, by the ID of the element instance and by scope and name. An instance that starts and ends in one command changes no row.
+- The clock is read once per command. That time is `Outcome::at` and the clock of the one `Evaluation`.
+- Paths that have not started are kept as the rest of the flows of each element, not one entry per flow. Otherwise a loop over an element with thousands of flows would fill the memory below the limit for elements.
+- Bytes written: every row and every step counts at least 64 bytes. A variable counts twice, for its row and for its history. Deleting counts nothing.
+- What a later feature brings is `Cause::NotSupported`, when the path reaches it.
+
 ### Feature 3: conditions (ENG-4, ENG-12)
 
 Exclusive gateway, conditional flows, default flows.
