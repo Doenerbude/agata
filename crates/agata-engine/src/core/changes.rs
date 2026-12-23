@@ -1,11 +1,12 @@
 //! What a command leaves to be stored: rows and history (ADR-0056 point 2).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use agata_model::model::ElementIdx;
 use uuid::Uuid;
 
-use super::state::ElementInstance;
+use super::state::{ElementInstance, hidden};
 use crate::variable::Variable;
 
 /// The rows to write, at most one change for each. What came and went within
@@ -25,21 +26,29 @@ pub enum RowChange<T> {
     Delete,
 }
 
-/// The row of the process instance itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The process instance itself, as it starts.
+///
+/// `Debug` does not show the texts, which can be personal data.
+#[derive(Clone, PartialEq, Eq)]
 pub struct InstanceRow {
     pub business_key: Option<String>,
     pub start_user: Option<String>,
+}
+
+impl fmt::Debug for InstanceRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstanceRow")
+            .field("business_key", &hidden(self.business_key.as_ref()))
+            .field("start_user", &hidden(self.start_user.as_ref()))
+            .finish()
+    }
 }
 
 /// One step of a command. All steps of a command have the same time,
 /// [`Outcome::at`](super::Outcome::at).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistoryEvent {
-    InstanceStarted {
-        business_key: Option<String>,
-        start_user: Option<String>,
-    },
+    InstanceStarted(InstanceRow),
     VariableSet {
         scope: Uuid,
         name: String,
@@ -54,6 +63,7 @@ pub enum HistoryEvent {
     ElementEnded {
         id: Uuid,
     },
+    /// The last step. The ID of the instance is not used again.
     InstanceEnded,
 }
 

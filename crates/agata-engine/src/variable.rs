@@ -101,12 +101,14 @@ impl VariableValue {
     }
 
     /// The size in bytes, counted as for
-    /// [`max_variable_size`](ExprOptions::max_variable_size), except that a
-    /// [`Double`](Self::Double) counts without its digits. Recursive, so the
-    /// depth must be limited, as that of a [`Variable`] is.
+    /// [`max_variable_size`](ExprOptions::max_variable_size): what
+    /// [`from_value`](Self::from_value) returns has the size that it was
+    /// charged. Recursive, so the depth must be limited, as that of a
+    /// [`Variable`] is.
     pub fn size(&self) -> usize {
         let content = match self {
-            Self::Null | Self::Bool(_) | Self::Integer(_) | Self::Double(_) => 0,
+            Self::Null | Self::Bool(_) | Self::Integer(_) => 0,
+            Self::Double(double) => plain_len(*double),
             Self::String(text) => text.len(),
             Self::Decimal(text) | Self::Date(text) | Self::DateTime(text) => text.len(),
             Self::List(items) => items.iter().map(Self::size).fold(0, usize::saturating_add),
@@ -285,6 +287,30 @@ impl Writer {
             Some(double) => VariableValue::Double(double),
             None => VariableValue::Decimal(text),
         })
+    }
+}
+
+/// The length of a finite `double` in plain notation, without writing it: it can
+/// have more than 300 zeros.
+fn plain_len(double: f64) -> usize {
+    // At most 17 digits, such as `-1.5e-10`.
+    let short = format!("{double:e}");
+    let Some((digits, exponent)) = short.split_once('e') else {
+        return short.len();
+    };
+    let sign = usize::from(digits.starts_with('-'));
+    let digits = digits.bytes().filter(u8::is_ascii_digit).count();
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return short.len();
+    };
+    let zeros = exponent.unsigned_abs() as usize;
+    sign + if exponent < 0 {
+        // `0.` and the zeros after the point.
+        1 + zeros + digits
+    } else if digits > zeros + 1 {
+        digits + 1
+    } else {
+        zeros + 1
     }
 }
 

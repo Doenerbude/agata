@@ -5,12 +5,12 @@ mod common;
 
 use agata_engine::core::{
     Cause, Changes, Command, CommandLimits, Definition, DefinitionError, ElementInstance,
-    ExecutionError, HistoryEvent, InstanceState, Kind, Outcome, Start,
+    ExecutionError, HistoryEvent, InstanceRow, InstanceState, Kind, Outcome, Start,
 };
-use agata_engine::expr::{ExprOptions, compile_expressions};
+use agata_engine::expr::ExprOptions;
 use agata_engine::variable::{Variable, VariableError, VariableValue};
 use agata_model::identifier::IdentifierError;
-use agata_model::model::ElementIdx;
+use agata_model::model::{ElementIdx, FlowIdx};
 use common::{INSTANCE, NOW, definition, flows, parse, run, run_with, steps, try_definition};
 use uuid::Uuid;
 
@@ -74,10 +74,10 @@ fn a_process_without_wait_states_leaves_only_history() {
     assert_eq!(
         outcome.history,
         [
-            HistoryEvent::InstanceStarted {
+            HistoryEvent::InstanceStarted(InstanceRow {
                 business_key: Some("order-1".into()),
                 start_user: Some("mary".into()),
-            },
+            }),
             started(s, 0),
             ended(s),
             started(t, 1),
@@ -219,43 +219,73 @@ fn a_dmn_decision_is_refused_with_its_element() {
 
 #[test]
 fn a_process_with_mistakes_is_refused() {
-    let compile = |process: &_| compile_expressions(process, &ExprOptions::default()).0;
-    let refused = |process: agata_model::CompiledProcess| {
-        let expressions = compile(&process);
-        Definition::new(process, expressions).expect_err("a mistake")
-    };
+    let refused =
+        |process| Definition::new(process, &ExprOptions::default()).expect_err("a mistake");
     let process = || "P".to_owned();
-    let valid = parse(&format!("{S}{}{}", tasks("A"), flows("S>A")));
 
     let mistake = parse(&format!(
         r#"{S}<bpmn:userTask id="U" camunda:assignee="= 1 +"/>{}"#,
         flows("S>U")
     ));
-    assert_eq!(
-        Definition::new(mistake.clone(), compile(&valid)).expect_err("another table"),
-        DefinitionError::OtherExpressions { process: process() }
-    );
-    assert_eq!(
-        refused(mistake),
-        DefinitionError::Expression { owner: "U".into() }
-    );
+    let DefinitionError::Expressions(found) = refused(mistake) else {
+        panic!("not an expression");
+    };
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].element_id.as_deref(), Some("U"));
 
-    let mut two_starts = valid.clone();
+    let mut two_starts = parse(&format!("{S}{}", tasks("A")));
     two_starts.elements[1].behavior = two_starts.elements[0].behavior.clone();
     assert_eq!(
         refused(two_starts),
         DefinitionError::StartEvent { process: process() }
     );
+}
 
-    // Not from the parser, but nothing may panic later.
-    let mut flow = valid.clone();
-    flow.flows[0].target = ElementIdx(9);
-    let mut element = valid;
-    element.flows.clear();
-    for broken in [flow, element] {
+/// Warnings do not refuse a process, but the caller gets them.
+#[test]
+fn a_definition_comes_with_its_warnings() {
+    let process = parse(&format!(
+        r#"{S}<bpmn:userTask id="U" camunda:assignee="${{users.next()}}"/>{}"#,
+        flows("S>U")
+    ));
+    let (definition, warnings) =
+        Definition::new(process, &ExprOptions::default()).expect("only a warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].element_id.as_deref(), Some("U"));
+    assert_eq!(definition.expressions().len(), 1);
+}
+
+/// Such a process does not come from the parser, but nothing may panic or lose
+/// a path later.
+#[test]
+fn a_process_whose_flows_do_not_fit_its_elements_is_refused() {
+    let valid = parse(&format!("{S}{}{}", tasks("A B"), flows("S>A S>B A>B")));
+    assert!(Definition::new(valid.clone(), &ExprOptions::default()).is_ok());
+    let far = 99;
+    let breaks: [fn(&mut agata_model::CompiledProcess, u32); 12] = [
+        |p, far| p.flows[0].target = ElementIdx(far),
+        |p, far| p.flows[0].source = ElementIdx(far),
+        |p, _| p.flows[0].target = ElementIdx(2),
+        |p, _| p.flows[0].source = ElementIdx(1),
+        |p, _| p.flows.clear(),
+        |p, far| p.elements[1].outgoing.push(FlowIdx(far)),
+        |p, far| p.elements[1].parent = Some(ElementIdx(far)),
+        |p, far| p.elements[1].default_flow = Some(FlowIdx(far)),
+        // A flow of another element, a missing one, the wrong order, twice.
+        |p, _| p.elements[1].default_flow = Some(FlowIdx(0)),
+        |p, _| p.elements[0].outgoing.truncate(1),
+        |p, _| p.elements[0].outgoing.reverse(),
+        |p, _| p.elements[2].incoming = vec![FlowIdx(1), FlowIdx(1)],
+    ];
+    for (i, change) in breaks.into_iter().enumerate() {
+        let mut process = valid.clone();
+        change(&mut process, far);
         assert_eq!(
-            refused(broken),
-            DefinitionError::Reference { process: process() }
+            Definition::new(process, &ExprOptions::default()).err(),
+            Some(DefinitionError::Reference {
+                process: "P".into()
+            }),
+            "number {i}"
         );
     }
 }
@@ -382,6 +412,66 @@ fn start_variables_are_checked() {
         error.to_string(),
         format!("the variable 'big' cannot be stored: the value is larger than {max} bytes")
     );
+}
+
+#[test]
+fn the_business_key_and_the_start_user_are_checked() {
+    let definition = definition(S);
+    let start = |key: Option<&str>, user: Option<&str>| {
+        let command = Start {
+            business_key: key.map(Into::into),
+            start_user: user.map(Into::into),
+            ..Start::default()
+        };
+        start_with(&definition, command, &CommandLimits::default())
+    };
+    let long = "n".repeat(1025);
+    for (text, problem) in [
+        ("secret\0", IdentifierError::UnsafeCharacter),
+        ("secret\u{202E}", IdentifierError::UnsafeCharacter),
+        ("\n", IdentifierError::UnsafeCharacter),
+        (&long, IdentifierError::TooLong { max: 1024 }),
+    ] {
+        let error = start(Some(text), None).expect_err("a bad key");
+        assert_eq!(error.element, None);
+        assert_eq!(
+            error.to_string(),
+            format!("the business key cannot be used: {problem}")
+        );
+        let error = start(None, Some(text)).expect_err("a bad user");
+        assert!(
+            error
+                .to_string()
+                .starts_with("the start user cannot be used")
+        );
+        assert!(!error.to_string().contains("secret"));
+    }
+    // Camunda 7 keeps an empty key; an empty user is no user.
+    for key in ["", " "] {
+        let outcome = start(Some(key), None).expect("it runs");
+        let HistoryEvent::InstanceStarted(row) = &outcome.history[0] else {
+            panic!("not the start");
+        };
+        assert_eq!(row.business_key.as_deref(), Some(key));
+    }
+    assert!(start(None, Some("")).is_err());
+}
+
+/// They can be personal data.
+#[test]
+fn debug_does_not_show_the_business_key_and_the_start_user() {
+    let command = Start {
+        business_key: Some("secret-key".into()),
+        start_user: Some("secret-user".into()),
+        ..variables(&[("x", "secret-value")])
+    };
+    let mut state = InstanceState::new(INSTANCE);
+    state.business_key.clone_from(&command.business_key);
+    let shown = format!("{state:?} {:?}", Command::Start(command.clone()));
+    let outcome = start_with(&definition(S), command, &CommandLimits::default()).expect("it runs");
+    let shown = format!("{shown} {outcome:?}");
+    assert!(!shown.contains("secret"), "{shown}");
+    assert!(shown.contains("business_key"));
 }
 
 /// ADR-0059: a variable counts for its row and for the history, everything else

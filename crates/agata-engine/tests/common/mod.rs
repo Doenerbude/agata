@@ -7,7 +7,7 @@ use agata_engine::core::{
     Changes, Command, CommandLimits, Ctx, Definition, DefinitionError, ExecutionError,
     HistoryEvent, InstanceState, Outcome, RowChange, execute,
 };
-use agata_engine::expr::{ExprOptions, compile_expressions};
+use agata_engine::expr::ExprOptions;
 use agata_model::{CompiledProcess, ParseOptions, parse_bpmn};
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -28,9 +28,7 @@ pub fn parse(body: &str) -> CompiledProcess {
 }
 
 pub fn try_definition(body: &str) -> Result<Definition, DefinitionError> {
-    let process = parse(body);
-    let (expressions, _) = compile_expressions(&process, &ExprOptions::default());
-    Definition::new(process, expressions)
+    Definition::new(parse(body), &ExprOptions::default()).map(|(definition, _)| definition)
 }
 
 pub fn definition(body: &str) -> Definition {
@@ -84,7 +82,6 @@ pub fn run_with(
         &Ctx {
             clock: &OnceClock::new(),
             new_id: &new_id,
-            options: &ExprOptions::default(),
             limits,
         },
     )?;
@@ -110,8 +107,13 @@ fn apply(mut state: InstanceState, changes: &Changes) -> InstanceState {
             assert_eq!(state, InstanceState::new(state.id), "already stored");
             state.business_key.clone_from(&row.business_key);
         }
-        Some(RowChange::Update(row)) => state.business_key.clone_from(&row.business_key),
-        Some(RowChange::Delete) => state.business_key = None,
+        Some(change) => {
+            assert!(state.is_running(), "there is no row to change");
+            state.business_key = match change {
+                RowChange::Update(row) => row.business_key.clone(),
+                _ => None,
+            };
+        }
         None => {}
     }
     apply_rows(&mut state.elements, &changes.elements);
@@ -141,7 +143,7 @@ pub fn steps(definition: &Definition, outcome: &Outcome) -> String {
         .history
         .iter()
         .map(|event| match event {
-            HistoryEvent::InstanceStarted { .. } => "start".into(),
+            HistoryEvent::InstanceStarted(_) => "start".into(),
             HistoryEvent::VariableSet { name, .. } => format!("{name}="),
             HistoryEvent::ElementStarted { id, element, .. } => {
                 let name = &definition.process().element(*element).id;
