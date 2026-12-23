@@ -11,7 +11,7 @@ use super::process::Context;
 use super::tasks::{Content, Tc};
 use super::{Sink, text_of};
 use crate::diagnostics::{Code, quote};
-use crate::expr::{Dialect, ExprId, classify_value};
+use crate::expr::{Dialect, ExprId, Owner, classify_value};
 use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
 use crate::model::{
     Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MapKey, MappingValue,
@@ -49,7 +49,7 @@ pub(super) fn compile(
     }
     let mut tc = Tc {
         node,
-        idx,
+        owner: Owner::Element(idx),
         ctx,
         sink,
         process,

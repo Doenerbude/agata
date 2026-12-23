@@ -22,7 +22,8 @@ use super::state::{ElementInstance, Kind, Visible, hidden};
 use crate::expr::{CompiledExpressions, Evaluation, ExprError, Typed};
 use crate::variable::{MIN_WRITTEN, Variable};
 
-/// The priority of an external task without one, as in Camunda 7.
+/// The priority of an external task if neither it nor its process has one, as in
+/// Camunda 7.
 const EXTERNAL_TASK_PRIORITY: i32 = 0;
 /// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).
 const USER_TASK_PRIORITY: i32 = 50;
@@ -35,6 +36,9 @@ const USER_TASK_PRIORITY: i32 = 50;
 pub struct ExternalTaskRow {
     pub topic: String,
     pub priority: i32,
+    /// The fields that the model has, but whose expressions gave no value, in
+    /// the order of their evaluation (ADR-0061).
+    pub not_set: Vec<Field>,
 }
 
 impl fmt::Debug for ExternalTaskRow {
@@ -42,6 +46,7 @@ impl fmt::Debug for ExternalTaskRow {
         f.debug_struct("ExternalTaskRow")
             .field("topic", &"hidden")
             .field("priority", &self.priority)
+            .field("not_set", &self.not_set)
             .finish()
     }
 }
@@ -58,6 +63,8 @@ pub struct UserTaskRow {
     pub follow_up_at: Option<Timestamp>,
     pub priority: i32,
     pub form: Option<Form>,
+    /// As for an [`ExternalTaskRow`], and also candidates that are an empty list.
+    pub not_set: Vec<Field>,
 }
 
 impl fmt::Debug for UserTaskRow {
@@ -70,6 +77,7 @@ impl fmt::Debug for UserTaskRow {
             .field("follow_up_at", &self.follow_up_at)
             .field("priority", &self.priority)
             .field("form", &self.form)
+            .field("not_set", &self.not_set)
             .finish()
     }
 }
@@ -123,6 +131,8 @@ pub enum Field {
     Topic,
     /// Of an external task or a user task.
     Priority,
+    /// The priority of an external task that comes from the process.
+    ProcessPriority,
     Assignee,
     CandidateUsers,
     CandidateGroups,
@@ -138,6 +148,7 @@ impl fmt::Display for Field {
         f.write_str(match self {
             Self::Topic => "topic",
             Self::Priority => "priority",
+            Self::ProcessPriority => "priority of the process",
             Self::Assignee => "assignee",
             Self::CandidateUsers => "candidate users",
             Self::CandidateGroups => "candidate groups",
@@ -158,17 +169,30 @@ type Evaluate<T> = fn(
     &mut Evaluation<'_>,
 ) -> Result<Typed<T>, ExprError>;
 
-/// Where the fields of a task are evaluated.
-#[derive(Clone, Copy)]
+/// A task whose fields are being evaluated.
 struct Task<'s> {
     /// The instance of the element.
     id: Uuid,
     scopes: &'s [Uuid],
+    /// Of the row.
+    not_set: Vec<Field>,
+}
+
+impl<'s> Task<'s> {
+    fn new(id: Uuid, scopes: &'s [Uuid]) -> Self {
+        let not_set = Vec::new();
+        Self {
+            id,
+            scopes,
+            not_set,
+        }
+    }
 }
 
 impl Run<'_> {
     /// The order of the fields is that of `ExternalTaskActivityBehavior` of
-    /// Camunda 7.24.0.
+    /// Camunda 7.24.0. The priority of the process is evaluated only if the task
+    /// has none (ADR-0062).
     pub(super) fn create_external_task(
         &mut self,
         idx: ElementIdx,
@@ -178,12 +202,18 @@ impl Run<'_> {
     ) -> Result<(), Cause> {
         self.wait(idx, id, Kind::ExternalTask)?;
         self.charge_task()?;
-        let task = Task { id, scopes };
-        let priority = self.priority(task, def.priority)?;
+        let task = &mut Task::new(id, scopes);
+        let evaluate = CompiledExpressions::priority;
+        let mut priority = self.optional(task, Field::Priority, def.priority, evaluate)?;
+        if priority.is_none() {
+            let of_process = self.definition.process().task_priority;
+            priority = self.optional(task, Field::ProcessPriority, of_process, evaluate)?;
+        }
         let topic = self.identifier(task, Field::Topic, def.topic)?;
         let row = ExternalTaskRow {
             topic,
             priority: priority.unwrap_or(EXTERNAL_TASK_PRIORITY),
+            not_set: std::mem::take(&mut task.not_set),
         };
         RowChange::Insert(row.clone()).add_to(&mut self.changes.external_tasks, id);
         self.record_charged(HistoryEvent::ExternalTaskCreated { id, task: row });
@@ -202,14 +232,13 @@ impl Run<'_> {
     ) -> Result<(), Cause> {
         self.wait(idx, id, Kind::UserTask)?;
         self.charge_task()?;
-        let task = Task { id, scopes };
-        let due_at = self.date(task, Field::DueDate, def.due_date)?;
-        let follow_up_at = self.date(task, Field::FollowUpDate, def.follow_up_date)?;
-        let priority = self.priority(task, def.priority)?;
-        let assignee = match def.assignee {
-            Some(assignee) => Some(self.identifier(task, Field::Assignee, assignee)?),
-            None => None,
-        };
+        let task = &mut Task::new(id, scopes);
+        let date = CompiledExpressions::timestamp;
+        let due_at = self.optional(task, Field::DueDate, def.due_date, date)?;
+        let follow_up_at = self.optional(task, Field::FollowUpDate, def.follow_up_date, date)?;
+        let priority = CompiledExpressions::priority;
+        let priority = self.optional(task, Field::Priority, def.priority, priority)?;
+        let assignee = self.optional_identifier(task, Field::Assignee, def.assignee)?;
         let row = UserTaskRow {
             assignee,
             candidate_users: self.candidates(task, Field::CandidateUsers, &def.candidate_users)?,
@@ -222,9 +251,10 @@ impl Run<'_> {
             follow_up_at,
             priority: priority.unwrap_or(USER_TASK_PRIORITY),
             form: match &def.form {
-                Some(form) => Some(self.form(task, form)?),
+                Some(form) => self.form(task, form)?,
                 None => None,
             },
+            not_set: std::mem::take(&mut task.not_set),
         };
         RowChange::Insert(row.clone()).add_to(&mut self.changes.user_tasks, id);
         self.record_charged(HistoryEvent::UserTaskCreated { id, task: row });
@@ -317,7 +347,7 @@ impl Run<'_> {
     /// The value of a field. Its warnings go to the history (ADR-0036 point 4).
     fn field<T>(
         &mut self,
-        task: Task<'_>,
+        task: &Task<'_>,
         field: Field,
         evaluate: impl FnOnce(
             &CompiledExpressions,
@@ -353,7 +383,7 @@ impl Run<'_> {
     /// A field with one expression.
     fn single<T>(
         &mut self,
-        task: Task<'_>,
+        task: &Task<'_>,
         field: Field,
         expression: ExprId,
         evaluate: Evaluate<T>,
@@ -365,7 +395,7 @@ impl Run<'_> {
 
     fn identifier(
         &mut self,
-        task: Task<'_>,
+        task: &Task<'_>,
         field: Field,
         expression: ExprId,
     ) -> Result<String, Cause> {
@@ -374,25 +404,43 @@ impl Run<'_> {
         Ok(text)
     }
 
-    fn priority(
+    /// A field that may be missing. If the model has it, but it is `null`, the
+    /// history and the row say so (ADR-0061).
+    fn optional<T>(
         &mut self,
-        task: Task<'_>,
-        expression: Option<ExprId>,
-    ) -> Result<Option<i32>, Cause> {
-        expression
-            .map(|id| self.single(task, Field::Priority, id, CompiledExpressions::priority))
-            .transpose()
-    }
-
-    fn date(
-        &mut self,
-        task: Task<'_>,
+        task: &mut Task<'_>,
         field: Field,
         expression: Option<ExprId>,
-    ) -> Result<Option<Timestamp>, Cause> {
-        expression
-            .map(|id| self.single(task, field, id, CompiledExpressions::timestamp))
-            .transpose()
+        evaluate: Evaluate<Option<T>>,
+    ) -> Result<Option<T>, Cause> {
+        let Some(expression) = expression else {
+            return Ok(None);
+        };
+        let value = self.single(task, field, expression, evaluate)?;
+        if value.is_none() {
+            self.not_set(task, field)?;
+        }
+        Ok(value)
+    }
+
+    fn not_set(&mut self, task: &mut Task<'_>, field: Field) -> Result<(), Cause> {
+        self.record(0, HistoryEvent::FieldNotSet { id: task.id, field })?;
+        task.not_set.push(field);
+        Ok(())
+    }
+
+    fn optional_identifier(
+        &mut self,
+        task: &mut Task<'_>,
+        field: Field,
+        expression: Option<ExprId>,
+    ) -> Result<Option<String>, Cause> {
+        let evaluate = CompiledExpressions::optional_identifier;
+        let text = self.optional(task, field, expression, evaluate)?;
+        if let Some(text) = &text {
+            self.charge_text(text)?;
+        }
+        Ok(text)
     }
 
     /// The candidates of one field. They are limited together
@@ -400,7 +448,7 @@ impl Run<'_> {
     /// field is evaluated.
     fn candidates(
         &mut self,
-        task: Task<'_>,
+        task: &mut Task<'_>,
         field: Field,
         ids: &[ExprId],
     ) -> Result<Vec<String>, Cause> {
@@ -410,6 +458,9 @@ impl Run<'_> {
         let mut names = self.field(task, field, |expressions, visible, evaluation| {
             expressions.identifier_list(ids, visible, evaluation)
         })?;
+        if names.is_empty() {
+            self.not_set(task, field)?;
+        }
         for name in &names {
             self.charge_text(name)?;
         }
@@ -417,14 +468,19 @@ impl Run<'_> {
         Ok(names)
     }
 
-    fn form(&mut self, task: Task<'_>, form: &FormDef) -> Result<Form, Cause> {
+    /// `None` if the key or the reference is `null`. The version of a reference
+    /// is not evaluated then, as in Camunda 7.
+    fn form(&mut self, task: &mut Task<'_>, form: &FormDef) -> Result<Option<Form>, Cause> {
         let (form_id, binding) = match form {
             FormDef::Key(key) => {
-                return Ok(Form::Key(self.identifier(task, Field::FormKey, *key)?));
+                let key = self.optional_identifier(task, Field::FormKey, Some(*key))?;
+                return Ok(key.map(Form::Key));
             }
             FormDef::Ref { form_id, binding } => (form_id, binding),
         };
-        let id = self.identifier(task, Field::FormRef, *form_id)?;
+        let Some(id) = self.optional_identifier(task, Field::FormRef, Some(*form_id))? else {
+            return Ok(None);
+        };
         let version = Field::FormVersion;
         let binding = match binding {
             Binding::Latest => FormBinding::Latest,
@@ -439,6 +495,6 @@ impl Run<'_> {
                 FormBinding::VersionTag(self.identifier(task, version, *tag)?)
             }
         };
-        Ok(Form::Ref { id, binding })
+        Ok(Some(Form::Ref { id, binding }))
     }
 }

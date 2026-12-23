@@ -200,9 +200,10 @@ pub enum ExprError {
     /// [`ExprOptions::max_total_source`] was reached before the expression.
     #[error("the expression was not compiled, because the expressions are too long in total")]
     Skipped,
-    /// A condition or an expression from JUEL reads a variable that does not
-    /// exist (ADR-0053, ADR-0060). Holds the warning about the first one; the
-    /// other warnings of the evaluation are not kept.
+    /// A condition, an expression from JUEL or a field that is `null` reads a
+    /// variable that does not exist (ADR-0053, ADR-0060, ADR-0061). Holds the
+    /// warning about the first one; the other warnings of the evaluation are not
+    /// kept.
     #[error("the expression reads a variable that does not exist")]
     UnknownVariable(Box<Warning>),
     /// An operation of a JUEL expression has no result (ADR-0053). The other
@@ -317,7 +318,7 @@ impl CompiledExpressions {
         self.evaluate(id, variables, evaluation)
     }
 
-    /// Evaluates an identifier: a topic, assignee, key, reference or tenant.
+    /// Evaluates an identifier that is required, such as a topic or a tenant.
     /// It passes the same rule as a literal one ([`identifier::check`]).
     /// Literals go through here too.
     ///
@@ -335,12 +336,40 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<String>, ExprError> {
-        let Evaluated {
+        let evaluated = self.evaluate(id, variables, evaluation)?;
+        self.to_identifier(evaluated, &mut evaluation.budget)
+    }
+
+    /// An [`identifier`](Self::identifier) that may be missing: an assignee, a
+    /// form key or a form reference. `null` is `None` (ADR-0061).
+    ///
+    /// # Errors
+    ///
+    /// As [`identifier`](Self::identifier). For `null`,
+    /// [`ExprError::UnknownVariable`] if the expression reads one, and
+    /// [`ExprError::WrongType`] if there is any other warning.
+    pub fn optional_identifier(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<Option<String>>, ExprError> {
+        let evaluated = self.evaluate(id, variables, evaluation)?;
+        unless_null(evaluated, |evaluated| {
+            self.to_identifier(evaluated, &mut evaluation.budget)
+        })
+    }
+
+    fn to_identifier(
+        &self,
+        Evaluated {
             value, warnings, ..
-        } = self.evaluate(id, variables, evaluation)?;
+        }: Evaluated,
+        budget: &mut StepBudget,
+    ) -> Result<Typed<String>, ExprError> {
         match value {
             Value::String(text) => {
-                evaluation.budget.pay_text(&text)?;
+                budget.pay_text(&text)?;
                 match identifier::check(&text, self.max_identifier_len) {
                     Ok(checked) => Ok(Typed {
                         value: checked.to_owned(),
@@ -553,89 +582,85 @@ impl CompiledExpressions {
     }
 
     /// Evaluates a priority: a whole number, or a text of one, that fits the
-    /// `integer` columns of the database.
+    /// `integer` columns of the database. `null` is `None` (ADR-0061).
     ///
     /// # Errors
     ///
-    /// [`ExprError::WrongType`] for any result but a number and a string,
+    /// [`ExprError::WrongType`] for any other result but a number and a string,
     /// [`ExprError::InvalidPriority`] for one that is no such number; the
-    /// other variants if there is no result at all.
+    /// other variants if there is no result at all. `null` with a warning is an
+    /// error as for [`optional_identifier`](Self::optional_identifier).
     pub fn priority(
         &self,
         id: ExprId,
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
-    ) -> Result<Typed<i32>, ExprError> {
-        match self.whole_number(id, variables, evaluation)? {
-            (Some(value), warnings) => Ok(Typed { value, warnings }),
-            (None, warnings) => Err(ExprError::InvalidPriority { warnings }),
-        }
+    ) -> Result<Typed<Option<i32>>, ExprError> {
+        let evaluated = self.evaluate(id, variables, evaluation)?;
+        unless_null(evaluated, |evaluated| {
+            match whole_number(evaluated, &mut evaluation.budget)? {
+                (Some(value), warnings) => Ok(Typed { value, warnings }),
+                (None, warnings) => Err(ExprError::InvalidPriority { warnings }),
+            }
+        })
     }
 
     /// Evaluates the version of a form: like a [`priority`](Self::priority), but
-    /// from 1 on.
+    /// from 1 on and never `null`.
     ///
     /// # Errors
     ///
-    /// As [`priority`](Self::priority), with [`ExprError::InvalidVersion`].
+    /// [`ExprError::WrongType`] for any result but a number and a string,
+    /// [`ExprError::InvalidVersion`] for one that is no such number; the other
+    /// variants if there is no result at all.
     pub fn version(
         &self,
         id: ExprId,
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<i32>, ExprError> {
-        match self.whole_number(id, variables, evaluation)? {
+        let evaluated = self.evaluate(id, variables, evaluation)?;
+        match whole_number(evaluated, &mut evaluation.budget)? {
             (Some(value), warnings) if value >= 1 => Ok(Typed { value, warnings }),
             (_, warnings) => Err(ExprError::InvalidVersion { warnings }),
         }
     }
 
-    /// The whole number that a number or a text is, or `None` if it does not fit
-    /// an `integer` column, and the warnings.
-    fn whole_number(
-        &self,
-        id: ExprId,
-        variables: &dyn Variables,
-        evaluation: &mut Evaluation<'_>,
-    ) -> Result<(Option<i32>, Vec<Warning>), ExprError> {
-        let Evaluated {
-            value, warnings, ..
-        } = self.evaluate(id, variables, evaluation)?;
-        let number = match &value {
-            Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
-            Value::String(text) => {
-                evaluation.budget.pay_text(text)?;
-                text.trim().parse().ok()
-            }
-            other => return Err(wrong_type("number", other, warnings)),
-        };
-        Ok((number, warnings))
-    }
-
     /// Evaluates a due or follow-up date: a date and time, a date, or their
     /// ISO 8601 text. A date is its midnight, and a value without an offset
-    /// or zone is in the default zone (ADR-0042).
+    /// or zone is in the default zone (ADR-0042). `null` is `None` (ADR-0061).
     ///
     /// # Errors
     ///
     /// [`ExprError::WrongType`] for a result of another type,
     /// [`ExprError::InvalidDate`] for a text that is no date, or a date before
     /// year 1 (UTC) or after [`Timestamp::MAX`]; the other variants if there
-    /// is no result at all.
+    /// is no result at all. `null` with a warning is an error as for
+    /// [`optional_identifier`](Self::optional_identifier).
     pub fn timestamp(
         &self,
         id: ExprId,
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
-    ) -> Result<Typed<Timestamp>, ExprError> {
-        let Evaluated {
+    ) -> Result<Typed<Option<Timestamp>>, ExprError> {
+        let evaluated = self.evaluate(id, variables, evaluation)?;
+        unless_null(evaluated, |evaluated| {
+            self.to_timestamp(evaluated, &mut evaluation.budget)
+        })
+    }
+
+    fn to_timestamp(
+        &self,
+        Evaluated {
             value, warnings, ..
-        } = self.evaluate(id, variables, evaluation)?;
+        }: Evaluated,
+        budget: &mut StepBudget,
+    ) -> Result<Typed<Timestamp>, ExprError> {
         let date_time = match &value {
             Value::DateTime(date_time) => Ok(date_time.clone()),
             Value::Date(date) => Ok(date.midnight()),
             Value::String(text) => {
-                evaluation.budget.pay_text(text)?;
+                budget.pay_text(text)?;
                 match text.trim() {
                     text if text.len() > MAX_DATE_LEN => Err(TemporalError::Invalid),
                     text => text.parse::<DateTime>(),
@@ -781,6 +806,49 @@ impl EntryError {
             Self::Limit(limit) => ExprError::Limit(limit),
         }
     }
+}
+
+/// The result of a field that may be missing (ADR-0061): `None` for `null`, or
+/// what `convert` makes of it. A `null` that comes from a mistake is an error:
+/// every operation without a result leaves a warning.
+fn unless_null<T>(
+    mut evaluated: Evaluated,
+    convert: impl FnOnce(Evaluated) -> Result<Typed<T>, ExprError>,
+) -> Result<Typed<Option<T>>, ExprError> {
+    if matches!(evaluated.value, Value::Null) {
+        if let Some(warning) = evaluated.unknown_variable.take() {
+            return Err(ExprError::UnknownVariable(Box::new(warning)));
+        }
+        if evaluated.warnings.is_empty() {
+            return Ok(Typed {
+                value: None,
+                warnings: Vec::new(),
+            });
+        }
+    }
+    convert(evaluated).map(|Typed { value, warnings }| Typed {
+        value: Some(value),
+        warnings,
+    })
+}
+
+/// The whole number that a number or a text is, or `None` if it does not fit
+/// an `integer` column, and the warnings.
+fn whole_number(
+    Evaluated {
+        value, warnings, ..
+    }: Evaluated,
+    budget: &mut StepBudget,
+) -> Result<(Option<i32>, Vec<Warning>), ExprError> {
+    let number = match &value {
+        Value::Number(number) => number.to_i64().and_then(|n| i32::try_from(n).ok()),
+        Value::String(text) => {
+            budget.pay_text(text)?;
+            text.trim().parse().ok()
+        }
+        other => return Err(wrong_type("number", other, warnings)),
+    };
+    Ok((number, warnings))
 }
 
 fn wrong_type(expected: &'static str, found: &Value, warnings: Vec<Warning>) -> ExprError {
