@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use agata_feel::Warning;
+use agata_model::expr::ExprId;
 use agata_model::model::{ElementIdx, FlowIdx};
 use uuid::Uuid;
 
 use super::state::{ElementInstance, hidden};
+use super::variables::Direction;
 use crate::variable::Variable;
 
 /// The rows to write, at most one change for each. What came and went within
@@ -50,6 +52,8 @@ impl fmt::Debug for InstanceRow {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistoryEvent {
     InstanceStarted(InstanceRow),
+    /// `scope` is the ID of the process instance or of an element instance. The
+    /// variables of an element are gone when it ends.
     VariableSet {
         scope: Uuid,
         name: String,
@@ -67,6 +71,18 @@ pub enum HistoryEvent {
     ConditionWarnings {
         id: Uuid,
         flow: FlowIdx,
+        warnings: Vec<Warning>,
+    },
+    /// The warnings of a parameter of the element `id`, which got its value all
+    /// the same.
+    MappingWarnings {
+        id: Uuid,
+        direction: Direction,
+        /// The name of the parameter.
+        parameter: String,
+        /// The spans are in this expression; for JUEL, in its translation.
+        /// `None` for the keys of one map, whose spans are in any of its keys.
+        expression: Option<ExprId>,
         warnings: Vec<Warning>,
     },
     ElementEnded {

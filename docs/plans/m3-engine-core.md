@@ -148,6 +148,15 @@ Tests:
 - a mapping that fails leaves the state unchanged
 - a loop that copies a large variable ends at the limit, also with literal values
 
+Built in #84:
+- A chain of scopes has the innermost one first and the process instance last. `InstanceState::visible` takes it. The outer scope of an element is the rest of its chain. An element has a scope of its own only if it has parameters; feature 5 adds every user and external task (`Run::scopes`).
+- `Visible::count` is the number of all variables to the power of the number of scopes, because the price of a lookup is its logarithm.
+- `core/variables.rs` converts and charges every part of a list or map before it evaluates the next one. All parts share `max_variable_size`. What is left for the command limits them, too, and all keys of a map count before its first value is evaluated. A finished value counts towards the bytes written, twice, before the next parameter.
+- Towards the bytes written, every value and every key in a variable counts at least 64 bytes (note in ADR-0059). `max_variable_size` still counts as in ADR-0048.
+- `Cause::Mapping` names the direction and the parameter. `HistoryEvent::MappingWarnings` keeps the warnings, one event for each expression and one for the keys of a map. M4 needs a place for them, as for those of conditions.
+- Parameters with the same name run one after the other, as in Camunda 7. Each one is in the history, and the last one wins.
+- The initiator is set before the start variables, so a start variable of the same name wins, and it is `null` without a start user (`ExecutionEntity.initialize`, `PvmExecutionImpl.start`, 7.24.0).
+
 ### Feature 5: external and user tasks (ENG-5)
 
 Wait states, `CompleteExternalTask`, `CompleteUserTask`; topic, priority, assignee, candidates, dates and form through the typed functions of `agata_engine::expr` (ADR-0047).

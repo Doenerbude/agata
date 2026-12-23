@@ -13,8 +13,10 @@ mod definition;
 mod execute;
 mod paths;
 mod state;
+mod variables;
 
 pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 pub use definition::{Definition, DefinitionError};
 pub use execute::{Cause, Command, CommandLimits, Ctx, ExecutionError, Outcome, Start, execute};
 pub use state::{ElementInstance, InstanceState, Kind};
+pub use variables::{Direction, MappingError};
