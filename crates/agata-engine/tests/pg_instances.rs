@@ -1103,7 +1103,8 @@ const MANY: &str = "
     INSERT INTO incident (id, process_instance_id, root_instance_id, type, definition_id)
     SELECT id, process_instance_id, process_instance_id, 'failed_job', process_instance_id
     FROM element_instance;
-    ANALYZE;";
+    ANALYZE process_instance, element_instance, variable, job, external_task, user_task,
+        event_subscription, incident;";
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]

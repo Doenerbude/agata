@@ -19,6 +19,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`EXPLAIN` does not show the plans of foreign keys** (`ON DELETE CASCADE`), which run once for each deleted row. `pg_stat_xact_user_tables` counts the sequential scans of the current transaction, also those.
 - **A server process that waits for a lock does not notice that its client is gone** (`client_connection_check_interval` is 0). Its transaction and its other locks stay until `statement_timeout` ends the statement.
 - **`SELECT` alone is a valid statement.** A test that replaces `COMMIT` on the wire to make it fail needs a word that is no statement.
+- **`ANALYZE` without tables locks every table of the database until its transaction ends**, also those in other schemas, and several statements in one `raw_sql` are one transaction. It can deadlock with the migration of another test. Name the tables.
 - **The migration lock of sqlx is for the whole database, not for a schema.** A test that holds it and then waits for a migration, also in another schema, hangs together with all other tests.
 
 ## Libraries
