@@ -18,10 +18,12 @@ JUEL expressions (`${…}`) are translated to FEEL and checked. Some have no saf
 $ agata check order.bpmn
 warning[juel-untranslatable] at 5:91 (element 'Review'): the call of the method `find` is not translated: FEEL has no Java objects
 note: 1 JUEL expression has no translation to FEEL and fails when it is evaluated
-checked order.bpmn: 0 errors, 1 warning, 1 JUEL expression not checked
+checked order.bpmn: 0 errors, 1 warning, 1 JUEL expression not translated
 ```
 
-The exit code is then still 0. With `--strict-expressions` they are errors, and it is 1. A syntax error in JUEL is always an error.
+The exit code is then still 0. With `--strict-expressions` they are errors, and it is 1. A syntax error in JUEL (`juel-syntax`) is always an error.
+
+All expressions of a file together may have 1 MiB, with the translations of JUEL. The expression that exceeds this is an error (`feel-limit`), and it and the rest are not checked. The last line counts them as "not checked".
 
 If the structure has errors, no expression is checked, and the output says that too.
 
@@ -76,7 +78,7 @@ $ agata feel --json '0.1 + 0.2'
 | `version` | both | Version of this format, now 1 |
 | `valid` | both | `true` if no problem is an error |
 | `problems` | both | Every problem. For `check` they are in document order, those without a position last. For `feel` they are in the order of the evaluation |
-| `unchecked` | `check` | Number of JUEL expressions that were not checked, because they have no translation to FEEL or because all expressions together exceed the limit. Translated expressions and those with a syntax error do not count. `null` if the structure has errors, because then no expression is checked |
+| `unchecked` | `check` | Number of JUEL expressions that were not checked, because they have no translation to FEEL or are behind the limit for all expressions together. Translated expressions and those with a syntax error do not count, and neither does FEEL behind the limit: then there is a `feel-limit` error, and only the text output has the full number. `null` if the structure has errors, because then no expression is checked |
 | `type` | `feel` | FEEL type of the result, such as `number`, `date and time` or `context`. Missing if there is no result |
 | `value` | `feel` | The result. Missing if there is no result |
 

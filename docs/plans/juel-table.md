@@ -43,6 +43,7 @@ OP was compared with C7 by diff for the operators, conversions, properties, iden
 ## Unknown variables and conditions
 
 - An unknown variable raises `PropertyNotFoundException`, reported as a `ProcessEngineException`: confirmed (C7 `juel/AstIdentifier.java`, `el/JuelExpression.java`). A variable that exists with the value null is null.
+- **White space around an expression** (checked in 7.24.0 for #73): the text of a parameter, list value or map entry (C7 `bpmn/parser/BpmnParseUtil.java`, `parseParamValueProvider`), of a condition and each entry of a candidate list (C7 `bpmn/parser/BpmnParse.java`) is trimmed. A `humanPerformer`, `failedJobRetryTimeCycle` and attributes are not, so white space there turns the value into text. Agata trims all element texts and, like C7, no attribute.
 - **Not in conditional events:** `tryEvaluate` turns this exception into `false` (C7 `el/UelExpressionCondition.java`; called by the boundary, intermediate, event-subprocess and event-based-gateway behaviors in `bpmn/behavior/`).
 - A sequence flow condition that is null or no `Boolean` is an error, also the text `"true"`: confirmed (C7 `el/UelExpressionCondition.java`).
 
