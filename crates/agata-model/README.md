@@ -65,7 +65,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `java-delegate-rejected` | A Java delegate under the `Reject` policy. |
 | `conflicting-form-definition` | `formKey` and `formRef` are both set. |
 | `conflicting-assignment` | More than one assignee (`humanPerformer`, `camunda:assignee`). |
-| `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter or map entry is malformed. |
+| `invalid-io-mapping` | The element does not allow this I/O mapping, a parameter or map entry is malformed, or a map has the same key text twice. |
 | `feel-syntax` | A FEEL expression cannot be parsed. Like the other `feel-*` codes, reported by `agata_engine::expr::compile_expressions`, not by the parser. |
 | `feel-unknown-function` | A FEEL expression calls a function that does not exist. |
 | `feel-wrong-arguments` | A FEEL function gets a number of arguments it does not take. |

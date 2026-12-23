@@ -44,5 +44,6 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Fixed
 
+- Expressions in the keys of map parameters, such as `<camunda:entry key="${x}">`, are compiled and reported like other expressions, instead of becoming the key as text. A key that starts with `=` is now FEEL. An evaluated key must be a text that passes the rule for literal keys; `null`, numbers and other types are an error. Two equal keys in one map are an error, at deployment if they are written the same, because Camunda 7 would silently drop one of the entries. Problems with a key are reported at its attribute (#77).
 - A FEEL expression with commas, such as `=["a","b"]`, is no longer cut apart in `candidateUsers`, `candidateGroups` and `potentialOwner` (#29).
 - The limit of 256 candidate users and 256 candidate groups now applies to each of them per task over all sources (`camunda:candidateUsers`/`Groups` and every `potentialOwner`), so too many candidates fail at deployment. A model with more than 256 spread over several sources parsed before and is now rejected (#30, ADR-0049).
