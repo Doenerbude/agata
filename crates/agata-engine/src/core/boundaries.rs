@@ -1,0 +1,78 @@
+//! Async boundaries (ENG-10): the path waits before an element is entered, or
+//! after it has ended (ADR-0058 points 5 and 7).
+//!
+//! A boundary is not a part of the element instance, as in Camunda 7.24.0
+//! (`PvmAtomicOperationActivityInstanceStart`,
+//! `PvmAtomicOperationTransitionNotifyListenerEnd`): it has an ID of its own, and
+//! the history does not show it. The element starts after the boundary before
+//! it, and ends before the one after it.
+
+use agata_model::model::{ElementIdx, FlowIdx};
+use uuid::Uuid;
+
+use super::execute::{Cause, Run};
+use super::state::Kind;
+
+impl Run<'_> {
+    /// Enters an element, or waits before it. `arrived_by` is the flow the path
+    /// came by.
+    pub(super) fn arrive(
+        &mut self,
+        idx: ElementIdx,
+        arrived_by: Option<FlowIdx>,
+    ) -> Result<(), Cause> {
+        if !self.definition.process().element(idx).asynchrony.before {
+            return self.enter(idx);
+        }
+        self.current = Some(idx);
+        // The error belongs to this command, not to the one that continues.
+        self.check_supported(idx)?;
+        self.wait_at_boundary(idx, Kind::AsyncBefore { arrived_by })
+    }
+
+    /// Waits after an element that has ended, once for each chosen flow.
+    pub(super) fn wait_after(&mut self, idx: ElementIdx, flows: &[FlowIdx]) -> Result<(), Cause> {
+        if flows.is_empty() {
+            return self.wait_at_boundary(idx, Kind::AsyncAfter { flow: None });
+        }
+        for flow in flows {
+            self.wait_at_boundary(idx, Kind::AsyncAfter { flow: Some(*flow) })?;
+        }
+        Ok(())
+    }
+
+    /// Goes on behind the boundary `id`.
+    pub(super) fn continue_async(&mut self, id: Uuid) -> Result<(), Cause> {
+        let (idx, kind) = self.waiting(id)?;
+        match *kind {
+            Kind::AsyncBefore { .. } => {
+                self.remove_waiting(id);
+                self.enter(idx)
+            }
+            Kind::AsyncAfter { flow: None } => {
+                self.remove_waiting(id);
+                Ok(())
+            }
+            Kind::AsyncAfter { flow: Some(flow) } => {
+                let target = match self.definition.process().get_flow(flow) {
+                    Some(sequence_flow) if sequence_flow.source == idx => sequence_flow.target,
+                    // A state of another process.
+                    _ => {
+                        self.current = None;
+                        return Err(Cause::NoSuchElementInstance(id));
+                    }
+                };
+                self.remove_waiting(id);
+                self.arrive(target, Some(flow))
+            }
+            Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask => Err(Cause::WrongKind {
+                expected: "an async boundary",
+            }),
+        }
+    }
+
+    fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<(), Cause> {
+        let id = (self.ctx.new_id)();
+        self.wait(idx, id, kind)
+    }
+}

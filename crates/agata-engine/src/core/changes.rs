@@ -66,7 +66,8 @@ pub enum HistoryEvent {
         name: String,
         value: Variable,
     },
-    /// Also for an element that is only passed through.
+    /// Also for an element that is only passed through. With `asyncBefore`, only
+    /// after that boundary.
     ElementStarted {
         id: Uuid,
         parent: Option<Uuid>,
@@ -112,6 +113,7 @@ pub enum HistoryEvent {
         id: Uuid,
         task: UserTaskRow,
     },
+    /// With `asyncAfter`, before that boundary.
     ElementEnded {
         id: Uuid,
     },
