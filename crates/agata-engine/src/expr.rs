@@ -6,13 +6,17 @@
 //! strict: nothing but `true` and `false` is accepted. It also evaluates the
 //! sources of mappings, which take any value, and typed targets (identifiers,
 //! priority, dates), which convert the result or fail.
+//!
+//! JUEL is translated to FEEL (ADR-0039) and follows the same rules for its
+//! results, but `null` behaves as in Camunda 7 and every other operation
+//! without a result is an error (ADR-0053).
 
 use std::collections::BTreeMap;
 
 use agata_feel::{
     CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
     LimitExceeded, Limits, MAX_WARNINGS, Names, Now, TemporalError, Value, Variables, Warning,
-    WarningKind,
+    WarningKind, juel,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
@@ -30,10 +34,12 @@ use crate::Clock;
 pub struct ExprOptions {
     /// Limits for each FEEL expression (ADR-0037).
     pub limits: Limits,
-    /// Total length in bytes of the FEEL sources of the process. When it is
-    /// reached, `feel-limit` is reported and no further FEEL is compiled.
+    /// Total length in bytes of the FEEL and JUEL sources of the process and
+    /// of the FEEL texts made from JUEL. When it is reached, `feel-limit` is
+    /// reported and nothing more is compiled.
     pub max_total_source: usize,
-    /// Errors reported before `too-many-diagnostics`.
+    /// Errors and warnings reported before `too-many-diagnostics`. If there
+    /// are more, errors are kept before warnings.
     pub max_diagnostics: usize,
     /// The zone of `now()` and `today()`, and of dates without an offset or
     /// zone; UTC by default (ADR-0042).
@@ -48,6 +54,9 @@ pub struct ExprOptions {
     /// [`Limits::max_value_weight`] with numbers written out; 16 MiB by
     /// default (ADR-0048). Shared parts count every time.
     pub max_variable_size: usize,
+    /// Whether JUEL that has no safe translation to FEEL is an error instead of
+    /// a warning; off by default (ADR-0039).
+    pub strict_expressions: bool,
 }
 
 impl Default for ExprOptions {
@@ -61,6 +70,7 @@ impl Default for ExprOptions {
             max_identifier_len: model.max_name_len,
             max_list_items: model.max_list_items,
             max_variable_size: 16 * 1024 * 1024,
+            strict_expressions: false,
         }
     }
 }
@@ -71,9 +81,13 @@ pub enum CompiledExpression {
     /// A constant string.
     Literal(String),
     Feel(Expr),
-    /// JUEL, which is not translated to FEEL yet (ADR-0039).
+    /// JUEL as FEEL (ADR-0039). Its text is for people, such as in a migration
+    /// report. It contains strings of the model, so escape it where it is shown.
+    Juel(juel::Translation),
+    /// JUEL without a translation: `juel-untranslatable` was reported, or
+    /// [`ExprOptions::max_total_source`] was reached.
     NotTranslated,
-    /// FEEL with a mistake; [`compile_expressions`] reported it.
+    /// An expression with a mistake; [`compile_expressions`] reported it.
     Failed,
 }
 
@@ -107,7 +121,8 @@ pub struct Condition {
 /// Why an expression has no usable result.
 ///
 /// The `Display` messages contain neither values nor expression text.
-/// The warnings contain names from the expression.
+/// The warnings contain names from the expression. For JUEL, their spans are
+/// in the FEEL text, see [`CompiledExpression::Juel`].
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExprError {
@@ -138,9 +153,14 @@ pub enum ExprError {
         problem: TemporalError,
         warnings: Vec<Warning>,
     },
-    /// JUEL, which is not translated to FEEL yet (ADR-0039).
-    #[error("JUEL expressions are not supported yet")]
+    /// JUEL without a translation to FEEL (ADR-0039).
+    #[error("the JUEL expression has no translation to FEEL")]
     NotTranslated,
+    /// An operation of a JUEL expression has no result (ADR-0053). The kind is
+    /// [`WarningKind::UnknownVariable`] for a variable that does not exist. The
+    /// other warnings of the evaluation are not kept.
+    #[error("an operation of the JUEL expression has no result")]
+    Failed(Box<Warning>),
     /// [`compile_expressions`] reported a mistake in the expression.
     #[error("the expression has a mistake and was not compiled")]
     NotCompiled,
@@ -165,6 +185,7 @@ impl ExprError {
             | Self::TooManyEntries { warnings, .. }
             | Self::InvalidPriority { warnings }
             | Self::InvalidDate { warnings, .. } => warnings,
+            Self::Failed(warning) => std::slice::from_ref(warning),
             _ => &[],
         }
     }
@@ -417,20 +438,36 @@ impl CompiledExpressions {
                 warnings: Vec::new(),
             }),
             CompiledExpression::Feel(expr) => {
-                let now = Now::new(
-                    instant.as_second(),
-                    instant.subsec_nanosecond(),
-                    &self.default_zone,
-                )
-                .map_err(ExprError::Clock)?;
-                Ok(expr.evaluate(&EvalContext {
-                    variables,
-                    limits: &self.limits,
-                    now: &now,
-                })?)
+                let now = self.now(instant)?;
+                Ok(expr.evaluate(&self.context(variables, &now))?)
+            }
+            CompiledExpression::Juel(translation) => {
+                let now = self.now(instant)?;
+                let result = translation.expr.evaluate(&self.context(variables, &now));
+                result.map_err(|error| match error {
+                    juel::EvalError::Limit(limit) => ExprError::Limit(limit),
+                    juel::EvalError::Failed(warning) => ExprError::Failed(warning),
+                })
             }
             CompiledExpression::NotTranslated => Err(ExprError::NotTranslated),
             CompiledExpression::Failed => Err(ExprError::NotCompiled),
+        }
+    }
+
+    fn now(&self, instant: Timestamp) -> Result<Now, ExprError> {
+        Now::new(
+            instant.as_second(),
+            instant.subsec_nanosecond(),
+            &self.default_zone,
+        )
+        .map_err(ExprError::Clock)
+    }
+
+    fn context<'a>(&'a self, variables: &'a dyn Variables, now: &'a Now) -> EvalContext<'a> {
+        EvalContext {
+            variables,
+            limits: &self.limits,
+            now,
         }
     }
 }
@@ -498,8 +535,8 @@ fn wrong_type(expected: &'static str, found: &Value, warnings: Vec<Warning>) -> 
 
 /// Compiles every expression of `process`.
 ///
-/// The diagnostics are all errors, in document order. With any of them, the
-/// process must not be deployed.
+/// The diagnostics are in document order. With any error among them, the
+/// process must not be deployed. The warnings are about JUEL (ADR-0039).
 pub fn compile_expressions(
     process: &CompiledProcess,
     options: &ExprOptions,
@@ -511,8 +548,8 @@ pub fn compile_expressions(
 /// Compiles every expression of the processes of one document, which share the
 /// limits of `options` (ADR-0046). There is one table for each process.
 ///
-/// The diagnostics are all errors, in document order. With any of them, the
-/// document must not be deployed.
+/// The diagnostics are in document order. With any error among them, the
+/// document must not be deployed. The warnings are about JUEL (ADR-0039).
 pub fn compile_processes(
     processes: &[CompiledProcess],
     options: &ExprOptions,
@@ -547,7 +584,7 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|expression| match expression.dialect {
                 Dialect::Literal => CompiledExpression::Literal(expression.source.clone()),
-                Dialect::Juel => CompiledExpression::NotTranslated,
+                Dialect::Juel => self.juel(process, expression),
                 Dialect::Feel => self.feel(process, expression),
             })
             .collect();
@@ -561,28 +598,93 @@ impl<'a> Compiler<'a> {
     }
 
     fn feel(&mut self, process: &CompiledProcess, expression: &Expression) -> CompiledExpression {
-        let Some(left) = self.source_left else {
-            return CompiledExpression::Failed;
-        };
-        self.source_left = left.checked_sub(expression.source.len());
-        if self.source_left.is_none() {
-            let message = format!(
-                "the FEEL expressions are longer than {} bytes in total",
-                self.options.max_total_source
-            );
-            self.report
-                .add(process, expression, Code::FeelLimit, &message, 0);
+        if !self.charge(process, expression, expression.source.len()) {
             return CompiledExpression::Failed;
         }
         match agata_feel::compile(&expression.source, &self.names, &self.options.limits) {
             Ok(compiled) => CompiledExpression::Feel(compiled),
             Err(error) => {
                 let code = compile_error_code(&error);
-                self.report
-                    .add(process, expression, code, &error.message, error.span.start);
+                self.report.add(
+                    process,
+                    expression,
+                    (Severity::Error, code),
+                    &error.message,
+                    error.span.start,
+                );
                 CompiledExpression::Failed
             }
         }
+    }
+
+    fn juel(&mut self, process: &CompiledProcess, expression: &Expression) -> CompiledExpression {
+        if !self.charge(process, expression, expression.source.len()) {
+            return CompiledExpression::NotTranslated;
+        }
+        match juel::translate(&expression.source, &self.options.limits) {
+            Ok(translation) => {
+                if !self.charge(process, expression, translation.feel.len()) {
+                    return CompiledExpression::NotTranslated;
+                }
+                if translation.formats_text {
+                    self.report.add(
+                        process,
+                        expression,
+                        (Severity::Warning, Code::JuelTextFormat),
+                        "dates and some numbers look different in text than in Camunda 7",
+                        0,
+                    );
+                }
+                CompiledExpression::Juel(translation)
+            }
+            Err(error) => {
+                let (severity, code, entry) = self.untranslated(error.reason);
+                let message = match error.reason {
+                    juel::Reason::Internal => format!("a mistake in Agata: {}", error.message),
+                    _ => error.message,
+                };
+                let kind = (severity, code);
+                self.report
+                    .add(process, expression, kind, &message, error.span.start);
+                entry
+            }
+        }
+    }
+
+    /// How to report JUEL without a translation, and its entry in the table.
+    /// Syntax errors and limits do not depend on the options (ADR-0054).
+    fn untranslated(&self, reason: juel::Reason) -> (Severity, Code, CompiledExpression) {
+        let untranslatable = Code::JuelUntranslatable;
+        match reason {
+            juel::Reason::Syntax => (Severity::Error, untranslatable, CompiledExpression::Failed),
+            juel::Reason::Limit => (Severity::Error, Code::FeelLimit, CompiledExpression::Failed),
+            _ => {
+                let severity = if self.options.strict_expressions {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                };
+                (severity, untranslatable, CompiledExpression::NotTranslated)
+            }
+        }
+    }
+
+    /// Takes `bytes` from the total length that is left. The expression that
+    /// exceeds it is reported, and nothing is compiled from then on.
+    fn charge(&mut self, process: &CompiledProcess, expression: &Expression, bytes: usize) -> bool {
+        let Some(left) = self.source_left else {
+            return false;
+        };
+        self.source_left = left.checked_sub(bytes);
+        if self.source_left.is_none() {
+            let message = format!(
+                "the expressions, with JUEL also as FEEL, are longer than {} bytes in total",
+                self.options.max_total_source
+            );
+            let kind = (Severity::Error, Code::FeelLimit);
+            self.report.add(process, expression, kind, &message, 0);
+        }
+        self.source_left.is_some()
     }
 }
 
@@ -612,12 +714,15 @@ pub fn warning_code(kind: WarningKind) -> &'static str {
     }
 }
 
-/// The first errors in document order, at most `max` of them.
+/// At most `max` diagnostics: the first errors in document order, then the
+/// first warnings.
 struct Report {
     max: usize,
-    /// Keyed by line, column and order of arrival.
-    first: BTreeMap<(u32, u32, usize), Diagnostic>,
+    /// Keyed by whether it is a warning, line, column and order of arrival.
+    first: BTreeMap<(bool, u32, u32, usize), Diagnostic>,
     count: usize,
+    /// How many of `count` are errors.
+    errors: usize,
 }
 
 impl Report {
@@ -626,15 +731,16 @@ impl Report {
             max,
             first: BTreeMap::new(),
             count: 0,
+            errors: 0,
         }
     }
 
-    /// Adds an error at byte `at` of the source of `expression`.
+    /// Adds a diagnostic at byte `at` of the source of `expression`.
     fn add(
         &mut self,
         process: &CompiledProcess,
         expression: &Expression,
-        code: Code,
+        (severity, code): (Severity, Code),
         message: &str,
         at: usize,
     ) {
@@ -643,8 +749,10 @@ impl Report {
         // attribute with line breaks or `&#10;`.
         let start = (expression.line, expression.column);
         let (line, column) = position(&expression.source, start, at);
-        let key = (line, column, self.count);
+        let is_error = severity == Severity::Error;
+        let key = (!is_error, line, column, self.count);
         self.count += 1;
+        self.errors += usize::from(is_error);
         let full = self.first.len() >= self.max;
         if full
             && self
@@ -662,7 +770,7 @@ impl Report {
         self.first.insert(
             key,
             Diagnostic {
-                severity: Severity::Error,
+                severity,
                 code,
                 message: quote(message),
                 element_id,
@@ -677,12 +785,20 @@ impl Report {
 
     fn finish(self) -> Vec<Diagnostic> {
         let dropped = self.count > self.first.len();
-        let mut diagnostics: Vec<_> = self.first.into_values().collect();
+        // Errors are dropped last, so a missing one never looks like a warning.
+        let severity = if self.errors > self.max {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        let mut first: Vec<_> = self.first.into_iter().collect();
+        first.sort_by_key(|((_, line, column, order), _)| (*line, *column, *order));
+        let mut diagnostics: Vec<_> = first.into_iter().map(|(_, d)| d).collect();
         if dropped {
             diagnostics.push(Diagnostic {
-                severity: Severity::Error,
+                severity,
                 code: Code::TooManyDiagnostics,
-                message: "there are more errors; only the first ones are listed".to_owned(),
+                message: "there are more problems, and only some are listed".to_owned(),
                 element_id: None,
                 line: None,
                 column: None,

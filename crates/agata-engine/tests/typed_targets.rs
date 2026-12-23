@@ -195,7 +195,7 @@ fn warnings_are_kept_on_success() {
 /// ADR-0036 point 5: the source is never used as the value.
 #[test]
 fn an_expression_without_a_result_never_yields_its_source() {
-    let juel = table("${demo}");
+    let juel = table("${demo()}");
     let error = juel.identifier(ExprId(0), &with(0), &clock()).unwrap_err();
     assert!(matches!(error, ExprError::NotTranslated), "{error:?}");
     assert!(matches!(
@@ -210,7 +210,7 @@ fn an_expression_without_a_result_never_yields_its_source() {
         table("=demo +").priority(ExprId(0), &with(0), &clock()),
         Err(ExprError::NotCompiled)
     ));
-    let parsed = parse_bpmn(model("${demo}").as_bytes(), &ParseOptions::default()).unwrap();
+    let parsed = parse_bpmn(model("${demo()}").as_bytes(), &ParseOptions::default()).unwrap();
     assert_eq!(parsed.processes[0].expressions[0].dialect, Dialect::Juel);
 }
 
