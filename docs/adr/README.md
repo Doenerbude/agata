@@ -57,5 +57,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0051 | [AI assistants use Agata through the CLI and MCP](0051-access-for-ai-assistants.md) | Accepted |
 | 0052 | [Unattended runs choose the model by complexity](0052-model-by-complexity.md) | Accepted |
 | 0053 | [In expressions from JUEL, `null` behaves as in Camunda 7](0053-juel-mode-for-null.md) | Accepted |
+| 0054 | [Which JUEL problems stop a deployment](0054-juel-problems-at-deployment.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

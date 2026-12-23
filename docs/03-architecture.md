@@ -97,7 +97,7 @@ Parallel joins use a counter on the join's scope (`element_instance` of type `jo
 
 At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023; `agata-engine` compiles it into a parallel table and reports errors at deployment, ADR-0036), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format; the byte format is decided in M4, see ADR-0022) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
 
-Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL source text where a difference in behavior cannot go unnoticed (ADR-0039). In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
+Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL source text where a difference in behavior cannot go unnoticed (ADR-0039). In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when `strict_expressions` is on; a syntax error (`juel-syntax`) is always an error (ADR-0054). `agata_engine::expr` keeps the FEEL text of each translation for `migrate check`.
 
 ### 3.6 Java delegates in migrated models
 

@@ -44,20 +44,24 @@ pub struct Translation {
 /// Text without them is a string.
 pub fn translate(source: &str, limits: &Limits) -> Result<Translation, Untranslated> {
     let parts = parser::parse(source, limits)?;
-    let error = |reason, message| Untranslated::new(reason, 0..source.len(), message);
+    let error = |reason, message, written| Untranslated {
+        written,
+        ..Untranslated::new(reason, 0..source.len(), message)
+    };
     let feel = translate::feel(&parts, limits.max_source_len).map_err(|translate::TooLong| {
         let message = format!(
             "the translation to FEEL is longer than {} bytes",
             limits.max_source_len
         );
-        error(Reason::Limit, message)
+        error(Reason::Limit, message, limits.max_source_len)
     })?;
     let expr = compile(&feel, &Names::default(), limits).map_err(|e| {
         let reason = match e.kind {
             CompileErrorKind::Limit => Reason::Limit,
             _ => Reason::Internal,
         };
-        error(reason, format!("the translation to FEEL is rejected: {e}"))
+        let message = format!("the translation to FEEL is rejected: {e}");
+        error(reason, message, feel.len())
     })?;
     let has_values = parts
         .iter()
@@ -110,6 +114,10 @@ pub struct Untranslated {
     /// Byte range of the construct in the JUEL source.
     pub span: Range<usize>,
     pub message: String,
+    /// Bytes of FEEL text that were written before it was rejected, at most
+    /// `Limits::max_source_len`. A caller with a limit over several expressions
+    /// can count them.
+    pub written: usize,
 }
 
 impl Untranslated {
@@ -118,6 +126,7 @@ impl Untranslated {
             reason,
             span,
             message: message.into(),
+            written: 0,
         }
     }
 }

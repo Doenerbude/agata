@@ -90,6 +90,10 @@ codes! {
     FeelWrongArguments => "feel-wrong-arguments",
     FeelUnsupported => "feel-unsupported",
     FeelLimit => "feel-limit",
+    // JUEL, reported at the same time (ADR-0039)
+    JuelSyntax => "juel-syntax",
+    JuelUntranslatable => "juel-untranslatable",
+    JuelTextFormat => "juel-text-format",
 }
 
 impl fmt::Display for Code {
@@ -364,6 +368,9 @@ mod tests {
             (Code::FeelWrongArguments, "feel-wrong-arguments"),
             (Code::FeelUnsupported, "feel-unsupported"),
             (Code::FeelLimit, "feel-limit"),
+            (Code::JuelSyntax, "juel-syntax"),
+            (Code::JuelUntranslatable, "juel-untranslatable"),
+            (Code::JuelTextFormat, "juel-text-format"),
         ];
         assert_eq!(expected.len(), Code::ALL.len(), "every code is pinned");
         for (code, s) in expected {

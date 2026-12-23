@@ -12,7 +12,7 @@ let parsed = agata_model::parse_bpmn(xml.as_bytes(), &agata_model::ParseOptions:
 
 Start events (none), end events (none, terminate), none intermediate throw events (pass-through), exclusive and parallel gateways, `task`, `manualTask`, `userTask`, `serviceTask` and `businessRuleTask`, sequence flows with conditions and default flows. Extensions in the `camunda:`, `operaton:` and `agata:` namespaces mean the same: async flags, `failedJobRetryTimeCycle`, `inputOutput` (text, `list`, `map`), `properties`, forms, assignment and decision references. Java delegates become external tasks with a warning (ADR-0025). Events, boundary events, sub-processes, call activities and multi-instance are planned for M1b.
 
-Expressions are stored as source text tagged `Literal`, `Feel` or `Juel` (ADR-0023). In value fields a leading `=` means FEEL. M2 compiles them.
+Expressions are stored as source text tagged `Literal`, `Feel` or `Juel` (ADR-0023). In value fields a leading `=` means FEEL. `agata-engine` compiles them; JUEL is translated to FEEL (ADR-0039). White space around the text of an element is removed, as Camunda 7 does for parameters and conditions, so `${x}` on a line of its own keeps its type. In attributes it stays part of the text.
 
 ## Diagnostic codes
 
@@ -70,7 +70,10 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `feel-unknown-function` | A FEEL expression calls a function that does not exist. |
 | `feel-wrong-arguments` | A FEEL function gets a number of arguments it does not take. |
 | `feel-unsupported` | Valid FEEL that Agata does not support yet. |
-| `feel-limit` | A FEEL expression is too long or nested too deeply. |
+| `feel-limit` | A FEEL or JUEL expression is too long or nested too deeply, or all expressions together are too long; the rest are then not checked. |
+| `juel-syntax` | A JUEL expression cannot be parsed. Like the other `juel-*` codes, reported together with the `feel-*` codes. |
+| `juel-untranslatable` | W: a valid JUEL expression has no safe translation to FEEL, and evaluating it is an error. An error with `strict_expressions` (ADR-0054). |
+| `juel-text-format` | W: a JUEL expression puts values into text. Dates and some numbers can look different than in Camunda 7. |
 
 ## Known limitations
 
