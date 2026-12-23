@@ -1,5 +1,12 @@
 //! JUEL, the expression language of Camunda 7 models (ENG-21, ADR-0039).
 
+#[cfg_attr(not(test), expect(dead_code, reason = "the translator reads the tree"))]
+mod lexer;
+#[cfg_attr(not(test), expect(dead_code, reason = "the translator reads the tree"))]
+mod parser;
+
+use std::ops::Range;
+
 use crate::eval::{self, EvalContext, Evaluated, Mode, Warning};
 use crate::limits::LimitExceeded;
 
@@ -33,4 +40,51 @@ impl Expr {
     pub fn evaluate(&self, cx: &EvalContext<'_>) -> Result<Evaluated, EvalError> {
         self.0.run(cx, Mode::Juel)
     }
+}
+
+/// Why a JUEL expression has no translation, and where: the first reason in the
+/// source.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct Untranslated {
+    pub reason: Reason,
+    /// Byte range of the construct in the JUEL source.
+    pub span: Range<usize>,
+    pub message: String,
+}
+
+impl Untranslated {
+    fn new(reason: Reason, span: Range<usize>, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            span,
+            message: message.into(),
+        }
+    }
+}
+
+/// What ADR-0039 does not translate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Reason {
+    /// Camunda 7 rejects the expression too.
+    Syntax,
+    /// The source or the FEEL text is too long or nested too deeply.
+    Limit,
+    /// `payments.charge(order)`
+    MethodCall,
+    /// `execution`, `task` and other names that are no variables.
+    EngineObject,
+    /// Every function except `now()`.
+    Function,
+    /// `%` and `mod`
+    Remainder,
+    /// `list[i]`
+    ComputedIndex,
+    /// A name with `$`, or one that is a keyword in FEEL.
+    Name,
+    /// `a + b`, where FEEL could join two strings.
+    Addition,
+    /// A number that JUEL cannot hold.
+    Number,
 }

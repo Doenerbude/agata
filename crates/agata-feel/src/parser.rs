@@ -75,7 +75,7 @@ pub fn compile(source: &str, names: &Names, limits: &Limits) -> Result<Expr, Com
 }
 
 /// Words that cannot be used as a variable name without backquotes.
-const RESERVED: &[&str] = &[
+pub(crate) const RESERVED: &[&str] = &[
     "if",
     "then",
     "else",
