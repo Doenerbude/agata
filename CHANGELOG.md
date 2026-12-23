@@ -45,6 +45,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- `CLAUDE.md` names the current status: M4 is in progress (#132).
 - The README says that Agata is an independent project and not connected to Camunda or Operaton (#128).
 - Each path that waits at a parallel join counts the length of the ID of its sequence flow, and at least 64 bytes, towards the 64 MiB that a command may write (ADR-0059, #110).
 - A new guiding principle (P8): Agata keeps the behavior of Camunda 7 that existing models and workers depend on, and otherwise looks for the better solution. `/autorun` has a checklist for developers and reviewers, checks the machine and its scripts at the start, and decides technical details itself and reports them (ADR-0044, #124).
