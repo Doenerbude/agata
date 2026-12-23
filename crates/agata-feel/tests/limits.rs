@@ -3,7 +3,7 @@
 
 use agata_feel::{
     CompileErrorKind, Context, DefaultZone, EvalContext, Expr, LimitExceeded, Limits, List, Names,
-    Now, Time, Value, WarningKind, compile,
+    Now, Time, Value, WarningKind, compile, compile_within,
 };
 
 /// A fixed time: the start of 1970 UTC.
@@ -397,6 +397,22 @@ fn work_limit_counts_the_names_of_the_caller() {
     let source = vec!["a b7"; 100].join(" + ");
     let error = compile(&source, &names, &limits).unwrap_err();
     assert_eq!(error.kind, CompileErrorKind::Limit);
+}
+
+/// Several expressions can share a budget, also those with mistakes.
+#[test]
+fn the_work_for_names_can_be_shared() {
+    let names = Names::new(["a b"]);
+    let mut left = 10;
+    let mut run = |source| {
+        let result = compile_within(source, &names, &Limits::default(), &mut left);
+        (result.is_ok(), left)
+    };
+    assert_eq!(run("a b"), (true, 7));
+    assert_eq!(run("c"), (true, 7));
+    assert_eq!(run("a b +"), (false, 4));
+    assert_eq!(run("a b + a b"), (false, 1));
+    assert_eq!(run("c"), (true, 1));
 }
 
 /// A lookup among 5 keys takes up to 3 halvings and so 4 comparisons.

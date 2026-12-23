@@ -39,9 +39,11 @@ A deployed process can run for years, while the parser and the translation from 
 
 ### Details from the implementation (#111; decided during the implementation, reported to the owner in the pull request of #111)
 
-- Versions are given out under an advisory lock of PostgreSQL that belongs to the transaction and to the schema. It has two keys, so it never meets the lock of the migrations. Only one deployment of a node at a time is compiled and stored, so waiting ones hold no connection. Between nodes, PostgreSQL keeps the order. Waiting ends after 10 s.
+- Versions are given out under an advisory lock of PostgreSQL that belongs to the transaction and to the schema. It has two keys, so it never meets the lock of the migrations. Only one deployment of a node at a time is compiled and stored, so waiting ones hold no connection. Four can wait on a node, because their files are in memory. Between nodes, PostgreSQL keeps the order. Waiting ends after 10 s.
 - The cache drops the least recently used definition first. An error is not kept, and a load goes on if its caller gives up. At most two definitions are read at once.
+- A deployment refuses a process whose compiled form needs more than 16 MiB of memory. A cache is never smaller than that, so no deployed definition is loaded again for each use. One that is stored all the same is used, but not kept.
 - All compiled processes of one deployment have at most 64 MiB together, like a single one.
+- The FEEL and JUEL text of a definition, with its translations, has at most 8 MiB. Storing and loading check this. It is no setting and can only grow, so all nodes load the same definitions. The configured limit for a deployment still does not apply when a definition is loaded, and it cannot be higher than 8 MiB.
 
 ## Consequences
 

@@ -26,6 +26,7 @@ The `ExprOptions` caps apply to one process. A caller that compiles several proc
 - The limits are deterministic, like those of ADR-0037.
 - A process with more than 1 MiB of FEEL cannot be deployed with the defaults.
 - The DMN milestone, which fills the set of known names, has to check that the name limit suits large models.
+- *(Note of 2026-12-23, #111; decided during the implementation, reported to the owner in the pull request of #111.)* A deployment is such a caller: all its files share the 1 MiB of source. They also share a new limit for the work to resolve names, `ExprOptions::max_total_name_work` (64 MiB), next to the one for each expression. Once one of the two is used up, there is one error and nothing more is compiled.
 
 ## Alternatives considered
 

@@ -26,6 +26,16 @@ pub fn body(key: &str, assignee: &str) -> String {
     )
 }
 
+/// [`body`] and tasks with `size` bytes of expressions. They need far more memory
+/// than their text: 900,000 bytes are above the limit for one definition.
+pub fn large(key: &str, size: usize) -> String {
+    const LENGTH: usize = 50_000;
+    let list = "1,".repeat(LENGTH / 2 - 1);
+    let tasks = (0..size / LENGTH)
+        .map(|n| format!(r#"<bpmn:userTask id="L{n}_{key}" camunda:assignee="=[{list}1]"/>"#));
+    body(key, "${user}") + &tasks.collect::<String>()
+}
+
 pub fn simple(key: &str) -> String {
     document(&[(key, &body(key, "${user}"))])
 }

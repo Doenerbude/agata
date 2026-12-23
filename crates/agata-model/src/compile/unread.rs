@@ -5,18 +5,28 @@
 use roxmltree::{Document, Node};
 
 use super::Sink;
-use super::content::is_bpmn;
+use super::content::{Open, is_bpmn};
 use super::extensions::is_known_extension;
 use super::process::is_skipped_process;
-use crate::diagnostics::{Code, quote};
+use crate::diagnostics::{Code, Severity, quote};
 use crate::ext::VendorNs;
 use crate::ns;
+
+/// What is known about an open element.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    /// The ID of the nearest BPMN element that has one.
+    id: Option<&'a str>,
+    /// Whether it is in something that was refused, or is refused itself.
+    refused: bool,
+}
 
 /// Searches the document, but not the processes that are not executable.
 /// Everything else has to be compiled before.
 pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
     let root = doc.root_element();
     let mut skip_to = 0;
+    let mut open = Open::new();
     for node in doc.descendants().filter(|n| n.is_element()) {
         if node.range().start < skip_to {
             continue;
@@ -25,7 +35,17 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
             skip_to = node.range().end;
             continue;
         }
-        activiti_attributes(node, sink);
+        let outer = open.parent(node).unwrap_or(Place {
+            id: None,
+            refused: false,
+        });
+        let own = is_in(node, ns::BPMN).then(|| node.attribute("id"));
+        let place = Place {
+            id: own.flatten().or(outer.id),
+            refused: outer.refused || sink.is_unsupported(node.range().start),
+        };
+        open.enter(node, place);
+        activiti_attributes(node, place.id, sink);
         let Some(parent) = node.parent_element() else {
             continue;
         };
@@ -50,12 +70,9 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
                     // `properties` are data for other tools.
                     && (sink.is_read(parent) || node.tag_name().name() == "properties"))
         };
-        // Not again if it is in something that was refused.
-        if !candidate
-            || node
-                .ancestors()
-                .any(|n| sink.is_unsupported(n.range().start))
-        {
+        // Not again if it was refused, and no work for a message that is dropped.
+        let at = node.range().start;
+        if !candidate || place.refused || sink.drop_if_full(Severity::Warning, at) {
             continue;
         }
         let name = quote(node.tag_name().name());
@@ -77,23 +94,24 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
                 format!("<{name}> is unknown and is ignored"),
             )
         };
-        sink.warning(code, message, owner(parent), node.range().start);
+        sink.warning(code, message, outer.id, at);
     }
 }
 
-fn activiti_attributes(node: Node<'_, '_>, sink: &mut Sink) {
+fn activiti_attributes(node: Node<'_, '_>, id: Option<&str>, sink: &mut Sink) {
     // The attributes of an ignored element say nothing new.
     if node.tag_name().namespace() == Some(ns::ACTIVITI) {
         return;
     }
     for attribute in node.attributes() {
-        if attribute.namespace() == Some(ns::ACTIVITI) {
+        let at = attribute.range().start;
+        if attribute.namespace() == Some(ns::ACTIVITI) && !sink.drop_if_full(Severity::Warning, at)
+        {
             let name = quote(attribute.name());
             let message = format!(
                 "attribute '{name}' of the namespace activiti: is not read and is ignored; use camunda:"
             );
-            let at = attribute.range().start;
-            sink.warning(Code::IgnoredExtension, message, owner(node), at);
+            sink.warning(Code::IgnoredExtension, message, id, at);
         }
     }
 }
@@ -102,9 +120,6 @@ fn is_other_process(node: Node<'_, '_>) -> bool {
     node.tag_name().name() == "process" && !is_bpmn(node, "process")
 }
 
-/// The ID of the nearest BPMN element that has one.
-fn owner<'a>(node: Node<'a, '_>) -> Option<&'a str> {
-    node.ancestors()
-        .filter(|n| n.tag_name().namespace() == Some(ns::BPMN))
-        .find_map(|n| n.attribute("id"))
+fn is_in(node: Node<'_, '_>, namespace: &str) -> bool {
+    node.tag_name().namespace() == Some(namespace)
 }

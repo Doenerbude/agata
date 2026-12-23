@@ -43,7 +43,7 @@ You need Rust 1.94 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
    cargo run --bin agata
    ```
 
-   It is ready when it logs `agata listening`.
+   It is ready when it logs `agata listening`. If you use a PostgreSQL server of your own, give Agata a database of its own: other users of the same database could block its advisory locks.
 
 2. Start the UI in a **second terminal**:
 

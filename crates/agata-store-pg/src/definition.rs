@@ -32,21 +32,27 @@ pub async fn lock_deployments(
         .bind(format!("{limit}ms"))
         .execute(&mut *connection)
         .await?;
-    let locked =
-        sqlx::query("SELECT pg_advisory_xact_lock($1, current_schema()::regnamespace::oid::int4)")
-            .bind(DEPLOYMENTS)
-            .execute(connection)
-            .await;
+    // The limit is for the lock alone: the next statements run without it.
+    let locked = sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, current_schema()::regnamespace::oid::int4),
+                set_config('lock_timeout', '0', true)",
+    )
+    .bind(DEPLOYMENTS)
+    .execute(connection)
+    .await;
     match locked {
         Ok(_) => Ok(true),
-        // `lock_not_available`, or `query_canceled` if `statement_timeout` is shorter.
-        Err(sqlx::Error::Database(error))
-            if matches!(error.code().as_deref(), Some("55P03" | "57014")) =>
-        {
-            Ok(false)
-        }
+        Err(error) if is_timeout(&error) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `lock_timeout` or `statement_timeout` has ended a statement, or
+/// somebody has canceled it. It has changed nothing.
+pub fn is_timeout(error: &sqlx::Error) -> bool {
+    // `lock_not_available` and `query_canceled`
+    let code = error.as_database_error().and_then(|error| error.code());
+    matches!(code.as_deref(), Some("55P03" | "57014"))
 }
 
 /// A deployment with everything that belongs to it.

@@ -2,7 +2,7 @@
 //! ADR-0063).
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,10 +20,15 @@ use crate::expr::ExprOptions;
 /// The default limit of the cache, as [`Definition::memory`] estimates it.
 pub const MAX_CACHED_MEMORY: usize = 64 * 1024 * 1024;
 
+/// The most memory of a definition that can be deployed, as
+/// [`Definition::memory`] estimates it. Every cache has room for one, so none is
+/// loaded again for each use.
+pub const MAX_DEFINITION_MEMORY: usize = 16 * 1024 * 1024;
+
 /// How many definitions are read at once: a large one needs a lot of memory.
 const LOADS: usize = 2;
 
-/// How long the database may take for one definition.
+/// How long a definition may wait for others, and then for the database.
 const LOAD_LIMIT: Duration = Duration::from_secs(30);
 
 /// How many definitions the log remembers, so that it names each only once.
@@ -41,7 +46,9 @@ pub struct Definitions {
 
 /// Why a definition cannot be used. Nothing of this is kept: the next call tries
 /// again. Other definitions are not affected.
-#[derive(Debug, Clone, thiserror::Error)]
+///
+/// The messages have no text of the stored definition.
+#[derive(Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum LoadError {
     #[error("there is no process definition {0}")]
@@ -51,14 +58,23 @@ pub enum LoadError {
     Tenant(Uuid),
     /// It is damaged, or this node cannot read it: [`DecodeError::Format`] and
     /// [`DecodeError::TimeZone`] can be different on another node.
-    #[error("the process definition {id} cannot be loaded: {cause}")]
+    #[error("the process definition {id} cannot be loaded: {}", without_values(.cause))]
     Unusable { id: Uuid, cause: Arc<DecodeError> },
-    #[error("the database did not send the process definition in time")]
+    /// The database was too slow, or other definitions that are being loaded.
+    #[error("the process definition was not loaded in time")]
     Timeout,
     #[error("loading the process definition has ended without a result")]
     Lost,
     #[error("the process definition could not be read: {0}")]
     Db(Arc<sqlx::Error>),
+}
+
+/// Only the message: the details can have text of the document or values of a
+/// row.
+impl fmt::Debug for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LoadError({self})")
+    }
 }
 
 /// One version of a process.
@@ -70,11 +86,11 @@ pub struct DefinitionVersion {
 
 impl Definitions {
     /// `options` are those of this node, see [`Definition::decode`]. `max_memory`
-    /// limits what is kept, not the definitions that are in use. By default,
-    /// [`MAX_CACHED_MEMORY`].
+    /// limits what is kept, not the definitions that are in use. The usual value
+    /// is [`MAX_CACHED_MEMORY`], and the smallest one [`MAX_DEFINITION_MEMORY`].
     pub fn new(pool: Pool, options: ExprOptions, max_memory: usize) -> Self {
         Self {
-            cache: Arc::new(Cache::new(max_memory)),
+            cache: Arc::new(Cache::new(max_memory.max(MAX_DEFINITION_MEMORY))),
             source: Source {
                 pool,
                 options: Arc::new(options),
@@ -128,8 +144,10 @@ struct Source {
 
 impl Source {
     async fn load(self, id: Uuid) -> Result<(Definition, usize), LoadError> {
-        let Ok(_turn) = self.loads.acquire().await else {
-            return Err(LoadError::Lost);
+        let _turn = match tokio::time::timeout(LOAD_LIMIT, self.loads.acquire()).await {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(_)) => return Err(LoadError::Lost),
+            Err(_) => return Err(LoadError::Timeout),
         };
         let row = match tokio::time::timeout(LOAD_LIMIT, self.row(id)).await {
             Ok(Ok(Some(row))) => row,
@@ -138,6 +156,10 @@ impl Source {
             Err(_) => return Err(LoadError::Timeout),
         };
         if row.has_tenant {
+            if self.is_new(id) {
+                let (key, version) = (quote(&row.key), row.version);
+                tracing::error!(definition = %id, key, version, "a process definition belongs to a tenant and is not loaded");
+            }
             return Err(LoadError::Tenant(id));
         }
         let rows::Stored {

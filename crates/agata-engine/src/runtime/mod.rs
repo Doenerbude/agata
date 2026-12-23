@@ -10,7 +10,9 @@ mod definitions;
 mod deployment;
 mod instance;
 
-pub use definitions::{DefinitionVersion, Definitions, LoadError, MAX_CACHED_MEMORY};
+pub use definitions::{
+    DefinitionVersion, Definitions, LoadError, MAX_CACHED_MEMORY, MAX_DEFINITION_MEMORY,
+};
 pub use deployment::{
     DeployError, Deployed, DeployedDefinition, DeploymentOptions, Deployments, FileDiagnostics,
     ModelFile, NewDeployment,
