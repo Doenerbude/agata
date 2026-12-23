@@ -27,6 +27,7 @@ use crate::eval::{self, EvalContext, Evaluated, Mode, Warning};
 use crate::limits::{LimitExceeded, Limits};
 use crate::names::Names;
 use crate::parser::{CompileErrorKind, compile};
+use crate::steps::StepBudget;
 
 /// A JUEL expression as FEEL.
 #[derive(Debug, Clone)]
@@ -101,7 +102,17 @@ impl Expr {
     /// Evaluates the expression. The only warnings are about keys and positions
     /// that do not exist, which give `null` in JUEL too.
     pub fn evaluate(&self, cx: &EvalContext<'_>) -> Result<Evaluated, EvalError> {
-        self.0.run(cx, Mode::Juel)
+        self.evaluate_within(cx, &mut StepBudget::new(cx.limits.max_steps))
+    }
+
+    /// [`Self::evaluate`] with a budget that several evaluations share, as in
+    /// [`crate::Expr::evaluate_within`].
+    pub fn evaluate_within(
+        &self,
+        cx: &EvalContext<'_>,
+        budget: &mut StepBudget,
+    ) -> Result<Evaluated, EvalError> {
+        self.0.run(cx, Mode::Juel, budget)
     }
 }
 

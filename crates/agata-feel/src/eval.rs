@@ -16,7 +16,7 @@ use crate::limits::{LimitExceeded, Limits};
 use crate::loops::Cursor;
 use crate::number::Number;
 use crate::quote::quote_name;
-use crate::steps::{Answer, NoAnswer, Steps, both};
+use crate::steps::{Answer, NoAnswer, StepBudget, Steps, both};
 use crate::temporal::{self, Now};
 use crate::value::{BASE_WEIGHT, Bound, Context, List, Range, Value};
 
@@ -70,6 +70,14 @@ pub struct Evaluated {
     pub value: Value,
     /// Why parts of the expression became `null`, in evaluation order.
     pub warnings: Vec<Warning>,
+    /// The first unknown variable that the evaluation read, also if its warning
+    /// was dropped. A part that is skipped reads nothing.
+    ///
+    /// Not reported is a name that may be a missing key of an element: inside a
+    /// filter, at any depth, that looks at a context or at `null`, or whose
+    /// list is empty (ADR-0060 point 3). A key in a path, as in `order.totl`,
+    /// is no variable. An expression from JUEL fails instead.
+    pub unknown_variable: Option<Warning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,32 +114,61 @@ impl Expr {
     }
 
     /// Evaluates the expression.
+    ///
+    /// # Errors
+    ///
+    /// Only if one of the [`Limits`] is exceeded.
     pub fn evaluate(&self, cx: &EvalContext<'_>) -> Result<Evaluated, LimitExceeded> {
-        match self.run(cx, Mode::Feel) {
+        self.evaluate_within(cx, &mut StepBudget::new(cx.limits.max_steps))
+    }
+
+    /// [`Self::evaluate`] with a budget that several evaluations share. The
+    /// steps that this one takes are charged also if it fails.
+    ///
+    /// # Errors
+    ///
+    /// Also [`LimitExceeded::Budget`], if the budget ends before
+    /// [`Limits::max_steps`].
+    pub fn evaluate_within(
+        &self,
+        cx: &EvalContext<'_>,
+        budget: &mut StepBudget,
+    ) -> Result<Evaluated, LimitExceeded> {
+        match self.run(cx, Mode::Feel, budget) {
             Ok(result) => Ok(result),
             Err(EvalError::Limit(limit)) => Err(limit),
             // Only JUEL mode fails this way. In FEEL it is `null`.
             Err(EvalError::Failed(why)) => Ok(Evaluated {
                 value: Value::Null,
                 warnings: vec![*why],
+                unknown_variable: None,
             }),
         }
     }
 
-    pub(crate) fn run(&self, cx: &EvalContext<'_>, mode: Mode) -> Result<Evaluated, EvalError> {
-        let mut evaluator = Evaluator {
-            cx: *cx,
-            steps: Steps::new(cx.limits.max_steps),
-            scopes: Vec::new(),
-            partial: "partial".into(),
-            warnings: Vec::new(),
-            muted: false,
-            juel: mode == Mode::Juel,
-        };
-        let value = evaluator.eval(&self.root)?;
-        Ok(Evaluated {
-            value,
-            warnings: evaluator.warnings,
+    pub(crate) fn run(
+        &self,
+        cx: &EvalContext<'_>,
+        mode: Mode,
+        budget: &mut StepBudget,
+    ) -> Result<Evaluated, EvalError> {
+        budget.run(cx.limits.max_steps, |steps| {
+            let mut evaluator = Evaluator {
+                cx: *cx,
+                steps,
+                scopes: Vec::new(),
+                partial: "partial".into(),
+                warnings: Vec::new(),
+                unknown_variable: None,
+                in_empty_list: false,
+                juel: mode == Mode::Juel,
+            };
+            let value = evaluator.eval(&self.root)?;
+            Ok(Evaluated {
+                value,
+                warnings: evaluator.warnings,
+                unknown_variable: evaluator.unknown_variable,
+            })
         })
     }
 }
@@ -169,14 +206,17 @@ fn power_steps(exponent: &Number) -> usize {
 
 struct Evaluator<'a> {
     cx: EvalContext<'a>,
-    steps: Steps,
+    steps: &'a mut Steps,
     /// Innermost last.
     scopes: Vec<Scope>,
     /// The name under which a `for` body sees the results so far.
     partial: Arc<str>,
     warnings: Vec<Warning>,
-    /// Warnings are neither built nor kept.
-    muted: bool,
+    /// [`Evaluated::unknown_variable`]
+    unknown_variable: Option<Warning>,
+    /// Inside a filter over an empty list. A name may be a key that its
+    /// elements would have, so warnings are neither built nor kept.
+    in_empty_list: bool,
     /// [`Mode::Juel`]
     juel: bool,
 }
@@ -226,7 +266,7 @@ impl Evaluator<'_> {
 
     /// Adds a warning. The message is only built if it is kept.
     fn warn(&mut self, node: &Node, kind: WarningKind, message: impl FnOnce() -> String) {
-        if self.muted {
+        if self.in_empty_list {
             return;
         }
         let (kind, message) = match self.warnings.len().cmp(&MAX_WARNINGS) {
@@ -329,7 +369,7 @@ impl Evaluator<'_> {
             }
             NodeKind::InstanceOf(value, wanted) => {
                 let value = self.eval(value)?;
-                Ok(wanted.holds(&value, &mut self.steps)?.into())
+                Ok(wanted.holds(&value, self.steps)?.into())
             }
             NodeKind::List(items) => {
                 let mut weight = 0;
@@ -566,7 +606,7 @@ impl Evaluator<'_> {
         let mut call = Call {
             now: self.cx.now,
             limits: self.cx.limits,
-            steps: &mut self.steps,
+            steps: self.steps,
             selects: false,
         };
         let result = function.apply(arguments, &mut call);
@@ -622,12 +662,28 @@ impl Evaluator<'_> {
         }
         self.steps.pay_lookup(name, self.cx.variables.count())?;
         let Some(value) = self.cx.variables.get(name) else {
-            return self.null(node, WarningKind::UnknownVariable, || {
-                format!("there is no variable `{}`", quote_name(name))
-            });
+            return self.unknown(node, name);
         };
         self.check_depth(&value)?;
         Ok(value)
+    }
+
+    /// A name that nothing defines: `null`, or an error in JUEL mode.
+    fn unknown(&mut self, node: &Node, name: &str) -> Eval {
+        let message = || format!("there is no variable `{}`", quote_name(name));
+        let kind = WarningKind::UnknownVariable;
+        if self.unknown_variable.is_none() && !self.may_be_a_key() {
+            self.unknown_variable = Some(warning(node, kind, message()));
+        }
+        self.null(node, kind, message)
+    }
+
+    /// Whether an unknown name may be a missing key, because an enclosing
+    /// filter looks at a context, at `null` or at no element (ADR-0060 point 3).
+    fn may_be_a_key(&self) -> bool {
+        let optional =
+            |scope: &Scope| matches!(scope, Scope::Element(Value::Context(_) | Value::Null));
+        self.in_empty_list || self.scopes.iter().any(optional)
     }
 
     /// `list.key` collects the key from every element, also in nested lists.
@@ -716,11 +772,10 @@ impl Evaluator<'_> {
             single => List::new([single.clone()]),
         };
         if list.items().is_empty() {
-            // Only a position has a meaning here. A condition would warn
-            // about the names of the elements.
-            let outer = std::mem::replace(&mut self.muted, true);
+            // Only a position has a meaning here.
+            let outer = std::mem::replace(&mut self.in_empty_list, true);
             let result = self.eval(filter);
-            self.muted = outer;
+            self.in_empty_list = outer;
             return Ok(match result? {
                 Value::Number(position) => self.at_position(filter, &list, &position),
                 _ => list.into(),

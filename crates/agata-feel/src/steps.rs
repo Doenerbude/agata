@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 
+use crate::juel::EvalError;
 use crate::limits::LimitExceeded;
 use crate::temporal;
 use crate::value::{Bound, Value};
@@ -15,6 +16,55 @@ const BYTES_PER_STEP: usize = 64;
 /// Keys that one step pays for in the search of a context. In a large one, each
 /// of them has to be fetched from memory.
 const COMPARISONS_PER_STEP: usize = 4;
+
+/// The evaluation steps that several evaluations may take together, such as
+/// those of one engine command (ADR-0059). [`Limits::max_steps`] still applies
+/// to each of them.
+///
+/// [`Limits::max_steps`]: crate::Limits::max_steps
+#[derive(Debug)]
+pub struct StepBudget(u64);
+
+impl StepBudget {
+    pub fn new(steps: u64) -> Self {
+        Self(steps)
+    }
+
+    /// The steps that are left.
+    pub fn left(&self) -> u64 {
+        self.0
+    }
+
+    /// Takes the price of reading `text` once, one step per 64 bytes, for work
+    /// outside of an evaluation. Call it before the work.
+    ///
+    /// # Errors
+    ///
+    /// [`LimitExceeded::Budget`] if fewer steps are left.
+    pub fn pay_text(&mut self, text: &str) -> Result<(), LimitExceeded> {
+        let left = self.0.checked_sub((text.len() / BYTES_PER_STEP) as u64);
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(LimitExceeded::Budget)
+    }
+
+    /// Runs an evaluation with at most `max` steps and takes what it used.
+    pub(crate) fn run<T>(
+        &mut self,
+        max: u64,
+        evaluation: impl FnOnce(&mut Steps) -> Result<T, EvalError>,
+    ) -> Result<T, EvalError> {
+        let granted = max.min(self.0);
+        let mut steps = Steps::new(granted);
+        let result = evaluation(&mut steps);
+        self.0 -= granted - steps.0;
+        match result {
+            Err(EvalError::Limit(LimitExceeded::Steps)) if granted < max => {
+                Err(LimitExceeded::Budget.into())
+            }
+            result => result,
+        }
+    }
+}
 
 type Other = fn(&Value, &Value) -> Answer;
 
@@ -28,11 +78,10 @@ impl Steps {
 
     /// Takes `steps` from those that are left.
     pub(crate) fn pay(&mut self, steps: usize) -> Result<(), LimitExceeded> {
-        self.0 = self
-            .0
-            .checked_sub(steps as u64)
-            .ok_or(LimitExceeded::Steps)?;
-        Ok(())
+        let left = self.0.checked_sub(steps as u64);
+        // Who reaches the limit has used all of it.
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(LimitExceeded::Steps)
     }
 
     pub(crate) fn pay_name(&mut self, name: &str) -> Result<(), LimitExceeded> {

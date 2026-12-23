@@ -7,6 +7,8 @@
 //! reading has no size limit, as input variables do not count in ADR-0037.
 
 use std::collections::HashSet;
+use std::fmt;
+use std::sync::Arc;
 
 use agata_feel::{
     Context, Date, DateTime, LimitExceeded, Limits, List, Number, TemporalError, Value,
@@ -20,13 +22,13 @@ use crate::expr::ExprOptions;
 /// [`to_value`](Self::to_value), not here. A decoder of untrusted input must
 /// limit the depth of what it builds: dropping and comparing are recursive.
 ///
-/// `Debug` prints the contents. Do not log values of this type once variables
-/// can be sensitive (VAR-5).
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` shows only the type, because a variable can be sensitive (VAR-5).
+#[derive(Clone, PartialEq)]
 pub enum VariableValue {
     Null,
     Bool(bool),
-    String(String),
+    /// Shared with the FEEL value.
+    String(Arc<str>),
     /// A `number` that fits `i64`.
     Integer(i64),
     /// Any other `number`: an `f64`, meant as its shortest decimal text.
@@ -77,6 +79,12 @@ const MAX_DECIMAL_LEN: usize = 6200;
 /// The size of a value without its contents, as in `agata-feel`.
 const BASE_SIZE: usize = 16;
 
+impl fmt::Debug for VariableValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VariableValue({})", self.type_tag())
+    }
+}
+
 impl VariableValue {
     /// The type tag of architecture §3.4.
     pub fn type_tag(&self) -> &'static str {
@@ -117,6 +125,48 @@ impl VariableValue {
     }
 }
 
+/// A process variable that expressions can read again and again: it is converted
+/// once, and reading or cloning it copies nothing (ADR-0059).
+///
+/// `Debug` shows only the type, as for [`VariableValue`]. That of
+/// [`value`](Self::value) shows everything.
+#[derive(Clone, PartialEq)]
+pub struct Variable {
+    stored: Arc<VariableValue>,
+    value: Value,
+}
+
+impl fmt::Debug for Variable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Variable({})", self.stored.type_tag())
+    }
+}
+
+impl Variable {
+    /// Checks and converts the stored value, see [`VariableValue::to_value`].
+    ///
+    /// # Errors
+    ///
+    /// As [`VariableValue::to_value`].
+    pub fn new(
+        stored: impl Into<Arc<VariableValue>>,
+        limits: &Limits,
+    ) -> Result<Self, VariableError> {
+        let stored = stored.into();
+        let value = stored.to_value(limits)?;
+        Ok(Self { stored, value })
+    }
+
+    pub fn stored(&self) -> &Arc<VariableValue> {
+        &self.stored
+    }
+
+    /// What an implementation of [`agata_feel::Variables`] clones and returns.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
 /// The room that is left for one stored value. It is charged before anything
 /// is copied, and shared parts count every time.
 struct Writer {
@@ -137,9 +187,13 @@ impl Writer {
         self.charge(BASE_SIZE)
     }
 
-    fn text(&mut self, text: &str) -> Result<String, VariableError> {
+    fn check(&mut self, text: &str) -> Result<(), VariableError> {
         self.charge(text.len())?;
-        check_text(text)?;
+        check_text(text)
+    }
+
+    fn text(&mut self, text: &str) -> Result<String, VariableError> {
+        self.check(text)?;
         Ok(text.to_owned())
     }
 
@@ -156,7 +210,10 @@ impl Writer {
         Ok(match value {
             Value::Null => V::Null,
             Value::Boolean(value) => V::Bool(*value),
-            Value::String(text) => V::String(self.text(text)?),
+            Value::String(text) => {
+                self.check(text)?;
+                V::String(text.clone())
+            }
             Value::Number(number) => self.number(number)?,
             Value::Date(date) => V::Date(self.text(&date.to_string())?),
             Value::DateTime(date_time) => {
@@ -167,10 +224,14 @@ impl Writer {
             }
             Value::Time(time) => {
                 let text = time.to_iso8601().ok_or(VariableError::TimeWithZone)?;
-                V::String(self.text(&text)?)
+                V::String(self.text(&text)?.into())
             }
-            Value::DaysTimeDuration(duration) => V::String(self.text(&duration.to_string())?),
-            Value::YearsMonthsDuration(duration) => V::String(self.text(&duration.to_string())?),
+            Value::DaysTimeDuration(duration) => {
+                V::String(self.text(&duration.to_string())?.into())
+            }
+            Value::YearsMonthsDuration(duration) => {
+                V::String(self.text(&duration.to_string())?.into())
+            }
             Value::List(list) => {
                 let depth = deeper(depth)?;
                 let mut items = Vec::new();
@@ -217,7 +278,7 @@ fn read(variable: &VariableValue, depth: u32) -> Result<Value, VariableError> {
         V::Bool(value) => Value::Boolean(*value),
         V::String(text) => {
             check_text(text)?;
-            text.as_str().into()
+            Value::String(text.clone())
         }
         V::Integer(integer) => (*integer).into(),
         V::Double(double) => {
