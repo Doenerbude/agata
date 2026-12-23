@@ -11,6 +11,7 @@
 //! ```
 
 pub mod clock;
+pub mod core;
 pub mod expr;
 pub mod id;
 pub mod variable;

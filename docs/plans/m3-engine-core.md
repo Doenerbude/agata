@@ -110,6 +110,17 @@ Tests:
 - the same input gives the same result twice
 - a DMN decision is refused with its element
 
+Built in #82:
+- `Command::Start` takes the state `InstanceState::new(id)`; the caller chooses the ID of the instance. When the instance ends, the state is the same as before the start, and `HistoryEvent::InstanceEnded` is the last step.
+- An ended instance looks like one that has not started, so the ID of an instance is never used again after `HistoryEvent::InstanceEnded`.
+- `Definition::new(process, &ExprOptions)` compiles the expressions itself and keeps the options, so neither can belong to another process. It returns the warnings, or all diagnostics with the error. The limits for a whole document (ADR-0046) are checked by `compile_processes` at the deployment (M4); each process of a document that passes also passes alone.
+- The business key and the start user are checked like the names of variables. An empty or blank business key is kept, as in Camunda 7; one with a line break or an invisible character is an error, unlike there. `Debug` shows neither.
+- `Changes` holds at most one change per row, by the ID of the element instance and by scope and name. An instance that starts and ends in one command changes no row.
+- The clock is read once per command. That time is `Outcome::at` and the clock of the one `Evaluation`.
+- An element chooses its flows when it is left. Paths that have not started are kept as one list per element, borrowed from the model if all flows are chosen. Otherwise a loop over an element with thousands of flows would fill the memory below the limit for elements. Feature 3 returns the chosen flows from `choose_flows` as a list of their own; all these lists together hold at most 10,000 flows.
+- Bytes written: every row and every step counts at least 64 bytes. A variable counts twice, for its row and for its history. Deleting counts nothing.
+- What a later feature brings is `Cause::NotSupported`, when the path reaches it.
+
 ### Feature 3: conditions (ENG-4, ENG-12)
 
 Exclusive gateway, conditional flows, default flows.
@@ -138,6 +149,7 @@ Tests:
 - a condition after the task reads a local variable of the worker; it is gone afterwards
 - a topic that uses an input of its task
 - completing an unknown, finished or wrong kind of element instance
+- every command but `Start` fails with `Cause::NotRunning` for an instance that has not started or has ended, so that only a running instance can end
 - a condition after the task fails: the task is still there
 - an invalid topic, assignee or date
 - the limits for waiting elements and for bytes written, with many tasks that have many candidates

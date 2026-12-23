@@ -17,6 +17,13 @@ impl Clock for SystemClock {
     }
 }
 
+/// A time that stands still, such as that of one command (ADR-0056 point 5).
+impl Clock for Timestamp {
+    fn now(&self) -> Timestamp {
+        *self
+    }
+}
+
 /// A clock that only moves when told to.
 #[derive(Debug)]
 pub struct ManualClock(Mutex<Timestamp>);
