@@ -617,6 +617,7 @@ fn cancel_needs_no_room() {
         max_elements: 0,
         max_written: 0,
         max_waiting: 0,
+        max_instance_variables: 0,
     };
     let state = instance.last.state.clone();
     let outcome = run_with(&instance.definition, state, Command::Cancel, &limits);

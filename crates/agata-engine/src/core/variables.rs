@@ -3,18 +3,19 @@
 //!
 //! A chain of scopes has the innermost one first and the process instance last.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use agata_feel::{Value, Warning};
 use agata_model::expr::ExprId;
 use agata_model::identifier;
-use agata_model::model::{Behavior, BusinessRule, Element, IoParam, MappingValue};
+use agata_model::model::{Behavior, BusinessRule, Element, ElementIdx, IoParam, MappingValue};
 use uuid::Uuid;
 
 use super::changes::{HistoryEvent, RowChange};
 use super::execute::{Cause, Run, warnings_size};
 use crate::expr::{ExprError, MapKeyError};
-use crate::variable::{Variable, VariableError, VariableValue, Writer, deeper};
+use crate::variable::{Variable, VariableError, VariableValue, Writer, deeper, max_depth};
 
 /// Which parameters of an element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,100 @@ impl Parameter<'_> {
     }
 }
 
+/// The bytes of all variables of the instance while a command runs, see
+/// [`max_instance_variables`](super::CommandLimits::max_instance_variables).
+pub(super) struct VariablesSize {
+    now: usize,
+    /// The limit, or what the instance had before the command if that is more.
+    most: usize,
+    /// By scope and name, what the command has changed. As the instance had at
+    /// most `most` before, one of them has grown if `now` is more.
+    changed: BTreeMap<(Uuid, String), Changed>,
+    /// How often a variable has changed.
+    changes: usize,
+}
+
+struct Changed {
+    /// The bytes before the command.
+    before: usize,
+    now: usize,
+    /// The number of its last change.
+    last: usize,
+    /// The element that has set the variable last.
+    element: Option<ElementIdx>,
+}
+
+impl VariablesSize {
+    pub(super) fn new(now: usize, max: usize) -> Self {
+        Self {
+            now,
+            most: max.max(now),
+            changed: BTreeMap::new(),
+            changes: 0,
+        }
+    }
+
+    /// A variable has `new` instead of `old` bytes; 0 if there is none.
+    fn replace(
+        &mut self,
+        key: &(Uuid, String),
+        old: usize,
+        new: usize,
+        element: Option<ElementIdx>,
+    ) {
+        self.now = self.now.saturating_sub(old).saturating_add(new);
+        self.changes += 1;
+        if let Some(changed) = self.changed.get_mut(key) {
+            changed.now = new;
+            changed.last = self.changes;
+            changed.element = element;
+            // Of a scope that came and went.
+            if changed.before == 0 && new == 0 {
+                self.changed.remove(key);
+            }
+        } else if old != new {
+            let changed = Changed {
+                before: old,
+                now: new,
+                last: self.changes,
+                element,
+            };
+            self.changed.insert(key.clone(), changed);
+        }
+    }
+
+    /// The instance has ended.
+    pub(super) fn clear(&mut self) {
+        self.now = 0;
+        self.changed.clear();
+    }
+
+    /// The variable that has grown most, the last one of several, and the element
+    /// that has set it, if the instance has more than it may.
+    fn exceeded_by(&self) -> Option<(&str, Option<ElementIdx>)> {
+        if self.now <= self.most {
+            return None;
+        }
+        let grown = |c: &Changed| (c.now.saturating_sub(c.before), c.last);
+        let most = self.changed.iter().max_by_key(|(_, c)| grown(c));
+        most.map(|((_, name), changed)| (name.as_str(), changed.element))
+    }
+}
+
 impl Run<'_> {
+    /// Fails if the command has made the variables larger than they may be. Only
+    /// the end counts, so variables of a task that has ended do not.
+    pub(super) fn check_size(&mut self) -> Result<(), Cause> {
+        let Some((variable, element)) = self.size.exceeded_by() else {
+            return Ok(());
+        };
+        self.current = element;
+        Err(Cause::TooManyVariables {
+            variable: variable.to_owned(),
+            max: self.ctx.limits.max_instance_variables,
+        })
+    }
+
     /// The scopes of the element instance `id`: it has one of its own if it is a
     /// user or external task or has parameters (ADR-0058 point 1).
     pub(super) fn scopes(&self, element: &Element, id: Uuid) -> Vec<Uuid> {
@@ -140,18 +234,19 @@ impl Run<'_> {
     ) -> Result<(), Cause> {
         let options = self.definition.options();
         identifier::check_exact(&name, options.max_identifier_len).map_err(Cause::VariableName)?;
-        let size = value.stored().size();
         let max = options.max_variable_size;
-        if size > max {
+        if value.size() > max {
             return Err(Cause::Variable {
                 name,
                 error: VariableError::TooLarge { max },
             });
         }
-        let written = value.stored().written().saturating_add(name.len());
+        let written = value.written(&name);
         self.charge(written)?;
         let key = (scope, name.clone());
         let earlier = self.state.variables.insert(key.clone(), value.clone());
+        let old = earlier.as_ref().map_or(0, |earlier| earlier.written(&name));
+        self.size.replace(&key, old, written, self.current);
         let change = match earlier {
             None => RowChange::Insert(value.clone()),
             Some(_) => RowChange::Update(value.clone()),
@@ -167,7 +262,10 @@ impl Run<'_> {
             && key.0 == scope
         {
             let key = key.clone();
-            self.state.variables.remove(&key);
+            if let Some(variable) = self.state.variables.remove(&key) {
+                let old = variable.written(&key.1);
+                self.size.replace(&key, old, 0, self.current);
+            }
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
     }
@@ -194,7 +292,7 @@ impl Run<'_> {
                     .saturating_sub(parameter.name.len().saturating_mul(2)),
             ),
         };
-        let stored = self.part(&mut target, &parameter.value, limits.max_value_depth)?;
+        let stored = self.part(&mut target, &parameter.value, max_depth(limits))?;
         Variable::new(stored, limits).map_err(|error| target.error(error))
     }
 

@@ -12,6 +12,7 @@ use agata_model::{CompiledProcess, Diagnostic, Severity};
 use crate::expr::{
     CompiledExpressions, ExprOptions, compile_expressions, heap_block, load_expressions,
 };
+use crate::variable::MAX_STORED_DEPTH;
 
 /// A process with its compiled expressions, checked once for all its instances.
 #[derive(Debug, Clone)]
@@ -39,6 +40,10 @@ pub enum DefinitionError {
     /// [`ExprOptions`].
     #[error("the process has expressions with mistakes")]
     Expressions(Vec<Diagnostic>),
+    /// [`MAX_STORED_DEPTH`] is the most: other nodes could not load such a
+    /// variable. Only for a new process; a deployed one still loads.
+    #[error("the limit max_value_depth is {0}, but at most {MAX_STORED_DEPTH} is possible")]
+    MaxValueDepth(u32),
     /// Not possible for a process that comes from the parser.
     #[error("the elements and flows of the process '{}' do not fit together", quote(.process))]
     Reference { process: String },
@@ -60,6 +65,7 @@ impl Definition {
         process: CompiledProcess,
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
+        check_depth(options)?;
         let start = check(&process)?;
         let (expressions, diagnostics) = compile_expressions(&process, options);
         if diagnostics.iter().any(|d| d.severity == Severity::Error) {
@@ -70,7 +76,8 @@ impl Definition {
     }
 
     /// A process that was deployed earlier, with the translation of each
-    /// expression from JUEL. Mistakes in expressions are only reported.
+    /// expression from JUEL. Mistakes in expressions are only reported, and a
+    /// `max_value_depth` that is too high counts as the highest possible one.
     pub(super) fn load(
         process: CompiledProcess,
         translations: &[Option<String>],
@@ -133,6 +140,13 @@ impl Definition {
     /// Whether an outgoing flow of the element has a condition.
     pub(super) fn has_conditions(&self, element: ElementIdx) -> bool {
         self.conditional.contains(&element)
+    }
+}
+
+fn check_depth(options: &ExprOptions) -> Result<(), DefinitionError> {
+    match options.limits.max_value_depth {
+        depth if depth > MAX_STORED_DEPTH => Err(DefinitionError::MaxValueDepth(depth)),
+        _ => Ok(()),
     }
 }
 

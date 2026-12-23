@@ -19,7 +19,7 @@ use super::joins::{Joins, Stuck, is_join};
 use super::paths::Paths;
 use super::state::{ElementInstance, InstanceState, Kind, hidden};
 use super::tasks::Field;
-use super::variables::{Direction, MappingError};
+use super::variables::{Direction, MappingError, VariablesSize};
 use crate::Clock;
 use crate::expr::{Condition, Evaluation, ExprError};
 use crate::variable::{MIN_WRITTEN, Variable, VariableError, VariableValue};
@@ -109,6 +109,10 @@ pub struct CommandLimits {
     /// by default. Each task and each async boundary is one, and each path that
     /// has arrived at a parallel join. The last path of a round does not wait.
     pub max_waiting: usize,
+    /// Bytes of all variables that the instance has when the command ends, each
+    /// counted as [`Variable::written`]; 32 MiB by default (ADR-0065). An
+    /// instance that is already above it must only not grow.
+    pub max_instance_variables: usize,
 }
 
 impl Default for CommandLimits {
@@ -117,6 +121,7 @@ impl Default for CommandLimits {
             max_elements: 10_000,
             max_written: 64 * 1024 * 1024,
             max_waiting: 10_000,
+            max_instance_variables: 32 * 1024 * 1024,
         }
     }
 }
@@ -172,6 +177,13 @@ pub enum Cause {
     /// The element is the one that the first path too many has reached.
     #[error("more than {max} paths of the process instance wait")]
     TooManyWaiting { max: usize },
+    /// The element is the one that has set the variable; `None` at the start.
+    #[error("with the variable '{}', all variables of the process instance are larger than {max} bytes", quote(.variable))]
+    TooManyVariables {
+        /// The one that has grown most in the command.
+        variable: String,
+        max: usize,
+    },
     /// Only `true` and `false` are answers. The default flow is not taken.
     #[error("the condition of the flow '{flow}' cannot be used: {error}")]
     Condition {
@@ -243,7 +255,8 @@ pub fn execute(
             Ok(())
         }
     };
-    match result.and_then(|()| run.follow_flows()) {
+    let result = result.and_then(|()| run.follow_flows());
+    match result.and_then(|stuck| run.check_size().map(|()| stuck)) {
         Ok(stuck) => Ok(Outcome {
             state: run.state,
             changes: run.changes,
@@ -278,6 +291,7 @@ pub(super) struct Run<'a> {
     written: usize,
     /// The paths that wait now, see [`CommandLimits::max_waiting`].
     pub(super) waiting: usize,
+    pub(super) size: VariablesSize,
     /// Whether [`cancel_all`](Self::cancel_all) has run.
     canceled: bool,
 }
@@ -292,6 +306,7 @@ impl<'a> Run<'a> {
     ) -> Self {
         let waiting = state.elements.values().map(ElementInstance::paths);
         let waiting = waiting.fold(0, usize::saturating_add);
+        let size = VariablesSize::new(state.variables_size(), ctx.limits.max_instance_variables);
         Self {
             definition,
             ctx,
@@ -305,6 +320,7 @@ impl<'a> Run<'a> {
             entered: 0,
             written: 0,
             waiting,
+            size,
             canceled: false,
         }
     }
@@ -559,6 +575,7 @@ impl<'a> Run<'a> {
     /// Only for an instance that runs.
     fn end_instance(&mut self) -> Result<(), Cause> {
         let ended = InstanceState::new(self.state.id);
+        self.size.clear();
         for key in std::mem::replace(&mut self.state, ended)
             .variables
             .into_keys()
