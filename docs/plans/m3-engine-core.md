@@ -232,6 +232,23 @@ Tests:
 - applying the changes gives the new state; a finished instance has no elements or variables left; no panic
 - the time for a three-step process is measured and written down (NFR-1)
 
+Built in #88:
+- **Scenario** (`tests/core_scenarios.rs`): the fixture with one difference. `Activity_Shipping` is an external task, because its DMN decision cannot be executed yet. Every way through the process is tested, the parallel tasks in both orders.
+- **Random processes** (`tests/core_random.rs`): any graph of the elements that the core executes, and structured processes with some flows and terminate end events more. They have loops, joins at any place, boundaries (also at the start event), conditions and mappings. Every command is tried, also with unknown and used IDs, under small random limits.
+- **Replay:** the default run has 1,000 cases for each test and always the same ones. `PROPTEST_CASES` and `PROPTEST_RNG_SEED` set others. A failure prints both and the smallest case that fails, which can become a normal test. Another test counts what the cases reach, such as loops, completed joins and terminate with open tasks, and fails if that is too little; if a check fails there, it prints the case as it is.
+- **Checked after every command:**
+  - the changes fit a model of the tables and lead to the new state; the same input gives the same result; a limit that is not exceeded changes nothing
+  - every element that starts ends once or is canceled once; no ID is used twice; the history alone gives the same open elements and variables as the state
+  - only `Cancel` and a terminate end event cancel, and then every task, waiting join and boundary once
+  - no path is lost or made up, until a terminate end event drops some: the number of paths on a flow is exact if its source always takes it, or if its target shows it (a join, or a single incoming flow). Where a choice leads to an element with several incoming flows, only sums are known: they are exact if only exclusive gateways choose there, and otherwise have a lower and an upper bound
+  - the rounds of a join follow ADR-0057; `stuck` is set exactly when only joins wait, and names the missing flows
+  - a limit is reported only if the same command with more room needs more than the limit, by an upper estimate of its need; without that comparison (another error follows, or a loop) the error is accepted, but never in a process without loops under the normal limits of the test
+  - `Cancel` always works on a running instance, also with all limits at 0; an ended instance has no rows
+- A structured process, whose splits and joins fit and which has no loops, always ends when its work is done.
+- **Not checked at random:** which condition holds, and the order of parallel paths. The tests of features 2 and 3 do that.
+
+Measured (2026-12-23, release build, one core of an AMD EPYC 7502): a process with three external tasks takes 16 to 18 µs for its four commands, so about 56,000 to 63,000 instances per second. This is only the part of NFR-1 that is in the core. Nothing is stored or sent, so the target of 1,000 instances per second can be checked only with the store (M4).
+
 ## 5. Risks
 
 1. **Subprocesses and multi-instance (M5) need nested scopes.** `ElementInstance` has a `parent` from the start, variables belong to a scope ID, and `Kind` gets an entry for open scopes, so M5 adds levels instead of changing the shape.

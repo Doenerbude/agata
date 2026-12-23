@@ -252,8 +252,8 @@ Platform and packaging decisions:
 | M0 | Workspace, schema, server skeleton, health, migrations, Docker Compose, UI skeleton ← **this step** |
 | M1a | `agata-model`: BPMN parser and validation for the MVP subset (start/end, none throw, exclusive/parallel gateways, tasks), with the camunda: namespace. **Done** |
 | M1b | `agata-model`: events, boundary events, sub-processes, call activities, multi-instance. Planned together with M5 |
-| M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Designed: `docs/plans/m2-feel.md` (five features) |
-| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks. Designed: `docs/plans/m3-engine-core.md` (eight features) |
+| M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Built as designed in `docs/plans/m2-feel.md` (five features). **Done** |
+| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks. Built as designed in `docs/plans/m3-engine-core.md` (eight features). **Done** |
 | M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API |
 | M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |
 | M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
