@@ -7,7 +7,7 @@ use agata_engine::expr::{
 };
 use agata_feel::{Context, LimitExceeded, List, Value, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
-use agata_model::model::{CompiledProcess, MapKey};
+use agata_model::model::{CompiledProcess, MapKey, MappingValue};
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
 use jiff::Timestamp;
 
@@ -537,11 +537,12 @@ fn an_expression_in_a_map_key_is_compiled_or_reported() {
         }
     }
     let (table, _) = check("${f()}", &ExprOptions::default());
-    let key = MapKey::Expr(FIRST);
-    assert!(matches!(
-        table.map_keys([&key], &x(0), &clock()),
-        Err(ExprError::NotTranslated)
-    ));
+    let entries = [(MapKey::Expr(FIRST), MappingValue::Null)];
+    let fails = |table: &CompiledExpressions| {
+        let result = table.map_keys(&entries, &x(0), &clock());
+        result.unwrap_err().error
+    };
+    assert!(matches!(fails(&table), ExprError::NotTranslated));
     // The key counts towards the total length.
     let options = ExprOptions {
         max_total_source: 3,
@@ -549,10 +550,7 @@ fn an_expression_in_a_map_key_is_compiled_or_reported() {
     };
     let (table, diagnostics) = check("${x}", &options);
     assert_eq!(diagnostics[0].code, Code::FeelLimit);
-    assert!(matches!(
-        table.map_keys([&key], &x(0), &clock()),
-        Err(ExprError::Skipped)
-    ));
+    assert!(matches!(fails(&table), ExprError::Skipped));
 }
 
 /// Camunda 7 trims the text of a parameter, but not an attribute.

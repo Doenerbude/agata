@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agata_engine::Clock;
 use agata_engine::clock::ManualClock;
-use agata_engine::expr::{CompiledExpressions, ExprError, ExprOptions, Typed, compile_expressions};
+use agata_engine::expr::{
+    CompiledExpressions, ExprError, ExprOptions, MapKeyError, Typed, compile_expressions,
+};
 use agata_feel::{Context, Date, DateTime, List, TemporalError, Value, Warning, WarningKind};
 use agata_model::expr::{Dialect, ExprId};
 use agata_model::identifier::IdentifierError;
-use agata_model::model::{MapKey, MappingValue};
+use agata_model::model::MappingValue;
 use agata_model::{ParseOptions, parse_bpmn};
 use jiff::Timestamp;
 
@@ -600,21 +602,22 @@ fn map_keys_with(
     value: impl Into<Value>,
     options: &ExprOptions,
     clock: &dyn Clock,
-) -> Result<Typed<Vec<String>>, ExprError> {
+) -> Result<Typed<Vec<String>>, MapKeyError> {
     let parsed = parse_bpmn(map_model(keys).as_bytes(), &ParseOptions::default()).expect("valid");
     let process = &parsed.processes[0];
     let task = &process.elements[process.by_id["T"].0 as usize];
     let MappingValue::Map(entries) = &task.io.inputs[0].value else {
         panic!("{:?}", task.io);
     };
-    let keys: Vec<&MapKey> = entries.iter().map(|(key, _)| key).collect();
     assert_eq!(keys.len(), entries.len());
     let (table, _) = compile_expressions(process, options);
-    table.map_keys(keys, &with(value), clock)
+    table.map_keys(entries, &with(value), clock)
 }
 
 fn map_keys(keys: &[&str], value: impl Into<Value>) -> Result<Vec<String>, ExprError> {
-    map_keys_with(keys, value, &ExprOptions::default(), &clock()).map(|typed| typed.value)
+    map_keys_with(keys, value, &ExprOptions::default(), &clock())
+        .map(|typed| typed.value)
+        .map_err(|error| error.error)
 }
 
 /// ENG-13, #77: the keys keep their order and their white space.
@@ -679,6 +682,7 @@ fn literal_and_evaluated_map_keys_follow_one_rule() {
     };
     for source in ["abcd", "=\"abcd\""] {
         let result = map_keys_with(&[source], 0, &options, &clock());
+        let result = result.map_err(|error| error.error);
         assert_eq!(problem(result), IdentifierError::TooLong { max: 3 });
     }
 }
@@ -703,9 +707,67 @@ fn the_keys_of_a_map_share_the_clock_and_the_warnings() {
         .map(|i| format!("=if typo = now() then \"\" else \"{i}\""))
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let typed = map_keys_with(&keys, 0, &ExprOptions::default(), &clock).unwrap();
+    let options = ExprOptions {
+        max_map_key_expressions: 60,
+        ..ExprOptions::default()
+    };
+    let typed = map_keys_with(&keys, 0, &options, &clock).unwrap();
     assert_eq!(typed.value.len(), 60);
     assert_eq!(clock.0.load(Ordering::SeqCst), 1);
     assert_eq!(typed.warnings.len(), agata_feel::MAX_WARNINGS + 1);
     assert_eq!(typed.warnings.last().unwrap().kind, WarningKind::Truncated);
+}
+
+#[test]
+fn an_error_of_map_keys_names_the_entry() {
+    let run =
+        |keys: &[&str]| map_keys_with(keys, "a", &ExprOptions::default(), &clock()).unwrap_err();
+    // The third expression is not evaluated after the duplicate.
+    let error = run(&["b", "a", "=x", "=1"]);
+    assert_eq!(error.index, 2);
+    assert!(matches!(error.error, ExprError::DuplicateKey { .. }));
+    assert_eq!(
+        error.to_string(),
+        "entry 3 of the map: the map has the same key twice"
+    );
+    for key in ["=1", "=\"\"", "${typo}"] {
+        assert_eq!(run(&["b", key, "=2"]).index, 1, "{key}");
+    }
+}
+
+/// NFR-15: every expression has its own step limit, so their number is limited.
+#[test]
+fn the_expressions_in_the_keys_of_a_map_are_limited() {
+    let expressions = |n: usize| -> Vec<String> { (0..n).map(|i| format!("=\"{i}\"")).collect() };
+    let run = |keys: &[String], clock: &dyn Clock| {
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        map_keys_with(&keys, 0, &ExprOptions::default(), clock)
+    };
+    // Literal keys do not count.
+    let mut keys: Vec<_> = (0..500).map(|i| format!("k{i}")).collect();
+    keys.extend(expressions(32));
+    assert_eq!(run(&keys, &clock()).unwrap().value.len(), 532);
+    let clock = CountingClock(AtomicUsize::new(0));
+    let error = run(&expressions(33), &clock).unwrap_err();
+    assert_eq!(error.index, 32);
+    assert!(matches!(error.error, ExprError::TooManyKeys { max: 32 }));
+    // Nothing was evaluated.
+    assert_eq!(clock.0.load(Ordering::SeqCst), 0);
+}
+
+/// An evaluation without a result has no warnings of the ones before it.
+#[test]
+fn the_warnings_before_a_failed_evaluation_are_not_kept() {
+    let warns = "=if typo = 1 then \"b\" else \"a\"";
+    let error = map_keys(&[warns, "${f()}"], 0).unwrap_err();
+    assert!(matches!(error, ExprError::NotTranslated));
+    assert!(error.warnings().is_empty());
+    let table = {
+        let model = model("demo").replace("agata:assignee", "agata:candidateUsers");
+        let model = model.replace(&xml("demo"), &xml(&format!("{warns},${{f()}}")));
+        let parsed = parse_bpmn(model.as_bytes(), &ParseOptions::default()).expect("valid");
+        compile_expressions(&parsed.processes[0], &ExprOptions::default()).0
+    };
+    let result = table.identifier_list(&[ExprId(0), ExprId(1)], &with(0), &clock());
+    assert!(result.unwrap_err().warnings().is_empty());
 }
