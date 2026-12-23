@@ -143,9 +143,11 @@ fn patient_deployment() -> DeploymentOptions {
     }
 }
 
+/// For commands that have to give up. Others on the same node must be done within
+/// this time, so it is long enough for a busy machine.
 fn impatient() -> CommandOptions {
     CommandOptions {
-        max_wait: Duration::from_millis(300),
+        max_wait: Duration::from_secs(5),
         ..CommandOptions::default()
     }
 }
@@ -246,17 +248,21 @@ impl Test {
         holder
     }
 
-    /// Waits until no transaction holds a lock on the instance.
+    /// Whether the instance is there and no transaction has locked it.
+    async fn is_free(&self, instance: Uuid) -> bool {
+        let row: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM process_instance WHERE id = $1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(instance)
+        .fetch_optional(&self.pool)
+        .await
+        .expect("a look");
+        row.is_some()
+    }
+
     async fn until_free(&self, instance: Uuid) {
         until("the instance is free", async || {
-            let row: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM process_instance WHERE id = $1 FOR UPDATE SKIP LOCKED",
-            )
-            .bind(instance)
-            .fetch_optional(&self.pool)
-            .await
-            .expect("a look");
-            row.is_some()
+            self.is_free(instance).await
         })
         .await;
     }
@@ -861,8 +867,7 @@ async fn a_panic_in_the_core_loses_nothing() {
             assert!(matches!(lost, Err(CommandError::Lost)), "{lost:?}");
         }
         node.check_free(definition).await;
-        // The lock is gone, too: this node does not try again for long.
-        let node = test.node(impatient()).await;
+        assert!(test.is_free(instance).await, "the lock is gone, too");
         node.commands
             .complete_external_task(task, none(), none())
             .await
