@@ -75,6 +75,18 @@ impl Definition {
         Ok((definition, diagnostics))
     }
 
+    /// One process of a document whose expressions were compiled together, with
+    /// `options` and without errors.
+    pub(crate) fn compiled(
+        process: CompiledProcess,
+        expressions: CompiledExpressions,
+        options: &ExprOptions,
+    ) -> Result<Self, DefinitionError> {
+        check_depth(options)?;
+        let start = check(&process)?;
+        Ok(Self::with(process, expressions, options.clone(), start))
+    }
+
     /// A process that was deployed earlier, with the translation of each
     /// expression from JUEL. Mistakes in expressions are only reported, and a
     /// `max_value_depth` that is too high counts as the highest possible one.

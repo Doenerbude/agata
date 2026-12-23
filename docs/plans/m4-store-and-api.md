@@ -243,6 +243,13 @@ Done in #110. Loading and writing are one statement each. A write also checks th
 - a definition with a tenant is refused until tenants exist, because nothing writes `tenant_id` before
 - a stored definition that cannot be loaded, also because of an unknown time zone: other definitions still work
 
+Done in #111, without a migration. For later features:
+- Loading a definition takes a connection of its own. The command shell (feature 6) should get it before it holds one, or keep enough connections free.
+- `Definitions::get` has no deadline of the caller: whoever gives up just drops it. `LoadError::Unusable` tells an unknown format or time zone (this node cannot) from a damaged definition.
+- The limits of `DeploymentOptions` and the size of the cache are not in the configuration yet; the server gets them with the endpoints (feature 14 and before).
+- Feature 10 removes the error for async boundaries, `unsupported` in `runtime/deployment.rs`.
+- `agata check` does not report what only the deployment refuses: a DMN decision, an async boundary, no executable process (there only a warning).
+
 ### Feature 6: command shell and first measurement (ADR-0064, NFR-1, NFR-3)
 Start, complete both kinds of tasks, cancel.
 - two tasks of one instance completed at once: both count, and the join continues once; the same task twice: one succeeds
