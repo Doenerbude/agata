@@ -11,7 +11,7 @@ use agata_engine::core::{
 };
 use agata_engine::expr::{ExprError, ExprOptions};
 use agata_engine::variable::{Variable, VariableError, VariableValue};
-use common::{INSTANCE, definition, flows, parse, run, run_with, steps};
+use common::{INSTANCE, definition, flows, parse, parse_process, run, run_with, steps};
 use uuid::Uuid;
 
 const S: &str = r#"<bpmn:startEvent id="S"/>"#;
@@ -633,6 +633,96 @@ fn topics_candidates_and_versions_must_not_be_null() {
             matches!(&error, ExprError::WrongType { found: "null", .. }),
             "{task}: {error:?}"
         );
+    }
+}
+
+/// Starts a process that has a `camunda:taskPriority` and the task `A`.
+fn start_with_priority(priority: &str, task: &str) -> Result<Outcome, ExecutionError> {
+    let attribute = format!(r#"camunda:taskPriority="{priority}""#);
+    let process = parse_process(&attribute, &format!("{S}{task}{}", flows("S>A")));
+    let (definition, found) =
+        Definition::new(process, &ExprOptions::default()).expect("an executable process");
+    assert_eq!(found, []);
+    try_start(&definition, &CommandLimits::default())
+}
+
+/// ADR-0062, as in Camunda 7.24.0 (`DefaultPriorityProvider.determinePriority`).
+#[test]
+fn the_priority_of_the_process_is_that_of_its_external_tasks() {
+    let task = |attribute: &str| {
+        format!(
+            r#"<bpmn:serviceTask id="A" camunda:type="external" camunda:topic="t" {attribute}>{}</bpmn:serviceTask>"#,
+            io(&["inner: = n * 2"])
+        )
+    };
+    let own = |value: &str| task(&format!(r#"camunda:taskPriority="{value}""#));
+    for (process, task, expected) in [
+        ("7", task(""), 7),
+        ("= n + 1", task(""), 6),
+        ("${n}", task(""), 5),
+        // It sees the inputs of the task.
+        ("= inner", task(""), 10),
+        ("${inner}", task(""), 10),
+        ("7", own("3"), 3),
+        ("7", own("= null"), 7),
+        ("${n}", own("${null}"), 5),
+        ("= null", task(""), 0),
+        ("${null}", own("= null"), 0),
+        // It is not evaluated if the task has a priority.
+        ("= missing", own("3"), 3),
+    ] {
+        let outcome = start_with_priority(process, &task)
+            .unwrap_or_else(|error| panic!("{process}, {task}: {error}"));
+        assert_eq!(
+            external_row(&outcome).priority,
+            expected,
+            "{process}, {task}"
+        );
+    }
+}
+
+#[test]
+fn a_mistake_in_the_priority_of_the_process_names_it() {
+    for (priority, message) in [
+        (
+            "= missing",
+            "the expression reads a variable that does not exist",
+        ),
+        (
+            "${missing}",
+            "the expression reads a variable that does not exist",
+        ),
+        ("= 1 / 0", "expected a number, but got null"),
+        (
+            "${n / 0}",
+            "an operation of the JUEL expression has no result",
+        ),
+        (
+            "high",
+            "the priority is not a whole number from -2147483648 to 2147483647",
+        ),
+    ] {
+        let error = start_with_priority(priority, &service("A", "t", &[])).expect_err(priority);
+        assert!(matches!(
+            error.cause,
+            Cause::Field {
+                field: Field::ProcessPriority,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!("element 'A': the priority of the process cannot be used: {message}")
+        );
+    }
+}
+
+/// As in Camunda 7.24.0 (`TaskDecorator`).
+#[test]
+fn a_user_task_does_not_use_the_priority_of_the_process() {
+    for priority in ["7", "= missing"] {
+        let outcome = start_with_priority(priority, &user("A", "")).expect("the process starts");
+        assert_eq!(user_row(&outcome).priority, 50);
     }
 }
 

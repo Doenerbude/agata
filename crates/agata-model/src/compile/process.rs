@@ -8,6 +8,7 @@ use roxmltree::{Document, Node};
 use super::content::{check_names, is_bpmn, namespace, reject_child};
 use super::flows::compile_flows;
 use super::nodes::{FLOW_ELEMENTS, compile_nodes};
+use super::tasks::process_priority;
 use super::validate::validate;
 use super::{Compiled, Sink, check_identifier, to_u32};
 use crate::diagnostics::{Code, Severity, is_unsafe_char, quote};
@@ -220,9 +221,13 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
     check_names(sink, eid, node, PROCESS_ATTRS, Severity::Warning);
     audit_attributes(
         node,
-        &["versionTag", "historyTimeToLive", "isStartableInTasklist"],
         &[
+            "versionTag",
+            "historyTimeToLive",
+            "isStartableInTasklist",
             "taskPriority",
+        ],
+        &[
             "jobPriority",
             "candidateStarterUsers",
             "candidateStarterGroups",
@@ -268,6 +273,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         version_tag,
         history_ttl_days,
         startable_in_tasklist,
+        task_priority: None,
         elements: Vec::new(),
         flows: Vec::new(),
         expressions: Vec::new(),
@@ -277,6 +283,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         line: 0,
     };
 
+    process.task_priority = process_priority(node, ctx, sink, &mut process);
     let graph = compile_nodes(node, ctx, sink, &mut process);
     compile_flows(&graph, ctx, sink, &mut process);
     validate(at, &graph, sink, &process);

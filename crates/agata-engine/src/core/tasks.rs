@@ -22,7 +22,8 @@ use super::state::{ElementInstance, Kind, Visible, hidden};
 use crate::expr::{CompiledExpressions, Evaluation, ExprError, Typed};
 use crate::variable::{MIN_WRITTEN, Variable};
 
-/// The priority of an external task without one, as in Camunda 7.
+/// The priority of an external task if neither it nor its process has one, as in
+/// Camunda 7.
 const EXTERNAL_TASK_PRIORITY: i32 = 0;
 /// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).
 const USER_TASK_PRIORITY: i32 = 50;
@@ -123,6 +124,8 @@ pub enum Field {
     Topic,
     /// Of an external task or a user task.
     Priority,
+    /// The priority of an external task that comes from the process.
+    ProcessPriority,
     Assignee,
     CandidateUsers,
     CandidateGroups,
@@ -138,6 +141,7 @@ impl fmt::Display for Field {
         f.write_str(match self {
             Self::Topic => "topic",
             Self::Priority => "priority",
+            Self::ProcessPriority => "priority of the process",
             Self::Assignee => "assignee",
             Self::CandidateUsers => "candidate users",
             Self::CandidateGroups => "candidate groups",
@@ -168,7 +172,8 @@ struct Task<'s> {
 
 impl Run<'_> {
     /// The order of the fields is that of `ExternalTaskActivityBehavior` of
-    /// Camunda 7.24.0.
+    /// Camunda 7.24.0. The priority of the process is evaluated only if the task
+    /// has none (ADR-0062).
     pub(super) fn create_external_task(
         &mut self,
         idx: ElementIdx,
@@ -179,7 +184,11 @@ impl Run<'_> {
         self.wait(idx, id, Kind::ExternalTask)?;
         self.charge_task()?;
         let task = Task { id, scopes };
-        let priority = self.priority(task, def.priority)?;
+        let mut priority = self.priority(task, Field::Priority, def.priority)?;
+        if priority.is_none() {
+            let of_process = self.definition.process().task_priority;
+            priority = self.priority(task, Field::ProcessPriority, of_process)?;
+        }
         let topic = self.identifier(task, Field::Topic, def.topic)?;
         let row = ExternalTaskRow {
             topic,
@@ -205,7 +214,7 @@ impl Run<'_> {
         let task = Task { id, scopes };
         let due_at = self.date(task, Field::DueDate, def.due_date)?;
         let follow_up_at = self.date(task, Field::FollowUpDate, def.follow_up_date)?;
-        let priority = self.priority(task, def.priority)?;
+        let priority = self.priority(task, Field::Priority, def.priority)?;
         let assignee = match def.assignee {
             Some(assignee) => self.optional_identifier(task, Field::Assignee, assignee)?,
             None => None,
@@ -392,10 +401,11 @@ impl Run<'_> {
     fn priority(
         &mut self,
         task: Task<'_>,
+        field: Field,
         expression: Option<ExprId>,
     ) -> Result<Option<i32>, Cause> {
         match expression {
-            Some(id) => self.single(task, Field::Priority, id, CompiledExpressions::priority),
+            Some(id) => self.single(task, field, id, CompiledExpressions::priority),
             None => Ok(None),
         }
     }
