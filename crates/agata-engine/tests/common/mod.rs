@@ -22,11 +22,16 @@ pub const NOW: &str = "2026-01-15T12:00:00Z";
 
 /// The only process of a document with `body` inside.
 pub fn parse(body: &str) -> CompiledProcess {
+    parse_process("", body)
+}
+
+/// [`parse`] with more `attributes` on the process.
+pub fn parse_process(attributes: &str, body: &str) -> CompiledProcess {
     let mut options = ParseOptions::default();
     options.limits.max_flow_elements = 30_000;
     let xml = format!(
         r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
-<bpmn:process id="P" isExecutable="true">{body}</bpmn:process></bpmn:definitions>"#
+<bpmn:process id="P" isExecutable="true" {attributes}>{body}</bpmn:process></bpmn:definitions>"#
     );
     let mut parsed = parse_bpmn(xml.as_bytes(), &options).expect("a valid model");
     parsed.processes.remove(0)

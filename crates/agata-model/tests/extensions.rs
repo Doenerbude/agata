@@ -2,6 +2,7 @@
 
 mod common;
 
+use agata_model::expr::{Dialect, Owner};
 use agata_model::{Code, Severity};
 use common::*;
 
@@ -43,7 +44,7 @@ fn same_attribute_in_two_vendor_namespaces_is_conflict() {
 #[test]
 fn unknown_vendor_attribute_warns_foreign_is_ignored() {
     let p = parse(with_attrs(
-        r#"camunda:bogus="x" camunda:taskPriority="5" zeebe:foo="1" modeler:executionPlatform="Camunda""#,
+        r#"camunda:bogus="x" camunda:jobPriority="5" zeebe:foo="1" modeler:executionPlatform="Camunda""#,
     ))
     .unwrap();
     let got: Vec<_> = p.warnings.iter().map(|d| (d.code, d.severity)).collect();
@@ -56,6 +57,50 @@ fn unknown_vendor_attribute_warns_foreign_is_ignored() {
     );
     assert_eq!(p.warnings[0].element_id.as_deref(), Some("P"));
     assert!(p.warnings[0].message.contains("bogus"));
+}
+
+/// ADR-0062: a value field, which belongs to the process.
+#[test]
+fn the_task_priority_of_a_process_is_kept() {
+    for (attributes, dialect, source) in [
+        (r#"camunda:taskPriority="5""#, Dialect::Literal, "5"),
+        (r#"operaton:taskPriority="${p}""#, Dialect::Juel, "${p}"),
+        (r#"agata:taskPriority="= p + 1""#, Dialect::Feel, " p + 1"),
+    ] {
+        let parsed = parse(with_attrs(attributes)).unwrap();
+        assert_eq!(parsed.warnings, [], "{attributes}");
+        let process = &parsed.processes[0];
+        let priority = process.task_priority.expect("a priority");
+        let expression = process.get_expression(priority).expect("an expression");
+        assert_eq!(
+            (
+                expression.dialect,
+                expression.source.as_str(),
+                expression.owner
+            ),
+            (dialect, source, Owner::Process)
+        );
+        assert!(expression.line > 0);
+    }
+    for attributes in ["", r#"camunda:taskPriority=" ""#] {
+        let parsed = parse(with_attrs(attributes)).unwrap();
+        assert_eq!(parsed.processes[0].task_priority, None);
+    }
+
+    let parsed = parse(with_attrs(r#"camunda:taskPriority="= p""#)).unwrap();
+    let found: Vec<_> = parsed.warnings.iter().map(|d| d.code).collect();
+    assert_eq!(found, [Code::AmbiguousFeelPrefix]);
+    assert_eq!(parsed.warnings[0].element_id.as_deref(), Some("P"));
+
+    let long = "1".repeat(2_000);
+    for (value, code) in [
+        ("&#10;5&#10;6", Code::InvalidAttribute),
+        (&long, Code::ValueTooLong),
+    ] {
+        let result = parse(with_attrs(&format!(r#"camunda:taskPriority="{value}""#)));
+        assert_diag(&result, code, Some("P"));
+        assert!(result.is_err());
+    }
 }
 
 /// ADR-0024: extension children are classified on every flow node, not only on tasks.

@@ -24,6 +24,8 @@ pub struct CompiledProcess {
     pub version_tag: Option<String>,
     pub history_ttl_days: Option<u32>,
     pub startable_in_tasklist: bool,
+    /// `camunda:taskPriority`: that of external tasks without one (ADR-0062).
+    pub task_priority: Option<ExprId>,
     pub elements: Vec<Element>,
     /// Sequence flows in document order.
     pub flows: Vec<SequenceFlow>,
