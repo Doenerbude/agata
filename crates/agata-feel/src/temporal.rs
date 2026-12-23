@@ -908,7 +908,7 @@ impl fmt::Display for DaysTimeDuration {
         if days != 0 {
             write!(f, "{days}D")?;
         }
-        if total % 86_400 == 0 && nanoseconds == 0 {
+        if total.is_multiple_of(86_400) && nanoseconds == 0 {
             return Ok(());
         }
         f.write_str("T")?;
@@ -1077,7 +1077,7 @@ fn write_fraction(f: &mut fmt::Formatter<'_>, nanoseconds: u32) -> fmt::Result {
         return Ok(());
     }
     let mut width = 9;
-    while fraction % 10 == 0 {
+    while fraction.is_multiple_of(10) {
         fraction /= 10;
         width -= 1;
     }

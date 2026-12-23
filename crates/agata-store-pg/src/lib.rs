@@ -5,13 +5,18 @@
 
 use std::str::FromStr;
 
+use jiff::{RoundMode, TimestampRound, Unit};
+use jiff_sqlx::ToSqlx;
+use sqlx::Connection;
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 
 pub use sqlx::PgPool as Pool;
 
 /// Migrations embedded at compile time from `/migrations`.
-pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+pub fn migrations() -> Migrator {
+    sqlx::migrate!("../../migrations")
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -43,12 +48,23 @@ fn check_schema(schema: &str) -> Result<(), StoreError> {
     }
 }
 
-/// Opens a connection pool whose connections use `schema` as search_path.
-pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
+/// Options of every connection. They win over defaults of the database, the
+/// role and the URL. A pooler must work in session mode.
+fn options(cfg: &StoreConfig) -> Result<PgConnectOptions, StoreError> {
     check_schema(&cfg.schema)?;
-    let opts = PgConnectOptions::from_str(&cfg.database_url)?
+    Ok(PgConnectOptions::from_str(&cfg.database_url)?
         .application_name("agata")
-        .options([("search_path", cfg.schema.as_str())]);
+        .options([
+            ("search_path", cfg.schema.as_str()),
+            ("default_transaction_isolation", "read committed"),
+            ("idle_in_transaction_session_timeout", "60s"),
+        ]))
+}
+
+/// Opens a connection pool whose connections use the schema as search_path,
+/// `READ COMMITTED` and time limits (ADR-0064).
+pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
+    let opts = options(cfg)?.options([("statement_timeout", "30s")]);
     let pool = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
         .connect_with(opts)
@@ -57,15 +73,32 @@ pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
 }
 
 /// Creates the schema if needed and applies pending migrations.
-/// sqlx takes a PostgreSQL advisory lock, so concurrent nodes are safe.
-pub async fn migrate(pool: &PgPool, schema: &str) -> Result<(), StoreError> {
-    check_schema(schema)?;
-    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-        .execute(pool)
-        .await?;
-    MIGRATOR.run(pool).await?;
-    tracing::info!(schema, "database migrations applied");
+///
+/// Both happen under the advisory lock of sqlx, so nodes can start at once.
+/// The connection has no time limits: waiting for another node and changing a
+/// large table can take long.
+pub async fn migrate(cfg: &StoreConfig) -> Result<(), StoreError> {
+    let opts = options(cfg)?.options([("statement_timeout", "0"), ("lock_timeout", "0")]);
+    let mut connection = PgConnection::connect_with(&opts).await?;
+    let mut migrator = migrations();
+    // sqlx puts the name into its SQL as it is: `options` has checked it.
+    migrator.create_schema(cfg.schema.clone());
+    // After an error, the lock goes with the connection.
+    migrator.run(&mut connection).await?;
+    connection.close().await?;
+    tracing::info!(schema = cfg.schema, "database migrations applied");
     Ok(())
+}
+
+/// The value to bind for a `timestamptz` column. PostgreSQL keeps microseconds,
+/// so nanoseconds are cut off. `jiff-sqlx` alone would move times before 2000
+/// forward instead.
+pub fn timestamptz(at: jiff::Timestamp) -> jiff_sqlx::Timestamp {
+    let microseconds = TimestampRound::new()
+        .smallest(Unit::Microsecond)
+        .mode(RoundMode::Floor);
+    // Never fails: the earliest timestamp is a whole second.
+    at.round(microseconds).unwrap_or(at).to_sqlx()
 }
 
 #[cfg(test)]

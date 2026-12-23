@@ -53,6 +53,7 @@ docs/                  requirements, architecture, ADRs, plans, learnings
 | Start locally | `docker compose -f deploy/docker-compose.yml up -d postgres`, then `cargo run --bin agata` (:8080) | `npm install`, then `npm run dev` (:5173) |
 | Scoped tests | `cargo test -p <crate> <filter>` | – |
 | All tests | `cargo test --workspace --locked` | – |
+| Database tests (`pg_*.rs`) | `scripts/test-pg.sh` with `AGATA_TEST_DATABASE_URL` set to a database only for tests (CONTRIBUTING.md) | – |
 | Format | `cargo fmt --all` (check: `--check`) | – |
 | Lint | `cargo clippy --workspace --all-targets --locked -- -D warnings` | `npm run lint` |
 | Build | `cargo build --workspace` | `npm run build` |

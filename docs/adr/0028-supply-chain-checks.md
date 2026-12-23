@@ -1,6 +1,6 @@
 # ADR-0028: Supply-chain checks with cargo-audit and cargo-deny
 
-- **Status:** Accepted
+- **Status:** Accepted. Note 2026-12-23, not yet confirmed by the project owner: there are no exceptions any more. `sqlx` 0.9 removed the last two, RUSTSEC-2023-0071 and RUSTSEC-2026-0459; the one for `chrono` went with ADR-0035
 - **Date:** 2026-12-21
 - **Source:** Project owner, 2026-12-21 (install the tools); the M1a security review found that they were missing
 

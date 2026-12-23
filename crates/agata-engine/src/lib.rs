@@ -72,10 +72,10 @@ impl Engine {
             schema: cfg.schema.clone(),
             max_connections: cfg.max_connections,
         };
-        let pool = agata_store_pg::connect(&store).await?;
         if cfg.auto_migrate {
-            agata_store_pg::migrate(&pool, &cfg.schema).await?;
+            agata_store_pg::migrate(&store).await?;
         }
+        let pool = agata_store_pg::connect(&store).await?;
         let node_id = cfg
             .node_id
             .unwrap_or_else(|| format!("node-{}", id::new_id()));

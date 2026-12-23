@@ -1,10 +1,3 @@
 # cargo-audit configuration. Every ignore needs a reason and is re-checked on each /release.
 [advisories]
-ignore = [
-    # rsa 0.9 (Marvin attack) and libsqlite3-sys 0.30 (SQLite CVE) are only lockfile entries:
-    # sqlx-macros-core lists sqlx-mysql/sqlx-sqlite as optional dependencies. Agata enables only
-    # the postgres driver, and `cargo tree -i <crate> --target all` shows that neither is built.
-    # Re-check when upgrading sqlx (0.9 drops them from the lockfile).
-    "RUSTSEC-2023-0071",
-    "RUSTSEC-2026-0459",
-]
+ignore = []
