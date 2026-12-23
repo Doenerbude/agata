@@ -10,7 +10,7 @@ use std::path::Path;
 use agata_engine::clock::ManualClock;
 use agata_engine::core::{
     Cause, Command, CommandLimits, Ctx, DecodeError, Definition, DefinitionError, EncodeError,
-    InstanceState, Kind, MAX_STORED_LEN, STORED_FORMAT, Start, execute,
+    InstanceState, Kind, MAX_STORED_LEN, MAX_STORED_SOURCE, STORED_FORMAT, Start, execute,
 };
 use agata_engine::expr::{CompiledExpression, Evaluation, ExprError, ExprOptions};
 use agata_engine::variable::{Variable, VariableValue};
@@ -918,6 +918,52 @@ fn only_the_limits_of_one_expression_count_when_it_is_loaded() {
     let result = evaluate(&loaded, ExprId(0));
     assert!(matches!(result, Err(ExprError::NotCompiled)), "{result:?}");
     assert!(matches!(loaded.encode(), Err(EncodeError::NotCompiled)));
+}
+
+/// The same limit on every node, whatever its settings are.
+#[test]
+fn the_text_of_all_expressions_has_a_fixed_limit() {
+    // Literals do not count. FEEL counts once, JUEL with its translation.
+    let task = |n: usize, size: usize| {
+        let value = "a".repeat(size);
+        format!(r#"<bpmn:userTask id="T{n}" camunda:assignee="={value}"/>"#)
+    };
+    let model = |sizes: &[usize]| {
+        let tasks: String = sizes.iter().enumerate().map(|(n, s)| task(n, *s)).collect();
+        parse(&format!(r#"<bpmn:startEvent id="S"/>{tasks}"#))
+    };
+    let options = ExprOptions {
+        max_total_source: MAX_STORED_SOURCE,
+        ..ExprOptions::default()
+    };
+    let new = |sizes: &[usize]| Definition::new(model(sizes), &options);
+    let most = [64 * 1024 - 2; MAX_STORED_SOURCE / (64 * 1024)];
+    // The `=` is not part of the source.
+    let rest = MAX_STORED_SOURCE - most.iter().sum::<usize>();
+    let mut full = most.to_vec();
+    full.push(rest);
+    let json = encode(&new(&full).expect("just fits").0);
+    let small = ExprOptions {
+        max_total_source: 1,
+        ..ExprOptions::default()
+    };
+    assert!(Definition::decode(1, &json, &small).is_ok());
+    let last = format!("\"{}\"", "a".repeat(rest));
+    let longer = format!("\"{}\"", "a".repeat(rest + 1));
+    let text = String::from_utf8(json).expect("text");
+    assert_eq!(text.matches(&last).count(), 1);
+    let error = Definition::decode(1, text.replace(&last, &longer).as_bytes(), &options);
+    assert!(matches!(error, Err(DecodeError::TooMuchSource)));
+
+    let options = ExprOptions {
+        max_total_source: MAX_STORED_SOURCE + 1,
+        ..options
+    };
+    let error = Definition::new(model(&[1]), &options).unwrap_err();
+    assert_eq!(
+        error,
+        DefinitionError::MaxTotalSource(MAX_STORED_SOURCE + 1)
+    );
 }
 
 /// For the size of the cache (ADR-0063 point 6). `cargo test --release -p

@@ -1,0 +1,255 @@
+//! The definitions that this node uses, loaded from the database (DEP-6,
+//! ADR-0063).
+
+use std::collections::HashSet;
+use std::fmt::{self, Write as _};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use agata_model::Diagnostic;
+use agata_model::diagnostics::quote;
+use agata_store_pg::Pool;
+use agata_store_pg::definition as rows;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use super::cache::{Cache, Failure};
+use crate::core::{DecodeError, Definition, MAX_STORED_LEN};
+use crate::expr::ExprOptions;
+
+/// The default limit of the cache, as [`Definition::memory`] estimates it.
+pub const MAX_CACHED_MEMORY: usize = 64 * 1024 * 1024;
+
+/// The most memory of a definition that can be deployed, as
+/// [`Definition::memory`] estimates it. Every cache has room for one, so none is
+/// loaded again for each use.
+pub const MAX_DEFINITION_MEMORY: usize = 16 * 1024 * 1024;
+
+/// How many definitions are read at once: a large one needs a lot of memory.
+const LOADS: usize = 2;
+
+/// How long a definition may wait for others, and then for the database.
+const LOAD_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many definitions the log remembers, so that it names each only once.
+const REMEMBERED: usize = 10_000;
+
+/// The definitions of this node. Cheap to clone; all clones share one cache.
+///
+/// Definitions never change, so nothing in the cache gets old. Which version is
+/// the latest one is asked of the database every time.
+#[derive(Clone)]
+pub struct Definitions {
+    cache: Arc<Cache<Definition, LoadError>>,
+    source: Source,
+}
+
+/// Why a definition cannot be used. Nothing of this is kept: the next call tries
+/// again. Other definitions are not affected.
+///
+/// The messages have no text of the stored definition.
+#[derive(Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoadError {
+    #[error("there is no process definition {0}")]
+    NotFound(Uuid),
+    /// Nothing in this version writes one, and it could not protect it.
+    #[error("the process definition {0} belongs to a tenant, which this version does not support")]
+    Tenant(Uuid),
+    /// It is damaged, or this node cannot read it: [`DecodeError::Format`] and
+    /// [`DecodeError::TimeZone`] can be different on another node.
+    #[error("the process definition {id} cannot be loaded: {}", without_values(.cause))]
+    Unusable { id: Uuid, cause: Arc<DecodeError> },
+    /// The database was too slow, or other definitions that are being loaded.
+    #[error("the process definition was not loaded in time")]
+    Timeout,
+    #[error("loading the process definition has ended without a result")]
+    Lost,
+    #[error("the process definition could not be read: {0}")]
+    Db(Arc<sqlx::Error>),
+}
+
+/// Only the message: the details can have text of the document or values of a
+/// row.
+impl fmt::Debug for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LoadError({self})")
+    }
+}
+
+/// One version of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefinitionVersion {
+    pub id: Uuid,
+    pub version: i32,
+}
+
+impl Definitions {
+    /// `options` are those of this node, see [`Definition::decode`]. `max_memory`
+    /// limits what is kept, not the definitions that are in use. The usual value
+    /// is [`MAX_CACHED_MEMORY`], and the smallest one [`MAX_DEFINITION_MEMORY`].
+    pub fn new(pool: Pool, options: ExprOptions, max_memory: usize) -> Self {
+        Self {
+            cache: Arc::new(Cache::new(max_memory.max(MAX_DEFINITION_MEMORY))),
+            source: Source {
+                pool,
+                options: Arc::new(options),
+                loads: Arc::new(Semaphore::new(LOADS)),
+                logged: Arc::default(),
+            },
+        }
+    }
+
+    /// The definition, from the cache or the database. Many callers at once load
+    /// it only once, and one that gives up does not stop it.
+    ///
+    /// It needs a connection of its own if the definition is not in the cache, so
+    /// call it before you hold one.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoadError`]. An expression that this node cannot compile is none: the
+    /// log names its element, and only evaluating it is an error.
+    pub async fn get(&self, id: Uuid) -> Result<Arc<Definition>, LoadError> {
+        let load = self.source.clone().load(id);
+        self.cache
+            .get(id, load)
+            .await
+            .map_err(|failure| match failure {
+                Failure::Load(error) => error,
+                Failure::Lost => LoadError::Lost,
+            })
+    }
+
+    /// The latest version of the process `key`, as the database has it now.
+    ///
+    /// # Errors
+    ///
+    /// Only those of the database.
+    pub async fn latest(&self, key: &str) -> Result<Option<DefinitionVersion>, sqlx::Error> {
+        let mut connection = self.source.pool.acquire().await?;
+        let latest = rows::latest(&mut connection, key).await?;
+        Ok(latest.map(|(id, version)| DefinitionVersion { id, version }))
+    }
+}
+
+/// Where definitions come from.
+#[derive(Clone)]
+struct Source {
+    pool: Pool,
+    options: Arc<ExprOptions>,
+    loads: Arc<Semaphore>,
+    logged: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+impl Source {
+    async fn load(self, id: Uuid) -> Result<(Definition, usize), LoadError> {
+        let _turn = match tokio::time::timeout(LOAD_LIMIT, self.loads.acquire()).await {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(_)) => return Err(LoadError::Lost),
+            Err(_) => return Err(LoadError::Timeout),
+        };
+        let row = match tokio::time::timeout(LOAD_LIMIT, self.row(id)).await {
+            Ok(Ok(Some(row))) => row,
+            Ok(Ok(None)) => return Err(LoadError::NotFound(id)),
+            Ok(Err(error)) => return Err(LoadError::Db(Arc::new(error))),
+            Err(_) => return Err(LoadError::Timeout),
+        };
+        if row.has_tenant {
+            if self.is_new(id) {
+                let (key, version) = (quote(&row.key), row.version);
+                tracing::error!(definition = %id, key, version, "a process definition belongs to a tenant and is not loaded");
+            }
+            return Err(LoadError::Tenant(id));
+        }
+        let rows::Stored {
+            key,
+            version,
+            format,
+            len,
+            compiled,
+            has_tenant: _,
+        } = row;
+        let options = self.options.clone();
+        let name = key.clone();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let Some(compiled) = compiled else {
+                let len = usize::try_from(len).unwrap_or_default();
+                return Err(DecodeError::TooLarge { len });
+            };
+            let (definition, diagnostics) = Definition::decode(format, &compiled, &options)?;
+            if definition.process().key != name {
+                return Err(DecodeError::Damaged("it is another process".into()));
+            }
+            Ok((definition, diagnostics))
+        })
+        .await
+        .map_err(|_| LoadError::Lost)?;
+        match decoded {
+            Ok((definition, diagnostics)) => {
+                if !diagnostics.is_empty() && self.is_new(id) {
+                    let (key, elements) = (quote(&key), elements(&diagnostics));
+                    tracing::warn!(definition = %id, key, version, elements, "this node cannot evaluate some expressions of a process definition");
+                }
+                let memory = definition.memory();
+                Ok((definition, memory))
+            }
+            Err(cause) => {
+                if self.is_new(id) {
+                    let (key, cause) = (quote(&key), without_values(&cause));
+                    tracing::error!(definition = %id, key, version, cause, "a process definition cannot be loaded");
+                }
+                let cause = Arc::new(cause);
+                Err(LoadError::Unusable { id, cause })
+            }
+        }
+    }
+
+    async fn row(&self, id: Uuid) -> Result<Option<rows::Stored>, sqlx::Error> {
+        let mut connection = self.pool.acquire().await?;
+        let max_len = i32::try_from(MAX_STORED_LEN).unwrap_or(i32::MAX);
+        rows::load(&mut connection, id, max_len).await
+    }
+
+    /// Whether the log has not named the definition yet.
+    fn is_new(&self, id: Uuid) -> bool {
+        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
+        if logged.len() >= REMEMBERED {
+            logged.clear();
+        }
+        logged.insert(id)
+    }
+}
+
+/// The elements of the diagnostics with their codes. The messages are left out,
+/// because they can have parts of an expression.
+fn elements(diagnostics: &[Diagnostic]) -> String {
+    const NAMED: usize = 10;
+
+    let mut text = String::new();
+    for diagnostic in diagnostics.iter().take(NAMED) {
+        let element = diagnostic.element_id.as_deref().unwrap_or("-");
+        let separator = if text.is_empty() { "" } else { ", " };
+        // Writing to a string never fails.
+        let _ = write!(text, "{separator}{} ({}", quote(element), diagnostic.code);
+        if let Some(line) = diagnostic.line {
+            let _ = write!(text, ", line {line}");
+        }
+        text.push(')');
+    }
+    if diagnostics.len() > NAMED {
+        let _ = write!(text, " and {} more", diagnostics.len() - NAMED);
+    }
+    text
+}
+
+/// The message of an error without text of the document, which can be part of an
+/// expression.
+fn without_values(cause: &DecodeError) -> String {
+    match cause {
+        DecodeError::Json { line, column, .. } => {
+            format!("the stored definition is damaged at line {line} column {column}")
+        }
+        other => other.to_string(),
+    }
+}

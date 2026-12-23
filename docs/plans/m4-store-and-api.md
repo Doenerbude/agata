@@ -243,6 +243,13 @@ Done in #110. Loading and writing are one statement each. A write also checks th
 - a definition with a tenant is refused until tenants exist, because nothing writes `tenant_id` before
 - a stored definition that cannot be loaded, also because of an unknown time zone: other definitions still work
 
+Done in #111, without a migration. For later features:
+- Loading a definition takes a connection of its own. The command shell (feature 6) should get it before it holds one, or keep enough connections free.
+- `Definitions::get` has no deadline of the caller: whoever gives up just drops it. `LoadError::Unusable` tells an unknown format or time zone (this node cannot) from a damaged definition.
+- The limits of `DeploymentOptions` and the size of the cache are not in the configuration yet; the server gets them with the endpoints (feature 14 and before).
+- Feature 10 removes the error for async boundaries, `unsupported` in `runtime/deployment.rs`.
+- `agata check` does not report what only the deployment refuses: a DMN decision, an async boundary, no executable process (there only a warning).
+
 ### Feature 6: command shell and first measurement (ADR-0064, NFR-1, NFR-3)
 Start, complete both kinds of tasks, cancel.
 - two tasks of one instance completed at once: both count, and the join continues once; the same task twice: one succeeds
@@ -252,6 +259,7 @@ Start, complete both kinds of tasks, cancel.
 - `NotCompiled` means that this node cannot evaluate an expression: everything is rolled back, a request gets `503` as for an unknown format, and a job is put back with a pause of up to 1 min and without a failed attempt, so another node can take it. It keeps the reason as its error. If no node could run it for a day, it gets `retries = 0`, like after its last attempt, and can be started again. The log names the definition and the element. All other errors of expressions are errors of the model or its data
 - a caller that gives up, a panic in the core, a connection cut before, during and after `COMMIT`
 - **measured:** starts and completions per second, and the time of each step, with PostgreSQL on another machine. If the target of NFR-1 is out of reach, that is solved here and not after the API
+- compiling a deployment and loading a definition count in the computing slots
 
 ### Feature 7: history (ADR-0070, HIS-2)
 - the history of the random processes gives the same elements and end states as `Outcome::history`
@@ -303,6 +311,8 @@ Instances, user tasks, external tasks and jobs, with their filters.
 
 ### Feature 14: definitions over HTTP
 - all versions and only the latest; the XML byte for byte
+- the budget for requests that are being read is held until the deployment has ended, because its files stay in memory
+- a file name is cleaned before it is the name of a download, and the UI escapes all names of files and processes
 
 ### Feature 15: `camunda:jobPriority` (JOB-6)
 On activities and processes, by the rules of ADR-0061 and ADR-0062. It changes ADR-0024 point 4, so it brings its own ADR. Until then all jobs have priority 0 and the parser warns.

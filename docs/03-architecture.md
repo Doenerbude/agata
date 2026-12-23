@@ -240,7 +240,7 @@ Integration surfaces, from loosest to tightest coupling:
 Platform and packaging decisions:
 - **Pure Rust and portable dependencies**: use `rustls`, not OpenSSL, and no C libraries other than the optional QuickJS. Cross-compiling for every target in ADO-1 then works with `cargo-zigbuild`/`cross` in CI.
 - **`agata dev`** [ADO-2] uses `postgresql_embedded`. It downloads a PostgreSQL binary once into `~/.agata/pg`, starts it on a free port, and enables auto-deploy from a watched `./processes` folder.
-- **Separate schema `agata`**: every table lives in its own PostgreSQL schema, so Agata can share an existing application database [ADO-9]. The schema name is configurable, which also allows one engine per schema for tenant isolation.
+- **Separate schema `agata`**: every table lives in its own PostgreSQL schema, so Agata can share an existing application database [ADO-9]. The schema name is configurable, which also allows one engine per schema for tenant isolation. A database of its own is still the better choice: advisory locks, which Agata uses for migrations and deployments, are shared by all users of a database.
 - **Config defaults**: the only setting required is `database_url`. Every other option has a production-ready default.
 
 ## 11. IDs, time, numbers

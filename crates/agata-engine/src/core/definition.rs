@@ -9,6 +9,7 @@ use agata_model::model::{
 };
 use agata_model::{CompiledProcess, Diagnostic, Severity};
 
+use super::stored::MAX_STORED_SOURCE;
 use crate::expr::{
     CompiledExpressions, ExprOptions, compile_expressions, heap_block, load_expressions,
 };
@@ -44,6 +45,9 @@ pub enum DefinitionError {
     /// variable. Only for a new process; a deployed one still loads.
     #[error("the limit max_value_depth is {0}, but at most {MAX_STORED_DEPTH} is possible")]
     MaxValueDepth(u32),
+    /// [`MAX_STORED_SOURCE`] is the most: no node could load the process.
+    #[error("the limit max_total_source is {0}, but at most {MAX_STORED_SOURCE} is possible")]
+    MaxTotalSource(usize),
     /// Not possible for a process that comes from the parser.
     #[error("the elements and flows of the process '{}' do not fit together", quote(.process))]
     Reference { process: String },
@@ -65,7 +69,7 @@ impl Definition {
         process: CompiledProcess,
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
-        check_depth(options)?;
+        check_options(options)?;
         let start = check(&process)?;
         let (expressions, diagnostics) = compile_expressions(&process, options);
         if diagnostics.iter().any(|d| d.severity == Severity::Error) {
@@ -73,6 +77,18 @@ impl Definition {
         }
         let definition = Self::with(process, expressions, options.clone(), start);
         Ok((definition, diagnostics))
+    }
+
+    /// One process of a document whose expressions were compiled together, with
+    /// `options` and without errors.
+    pub(crate) fn compiled(
+        process: CompiledProcess,
+        expressions: CompiledExpressions,
+        options: &ExprOptions,
+    ) -> Result<Self, DefinitionError> {
+        check_options(options)?;
+        let start = check(&process)?;
+        Ok(Self::with(process, expressions, options.clone(), start))
     }
 
     /// A process that was deployed earlier, with the translation of each
@@ -143,7 +159,10 @@ impl Definition {
     }
 }
 
-fn check_depth(options: &ExprOptions) -> Result<(), DefinitionError> {
+fn check_options(options: &ExprOptions) -> Result<(), DefinitionError> {
+    if options.max_total_source > MAX_STORED_SOURCE {
+        return Err(DefinitionError::MaxTotalSource(options.max_total_source));
+    }
     match options.limits.max_value_depth {
         depth if depth > MAX_STORED_DEPTH => Err(DefinitionError::MaxValueDepth(depth)),
         _ => Ok(()),
