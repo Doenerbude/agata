@@ -22,8 +22,9 @@
 //! waits for anything but the database while it has one. So each command with a slot
 //! gets a connection.
 //!
-//! A `Cancel` writes no variables and evaluates nothing, so it needs no room and no
-//! computing slot. It has places of its own for everything else, but not for 6.
+//! A `Cancel` evaluates nothing, and PostgreSQL copies the variables to the history
+//! without sending them, so it needs no room and no computing slot. It has places of
+//! its own for everything else, but not for 6.
 //!
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting.
@@ -47,9 +48,10 @@ use uuid::Uuid;
 
 use super::budget::{Budget, Room, SMALL};
 use super::definitions::{Definitions, LoadError};
+use super::history;
 use super::instance::{
-    LockedInstance, RuntimeError, Sizes, ToCancel, load, load_to_cancel, lock_target, memory_for,
-    store_sized,
+    LockedInstance, RuntimeError, Sizes, ToCancel, end_without_definition, load, load_to_cancel,
+    lock_target, memory_for, store_rows, store_warnings,
 };
 use super::logged::Logged;
 use super::slots::ComputingSlots;
@@ -110,9 +112,11 @@ pub struct CommandOptions {
     /// How long a command waits for everything together before it is
     /// [`CommandError::Busy`]; 10 s by default.
     pub max_wait: Duration,
-    /// How long the database may take to store a command, and again to commit it;
-    /// 40 s by default. Afterwards the connection is closed. The time limits of
-    /// the server are shorter, so this is for one that does not answer.
+    /// How long the database may take for each statement that stores a command, and
+    /// again to commit it; 40 s by default. There are two statements if the command
+    /// has warnings, otherwise one. Afterwards the connection is closed. The time
+    /// limit of the server for a statement is shorter, so this is for a server that
+    /// does not answer.
     pub max_store: Duration,
     /// The limits of the core.
     pub limits: CommandLimits,
@@ -150,7 +154,7 @@ pub enum CommandOptionsError {
 #[non_exhaustive]
 pub struct Completed {
     pub instance: Uuid,
-    /// Whether the instance has ended. Nothing of it is stored then.
+    /// Whether the instance has ended. Only its history is left then.
     pub ended: bool,
     /// Whether it runs but can never go on (ADR-0057).
     pub stuck: bool,
@@ -995,11 +999,10 @@ impl Node {
         held: &mut Held,
     ) -> Result<Result<Completed, usize>, CommandError> {
         let Ready { instance, work: go } = ready;
-        let limit = self.options.max_store;
         let Some((definition, loaded)) = go else {
-            timeout_of(limit, rows::delete(transaction, instance.id))
-                .await?
-                .map_err(RuntimeError::from)?;
+            let limit = self.options.max_store;
+            let end = end_without_definition(transaction, &instance, self.clock.now());
+            timeout_of(limit, end).await??;
             return Ok(Ok(Completed {
                 instance: instance.id,
                 ended: true,
@@ -1024,15 +1027,9 @@ impl Node {
             return Ok(Err(memory));
         }
         held.slot = None;
-        // Feature 7 writes the history with the same statement.
-        let stored = store_sized(
-            transaction,
-            instance.definition(),
-            &definition,
-            &outcome,
-            sizes,
-        );
-        timeout_of(limit, stored).await??;
+        let id = instance.definition();
+        self.store(transaction, id, &definition, &outcome, sizes)
+            .await?;
         Ok(Ok(completed(&outcome)))
     }
 
@@ -1052,15 +1049,12 @@ impl Node {
         let state = Loaded::Go(InstanceState::new(new_id()));
         let computed = self.compute(&definition, state, work, 0).await;
         let (outcome, sizes) = computed.inspect_err(|error| self.log_not_compiled(error, id))?;
-        // Without a wait state, it has no row, so there is nothing to store.
-        if outcome.state.is_running() {
-            let memory = sizes.writing_memory();
-            if !self.memory.try_grow(&mut held.room, memory) {
-                return Ok(Step::NoRoom(memory));
-            }
-            held.slot = None;
-            self.insert(id, &definition, &outcome, sizes).await?;
+        let memory = sizes.writing_memory();
+        if !self.memory.try_grow(&mut held.room, memory) {
+            return Ok(Step::NoRoom(memory));
         }
+        held.slot = None;
+        self.insert(id, &definition, &outcome, sizes).await?;
         Ok(Step::Done(completed(&outcome)))
     }
 
@@ -1088,9 +1082,8 @@ impl Node {
                 Loaded::Go(state) => execute(&definition, state, work.command(), &ctx)?,
                 Loaded::Cancel(instance) => instance.cancel(&definition, &ctx)?,
             };
-            // Until feature 7 stores and counts it, nobody needs it.
-            outcome.history = Vec::new();
-            let sizes = Sizes::new(&outcome);
+            history::keep_stored(&mut outcome);
+            let sizes = Sizes::new(definition.process(), &outcome);
             // An instance above the limit goes on as long as it does not grow.
             let most = max.max(before);
             if sizes.loading_memory() > most {
@@ -1105,7 +1098,24 @@ impl Node {
         computed.await.unwrap_or(Err(CommandError::Lost))
     }
 
-    /// Stores a new instance.
+    /// Writes what a command has changed. Each statement has a time limit of its own.
+    /// After a [`CommandError::Timeout`], the connection cannot be used any more.
+    async fn store(
+        &self,
+        transaction: &mut PgTransaction<'_>,
+        id: Uuid,
+        definition: &Definition,
+        outcome: &Outcome,
+        sizes: Sizes,
+    ) -> Result<(), CommandError> {
+        let limit = self.options.max_store;
+        let rows = store_rows(transaction, id, definition, outcome, sizes);
+        timeout_of(limit, rows).await??;
+        let warnings = store_warnings(transaction, definition, outcome);
+        Ok(timeout_of(limit, warnings).await??)
+    }
+
+    /// Stores a new instance, or only its history if it has already ended.
     async fn insert(
         &self,
         id: Uuid,
@@ -1118,20 +1128,27 @@ impl Node {
             Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(CommandError::Busy),
             Ok(connection) => connection?,
         };
+        // An error comes with whether the state of the connection is known.
         let written = async {
-            let mut transaction = begin(&mut connection).await.map_err(RuntimeError::from)?;
-            match store_sized(&mut transaction, id, definition, outcome, sizes).await {
+            let begun = timeout_of(limit, begin(&mut connection)).await;
+            let begun = begun.map_err(|error| (false, error))?;
+            let mut transaction = begun.map_err(|error| {
+                let error = CommandError::from(RuntimeError::from(error));
+                (!error.is_begin(), error)
+            })?;
+            let stored = self.store(&mut transaction, id, definition, outcome, sizes);
+            match stored.await {
                 Ok(()) => Ok(transaction),
+                Err(CommandError::Timeout) => Err((false, CommandError::Timeout)),
                 Err(error) => {
-                    let _ = transaction.rollback().await;
-                    Err(CommandError::from(error))
+                    let rolled_back = timeout(limit, transaction.rollback()).await;
+                    Err((rolled_back.is_ok(), error))
                 }
             }
         };
-        let (reusable, result) = match timeout(limit, written).await {
-            Ok(Ok(transaction)) => self.commit(transaction).await,
-            Ok(Err(error)) => (!error.is_begin(), Err(error)),
-            Err(_) => (false, Err(CommandError::Timeout)),
+        let (reusable, result) = match written.await {
+            Ok(transaction) => self.commit(transaction).await,
+            Err((reusable, error)) => (reusable, Err(error)),
         };
         if !reusable {
             drop(connection.detach());
@@ -1234,8 +1251,8 @@ mod tests {
     use super::{LoadError, is_unusable};
     use crate::core::DecodeError;
 
-    /// A `Cancel` works without a definition that no attempt can load, but does not
-    /// give up its history only because the node is busy.
+    /// A `Cancel` works without a definition that no attempt can load, but tries again
+    /// if the node is only busy.
     #[test]
     fn only_a_definition_that_cannot_be_loaded_is_unusable() {
         let id = Uuid::nil();

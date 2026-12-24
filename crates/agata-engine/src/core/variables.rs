@@ -49,6 +49,7 @@ pub enum MappingError {
 
 /// A parameter while its value is built.
 struct Parameter<'a> {
+    element: ElementIdx,
     /// The instance of the element.
     id: Uuid,
     direction: Direction,
@@ -183,11 +184,11 @@ impl Run<'_> {
     pub(super) fn run_inputs(
         &mut self,
         inputs: &[IoParam],
-        id: Uuid,
+        (element, id): (ElementIdx, Uuid),
         scopes: &[Uuid],
     ) -> Result<(), Cause> {
         for input in inputs {
-            let value = self.parameter(Direction::Input, input, id, outer(scopes))?;
+            let value = self.parameter(Direction::Input, input, (element, id), outer(scopes))?;
             self.set_local(id, input.name.clone(), value)?;
         }
         Ok(())
@@ -197,11 +198,11 @@ impl Run<'_> {
     pub(super) fn run_outputs(
         &mut self,
         outputs: &[IoParam],
-        id: Uuid,
+        (element, id): (ElementIdx, Uuid),
         scopes: &[Uuid],
     ) -> Result<(), Cause> {
         for output in outputs {
-            let value = self.parameter(Direction::Output, output, id, scopes)?;
+            let value = self.parameter(Direction::Output, output, (element, id), scopes)?;
             self.set_variable(outer(scopes), output.name.clone(), value)?;
         }
         Ok(())
@@ -275,12 +276,13 @@ impl Run<'_> {
         &mut self,
         direction: Direction,
         parameter: &IoParam,
-        id: Uuid,
+        (element, id): (ElementIdx, Uuid),
         scopes: &[Uuid],
     ) -> Result<Variable, Cause> {
         let options = self.definition.options();
         let limits = &options.limits;
         let mut target = Parameter {
+            element,
             id,
             direction,
             name: &parameter.name,
@@ -388,6 +390,7 @@ impl Run<'_> {
             size,
             HistoryEvent::MappingWarnings {
                 id: target.id,
+                element: target.element,
                 direction: target.direction,
                 parameter: target.name.to_owned(),
                 expression,

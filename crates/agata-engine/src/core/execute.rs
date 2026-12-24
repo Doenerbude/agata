@@ -1,7 +1,7 @@
 //! Running one command.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use agata_feel::Warning;
@@ -133,10 +133,33 @@ pub struct Outcome {
     pub changes: Changes,
     /// Every step in order.
     pub history: Vec<HistoryEvent>,
+    /// Set if the instance has ended.
+    pub end: Option<End>,
     /// Set if the instance runs but can never go on (ADR-0057).
     pub stuck: Option<Stuck>,
     /// The time of the command and of all its steps.
     pub at: Timestamp,
+}
+
+/// How an instance has ended (ADR-0070 point 3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct End {
+    /// Set if the instance has also started in this command, so that it never had
+    /// a row.
+    pub started: Option<InstanceRow>,
+    /// The last element that the instance has reached; `None` after a
+    /// [`Command::Cancel`].
+    pub element: Option<ElementIdx>,
+    /// Whether [`Command::Cancel`] has ended it, and not an element, also not a
+    /// terminate end event.
+    pub canceled: bool,
+    /// The variables of the instance scope as they are at the end. They count
+    /// towards no limit. Those that were not in the state are missing: an
+    /// instance is canceled without loading them.
+    pub variables: BTreeMap<String, Variable>,
+    /// The names of those that this command has set. The rows of all others
+    /// already have the value.
+    pub changed: BTreeSet<String>,
 }
 
 /// Why a command failed. The instance stays as it was. The messages contain no
@@ -251,7 +274,7 @@ pub fn execute(
         ),
         Command::ContinueAsync { element_instance } => run.continue_async(element_instance),
         Command::Cancel => {
-            run.cancel_all();
+            run.cancel();
             Ok(())
         }
     };
@@ -266,7 +289,7 @@ pub(crate) fn cancel(
 ) -> Result<Outcome, ExecutionError> {
     let now = ctx.clock.now();
     let mut run = Run::new(definition, state, ctx, &now);
-    run.cancel_all();
+    run.cancel();
     finish(run, Ok(()))
 }
 
@@ -278,6 +301,7 @@ fn finish(mut run: Run<'_>, result: Result<(), Cause>) -> Result<Outcome, Execut
             state: run.state,
             changes: run.changes,
             history: run.history,
+            end: run.end,
             stuck,
             at: run.evaluation.clock.now(),
         }),
@@ -299,6 +323,7 @@ pub(super) struct Run<'a> {
     pub(super) state: InstanceState,
     pub(super) changes: Changes,
     history: Vec<HistoryEvent>,
+    end: Option<End>,
     not_started: Paths<'a>,
     /// Loaded when the first path arrives at a join.
     pub(super) joins: Option<Joins>,
@@ -311,6 +336,8 @@ pub(super) struct Run<'a> {
     pub(super) size: VariablesSize,
     /// Whether [`cancel_all`](Self::cancel_all) has run.
     canceled: bool,
+    /// Whether the command is [`Command::Cancel`].
+    is_cancel: bool,
 }
 
 impl<'a> Run<'a> {
@@ -331,6 +358,7 @@ impl<'a> Run<'a> {
             state,
             changes: Changes::default(),
             history: Vec::new(),
+            end: None,
             not_started: Paths::default(),
             joins: None,
             current: None,
@@ -339,6 +367,7 @@ impl<'a> Run<'a> {
             waiting,
             size,
             canceled: false,
+            is_cancel: false,
         }
     }
 
@@ -431,7 +460,7 @@ impl<'a> Run<'a> {
         let id = (self.ctx.new_id)();
         self.begin(idx, id)?;
         let scopes = self.scopes(element, id);
-        self.run_inputs(&element.io.inputs, id, &scopes)?;
+        self.run_inputs(&element.io.inputs, (idx, id), &scopes)?;
         match &element.behavior {
             Behavior::ServiceTask(def)
             | Behavior::BusinessRuleTask(BusinessRule::External(def)) => {
@@ -459,6 +488,12 @@ impl<'a> Run<'a> {
                 element: idx,
             },
         )
+    }
+
+    /// Runs [`Command::Cancel`].
+    fn cancel(&mut self) {
+        self.is_cancel = true;
+        self.cancel_all();
     }
 
     /// Cancels everything that waits, and drops the paths that have not started.
@@ -503,7 +538,7 @@ impl<'a> Run<'a> {
         let element = self.definition.process().element(idx);
         let scopes = self.scopes(element, id);
         let flows = self.choose_flows(idx, id, &scopes)?;
-        self.run_outputs(&element.io.outputs, id, &scopes)?;
+        self.run_outputs(&element.io.outputs, (idx, id), &scopes)?;
         if scopes.first() == Some(&id) {
             self.remove_scope(id);
         }
@@ -593,13 +628,28 @@ impl<'a> Run<'a> {
     fn end_instance(&mut self) -> Result<(), Cause> {
         let ended = InstanceState::new(self.state.id);
         self.size.clear();
-        for key in std::mem::replace(&mut self.state, ended)
-            .variables
-            .into_keys()
-        {
+        let row = self.changes.instance.take();
+        self.changes.instance = RowChange::Delete.after(row.clone());
+        let mut end = End {
+            started: match row {
+                Some(RowChange::Insert(row)) => Some(row),
+                _ => None,
+            },
+            element: self.current,
+            canceled: self.is_cancel,
+            variables: BTreeMap::new(),
+            changed: BTreeSet::new(),
+        };
+        for (key, variable) in std::mem::replace(&mut self.state, ended).variables {
+            if key.0 == self.state.id {
+                if self.changes.variables.contains_key(&key) {
+                    end.changed.insert(key.1.clone());
+                }
+                end.variables.insert(key.1.clone(), variable);
+            }
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
-        self.changes.instance = RowChange::Delete.after(self.changes.instance.take());
+        self.end = Some(end);
         if self.canceled {
             self.record_charged(HistoryEvent::InstanceEnded);
             return Ok(());
