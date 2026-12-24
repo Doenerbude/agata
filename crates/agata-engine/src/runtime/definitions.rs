@@ -1,19 +1,20 @@
 //! The definitions that this node uses, loaded from the database (DEP-6,
 //! ADR-0063).
 
-use std::collections::HashSet;
 use std::fmt::{self, Write as _};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agata_model::Diagnostic;
 use agata_model::diagnostics::quote;
-use agata_store_pg::Pool;
 use agata_store_pg::definition as rows;
+use agata_store_pg::{Pool, tested};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::cache::{Cache, Failure};
+use super::logged::Logged;
+use super::slots::ComputingSlots;
 use crate::core::{DecodeError, Definition, MAX_STORED_LEN};
 use crate::expr::ExprOptions;
 
@@ -28,11 +29,13 @@ pub const MAX_DEFINITION_MEMORY: usize = 16 * 1024 * 1024;
 /// How many definitions are read at once: a large one needs a lot of memory.
 const LOADS: usize = 2;
 
-/// How long a definition may wait for others, and then for the database.
+/// How long a definition may wait for others, then for the database, and then
+/// for a computing slot.
 const LOAD_LIMIT: Duration = Duration::from_secs(30);
 
-/// How many definitions the log remembers, so that it names each only once.
-const REMEMBERED: usize = 10_000;
+/// How many definitions can be loaded or wait for it. A load goes on when its
+/// caller has given up, so many unknown IDs could pile up otherwise.
+const MAX_LOADING: usize = 32;
 
 /// The definitions of this node. Cheap to clone; all clones share one cache.
 ///
@@ -42,6 +45,8 @@ const REMEMBERED: usize = 10_000;
 pub struct Definitions {
     cache: Arc<Cache<Definition, LoadError>>,
     source: Source,
+    /// With a turn and a computing slot of its own, only for a `Cancel`.
+    to_cancel: Source,
 }
 
 /// Why a definition cannot be used. Nothing of this is kept: the next call tries
@@ -60,6 +65,9 @@ pub enum LoadError {
     /// [`DecodeError::TimeZone`] can be different on another node.
     #[error("the process definition {id} cannot be loaded: {}", without_values(.cause))]
     Unusable { id: Uuid, cause: Arc<DecodeError> },
+    /// Too many other definitions are being loaded. Trying again later can help.
+    #[error("too many process definitions are being loaded")]
+    Busy,
     /// The database was too slow, or other definitions that are being loaded.
     #[error("the process definition was not loaded in time")]
     Timeout,
@@ -89,15 +97,36 @@ impl Definitions {
     /// limits what is kept, not the definitions that are in use. The usual value
     /// is [`MAX_CACHED_MEMORY`], and the smallest one [`MAX_DEFINITION_MEMORY`].
     pub fn new(pool: Pool, options: ExprOptions, max_memory: usize) -> Self {
+        let source = Source {
+            pool,
+            options: Arc::new(options),
+            loads: Arc::new(Semaphore::new(LOADS)),
+            slots: ComputingSlots::default(),
+            logged: Arc::default(),
+        };
+        let to_cancel = Source {
+            loads: Arc::new(Semaphore::new(1)),
+            slots: ComputingSlots::new(1),
+            ..source.clone()
+        };
+        let max_memory = max_memory.max(MAX_DEFINITION_MEMORY);
         Self {
-            cache: Arc::new(Cache::new(max_memory.max(MAX_DEFINITION_MEMORY))),
-            source: Source {
-                pool,
-                options: Arc::new(options),
-                loads: Arc::new(Semaphore::new(LOADS)),
-                logged: Arc::default(),
-            },
+            cache: Arc::new(Cache::new(max_memory, MAX_LOADING)),
+            source,
+            to_cancel,
         }
+    }
+
+    /// Reads definitions in these computing slots, which the node shares.
+    #[must_use]
+    pub fn with_slots(mut self, slots: ComputingSlots) -> Self {
+        self.source.slots = slots;
+        self
+    }
+
+    /// The definition, if it is in the cache.
+    pub(super) fn cached(&self, id: Uuid) -> Option<Arc<Definition>> {
+        self.cache.peek(id)
     }
 
     /// The definition, from the cache or the database. Many callers at once load
@@ -117,8 +146,19 @@ impl Definitions {
             .await
             .map_err(|failure| match failure {
                 Failure::Load(error) => error,
+                Failure::Full => LoadError::Busy,
                 Failure::Lost => LoadError::Lost,
             })
+    }
+
+    /// As [`get`](Self::get), but it waits neither for the definitions of others nor
+    /// for their computing slots. Whoever gives up also stops the loading.
+    pub(super) async fn get_to_cancel(&self, id: Uuid) -> Result<Arc<Definition>, LoadError> {
+        if let Some(definition) = self.cached(id) {
+            return Ok(definition);
+        }
+        let (definition, memory) = self.to_cancel.clone().load(id).await?;
+        Ok(self.cache.put(id, definition, memory))
     }
 
     /// The latest version of the process `key`, as the database has it now.
@@ -127,7 +167,7 @@ impl Definitions {
     ///
     /// Only those of the database.
     pub async fn latest(&self, key: &str) -> Result<Option<DefinitionVersion>, sqlx::Error> {
-        let mut connection = self.source.pool.acquire().await?;
+        let mut connection = tested(&self.source.pool).await?;
         let latest = rows::latest(&mut connection, key).await?;
         Ok(latest.map(|(id, version)| DefinitionVersion { id, version }))
     }
@@ -139,7 +179,8 @@ struct Source {
     pool: Pool,
     options: Arc<ExprOptions>,
     loads: Arc<Semaphore>,
-    logged: Arc<Mutex<HashSet<Uuid>>>,
+    slots: ComputingSlots,
+    logged: Arc<Logged<Uuid>>,
 }
 
 impl Source {
@@ -156,7 +197,7 @@ impl Source {
             Err(_) => return Err(LoadError::Timeout),
         };
         if row.has_tenant {
-            if self.is_new(id) {
+            if self.logged.is_new(id) {
                 let (key, version) = (quote(&row.key), row.version);
                 tracing::error!(definition = %id, key, version, "a process definition belongs to a tenant and is not loaded");
             }
@@ -172,7 +213,14 @@ impl Source {
         } = row;
         let options = self.options.clone();
         let name = key.clone();
+        // No connection is held here, and whoever has a slot never waits for a
+        // definition.
+        let slot = match tokio::time::timeout(LOAD_LIMIT, self.slots.acquire()).await {
+            Ok(slot) => slot,
+            Err(_) => return Err(LoadError::Timeout),
+        };
         let decoded = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let Some(compiled) = compiled else {
                 let len = usize::try_from(len).unwrap_or_default();
                 return Err(DecodeError::TooLarge { len });
@@ -187,7 +235,7 @@ impl Source {
         .map_err(|_| LoadError::Lost)?;
         match decoded {
             Ok((definition, diagnostics)) => {
-                if !diagnostics.is_empty() && self.is_new(id) {
+                if !diagnostics.is_empty() && self.logged.is_new(id) {
                     let (key, elements) = (quote(&key), elements(&diagnostics));
                     tracing::warn!(definition = %id, key, version, elements, "this node cannot evaluate some expressions of a process definition");
                 }
@@ -195,7 +243,7 @@ impl Source {
                 Ok((definition, memory))
             }
             Err(cause) => {
-                if self.is_new(id) {
+                if self.logged.is_new(id) {
                     let (key, cause) = (quote(&key), without_values(&cause));
                     tracing::error!(definition = %id, key, version, cause, "a process definition cannot be loaded");
                 }
@@ -206,18 +254,9 @@ impl Source {
     }
 
     async fn row(&self, id: Uuid) -> Result<Option<rows::Stored>, sqlx::Error> {
-        let mut connection = self.pool.acquire().await?;
+        let mut connection = tested(&self.pool).await?;
         let max_len = i32::try_from(MAX_STORED_LEN).unwrap_or(i32::MAX);
         rows::load(&mut connection, id, max_len).await
-    }
-
-    /// Whether the log has not named the definition yet.
-    fn is_new(&self, id: Uuid) -> bool {
-        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
-        if logged.len() >= REMEMBERED {
-            logged.clear();
-        }
-        logged.insert(id)
     }
 }
 

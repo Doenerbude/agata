@@ -10,6 +10,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Failure<E> {
     Load(E),
+    /// Too many other values are being loaded.
+    Full,
     /// Loading has panicked, or the runtime is shutting down.
     Lost,
 }
@@ -24,6 +26,7 @@ pub(super) struct Cache<T, E> {
 
 struct State<T, E> {
     max_size: usize,
+    max_loading: usize,
     size: usize,
     /// Counts the uses, for `order`.
     uses: u64,
@@ -44,10 +47,13 @@ where
     T: Send + Sync + 'static,
     E: Clone + Send + Sync + 'static,
 {
-    pub(super) fn new(max_size: usize) -> Self {
+    /// At most `max_loading` values are loaded at once, because a load goes on when
+    /// its caller has given up.
+    pub(super) fn new(max_size: usize, max_loading: usize) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 max_size,
+                max_loading,
                 size: 0,
                 uses: 0,
                 values: HashMap::new(),
@@ -72,6 +78,8 @@ where
             }
             if let Some(waiting) = state.loading.get(&id) {
                 (None, waiting.clone())
+            } else if state.loading.len() >= state.max_loading {
+                return Err(Failure::Full);
             } else {
                 let (sender, waiting) = watch::channel(None);
                 state.loading.insert(id, waiting.clone());
@@ -89,10 +97,7 @@ where
                 let loaded = load.await;
                 let (loaded, evicted) = entry.finish(loaded);
                 let _ = sender.send(Some(loaded));
-                if !evicted.is_empty() {
-                    // Large values take a while.
-                    tokio::task::spawn_blocking(move || drop(evicted));
-                }
+                drop_later(evicted);
             });
         }
         match result.wait_for(Option::is_some).await {
@@ -101,9 +106,29 @@ where
         }
     }
 
+    /// Keeps a value that was loaded in another way. If somebody has been faster, it
+    /// returns that one.
+    pub(super) fn put(&self, id: Uuid, value: T, size: usize) -> Arc<T> {
+        let (value, evicted) = lock(&self.state).keep(id, value, size);
+        drop_later(evicted);
+        value
+    }
+
+    /// The value of `id` if it is there, without waiting.
+    pub(super) fn peek(&self, id: Uuid) -> Option<Arc<T>> {
+        lock(&self.state).touch(id)
+    }
+
     #[cfg(test)]
     fn size(&self) -> usize {
         lock(&self.state).size
+    }
+}
+
+/// Large values take a while.
+fn drop_later<T: Send + Sync + 'static>(evicted: Vec<Value<T>>) {
+    if !evicted.is_empty() {
+        tokio::task::spawn_blocking(move || drop(evicted));
     }
 }
 
@@ -123,7 +148,17 @@ impl<T, E> State<T, E> {
         Some(value.value.clone())
     }
 
-    /// Returns what has to go, so that nobody waits while it is dropped.
+    /// The value that is kept, and what has to go for it.
+    fn keep(&mut self, id: Uuid, value: T, size: usize) -> (Arc<T>, Vec<Value<T>>) {
+        if let Some(value) = self.touch(id) {
+            return (value, Vec::new());
+        }
+        let value = Arc::new(value);
+        let evicted = self.insert(id, value.clone(), size);
+        (value, evicted)
+    }
+
+    /// `id` must be new. Returns what has to go, so that nobody waits while it is dropped.
     fn insert(&mut self, id: Uuid, value: Arc<T>, size: usize) -> Vec<Value<T>> {
         let mut evicted = Vec::new();
         if size > self.max_size {
@@ -165,8 +200,7 @@ impl<T, E> Loading<T, E> {
         state.loading.remove(&self.id);
         match loaded {
             Ok((value, size)) => {
-                let value = Arc::new(value);
-                let evicted = state.insert(self.id, value.clone(), size);
+                let (value, evicted) = state.keep(self.id, value, size);
                 (Ok(value), evicted)
             }
             Err(error) => (Err(Failure::Load(error)), Vec::new()),
@@ -215,7 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_value_is_loaded_once_under_load() {
-        let cache = Arc::new(Numbers::new(10));
+        let cache = Arc::new(Numbers::new(10, 10));
         let loads = Arc::new(AtomicUsize::new(0));
         let go = Arc::new(Notify::new());
         let callers: Vec<_> = (0..50)
@@ -241,7 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_least_recently_used_value_goes_first() {
-        let cache = Numbers::new(10);
+        let cache = Numbers::new(10, 10);
         assert!(get(&cache, 1, 4).await);
         assert!(get(&cache, 2, 4).await);
         assert!(!get(&cache, 1, 4).await);
@@ -258,7 +292,7 @@ mod tests {
     /// It is returned, but nothing has to go for it.
     #[tokio::test]
     async fn a_value_larger_than_the_cache_is_not_kept() {
-        let cache = Numbers::new(10);
+        let cache = Numbers::new(10, 10);
         assert!(get(&cache, 1, 10).await);
         assert!(get(&cache, 2, 11).await);
         assert!(get(&cache, 2, 11).await, "again");
@@ -269,7 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_reaches_all_that_wait_and_is_not_kept() {
-        let cache = Numbers::new(10);
+        let cache = Numbers::new(10, 10);
         let slow = |result| async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             result
@@ -285,7 +319,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_panic_while_loading_blocks_nobody() {
-        let cache = Numbers::new(10);
+        let cache = Numbers::new(10, 10);
         let load = async { panic!("on purpose") };
         assert_eq!(cache.get(id(1), load).await, Err(Failure::Lost));
         assert!(get(&cache, 1, 1).await);
@@ -294,7 +328,7 @@ mod tests {
     /// The first caller goes away; the others still get what it has asked for.
     #[tokio::test]
     async fn a_caller_that_gives_up_stops_nobody() {
-        let cache = Arc::new(Numbers::new(10));
+        let cache = Arc::new(Numbers::new(10, 10));
         let go = Arc::new(Notify::new());
         let gate = go.clone();
         let load = async move {
@@ -310,10 +344,57 @@ mod tests {
         assert!(!second.await.expect("a value"), "loaded by the first one");
     }
 
+    #[tokio::test]
+    async fn only_some_values_are_loaded_at_once() {
+        let cache = Numbers::new(10, 2);
+        assert!(get(&cache, 1, 1).await);
+        let go = Arc::new(Notify::new());
+        for number in [2, 3] {
+            let gate = go.clone();
+            let load = async move {
+                gate.notified().await;
+                Ok((number, 1))
+            };
+            let load = cache.get(id(number), load);
+            let gone = tokio::time::timeout(Duration::from_millis(20), load).await;
+            assert!(gone.is_err(), "the caller gives up, but not the load");
+        }
+        let full = cache.get(id(4), async { Ok((4, 1)) }).await;
+        assert_eq!(full, Err(Failure::Full));
+        assert!(!get(&cache, 1, 1).await, "it is there");
+        go.notify_waiters();
+        assert!(!get(&cache, 2, 1).await, "it was being loaded");
+        assert!(!get(&cache, 3, 1).await);
+        assert!(get(&cache, 4, 1).await);
+    }
+
+    /// Its size counts once, whoever is faster.
+    #[tokio::test]
+    async fn a_value_from_elsewhere_is_kept_once() {
+        let cache = Arc::new(Numbers::new(10, 10));
+        let cache_other = |cache: &Numbers, number| {
+            assert_eq!(cache.put(id(number), number, 4), Arc::new(number));
+        };
+        let other = cache.clone();
+        let load = async move {
+            other.put(id(1), 1, 4);
+            Ok((1, 4))
+        };
+        assert_eq!(cache.get(id(1), load).await, Ok(Arc::new(1)));
+        cache_other(&cache, 1);
+        assert_eq!(cache.size(), 4);
+        cache_other(&cache, 2);
+        assert_eq!(cache.size(), 8);
+        cache_other(&cache, 3);
+        assert_eq!(cache.size(), 8, "1 had to go");
+        assert!(!get(&cache, 2, 4).await);
+        assert!(get(&cache, 1, 4).await);
+    }
+
     /// While one value is loading, others can be loaded and used.
     #[tokio::test]
     async fn a_slow_value_does_not_stop_others() {
-        let cache = Arc::new(Numbers::new(10));
+        let cache = Arc::new(Numbers::new(10, 10));
         let other = cache.clone();
         let stuck = tokio::spawn(async move { other.get(id(1), std::future::pending()).await });
         tokio::time::sleep(Duration::from_millis(20)).await;

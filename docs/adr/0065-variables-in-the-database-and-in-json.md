@@ -30,6 +30,8 @@ ADR-0048 keeps the type of every nested entry and asks M4 for an encoding and fo
 6. If a `json` value has decimals or dates inside, they become text, and the answer says so with `"converted": true`.
 7. **All variables of an instance** together have a limit, `max_instance_variables`, 32 MiB by default, counted as bytes written in ADR-0059. A command that ends above it fails, unless the instance was already above it and has not grown. `Cancel` always works.
 
+   **Note (2026-12-24, #112; confirmed by the owner on 2026-12-23):** the memory setting of a node (ADR-0064 point 6) limits an instance earlier, by default to about 6 MiB of plain text. The 32 MiB need a setting of 320 MiB.
+
 ## Consequences
 
 - Values without dates, decimals and objects look in SQL as they look in JSON.

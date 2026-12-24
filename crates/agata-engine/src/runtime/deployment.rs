@@ -23,6 +23,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::definitions::MAX_DEFINITION_MEMORY;
+use super::slots::ComputingSlots;
 use crate::Clock;
 use crate::core::{DecodeError, Definition, DefinitionError, EncodeError, MAX_STORED_LEN};
 use crate::expr::{CompileBudget, CompiledExpressions, ExprOptions, compile_within};
@@ -204,6 +205,7 @@ pub struct Deployments {
     /// One place for each deployment that waits or has its turn.
     places: Arc<Semaphore>,
     turn: Arc<Semaphore>,
+    slots: ComputingSlots,
 }
 
 impl Deployments {
@@ -215,7 +217,15 @@ impl Deployments {
             places: Arc::new(Semaphore::new(places.min(Semaphore::MAX_PERMITS))),
             options: Arc::new(options),
             turn: Arc::new(Semaphore::new(1)),
+            slots: ComputingSlots::default(),
         }
+    }
+
+    /// Compiles in these computing slots, which the node shares.
+    #[must_use]
+    pub fn with_slots(mut self, slots: ComputingSlots) -> Self {
+        self.slots = slots;
+        self
     }
 
     /// Checks and stores all files, or nothing. Every process that is executable
@@ -251,6 +261,13 @@ impl Deployments {
             Ok(Err(_)) => return Err(DeployError::Lost),
             Err(_) => return Err(DeployError::Busy),
         };
+        let Ok(slot) = timeout_at(deadline, self.slots.acquire()).await else {
+            return Err(DeployError::Busy);
+        };
+        let prepare = move || {
+            let _slot = slot;
+            prepare()
+        };
         // Compiling does not count as waiting.
         let left = deadline.saturating_duration_since(Instant::now());
         let run = self.clone().run(prepare, left, (turn, place));
@@ -277,7 +294,7 @@ impl Deployments {
 
     async fn store(&self, new: &Prepared, max_wait: Duration) -> Result<Deployed, DeployError> {
         let deadline = Instant::now() + max_wait;
-        let mut connection = match timeout_at(deadline, self.pool.acquire()).await {
+        let mut connection = match timeout_at(deadline, agata_store_pg::tested(&self.pool)).await {
             Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(DeployError::Busy),
             Ok(connection) => connection?,
         };

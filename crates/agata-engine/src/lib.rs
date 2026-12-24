@@ -23,10 +23,15 @@ pub use agata_feel as feel;
 pub use agata_model as model;
 
 use std::fmt;
+use std::sync::Arc;
 
 use agata_store_pg::{Pool, StoreConfig, StoreError};
 
 pub use clock::{Clock, SystemClock};
+use runtime::{
+    CommandOptions, CommandOptionsError, Commands, ComputingSlots, Definitions, DeploymentOptions,
+    Deployments, MAX_CACHED_MEMORY,
+};
 
 #[derive(thiserror::Error)]
 pub enum EngineError {
@@ -34,6 +39,8 @@ pub enum EngineError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    #[error("the settings for commands do not fit: {0}")]
+    Commands(#[from] CommandOptionsError),
 }
 
 /// Only the message, as for [`StoreError`].
@@ -53,6 +60,19 @@ pub struct EngineConfig {
     pub auto_migrate: bool,
     /// Name of this node, used as lock owner. Defaults to a random id.
     pub node_id: Option<String>,
+    /// How many threads compute at once, for commands, deployments and loading
+    /// definitions; at least one. By default as many as there are cores, but at least
+    /// two, so that a slow command does not stop all others.
+    pub computing_slots: Option<usize>,
+    /// The memory for definitions that are kept, as
+    /// [`Definition::memory`](core::Definition::memory) estimates it; 64 MiB by
+    /// default and at least [`MAX_DEFINITION_MEMORY`](runtime::MAX_DEFINITION_MEMORY).
+    pub max_cached_memory: usize,
+    /// Limits for commands. More database slots than connections, or too little
+    /// memory, is an error at the start.
+    pub commands: CommandOptions,
+    /// Limits for deployments. `expressions` applies to loaded definitions, too.
+    pub deployments: DeploymentOptions,
 }
 
 /// Leaves out the database URL.
@@ -64,12 +84,19 @@ impl fmt::Debug for EngineConfig {
             max_connections,
             auto_migrate,
             node_id,
+            computing_slots,
+            max_cached_memory,
+            commands,
+            deployments: _,
         } = self;
         f.debug_struct("EngineConfig")
             .field("schema", schema)
             .field("max_connections", max_connections)
             .field("auto_migrate", auto_migrate)
             .field("node_id", node_id)
+            .field("computing_slots", computing_slots)
+            .field("max_cached_memory", max_cached_memory)
+            .field("commands", commands)
             .finish_non_exhaustive()
     }
 }
@@ -82,6 +109,10 @@ impl Default for EngineConfig {
             max_connections: 20,
             auto_migrate: true,
             node_id: None,
+            computing_slots: None,
+            max_cached_memory: MAX_CACHED_MEMORY,
+            commands: CommandOptions::default(),
+            deployments: DeploymentOptions::default(),
         }
     }
 }
@@ -91,6 +122,9 @@ impl Default for EngineConfig {
 pub struct Engine {
     pool: Pool,
     node_id: String,
+    deployments: Deployments,
+    definitions: Definitions,
+    commands: Commands,
 }
 
 impl Engine {
@@ -105,6 +139,22 @@ impl Engine {
             agata_store_pg::migrate(&store).await?;
         }
         let pool = agata_store_pg::connect(&store).await?;
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let slots = cfg
+            .computing_slots
+            .map_or_else(ComputingSlots::default, ComputingSlots::new);
+        let expressions = cfg.deployments.expressions.clone();
+        let definitions = Definitions::new(pool.clone(), expressions, cfg.max_cached_memory)
+            .with_slots(slots.clone());
+        let deployments = Deployments::new(pool.clone(), clock.clone(), cfg.deployments)
+            .with_slots(slots.clone());
+        let commands = Commands::new(
+            pool.clone(),
+            definitions.clone(),
+            clock,
+            slots,
+            cfg.commands,
+        )?;
         let node_id = cfg
             .node_id
             .unwrap_or_else(|| format!("node-{}", id::new_id()));
@@ -118,7 +168,31 @@ impl Engine {
         .execute(&pool)
         .await?;
         tracing::info!(node_id, "engine node started");
-        Ok(Self { pool, node_id })
+        Ok(Self {
+            pool,
+            node_id,
+            deployments,
+            definitions,
+            commands,
+        })
+    }
+
+    pub fn deployments(&self) -> &Deployments {
+        &self.deployments
+    }
+
+    pub fn definitions(&self) -> &Definitions {
+        &self.definitions
+    }
+
+    /// Starts, continues and cancels process instances.
+    pub fn commands(&self) -> &Commands {
+        &self.commands
+    }
+
+    /// Finishes the commands that run, and refuses all others. Reads still work.
+    pub async fn shutdown(&self) {
+        self.commands.shutdown().await;
     }
 
     pub fn node_id(&self) -> &str {
@@ -131,7 +205,7 @@ impl Engine {
 
     /// Checks database connectivity (readiness probe).
     pub async fn ping(&self) -> Result<(), EngineError> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        agata_store_pg::tested(&self.pool).await?;
         Ok(())
     }
 }

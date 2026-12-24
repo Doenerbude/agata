@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use jiff::{RoundMode, TimestampRound, Unit};
 use jiff_sqlx::ToSqlx;
-use sqlx::Connection;
 use sqlx::migrate::{Migrate, Migrator};
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
+use sqlx::{Connection, PgTransaction, Postgres};
 
 pub use sqlx::PgPool as Pool;
 
@@ -35,6 +36,9 @@ pub enum StoreError {
     /// Something has changed the instance without locking it.
     #[error("rows of the process instance {0} that a command changes do not exist")]
     RowsMissing(sqlx::types::Uuid),
+    /// The connection was lost before the transaction, so nothing has happened.
+    #[error("no transaction could begin: {0}")]
+    Begin(sqlx::Error),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
     #[error(transparent)]
@@ -47,6 +51,13 @@ impl fmt::Debug for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "StoreError({self})")
     }
+}
+
+/// The SQLSTATE of an error that the server has reported. Unlike its details, it
+/// never has a value of a row, so it can be logged.
+pub fn sqlstate(error: &sqlx::Error) -> Option<String> {
+    let code = error.as_database_error()?.code()?;
+    Some(code.into_owned())
 }
 
 #[derive(Clone)]
@@ -97,12 +108,65 @@ fn options(cfg: &StoreConfig) -> Result<PgConnectOptions, StoreError> {
         ]))
 }
 
+/// How long a connection of the pool can be idle before it is tested when somebody
+/// takes it. Under load, this saves a round trip for each command.
+const UNTESTED: Duration = Duration::from_secs(1);
+
+/// Begins the transaction of a command, in one round trip.
+///
+/// Its statements use generic plans, because planning takes about as long as
+/// running them. The plans avoid to read whole tables if there is another way: a
+/// connection keeps its plans, also those that it has made while the tables were
+/// almost empty.
+///
+/// # Errors
+///
+/// Only [`StoreError::Begin`]. The connection must not be used again then.
+pub async fn begin(connection: &mut PgConnection) -> Result<PgTransaction<'_>, StoreError> {
+    connection
+        .begin_with(
+            "BEGIN; SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL enable_seqscan = off",
+        )
+        .await
+        .map_err(StoreError::Begin)
+}
+
+/// A connection that surely still works, for whoever does not try again. A command
+/// saves this round trip, because [`begin`] tells it.
+///
+/// # Errors
+///
+/// Those of the pool, and the last one if more connections are lost than the pool can
+/// have.
+pub async fn tested(pool: &Pool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    let mut left = pool.options().get_max_connections();
+    loop {
+        let mut connection = pool.acquire().await?;
+        match connection.ping().await {
+            Ok(()) => return Ok(connection),
+            Err(error) => {
+                drop(connection.detach());
+                left = left.checked_sub(1).ok_or(error)?;
+            }
+        }
+    }
+}
+
 /// Opens a connection pool whose connections use the schema as search_path,
 /// `READ COMMITTED` and time limits (ADR-0064).
 pub async fn connect(cfg: &StoreConfig) -> Result<PgPool, StoreError> {
     let opts = options(cfg)?.options([("statement_timeout", "30s")]);
     let pool = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
+        .test_before_acquire(false)
+        .before_acquire(|connection, state| {
+            Box::pin(async move {
+                if state.idle_for >= UNTESTED {
+                    connection.ping().await?;
+                }
+                Ok(true)
+            })
+        })
         // Its buffers have grown with the largest value, and never shrink alone.
         .after_release(|connection, _| {
             connection.shrink_buffers();

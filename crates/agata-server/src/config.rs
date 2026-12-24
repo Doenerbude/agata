@@ -76,6 +76,7 @@ impl Config {
             max_connections: self.max_connections,
             auto_migrate: self.auto_migrate,
             node_id: self.node_id.clone(),
+            ..agata_engine::EngineConfig::default()
         }
     }
 }

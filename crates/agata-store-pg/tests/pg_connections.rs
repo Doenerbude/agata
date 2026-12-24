@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use agata_store_pg::{StoreConfig, migration_connection};
+use agata_store_pg::{StoreConfig, StoreError, begin, migration_connection, tested};
 use common::{lock_database_defaults, plain_connection, with_schema};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
 
@@ -114,17 +114,35 @@ async fn a_new_connection_after_a_lost_one_has_the_settings() {
         };
         let pool = agata_store_pg::connect(&config).await.expect("a pool");
         let process = "SELECT pg_backend_pid()";
-        let lost: i32 = sqlx::query_scalar(process)
-            .fetch_one(&pool)
-            .await
-            .expect("a process");
-        sqlx::query("SELECT pg_terminate_backend($1)")
-            .bind(lost)
-            .execute(&mut plain_connection().await)
-            .await
-            .expect("the end of the connection");
+        // Nobody tests a connection that was just in use, so `begin` tells that it
+        // is lost, and `tested` finds another one.
+        let mut lost = 0;
+        let mut other = plain_connection().await;
+        for begins in [true, false] {
+            let mut connection = tested(&pool).await.expect("a connection");
+            lost = sqlx::query_scalar(process)
+                .fetch_one(&mut *connection)
+                .await
+                .expect("a process");
+            drop(connection);
+            // The pool tests it once more in the background, and would notice.
+            while pool.num_idle() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            sqlx::query("SELECT pg_terminate_backend($1, 10000)")
+                .bind(lost)
+                .execute(&mut other)
+                .await
+                .expect("the end of the connection");
+            if begins {
+                let mut connection = pool.acquire().await.expect("the lost connection");
+                let begun = begin(&mut connection).await.map(|_| ());
+                assert!(matches!(begun, Err(StoreError::Begin(_))), "{begun:?}");
+                drop(connection.detach());
+            }
+        }
 
-        let mut connection = pool.acquire().await.expect("another connection");
+        let mut connection = tested(&pool).await.expect("another connection");
         let new: i32 = sqlx::query_scalar(process)
             .fetch_one(&mut *connection)
             .await
