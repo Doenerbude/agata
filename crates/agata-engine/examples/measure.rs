@@ -20,6 +20,7 @@ use agata_engine::id::new_id;
 use agata_engine::runtime::{ModelFile, NewDeployment, load, lock, store};
 use agata_engine::variable::{Variable, VariableValue};
 use agata_engine::{Engine, EngineConfig, SystemClock};
+use agata_store_pg::begin;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -143,6 +144,7 @@ async fn load_test(
     time: Duration,
     callers: usize,
 ) -> Result<(), Failure> {
+    let before = node.engine.commands().waited();
     let begin = Instant::now();
     let mut running = JoinSet::new();
     for _ in 0..callers {
@@ -168,6 +170,14 @@ async fn load_test(
         commands as f64 / seconds,
         times.get(commands / 2).copied().unwrap_or_default(),
         times.get(commands * 99 / 100).copied().unwrap_or_default(),
+    );
+    let after = node.engine.commands().waited();
+    let count = u32::try_from(commands.max(1))?;
+    println!(
+        "    on average {:?} for a database slot, {:?} for a computing slot, {:?} for all",
+        (after.database_slots - before.database_slots) / count,
+        (after.computing_slots - before.computing_slots) / count,
+        times.iter().sum::<Duration>() / count,
     );
     Ok(())
 }
@@ -202,7 +212,7 @@ async fn steps(engine: &Engine, id: Uuid, variables: &Variables) -> Result<(), F
         };
         let mut connection = engine.pool().acquire().await?;
         lap();
-        let mut transaction = connection.begin().await?;
+        let mut transaction = begin(&mut connection).await?;
         lap();
         let locked = lock(&mut transaction, instance).await?;
         let locked = locked.ok_or("the instance is locked")?;
