@@ -32,9 +32,10 @@ use agata_store_pg::{Pool, StoreConfig, StoreError};
 pub use clock::{Clock, SystemClock};
 use runtime::{
     Background, CommandOptions, CommandOptionsError, Commands, ComputingSlots, Definitions,
-    DeploymentOptions, Deployments, MAX_CACHED_MEMORY,
+    DeploymentOptions, Deployments, MAX_CACHED_MEMORY, Places,
 };
 use services::Services;
+use tokio::sync::Semaphore;
 
 #[derive(thiserror::Error)]
 pub enum EngineError {
@@ -58,6 +59,17 @@ pub struct EngineConfig {
     pub database_url: String,
     /// PostgreSQL schema holding all Agata tables (ADO-9).
     pub schema: String,
+    /// Connections of the pool; 20 by default. One more, outside of the pool, hears of the
+    /// tasks of other nodes.
+    ///
+    /// Commands get [`CommandOptions::database_slots`]. What they leave is divided, so that
+    /// nobody waits for a connection of others: two for `Cancel`, one each for changing the
+    /// lock of a task, for messages and looking for tasks, and for [`Engine::ping`], a
+    /// quarter of the rest for fetching tasks, and what is left for reads, deployments and
+    /// loading definitions. If commands leave less than 7, that is with fewer than 16
+    /// connections by default, some of these share a place and wait for each other: first
+    /// the ping and the messages, then changes of a lock, then fetches and reads. If they
+    /// leave one or none, `Cancel` also waits for all others.
     pub max_connections: u32,
     /// Apply pending migrations on start (ADO-9).
     pub auto_migrate: bool,
@@ -135,6 +147,8 @@ pub struct Engine {
     definitions: Definitions,
     commands: Commands,
     services: Services,
+    /// Of [`ping`](Self::ping).
+    health: Arc<Semaphore>,
 }
 
 impl Engine {
@@ -153,17 +167,21 @@ impl Engine {
         let slots = cfg
             .computing_slots
             .map_or_else(ComputingSlots::default, ComputingSlots::new);
+        let places = Places::new(cfg.commands.connections_left(cfg.max_connections)?);
         let expressions = cfg.deployments.expressions.clone();
         let definitions = Definitions::new(pool.clone(), expressions, cfg.max_cached_memory)
-            .with_slots(slots.clone());
+            .with_slots(slots.clone())
+            .with_connections(places.reads.clone());
         let deployments = Deployments::new(pool.clone(), clock.clone(), cfg.deployments)
-            .with_slots(slots.clone());
-        let commands = Commands::new(
+            .with_slots(slots.clone())
+            .with_connections(places.reads.clone());
+        let commands = Commands::with_places(
             pool.clone(),
             definitions.clone(),
             clock,
             slots,
             cfg.commands,
+            &places,
         )?;
         let node_id = cfg
             .node_id
@@ -183,7 +201,14 @@ impl Engine {
             deployments.clone(),
             definitions.clone(),
             commands.clone(),
-            Background::start(commands.wakes(), &pool, store, cfg.poll_interval),
+            Background::start(
+                commands.wakes(),
+                &pool,
+                places.background.clone(),
+                store,
+                cfg.poll_interval,
+            ),
+            &places,
         );
         Ok(Self {
             pool,
@@ -192,6 +217,7 @@ impl Engine {
             definitions,
             commands,
             services,
+            health: places.health,
         })
     }
 
@@ -229,6 +255,8 @@ impl Engine {
 
     /// Checks database connectivity (readiness probe).
     pub async fn ping(&self) -> Result<(), EngineError> {
+        // Nobody closes it.
+        let _place = self.health.acquire().await;
         agata_store_pg::tested(&self.pool).await?;
         Ok(())
     }

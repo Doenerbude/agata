@@ -9,7 +9,7 @@ use agata_model::Diagnostic;
 use agata_model::diagnostics::quote;
 use agata_store_pg::definition as rows;
 use agata_store_pg::{Pool, tested};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use super::cache::{Cache, Failure};
@@ -101,6 +101,7 @@ impl Definitions {
             pool,
             options: Arc::new(options),
             loads: Arc::new(Semaphore::new(LOADS)),
+            connections: None,
             slots: ComputingSlots::default(),
             logged: Arc::default(),
         };
@@ -121,6 +122,14 @@ impl Definitions {
     #[must_use]
     pub fn with_slots(mut self, slots: ComputingSlots) -> Self {
         self.source.slots = slots;
+        self
+    }
+
+    /// Uses only so many connections, which it shares with others. Those that a `Cancel`
+    /// needs do not count: it has its own.
+    #[must_use]
+    pub(crate) fn with_connections(mut self, connections: Arc<Semaphore>) -> Self {
+        self.source.connections = Some(connections);
         self
     }
 
@@ -167,6 +176,7 @@ impl Definitions {
     ///
     /// Only those of the database.
     pub async fn latest(&self, key: &str) -> Result<Option<DefinitionVersion>, sqlx::Error> {
+        let _place = self.source.place().await;
         let mut connection = tested(&self.source.pool).await?;
         let latest = rows::latest(&mut connection, key).await?;
         Ok(latest.map(|(id, version)| DefinitionVersion { id, version }))
@@ -179,6 +189,8 @@ struct Source {
     pool: Pool,
     options: Arc<ExprOptions>,
     loads: Arc<Semaphore>,
+    /// `None` if nobody limits them.
+    connections: Option<Arc<Semaphore>>,
     slots: ComputingSlots,
     logged: Arc<Logged<Uuid>>,
 }
@@ -253,7 +265,13 @@ impl Source {
         }
     }
 
+    /// A place for a connection. Nobody closes them.
+    async fn place(&self) -> Option<SemaphorePermit<'_>> {
+        self.connections.as_ref()?.acquire().await.ok()
+    }
+
     async fn row(&self, id: Uuid) -> Result<Option<rows::Stored>, sqlx::Error> {
+        let _place = self.place().await;
         let mut connection = tested(&self.pool).await?;
         let max_len = i32::try_from(MAX_STORED_LEN).unwrap_or(i32::MAX);
         rows::load(&mut connection, id, max_len).await

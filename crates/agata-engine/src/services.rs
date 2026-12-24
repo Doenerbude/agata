@@ -37,7 +37,7 @@ use uuid::Uuid;
 use crate::core::{Definition, Start};
 use crate::runtime::{
     Background, CommandError, Commands, Completed, Definitions, DeployError, Deployed,
-    DeploymentOptions, Deployments, LoadError, Logged, NewDeployment,
+    DeploymentOptions, Deployments, LoadError, Logged, NewDeployment, Places,
 };
 use crate::variable::Variable;
 
@@ -230,12 +230,11 @@ pub struct Services {
     deployments: Deployments,
     definitions: Definitions,
     commands: Commands,
-    /// Of reads that use the database. They must leave connections for commands.
+    /// Of reads that use the database, deployments and loading definitions.
     reads: Arc<Semaphore>,
-    /// Of fetches of external tasks, which can take as long as a read.
+    /// Of fetches of external tasks.
     fetches: Arc<Semaphore>,
-    /// Of changes of a lock. They are short, and a fetch must not hold up a worker that
-    /// wants to keep its task.
+    /// Of changes of a lock.
     lock_changes: Arc<Semaphore>,
     /// Tells other nodes about tasks and looks for them, as long as anybody has this.
     _background: Background,
@@ -252,18 +251,16 @@ impl Services {
         definitions: Definitions,
         commands: Commands,
         background: Background,
+        places: &Places,
     ) -> Self {
-        let connections = pool.options().get_max_connections();
-        let free = connections.saturating_sub(commands.database_slots());
         Self {
             pool,
             deployments,
             definitions,
             commands,
-            // The rest is for `Cancel`, deployments and definitions.
-            reads: Arc::new(Semaphore::new((free / 2).max(1) as usize)),
-            fetches: Arc::new(Semaphore::new((free / 4).max(1) as usize)),
-            lock_changes: Arc::new(Semaphore::new(1)),
+            reads: places.reads.clone(),
+            fetches: places.fetches.clone(),
+            lock_changes: places.lock_changes.clone(),
             _background: background,
             logged: Arc::new(Logged::again_after(LOG_AGAIN)),
         }

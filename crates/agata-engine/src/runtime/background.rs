@@ -10,6 +10,9 @@ use std::time::Duration;
 use agata_store_pg::external_task::{self, topics_with_tasks};
 use agata_store_pg::{Pool, StoreConfig, StoreError, begin, tested};
 use serde::{Deserialize, Serialize};
+use sqlx::Postgres;
+use sqlx::pool::PoolConnection;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
@@ -31,6 +34,10 @@ const TOPICS_AT_ONCE: usize = 1_000;
 
 /// How long a node waits before it tries to listen again.
 const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+
+/// After so much time without a message, a node asks whether the connection for them still
+/// works. Otherwise it could wait for a server that is gone without a word.
+const QUIET: Duration = Duration::from_secs(60);
 
 /// A message between nodes. Later versions can add fields, and older ones ignore them.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -65,18 +72,29 @@ impl Drop for Running {
 }
 
 impl Background {
-    pub fn start(wakes: &Wakes, pool: &Pool, store: StoreConfig, poll: Duration) -> Self {
+    /// Sending and looking take their connections from `places`.
+    pub fn start(
+        wakes: &Wakes,
+        pool: &Pool,
+        places: Arc<Semaphore>,
+        store: StoreConfig,
+        poll: Duration,
+    ) -> Self {
         let node = new_id().simple().to_string();
+        let connections = Connections {
+            pool: pool.clone(),
+            places,
+        };
         let send = send(
             wakes.clone(),
-            pool.clone(),
+            connections.clone(),
             store.schema.clone(),
             node.clone(),
         );
         let tasks = [
             tokio::spawn(send).abort_handle(),
             tokio::spawn(listen(wakes.clone(), store, node)).abort_handle(),
-            tokio::spawn(look(wakes.clone(), pool.clone(), poll)).abort_handle(),
+            tokio::spawn(look(wakes.clone(), connections, poll)).abort_handle(),
         ];
         Self {
             _tasks: Arc::new(Running(tasks.into())),
@@ -84,13 +102,28 @@ impl Background {
     }
 }
 
+/// The connections for all of this, besides that of the messages of others.
+#[derive(Clone)]
+struct Connections {
+    pool: Pool,
+    places: Arc<Semaphore>,
+}
+
+impl Connections {
+    async fn get(&self) -> Result<(PoolConnection<Postgres>, SemaphorePermit<'_>), sqlx::Error> {
+        let place = self.places.acquire().await;
+        let place = place.map_err(|_| sqlx::Error::PoolClosed)?;
+        Ok((tested(&self.pool).await?, place))
+    }
+}
+
 /// Bundles what is new and tells it to the other nodes.
-async fn send(wakes: Wakes, pool: Pool, schema: String, node: String) {
+async fn send(wakes: Wakes, connections: Connections, schema: String, node: String) {
     loop {
         let news = wakes.next_news().await;
         for message in messages(&news, &schema, &node) {
             let sent = async {
-                let mut connection = tested(&pool).await?;
+                let (mut connection, _place) = connections.get().await?;
                 let sent = timeout(LIMIT, external_task::notify(&mut connection, &message)).await;
                 sent.unwrap_or_else(|_| {
                     // Nobody knows its state, so it is closed.
@@ -151,7 +184,7 @@ fn receive(wakes: &Wakes, text: &str, schema: &str, node: &str) {
 async fn listen(wakes: Wakes, store: StoreConfig, node: String) {
     let mut is_logged = false;
     loop {
-        let Err(error) = listen_once(&wakes, &store, &node, &mut is_logged).await;
+        let Err(error) = listen_once(&wakes, &store, &node, QUIET, &mut is_logged).await;
         wakes.set_listening(false);
         if !is_logged {
             is_logged = true;
@@ -165,6 +198,7 @@ async fn listen_once(
     wakes: &Wakes,
     store: &StoreConfig,
     node: &str,
+    quiet: Duration,
     is_logged: &mut bool,
 ) -> Result<std::convert::Infallible, StoreError> {
     let mut listener = external_task::listen(store).await?;
@@ -173,15 +207,21 @@ async fn listen_once(
         // What was sent before is lost, also after the connection was.
         wakes.set_listening(true);
         wakes.check_all();
-        while let Some(message) = listener.try_recv().await? {
-            receive(wakes, message.payload(), &store.schema, node);
+        loop {
+            match timeout(quiet, listener.try_recv()).await {
+                Ok(Ok(Some(message))) => receive(wakes, message.payload(), &store.schema, node),
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => external_task::check_listener(&mut listener, quiet.min(LIMIT)).await?,
+            }
         }
     }
 }
 
 /// Looks for tasks of the topics that somebody waits for: now and then, and when
 /// somebody has a reason. One look at a time, for all requests together.
-async fn look(wakes: Wakes, pool: Pool, poll: Duration) {
+async fn look(wakes: Wakes, connections: Connections, poll: Duration) {
+    let mut is_logged = false;
     let mut ticks = interval(poll.max(Duration::from_millis(1)));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -190,23 +230,43 @@ async fn look(wakes: Wakes, pool: Pool, poll: Duration) {
             checks = wakes.next_checks() => if checks.all { wakes.names() } else { checks.names },
         };
         let names: Vec<_> = names.into_iter().collect();
-        for names in names.chunks(TOPICS_AT_ONCE) {
-            match find(&pool, names).await {
-                Ok(found) => wakes.heard(found.iter().map(|name| Topic::new(name))),
-                Err(error) => {
-                    tracing::debug!(%error, "looking for external tasks has failed");
-                    break;
-                }
+        let find = |names| find(&connections, names);
+        look_for(&wakes, &names, &mut is_logged, find).await;
+    }
+}
+
+/// Wakes requests for those of these topics that have tasks.
+async fn look_for<F: Future<Output = Result<Vec<String>, StoreError>>>(
+    wakes: &Wakes,
+    names: &[String],
+    is_logged: &mut bool,
+    find: impl Fn(Vec<String>) -> F,
+) {
+    for names in names.chunks(TOPICS_AT_ONCE) {
+        // An error with some topics says nothing about the others.
+        match find(names.to_vec()).await {
+            Ok(found) => {
+                *is_logged = false;
+                wakes.found(&found);
+            }
+            Err(error) if *is_logged => {
+                tracing::debug!(%error, "looking for external tasks has failed again");
+            }
+            Err(error) => {
+                *is_logged = true;
+                tracing::warn!(%error, "looking for external tasks has failed, so requests that wait for them may get them later");
             }
         }
     }
 }
 
-async fn find(pool: &Pool, names: &[String]) -> Result<Vec<String>, StoreError> {
-    let mut connection = tested(pool).await?;
+async fn find(connections: &Connections, names: Vec<String>) -> Result<Vec<String>, StoreError> {
+    let (mut connection, _place) = connections.get().await?;
     let found = timeout(LIMIT, async {
         let mut transaction = begin(&mut connection).await?;
-        let found = topics_with_tasks(&mut transaction, names).await?;
+        // After that, nobody waits for the answer.
+        external_task::limit_statements(&mut transaction, LIMIT).await?;
+        let found = topics_with_tasks(&mut transaction, &names).await?;
         transaction.rollback().await?;
         Ok(found)
     });
@@ -222,8 +282,17 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use super::{TOPICS_IN_MESSAGE, messages, receive};
-    use crate::runtime::wakes::{News, Topic, Wakes};
+    use std::time::Duration;
+
+    use agata_store_pg::StoreConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Instant, timeout};
+
+    use super::{
+        LIMIT, TOPICS_AT_ONCE, TOPICS_IN_MESSAGE, listen_once, look_for, messages, receive,
+    };
+    use crate::runtime::wakes::{News, Topic, Wakes, Woken};
 
     fn news(count: u64, all: bool) -> News {
         let topics: HashSet<_> = (0..count).map(|n| Topic(u64::MAX - n)).collect();
@@ -266,19 +335,79 @@ mod tests {
         }
         tokio::select! {
             biased;
-            _ = ticket.woken() => panic!("woken by mistake"),
+            _ = ticket.woken(Instant::now() + LIMIT) => panic!("woken by mistake"),
             () = tokio::task::yield_now() => {}
         }
         // A later version can say more.
         let newer = message.replacen('{', r#"{"jobs": true, "#, 1);
         receive(&wakes, &newer, "one", "y");
-        ticket.woken().await.expect("woken");
+        assert_eq!(ticket.woken(Instant::now() + LIMIT).await, Woken::Look);
         receive(
             &wakes,
             r#"{"schema": "one", "allTopics": true}"#,
             "one",
             "y",
         );
+        assert!(wakes.next_checks().await.all);
+    }
+
+    #[tokio::test]
+    async fn an_error_with_some_topics_does_not_hide_the_others() {
+        let mut names: Vec<_> = (0..TOPICS_AT_ONCE).map(|n| n.to_string()).collect();
+        names.push("a".to_owned());
+        let wakes = Wakes::new();
+        let mut ticket = wakes.wait_for(Arc::new(vec!["a".to_owned()]));
+        let find = async |names: Vec<String>| match names.len() {
+            1 => Ok(names),
+            _ => Err(sqlx::Error::PoolTimedOut.into()),
+        };
+        look_for(&wakes, &names, &mut false, find).await;
+        let woken = ticket.woken(Instant::now() + LIMIT).await;
+        assert_eq!(woken, Woken::Look);
+    }
+
+    /// As much of PostgreSQL as a connection that only listens needs. It answers so many
+    /// statements, and then nothing any more.
+    async fn serve(mut stream: TcpStream, mut answers: u32) -> std::io::Result<()> {
+        // The startup message has no type.
+        let length = stream.read_u32().await? as usize;
+        stream.read_exact(&mut vec![0; length - 4]).await?;
+        stream.write_all(b"R\0\0\0\x08\0\0\0\0").await?;
+        stream.write_all(b"Z\0\0\0\x05I").await?;
+        loop {
+            let kind = stream.read_u8().await?;
+            let length = stream.read_u32().await? as usize;
+            stream.read_exact(&mut vec![0; length - 4]).await?;
+            if kind == b'Q' && answers > 0 {
+                answers -= 1;
+                stream.write_all(b"C\0\0\0\x0bLISTEN\0").await?;
+                stream.write_all(b"Z\0\0\0\x05I").await?;
+            }
+        }
+    }
+
+    /// A connection can end without a word, for example if the server loses its network.
+    #[tokio::test]
+    async fn a_server_that_says_nothing_any_more_is_noticed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                // `LISTEN` and one ping.
+                tokio::spawn(serve(stream, 2));
+            }
+        });
+        let store = StoreConfig {
+            database_url: format!("postgres://a:a@127.0.0.1:{port}/a?sslmode=disable"),
+            schema: "agata".into(),
+            max_connections: 1,
+        };
+        let wakes = Wakes::new();
+        let quiet = Duration::from_millis(50);
+        let mut is_logged = true;
+        let listening = listen_once(&wakes, &store, "x", quiet, &mut is_logged);
+        let Err(_) = timeout(LIMIT, listening).await.expect("it is noticed");
+        assert!(!is_logged, "it has listened");
         assert!(wakes.next_checks().await.all);
     }
 }

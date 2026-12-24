@@ -7,7 +7,9 @@
 //! an answer, unless the connection to the database or to the client is lost at the very
 //! end. Then the locks expire.
 //!
-//! **Waiting** holds nothing but the request itself.
+//! **Waiting** holds nothing but the request itself. After its time, no new look begins. The
+//! last one can still go on for [`RESERVE`], with its waiting for room, and then for the
+//! commit.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -28,7 +30,7 @@ use uuid::Uuid;
 
 use super::variables::{Bare, Needs, append, entry_memory, len};
 use super::{Caller, DefinitionRef, READ_LIMIT, ServiceError, Services, Statement};
-use crate::runtime::{CommandError, Completed, Topic};
+use crate::runtime::{CommandError, Completed, Woken};
 use crate::variable::{Numbers, Variable};
 
 /// The longest message of an error of a worker, in bytes. A longer one is cut.
@@ -36,6 +38,13 @@ pub const MAX_ERROR_MESSAGE: usize = 1024;
 
 /// The longest details of an error of a worker, in bytes. Longer ones are cut.
 pub const MAX_ERROR_DETAILS: usize = 64 * 1024;
+
+/// How long the last look of a request can go on after the request has waited long
+/// enough. Without waiting, that is all of its time.
+const RESERVE: Duration = READ_LIMIT;
+
+/// After this time, a transaction tells the server again how much is left.
+const LIMIT_AGAIN: Duration = Duration::from_secs(1);
 
 /// How often there is another try with more room.
 const TRIES_AGAIN: usize = 3;
@@ -88,6 +97,7 @@ pub struct LockedTask {
     pub id: Uuid,
     pub topic: String,
     pub worker: String,
+    /// Counted from the choice of the task. Reading its variables is part of the lock.
     pub lock_expires_at: Timestamp,
     pub instance: Uuid,
     pub definition: DefinitionRef,
@@ -149,6 +159,30 @@ enum End<T> {
     Rollback(T),
 }
 
+/// The time that a transaction has.
+struct TimeLimit {
+    deadline: Instant,
+    /// When the server was told.
+    told: Instant,
+}
+
+impl TimeLimit {
+    async fn begin(connection: &mut PgConnection, deadline: Instant) -> Result<Self, sqlx::Error> {
+        let told = Instant::now();
+        let left = deadline.saturating_duration_since(told);
+        rows::limit_statements(connection, left).await?;
+        Ok(Self { deadline, told })
+    }
+
+    /// Before another statement: the server counts the time of each one alone.
+    async fn renew(&mut self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+        if self.told.elapsed() >= LIMIT_AGAIN {
+            *self = Self::begin(connection, self.deadline).await?;
+        }
+        Ok(())
+    }
+}
+
 /// What a fetch has got.
 struct Taken {
     tasks: Vec<LockedTask>,
@@ -191,7 +225,8 @@ impl Services {
     /// Locks free tasks for a worker: the highest priority first, then the oldest. If there
     /// are none, it waits for one.
     ///
-    /// `room` makes room for so many bytes, or returns `None` if there is none in time.
+    /// `room` makes room for so many bytes until this time, or returns `None` if there is
+    /// none.
     /// The result comes with it, unless there are no tasks. `place` is asked once, before
     /// it waits, and returns `None` if too many wait already.
     ///
@@ -206,7 +241,7 @@ impl Services {
         &self,
         _caller: Caller,
         query: FetchQuery,
-        room: impl Fn(usize) -> R,
+        room: impl Fn(usize, Instant) -> R,
         place: impl FnOnce() -> Option<P>,
     ) -> Result<(Vec<LockedTask>, Option<G>), ServiceError> {
         let wakes = self.commands.wakes();
@@ -214,7 +249,8 @@ impl Services {
         if wakes.is_closing() {
             return closing();
         }
-        let deadline = Instant::now() + query.wait;
+        let until = Instant::now() + query.wait;
+        let end = until + RESERVE;
         let names = Arc::new(query.topics.iter().map(|t| t.topic.clone()).collect());
         // Before the first look, so that no task is missed in between.
         let mut ticket = (!query.wait.is_zero()).then(|| wakes.wait_for(Arc::clone(&names)));
@@ -222,7 +258,7 @@ impl Services {
         let mut place = Some(place);
         let mut _own_place = None;
         loop {
-            let (tasks, guard) = self.fetch(&query, &names, &room).await?;
+            let (tasks, guard) = self.fetch(&query, &names, &room, end).await?;
             if !tasks.is_empty() {
                 if let Some(ticket) = &mut ticket {
                     ticket.has_looked();
@@ -237,10 +273,10 @@ impl Services {
             if let Some(place) = place.take() {
                 _own_place = Some(place().ok_or(ServiceError::TooManyWaiting)?);
             }
-            match timeout_at(deadline, ticket.woken()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return closing(),
-                Err(_) => return Ok((tasks, None)),
+            match ticket.woken(until).await {
+                Woken::Look => {}
+                Woken::Closing => return closing(),
+                Woken::TimeOver => return Ok((tasks, None)),
             }
         }
     }
@@ -250,23 +286,26 @@ impl Services {
         &self,
         query: &Arc<FetchQuery>,
         names: &Arc<Vec<String>>,
-        room: &impl Fn(usize) -> R,
+        room: &impl Fn(usize, Instant) -> R,
+        end: Instant,
     ) -> Result<(Vec<LockedTask>, G), ServiceError> {
         let mut memory = query
             .max_tasks
             .saturating_mul(FIRST_MEMORY)
             .min(query.max_memory);
         for _ in 0..=TRIES_AGAIN {
-            let guard = room(memory).await.ok_or(ServiceError::Busy)?;
+            let guard = room(memory, end).await.ok_or(ServiceError::Busy)?;
             let wanted = query.clone();
             let (wakes, names) = (self.commands.wakes().clone(), names.clone());
             let taken = self.transaction(
                 &self.fetches,
                 guard,
+                end,
                 true,
-                move |connection| Box::pin(take(connection, wanted, memory)),
+                move |connection, limit| Box::pin(take(connection, limit, wanted, memory)),
                 move |taken: Option<&Try>| {
-                    // Others may have looked while these rows were locked.
+                    // Others may have looked while these rows were locked. This is also
+                    // for a client that is gone: its tasks are free again.
                     let is_done = matches!(taken, Some(Try::Taken(Taken { left: false, .. })));
                     if !is_done {
                         wakes.check(&names);
@@ -321,8 +360,9 @@ impl Services {
             let changed = self.transaction(
                 &self.lock_changes,
                 guard,
+                deadline,
                 false,
-                move |connection| {
+                move |connection, _| {
                     Box::pin(async move {
                         let changed = rows::change(connection, task, wanted.row()).await?;
                         Ok(End::Commit(changed))
@@ -331,8 +371,9 @@ impl Services {
                 move |changed: Option<&Changed>| {
                     if let Some(Changed::Done(changed)) = changed
                         && is_free
+                        && changed.is_written
                     {
-                        wakes.created([Topic::new(&changed.topic)]);
+                        wakes.created([&*changed.topic]);
                     }
                 },
             );
@@ -357,18 +398,21 @@ impl Services {
     }
 
     /// Runs a transaction in a task of its own, which keeps its place, the connection and
-    /// `guard` until it has ended. `after` runs then, also without the caller, with what was
-    /// stored or found, or with `None` after an error. If `needs_caller`, nothing is
-    /// stored for a caller that is gone.
+    /// `guard` until it has ended, at the latest at `end` or after [`READ_LIMIT`]. `after`
+    /// runs then, also without the caller, with what was stored or found, or with `None` if
+    /// nothing was. If `needs_caller`, nothing is stored for a caller that is gone.
     async fn transaction<T: Send + 'static, G: Send + 'static>(
         &self,
         places: &Arc<Semaphore>,
         guard: G,
+        end: Instant,
         needs_caller: bool,
-        work: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, End<T>> + Send + 'static,
+        work: impl for<'c> FnOnce(&'c mut PgConnection, TimeLimit) -> Statement<'c, End<T>>
+        + Send
+        + 'static,
         after: impl FnOnce(Option<&T>) + Send + 'static,
     ) -> Result<(T, G), ServiceError> {
-        let deadline = Instant::now() + READ_LIMIT;
+        let deadline = end.min(Instant::now() + READ_LIMIT);
         let place = timeout_at(deadline, places.clone().acquire_owned()).await;
         let Ok(Ok(place)) = place else {
             return Err(ServiceError::Busy);
@@ -384,7 +428,9 @@ impl Services {
             if reusable {
                 drop(connection);
             } else {
-                // Nobody knows its state. Closing it frees the locks.
+                // Nobody knows its state. The server frees the locks as soon as it notices
+                // that the connection is closed, which is after a statement that still
+                // runs. That one has a limit, too.
                 drop(connection.detach());
             }
             drop(place);
@@ -462,7 +508,7 @@ fn cut(text: &mut Option<String>, max: usize) {
 async fn run<T>(
     connection: &mut PgConnection,
     deadline: Instant,
-    work: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, End<T>>,
+    work: impl for<'c> FnOnce(&'c mut PgConnection, TimeLimit) -> Statement<'c, End<T>>,
     is_wanted: impl Fn() -> bool,
 ) -> (bool, Result<T, ServiceError>) {
     let worked = timeout_at(deadline, async {
@@ -470,19 +516,26 @@ async fn run<T>(
             StoreError::Begin(error) | StoreError::Db(error) => (false, ServiceError::Db(error)),
             _ => (false, ServiceError::Lost),
         })?;
-        let end = match work(&mut transaction).await {
-            Ok(end) => end,
-            Err(error) => {
-                let rolled_back = transaction.rollback().await;
-                return Err((rolled_back.is_ok(), ServiceError::Db(error)));
-            }
+        let worked = match TimeLimit::begin(&mut transaction, deadline).await {
+            Ok(limit) => work(&mut transaction, limit).await,
+            Err(error) => Err(error),
         };
-        match end {
-            End::Commit(value) if is_wanted() => Ok((Some(transaction), value)),
-            End::Commit(value) | End::Rollback(value) => match transaction.rollback().await {
+        let result = match worked {
+            Ok(End::Commit(value)) if is_wanted() => return Ok((Some(transaction), value)),
+            // Nothing is stored, and nobody sees this error.
+            Ok(End::Commit(_)) => Err(ServiceError::Lost),
+            Ok(End::Rollback(value)) => Ok(value),
+            // The server has ended the statement in time.
+            Err(error) if sqlstate(&error).as_deref() == Some("57014") => Err(ServiceError::Busy),
+            Err(error) => Err(ServiceError::Db(error)),
+        };
+        let rolled_back = transaction.rollback().await;
+        match result {
+            Ok(value) => match rolled_back {
                 Ok(()) => Ok((None, value)),
                 Err(error) => Err((false, ServiceError::Db(error))),
             },
+            Err(error) => Err((rolled_back.is_ok(), error)),
         }
     });
     match worked.await {
@@ -513,13 +566,14 @@ async fn commit(transaction: PgTransaction<'_>) -> (bool, Result<(), ServiceErro
 /// Fetches tasks within `memory`.
 async fn take(
     connection: &mut PgConnection,
+    mut limit: TimeLimit,
     query: Arc<FetchQuery>,
     memory: usize,
 ) -> Result<End<Try>, sqlx::Error> {
     let topics: Vec<_> = query.topics.iter().map(|t| t.topic.clone()).collect();
     let lock_ms: Vec<_> = query.topics.iter().map(|t| millis(t.lock)).collect();
-    let limit = i64::try_from(query.max_tasks).unwrap_or(i64::MAX);
-    let mut free = rows::choose(connection, &topics, &lock_ms, limit).await?;
+    let most = i64::try_from(query.max_tasks).unwrap_or(i64::MAX);
+    let mut free = rows::choose(connection, &topics, &lock_ms, most).await?;
     let found = free.len();
     if found == 0 {
         let nothing = Taken {
@@ -537,6 +591,7 @@ async fn take(
     });
     free.truncate(few.unwrap_or(found).max(1));
     let max_len = i64::try_from(query.max_len).unwrap_or(i64::MAX);
+    limit.renew(connection).await?;
     let sizes = rows::sizes(connection, &readers(&query, &free), max_len).await?;
     let chosen = Chosen::new(&query, &free, &sizes);
     if chosen.needs.memory() > memory {
@@ -547,6 +602,7 @@ async fn take(
     let max_json = i64::try_from(chosen.needs.json).unwrap_or(i64::MAX);
     let readers = readers(&query, &free);
     let most = chosen.variables.saturating_add(1);
+    limit.renew(connection).await?;
     let values = rows::values(connection, &readers, max_len, max_json, most).await?;
     if chosen.have_grown(&query, &values) {
         // Another command has changed them since. Its sizes are known now.
@@ -562,6 +618,7 @@ async fn take(
         .iter()
         .map(|t| (t.id, t.lock_expires_at))
         .collect();
+    limit.renew(connection).await?;
     rows::lock(connection, &query.worker, &locks).await?;
     Ok(End::Commit(Try::Taken(taken)))
 }

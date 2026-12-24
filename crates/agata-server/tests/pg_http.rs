@@ -1093,7 +1093,7 @@ async fn reads_without_their_clients_leave_connections_for_others() {
         let request = request("GET", &format!("/api/v1{slow}"), "", "");
         let ready = b"GET /health/ready HTTP/1.1\r\nConnection: close\r\n\r\n";
         // More than there are connections to the database.
-        for count in 1..=12 {
+        for count in 1..=22 {
             let mut client = TcpStream::connect(test.address)
                 .await
                 .expect("a connection");
