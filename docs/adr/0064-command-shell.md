@@ -14,7 +14,7 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
 2. **`READ COMMITTED`, and lock and load are separate statements.** The isolation level is set on every connection. A single statement that locks the instance and joins its variables can return the new instance with old variables, because a statement sees the data from its start.
 3. The lock is taken with `FOR UPDATE SKIP LOCKED`. If no row comes back, a plain `SELECT` tells a locked instance from one that does not exist. The command then gives back everything and tries again after a short random pause, until its deadline. A job is put back without counting an attempt.
 
-   **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** on each node, only one command at a time tries a locked instance again; the others wait in a queue and hold nothing. Whoever locks an instance for which others wait gives it back and joins the queue. A `Cancel` goes before all others. The queue has 100 places for each instance, and a node has at most 1,000 commands that run or wait (`max_commands`); one more is `Busy` at once. `Cancel` has places of its own.
+   **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** on each node, only one command at a time tries a locked instance again; the others wait in a queue and hold nothing. Whoever locks an instance for which others wait gives it back and joins the queue. A `Cancel` goes before all others. The queue has 100 places for each instance, and a node has at most 1,000 commands that run or wait (`max_commands`); one more is `Busy` at once. `Cancel` has places of its own: 100 for a node, and 3 for one instance.
 4. The job or external task of the command is locked next, with `FOR UPDATE` and a check of its owner and `lock_expires_at`. The order is always instance first. Nothing that holds a task or job waits for an instance.
 
    **Note (2026-12-23, #110; decided during the implementation, reported to the owner in the pull request of #110):** whoever inserts a row with a foreign key to an instance locks the instance first, too. The check of the key locks the instance row, so any other order can end in a deadlock.
@@ -23,8 +23,8 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
    **Note (2026-12-23, #112; decided during the implementation, reported to the owner in the pull request of #112):** without a setting, 60 % of the connections are database slots, so 12 of 20, and a smaller pool needs no second setting. A start has no row to lock, so it computes before it takes a connection.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):**
-   - The computing slot is given back only when there is room to write the result, not as soon as the core has run. So at most as many results as there are computing slots wait for room.
-   - `Cancel` takes no computing slot, because it evaluates nothing, and one more database slot is only for it. Only a definition that is not in the cache needs a computing slot.
+   - **Whoever has a slot, a connection or a lock waits only for the database.** If there is too little room to write the result, the command drops it, rolls back, gives back everything, and waits in the queue for all the memory that it needs. Then it computes again. This costs time only for large commands, and only if the memory is full. The alternative, waiting with the result, would keep slots from small commands.
+   - `Cancel` takes no computing slot, because it evaluates nothing, and two more database slots are only for it. If its definition is not in the cache, it is loaded with a computing slot that is only for this.
    - The computing slot is still held while a command takes its connection, locks and loads. With PostgreSQL on another machine, this may limit how many commands a node can run; #134 measures it. Taking the slot later would mean waiting for a core with the instance locked.
    - Four commands at a time can load a definition, before they have a slot. Waiting commands do not keep their definitions.
 6. **Memory:** all loaded variables of a node share a budget. The size is known from the locked row, before anything is loaded. Without room, the command gives back everything and tries again.
@@ -34,18 +34,23 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
    **Note (2026-12-23, #112; decided during the implementation, reported to the owner in the pull request of #112):**
    - A command that found no room gives back everything, waits in a queue for exactly the room that it needs, and keeps this room for its next attempt. Otherwise, small instances could overtake a large one until its deadline. Nobody who holds a slot waits for this room, so there is no deadlock.
    - The budget is also the most that loading one instance may need. A command that would leave more fails, unless the instance needed as much before. With 64 MiB, an instance can have about 6 MiB of plain text, and less if its JSON is longer than its text. The limit of 32 MiB (ADR-0065) therefore needs a budget of 320 MiB.
-   - An instance that needs more than the budget, because somebody has lowered it, gets the whole budget and runs alone.
-   - Before it writes, a command reserves the memory for that in a second budget. Whoever has room there waits only for the database.
+   - Before it writes, a command reserves the memory for that, too.
    - If the definition of an instance cannot be loaded at all, `Cancel` deletes the instance without it, and the log says so.
 
    **Note (2026-12-24, #112):** the owner confirmed on 2026-12-23 that about 6 MiB of variables per instance is the default. The rest was decided during the implementation, reported to the owner on 2026-12-24:
-   - The budget for writing is half as large again as the one for loading, so 96 MiB by default. Writing variables takes up to almost one and a half times what loading them takes, so with one size for both, writing would lower the limit of 6 MiB.
-   - A command that needs more than that to write fails, too. This also counts the texts of tasks, and 512 bytes for each row, so one command can create about 28,000 small variables.
-   - A command that needs at most 256 KiB takes nothing from a budget and never waits for it, because the number of database slots limits how many there are. So large instances do not stop small ones.
-   - An instance that needs more than twice the budget is not loaded: the error says that this node does not allow it. `Cancel` works.
-   - A command waits at most 20 s for room to write and is `Busy` then. It can have locked its instance, and the server ends an idle transaction after 60 s.
+   - The setting (`memory`, 64 MiB) is the most for loading one instance. Writing it may need half as much again, so 96 MiB, because writing variables takes up to almost one and a half times what loading them takes. With one limit for both, an instance could not have 6 MiB.
+   - All commands share one budget for loading and writing of two and a half times the setting, so 160 MiB. A command takes the larger of what it needs for loading and for writing. A start and a completion wait for the memory of the variables that they bring before they take a slot.
+   - Commands that need more than a quarter of the budget get at most three quarters together, so they cannot stop medium ones. One that needs more than that, because somebody has lowered the setting, gets all of it, and no other large one runs at the same time.
+   - A command that needs more than its limit to write fails, too. This also counts the texts of tasks, and 512 bytes for each row, so one command can create about 28,000 small variables.
+   - A command that needs at most 256 KiB takes nothing from the budget and never waits for it, because the number of database slots limits how many there are. So large instances do not stop small ones.
+   - An instance that needs more than twice the setting to load is not loaded: the error says that this node does not allow it. `Cancel` works.
+   - The elements of an instance are not counted. There are at most 10,000 that wait.
 7. **Few round trips:** all changes, the history, tasks and jobs are written by one statement.
+
+   **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** the transaction of a command sets `plan_cache_mode = force_generic_plan` and `enable_seqscan = off` together with its `BEGIN`. Planning took about half of the time of the write statement. The second setting makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for almost empty ones.
 8. One deadline covers all waiting. A command that has started to compute is finished, also if the client is gone. Time limits of the database end the transaction of a node that has disappeared.
+
+   **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** a command without room for its result has changed nothing. It waits again within the same deadline, and stops if its client or the node does. A command with less than a tenth of its waiting time left, at most 1 s, does not begin an attempt and is `Busy`.
 9. Only errors that surely changed nothing are repeated: serialization errors and deadlocks, up to 3 times. If the result of `COMMIT` is unknown, the client is told so.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** a command also runs again if its connection turns out to be lost at `BEGIN`. A connection is only tested when it is taken after a second or more without use.
