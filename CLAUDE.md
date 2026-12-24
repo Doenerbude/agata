@@ -8,7 +8,7 @@ Agata is a BPMN 2.0 / DMN 1.3 workflow engine written in Rust, with PostgreSQL a
 
 `docs/02-requirements.md` (requirement IDs) and `docs/03-architecture.md` are the source of truth for scope, data model and roadmap (§12). If an implementation deviates on purpose, change the document in the same pull request.
 
-**Status:** M0 (skeleton), M1a (BPMN parser), M2 (FEEL expressions and the translation of JUEL) and M3 (engine core) are done. The engine core runs processes with tasks, parallel paths and async boundaries. M4 is in progress: the REST API deploys models, and starts, reads and cancels process instances completes user tasks, and lets workers fetch and complete external tasks, all in PostgreSQL. Lists and jobs are missing.
+**Status:** M0 (skeleton), M1a (BPMN parser), M2 (FEEL expressions and the translation of JUEL) and M3 (engine core) are done. The engine core runs processes with tasks, parallel paths and async boundaries. M4 is in progress: the REST API deploys models, and starts, reads and cancels process instances and completes user tasks in PostgreSQL. Lists, external tasks over HTTP and jobs are missing.
 
 ## Language
 
