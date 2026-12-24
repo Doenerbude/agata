@@ -27,7 +27,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "json", "migrate", "macros"] }
 jiff-sqlx = { version = "1", default-features = false, features = ["postgres"] }
 axum = "0.8"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
+utoipa = { version = "6", features = ["uuid"] }
 clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["toml", "env"] }
 

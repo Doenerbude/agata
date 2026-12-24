@@ -1,0 +1,1170 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Agata",
+    "description": "The REST API of Agata. New fields, codes, states and types can come at any time: ignore what you do not know. Errors are problem details (RFC 9457) with a stable `code`.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "1"
+  },
+  "paths": {
+    "/api/v1/deployments": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Deploys BPMN files: all of them or none.",
+        "description": "Every executable process gets the next version of its key, also if it has not\nchanged.",
+        "operationId": "createDeployment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeploymentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Everything is deployed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid-model`: a file has errors, which are in `diagnostics`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/info": {
+      "get": {
+        "tags": [
+          "server"
+        ],
+        "summary": "Tells the version of the server.",
+        "operationId": "getServerInfo",
+        "responses": {
+          "200": {
+            "description": "The server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/process-instances": {
+      "post": {
+        "tags": [
+          "process instances"
+        ],
+        "summary": "Starts a process instance.",
+        "description": "It runs until everything in it waits. If the answer is lost, look before you\nrepeat the request: it would start another instance.",
+        "operationId": "startProcessInstance",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "It has started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartedInstance"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-definition`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`execution-failed`: nothing has started",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/process-instances/{id}": {
+      "get": {
+        "tags": [
+          "process instances"
+        ],
+        "summary": "Reads a process instance, also after its end, with what it waits for.",
+        "operationId": "getProcessInstance",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The instance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Instance"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-instance`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/process-instances/{id}/cancel": {
+      "post": {
+        "tags": [
+          "process instances"
+        ],
+        "summary": "Cancels a process instance: it ends at once, and nothing in it goes on.",
+        "operationId": "cancelProcessInstance",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "It has ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedInstance"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-instance`: it never existed, or it has ended",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/process-instances/{id}/variables": {
+      "get": {
+        "tags": [
+          "process instances"
+        ],
+        "summary": "Reads the variables of a process instance, sorted by name. After its end, these are\nthe final ones.",
+        "description": "Variables that belong to a single task are not listed. One answer has at most 16 MiB\nof variables, so with values it can have fewer than `limit`.",
+        "operationId": "getProcessInstanceVariables",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "values",
+            "in": "query",
+            "description": "Also return the values. Otherwise only types and sizes.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "numbers",
+            "in": "query",
+            "description": "`text` returns every number as text, also those inside of a `json` value.\nOtherwise JavaScript rounds whole numbers above 2^53.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "text"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the page before.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "From 1 to 100, which is the default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The variables",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Variables"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-instance`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user-tasks/{id}": {
+      "get": {
+        "tags": [
+          "user tasks"
+        ],
+        "summary": "Reads a user task that waits.",
+        "operationId": "getUserTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserTask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user-tasks/{id}/complete": {
+      "post": {
+        "tags": [
+          "user tasks"
+        ],
+        "summary": "Completes a user task, and the process goes on.",
+        "description": "The body can be left out.",
+        "operationId": "completeUserTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Completion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The task is done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedInstance"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`execution-failed`: the process cannot go on, and the task still waits",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ChangedInstance": {
+        "type": "object",
+        "description": "A process instance after a change.",
+        "required": [
+          "processInstanceId",
+          "state",
+          "stuck"
+        ],
+        "properties": {
+          "processInstanceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `completed` or `terminated`. There can be more in later versions."
+          },
+          "stuck": {
+            "type": "boolean",
+            "description": "Whether it can never go on, because only joins wait that nothing can reach."
+          }
+        }
+      },
+      "Completion": {
+        "type": "object",
+        "description": "The result of a task.",
+        "properties": {
+          "variables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Each one changes the variable of its name, or creates one in the process\ninstance.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Definition": {
+        "type": "object",
+        "description": "A version of a process.",
+        "required": [
+          "id",
+          "key",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "key": {
+            "type": "string",
+            "description": "The ID of the process in the model."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Counts from 1 for each key."
+          }
+        }
+      },
+      "Deployment": {
+        "type": "object",
+        "description": "What was deployed.",
+        "required": [
+          "id",
+          "definitions",
+          "warnings"
+        ],
+        "properties": {
+          "definitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewDefinition"
+            },
+            "description": "In the order of the files, and of the processes in them."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelDiagnostic"
+            },
+            "description": "Warnings of the models. They do not stop the deployment."
+          }
+        }
+      },
+      "DeploymentRequest": {
+        "type": "object",
+        "description": "Models that are deployed together.",
+        "required": [
+          "name",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/File"
+            },
+            "description": "At most 100."
+          },
+          "name": {
+            "type": "string",
+            "description": "A name for people."
+          }
+        },
+        "additionalProperties": false
+      },
+      "File": {
+        "type": "object",
+        "required": [
+          "name",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "The XML of the model as text."
+          },
+          "name": {
+            "type": "string",
+            "description": "Only once in a deployment, such as `order.bpmn`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FormRef": {
+        "type": "object",
+        "description": "A form, as the model names it.",
+        "required": [
+          "id",
+          "binding"
+        ],
+        "properties": {
+          "binding": {
+            "type": "string",
+            "description": "`latest`, `deployment`, `version` or `versionTag`."
+          },
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "versionTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Info": {
+        "type": "object",
+        "description": "The server that answers.",
+        "required": [
+          "name",
+          "version",
+          "node"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Always `agata`."
+          },
+          "node": {
+            "type": "string",
+            "description": "The node of the engine."
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "Instance": {
+        "type": "object",
+        "description": "A process instance.",
+        "required": [
+          "id",
+          "definition",
+          "state",
+          "startedAt",
+          "stuck",
+          "waiting",
+          "moreWaiting"
+        ],
+        "properties": {
+          "businessKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "definition": {
+            "$ref": "#/components/schemas/Definition"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "moreWaiting": {
+            "type": "boolean",
+            "description": "Whether more elements wait than those in `waiting`."
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `completed` or `terminated`. There can be more in later versions."
+          },
+          "stuck": {
+            "type": "boolean",
+            "description": "Whether it can never go on, because only joins wait that nothing can reach."
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Waiting"
+            },
+            "description": "The elements that wait, the oldest first, at most 100."
+          }
+        }
+      },
+      "InstanceRequest": {
+        "type": "object",
+        "description": "A new process instance. Either `definitionId` or `definitionKey` is needed.",
+        "properties": {
+          "businessKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name from your application, such as the number of an order."
+          },
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Exactly this definition."
+          },
+          "definitionKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The ID of the process in the model."
+          },
+          "definitionVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "With `definitionKey`; otherwise the latest version."
+          },
+          "variables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ModelDiagnostic": {
+        "type": "object",
+        "description": "A problem of a model.",
+        "required": [
+          "file",
+          "severity",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "A stable name, as in `agata check`."
+          },
+          "column": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "elementId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Counted from 1.",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "description": "`error` or `warning`."
+          }
+        }
+      },
+      "NewDefinition": {
+        "type": "object",
+        "description": "A new version of a process.",
+        "required": [
+          "id",
+          "key",
+          "version",
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "key": {
+            "type": "string",
+            "description": "The ID of the process in the model."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Counts from 1 for each key."
+          }
+        }
+      },
+      "NewVariable": {
+        "type": "object",
+        "description": "A variable of a request.",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "converted": {
+            "type": "boolean",
+            "description": "Has no effect, so that an answer can be sent back."
+          },
+          "type": {
+            "type": "string",
+            "description": "`null`, `bool`, `string`, `number`, `decimal`, `date`, `datetime` or `json`. Without\nit, a number is kept exactly, and a text stays a text."
+          },
+          "value": {
+            "description": "Plain JSON. A `decimal`, `date` and `datetime` is a text."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "An error as `application/problem+json` (RFC 9457).",
+        "required": [
+          "status",
+          "code",
+          "title",
+          "detail"
+        ],
+        "properties": {
+          "cause": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With the code `execution-failed`: what went wrong, as a stable name."
+          },
+          "code": {
+            "type": "string",
+            "description": "A stable name for programs. New ones can come at any time.",
+            "example": "no-such-instance"
+          },
+          "detail": {
+            "type": "string",
+            "description": "An explanation for people. It can change, and never has values of variables."
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelDiagnostic"
+            },
+            "description": "With the code `invalid-model`: the problems of all files."
+          },
+          "elementId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The element of the model with the error."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The HTTP status.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "The meaning of the status."
+          }
+        }
+      },
+      "StartedInstance": {
+        "type": "object",
+        "description": "A process instance that has started.",
+        "required": [
+          "id",
+          "definitionId",
+          "state",
+          "stuck"
+        ],
+        "properties": {
+          "definitionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, or `completed` if nothing in it waits."
+          },
+          "stuck": {
+            "type": "boolean",
+            "description": "Whether it can never go on, because only joins wait that nothing can reach."
+          }
+        }
+      },
+      "UserTask": {
+        "type": "object",
+        "description": "A user task that waits.",
+        "required": [
+          "id",
+          "processInstanceId",
+          "definition",
+          "deploymentId",
+          "elementId",
+          "candidateUsers",
+          "candidateGroups",
+          "priority",
+          "notSet",
+          "createdAt"
+        ],
+        "properties": {
+          "assignee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidateGroups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "candidateUsers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/Definition"
+          },
+          "deploymentId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The deployment of the definition, to find its forms."
+          },
+          "dueAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "elementId": {
+            "type": "string"
+          },
+          "followUpAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "formKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "formRef": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FormRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "As in the model."
+          },
+          "notSet": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields of the model whose expression gave no value."
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "processInstanceId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Variable": {
+        "type": "object",
+        "description": "A variable of an answer.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "converted": {
+            "type": "boolean",
+            "description": "Set if a decimal or a date inside of a `json` value has become a text."
+          },
+          "omitted": {
+            "type": "string",
+            "description": "Why the value is missing with `values=true`: `too-large` for an answer, or\n`unreadable`."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "In bytes, as the limits count it. Only without the value."
+          },
+          "type": {
+            "type": "string",
+            "description": "`null`, `bool`, `string`, `number`, `decimal`, `date`, `datetime` or `json`. Whether a\nresult is a `number` or a `decimal` depends on its value."
+          },
+          "value": {
+            "description": "Only with `values=true`. Plain JSON; a `decimal`, `date` and `datetime` is a text."
+          }
+        }
+      },
+      "Variables": {
+        "type": "object",
+        "description": "The variables of a process instance.",
+        "required": [
+          "variables"
+        ],
+        "properties": {
+          "next": {
+            "type": "string",
+            "description": "If there are more: the value for `after`."
+          },
+          "variables": {
+            "type": "object",
+            "description": "By name.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Variable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Waiting": {
+        "type": "object",
+        "description": "An element that waits.",
+        "required": [
+          "id",
+          "elementId",
+          "elementType",
+          "waitsFor"
+        ],
+        "properties": {
+          "elementId": {
+            "type": "string"
+          },
+          "elementType": {
+            "type": "string",
+            "description": "As in BPMN, such as `userTask`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "If it waits for a `worker` or `user`, also the ID of the task."
+          },
+          "missingFlows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Of a join: the sequence flows that are still missing, at most 20. Not there if\nthey are not known."
+          },
+          "moreMissingFlows": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether more flows are missing than those in `missingFlows`."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of an external task."
+          },
+          "waitsFor": {
+            "type": "string",
+            "description": "`worker`, `user`, `job`, or `paths` that have not arrived yet at a parallel join.\nThere can be more in later versions."
+          }
+        }
+      }
+    }
+  }
+}

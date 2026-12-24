@@ -25,7 +25,9 @@ mod client;
 mod json;
 mod stored;
 
-pub use client::{ClientError, ClientVariable, Numbers, ReadBudget, read_variables};
+pub use client::{
+    ClientError, ClientVariable, Numbers, ReadBudget, read_variables, reading_memory,
+};
 pub use json::{JsonError, read_context};
 
 /// The value of a process variable, with its type.

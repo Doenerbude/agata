@@ -597,6 +597,11 @@ impl Commands {
         drop((all, cancels));
     }
 
+    /// How many connections commands use at most, besides a `Cancel`.
+    pub fn database_slots(&self) -> u32 {
+        self.0.all_places
+    }
+
     #[doc(hidden)]
     pub fn waited(&self) -> Waited {
         let [database, computing] = &self.0.waited;
@@ -946,6 +951,16 @@ impl Node {
         has_turn: bool,
         held: &mut Held,
     ) -> Result<Result<Ready, Step>, CommandError> {
+        if !has_turn && self.turns.is_anybody_waiting() {
+            // Locking would only disturb those that wait for the same instance.
+            match rows::find(transaction, target).await? {
+                Some(instance) if self.turns.goes_after_others(instance, false) => {
+                    return Ok(Err(Step::Locked(instance)));
+                }
+                Some(_) => {}
+                None => return Err(work.not_found()),
+            }
+        }
         let Some(instance) = lock_target(transaction, target).await? else {
             return match rows::find(transaction, target).await? {
                 Some(instance) => Ok(Err(Step::Locked(instance))),

@@ -10,7 +10,7 @@ const REMEMBERED: usize = 10_000;
 
 /// Remembers what was logged, so that many requests with the same problem do not
 /// fill the log.
-pub(super) struct Logged<T> {
+pub(crate) struct Logged<T> {
     known: Mutex<(HashSet<T>, Instant)>,
     /// Everything is new again after this time.
     period: Duration,
@@ -24,7 +24,7 @@ impl<T> Default for Logged<T> {
 }
 
 impl<T> Logged<T> {
-    pub(super) fn again_after(period: Duration) -> Self {
+    pub(crate) fn again_after(period: Duration) -> Self {
         Self {
             known: Mutex::new((HashSet::new(), Instant::now())),
             period,
@@ -34,7 +34,7 @@ impl<T> Logged<T> {
 
 impl<T: Eq + Hash> Logged<T> {
     /// Whether the log has not named it yet.
-    pub(super) fn is_new(&self, what: T) -> bool {
+    pub(crate) fn is_new(&self, what: T) -> bool {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let (logged, since) = &mut *known;
         if logged.len() >= REMEMBERED || since.elapsed() >= self.period {

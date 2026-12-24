@@ -55,7 +55,11 @@ You need Rust 1.94 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
 
 3. Open <http://localhost:5173>. The page shows the version and the node of the running engine.
 
-The engine itself has no start page. It answers at `/health/live`, `/health/ready` and `/api/v1/info`, for example <http://localhost:8080/api/v1/info>.
+The engine itself has no start page. It answers at `/health/live`, `/health/ready` and under `/api/v1`, for example <http://localhost:8080/api/v1/info>.
+
+**Run a first process:** [docs/api.md](docs/api.md#a-first-process) deploys an example, starts it and completes its user task with `curl`.
+
+**Keep it on your computer:** there is no sign-in yet, so the server listens only on `127.0.0.1` and refuses other addresses without `allow_unauthenticated`. A reverse proxy or a tunnel on the same computer gets around that and opens the server to everybody who reaches it. See [who can use it](docs/api.md#who-can-use-it).
 
 **Check a model** without PostgreSQL: `cargo run --bin agata -- check model.bpmn`, or an expression with `cargo run --bin agata -- feel '1 + 2'`. Options, exit codes and the JSON output are in [docs/cli.md](docs/cli.md).
 
@@ -72,7 +76,7 @@ crates/agata-model     BPMN model and parser (pure, no I/O)
 crates/agata-feel      FEEL expressions (pure, no I/O)
 crates/agata-store-pg  PostgreSQL connection + embedded migrations
 crates/agata-engine    engine library (embeddable)
-crates/agata-server    `agata` binary: HTTP server (REST API and UI hosting planned), `check` and `feel`
+crates/agata-server    `agata` binary: HTTP server with the REST API (UI hosting planned), `check` and `feel`
 migrations/            SQL schema
 web/                   React + TypeScript + Vite UI
 deploy/                Dockerfile, docker-compose
@@ -84,6 +88,7 @@ deploy/                Dockerfile, docker-compose
 - [02 – Requirements](docs/02-requirements.md)
 - [03 – Architecture](docs/03-architecture.md)
 - [04 – Design system](docs/04-design-system.md)
+- [REST API](docs/api.md)
 - [Command line](docs/cli.md)
 - [Architecture Decision Records](docs/adr/README.md)
 
