@@ -23,7 +23,7 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
    **Note (2026-12-23, #112; decided during the implementation, reported to the owner in the pull request of #112):** without a setting, 60 % of the connections are database slots, so 12 of 20, and a smaller pool needs no second setting. A start has no row to lock, so it computes before it takes a connection.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):**
-   - **Whoever has a slot, a connection or a lock waits only for the database.** If there is too little room to write the result, the command drops it, rolls back, gives back everything, and waits in the queue for all the memory that it needs. Then it computes again. This costs time only for large commands, and only if the memory is full. The alternative, waiting with the result, would keep slots from small commands.
+   - **Whoever has a computing slot, a connection or a lock waits only for the database.** If there is too little room to write the result, the command drops it, rolls back, gives back everything, and waits in the queue for all the memory that it needs. Then it computes again. This costs time only for large commands, and only if the memory is full. The alternative, waiting with the result, would keep slots from small commands.
    - `Cancel` takes no computing slot, because it evaluates nothing, and two more database slots are only for it. If its definition is not in the cache, it is loaded with a computing slot that is only for this.
    - The computing slot is still held while a command takes its connection, locks and loads. With PostgreSQL on another machine, this may limit how many commands a node can run; #134 measures it. Taking the slot later would mean waiting for a core with the instance locked.
    - Four commands at a time can load a definition, before they have a slot. Waiting commands do not keep their definitions.
@@ -33,7 +33,7 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
 
    **Note (2026-12-23, #112; decided during the implementation, reported to the owner in the pull request of #112):**
    - A command that found no room gives back everything, waits in a queue for exactly the room that it needs, and keeps this room for its next attempt. Otherwise, small instances could overtake a large one until its deadline. Nobody who holds a slot waits for this room, so there is no deadlock.
-   - The budget is also the most that loading one instance may need. A command that would leave more fails, unless the instance needed as much before. With 64 MiB, an instance can have about 6 MiB of plain text, and less if its JSON is longer than its text. The limit of 32 MiB (ADR-0065) therefore needs a budget of 320 MiB.
+   - The setting for the memory is also the most that loading one instance may need. A command that would leave more fails, unless the instance needed as much before. With 64 MiB, an instance can have about 6 MiB of plain text, and less if its JSON is longer than its text. The limit of 32 MiB (ADR-0065) therefore needs a setting of 320 MiB.
    - Before it writes, a command reserves the memory for that, too.
    - If the definition of an instance cannot be loaded at all, `Cancel` deletes the instance without it, and the log says so.
 

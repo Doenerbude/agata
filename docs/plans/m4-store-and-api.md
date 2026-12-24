@@ -274,19 +274,19 @@ Done in #112. `Engine::commands` starts, completes and cancels; the server has n
 - Feature 7 also has to keep `Outcome::history`, which `Node::compute` drops for now.
 - **A machine with 256 MB** needs its own settings, because with the defaults, loading and writing (160 MiB), cached definitions (64) and computing (`max_written`, 64 for each of two slots) are too much together. For example, 32 MiB for commands, 16 for the cache and 8 for `max_written` can need up to about 80 + 16 + 2 × 8 MiB, and 3 for small commands. An instance can then have about 3 MiB of plain text. This is calculated, not measured, and leaves room for the 32 MiB for requests of feature 8.
 
-**Measured** with `examples/measure.rs`, release build, a small machine with 2 cores and PostgreSQL 17 on the same one, 5 small variables, 15 s for each number, two runs. This says nothing about NFR-1, which has 8 cores and PostgreSQL on another machine: #134 measures that.
+**Measured** with `examples/measure.rs`, release build, a small machine with 2 cores and PostgreSQL 17 on the same one, 5 small variables, 15 s for each number, two or three runs. This says nothing about NFR-1, which has 8 cores and PostgreSQL on another machine: #134 measures that.
 
 | 32 callers | instances/s | commands/s | median, p99 |
 |---|---|---|---|
 | only starts, first version | 320 to 334 | the same | 90 ms, 200 to 230 ms |
-| only starts, now | 518 to 555 | the same | 52 to 57 ms, 140 to 144 ms |
+| only starts, now | 518 to 607 | the same | 49 to 57 ms, 109 to 144 ms |
 | three external tasks each, first version | 73 to 79 | 293 to 316 | 90 ms, 210 to 270 ms |
-| three external tasks each, now | 111 | 442 to 444 | 63 to 65 ms, 147 to 164 ms |
+| three external tasks each, now | 111 to 125 | 442 to 498 | 58 to 65 ms, 132 to 164 ms |
 
-One completion alone: connection 0.03 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.4, load 0.4, core 0.02, write 1.6 to 1.7 (2.0 to 3.1 before), `COMMIT` 0.6. The three tasks include one query for each task, in place of the worker that fetches it.
+One completion alone: connection 0.01 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.3 to 0.4, load 0.4, core 0.02, write 1.4 to 1.7 (2.0 to 3.1 before), `COMMIT` 0.5 to 0.6. The three tasks include one query for each task, in place of the worker that fetches it.
 
 - **What has changed:** `agata_store_pg::begin` uses generic plans, because planning was about half of the time of the write statement, and makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for empty ones. A connection that was in use less than a second ago is not tested again when it is taken. The `ping` when it is given back stays: it removes connections that are broken.
-- **Where commands wait:** with 32 callers for 12 database slots, 36 to 43 ms of 58 to 70 ms are waiting for a database slot. Waiting for a computing slot takes 0.05 ms for starts and 4 to 5 ms with tasks, because a completion holds it while it locks and loads. With PostgreSQL on another machine, this part grows with the time of a round trip, so #134 has to look at it.
+- **Where commands wait:** with 32 callers for 12 database slots, 33 to 43 ms of 53 to 70 ms are waiting for a database slot. Waiting for a computing slot takes 0.05 ms for starts and 4 to 5 ms with tasks, because a completion holds it while it locks and loads. With PostgreSQL on another machine, this part grows with the time of a round trip, so #134 has to look at it.
 - The largest single step is still the statement that writes. Not the disk: `synchronous_commit = off` changed nothing in the first version.
 - **Proposal, not done here:** leave out the parts of this statement that have no rows, with one prepared statement for each combination (#135).
 - A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them. Longer runs belong to feature 12.
