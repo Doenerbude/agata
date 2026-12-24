@@ -12,7 +12,7 @@
 //! 5. a database slot, then a computing slot,
 //! 6. a connection, and with it the lock of the instance.
 //!
-//! **Whoever has 5 or 6 waits only for the database.** If the instance is locked, if
+//! **Whoever has a computing slot or 6 waits only for the database.** If the instance is locked, if
 //! the definition is not there, or if there is too little room to load the instance
 //! or to write what the core has made, the attempt gives back everything from 3 on,
 //! and what it has computed is dropped. The next one starts with what was missing. So
