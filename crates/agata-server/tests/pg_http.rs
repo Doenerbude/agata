@@ -1417,13 +1417,16 @@ async fn a_variable_that_changes_is_not_damaged() {
                     .expect("changed");
             }
         });
+        let mut pages = 0;
         for _ in 0..200 {
             let answer = test.get(&path).await;
             if answer.status != 503 {
+                pages += 1;
                 let page = answer.ok(200);
                 assert_eq!(page["variables"]["v"].get("omitted"), None, "{page}");
             }
         }
+        assert!(pages > 0, "every read was busy");
         assert!(!changing.is_finished());
         changing.abort();
         let _ = changing.await;

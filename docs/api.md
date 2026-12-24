@@ -118,7 +118,7 @@ They are fixed for now. A client is one IPv4 address or one IPv6 network (`/64`)
 | Memory for requests and their variables, until their work is done | 32 MiB | 24 MiB |
 | Memory for reading and for answers, until they are received | 64 MiB | 48 MiB |
 
-If there is no room for an answer within 10 seconds, reading is `503 busy`. The answer of a change needs no room, so whatever has happened is reported. A page of variables ends before it needs more than the part of one client. A single variable that needs more is read when that part is free, and then nobody else gets room until it is done.
+If there is no room for an answer within 10 seconds, reading is `503 busy`. The answer of a change needs no room, so whatever has happened is reported. A page of variables ends before it needs more than the part of one client. A single variable that needs more is read alone, once your other answers are received.
 
 A request has at most 16 MiB, and a deployment at most 100 files with 1,000 executable processes. Its headers have to arrive within 30 seconds, and its body, and an answer on its way to the client, may take 30 seconds and one more for every 64 KiB.
 
@@ -136,6 +136,6 @@ The limits are for the whole server, so they add up to about the most memory tha
 | Computing | 64 for each core, at least 128 |
 | Process definitions that are kept | 64 |
 | A deployment, one at a time | 64 |
-| Connections | 32 |
+| Connections | 32, and up to 1 for each answer of a deployment until it is received |
 
 With two cores, that is about 630 MiB. Plan 1 GiB, and 64 MiB more for each further core. In normal use, the server needs far less.

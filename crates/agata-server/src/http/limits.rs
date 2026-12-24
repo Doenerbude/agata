@@ -79,7 +79,7 @@ impl From<SocketAddr> for Client {
 }
 
 /// Something that clients share, such as connections or bytes. No client gets more
-/// than its part, so there is always something left for the others.
+/// than its part, except with [`Shares::take`] for one thing that is larger.
 #[derive(Clone)]
 pub struct Shares(Arc<Inner>);
 
