@@ -4,13 +4,12 @@ use agata_engine::runtime::{Deployed, ModelFile, NewDeployment};
 use axum::Extension;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{Answer, Api, changed};
-use crate::http::body::{Parsed, from_json};
+use crate::http::body::{Parsed, at_most, from_json};
 use crate::http::limits::Client;
 use crate::http::problem::{Details, ModelDiagnostic, diagnostics};
 
@@ -24,7 +23,7 @@ pub struct DeploymentRequest {
     /// A name for people.
     name: String,
     /// At most 100, with at most 1,000 executable processes together.
-    #[serde(deserialize_with = "files")]
+    #[serde(deserialize_with = "at_most::<_, _, MAX_FILES>")]
     files: Vec<DeploymentFile>,
 }
 
@@ -35,35 +34,6 @@ struct DeploymentFile {
     name: String,
     /// The XML of the model as text.
     content: String,
-}
-
-/// Many empty files are a short text, but take a lot of memory.
-fn files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<DeploymentFile>, D::Error> {
-    struct Files;
-
-    impl<'de> Visitor<'de> for Files {
-        type Value = Vec<DeploymentFile>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a list of files")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(
-            self,
-            mut list: A,
-        ) -> Result<Vec<DeploymentFile>, A::Error> {
-            let mut files = Vec::new();
-            while files.len() < MAX_FILES {
-                match list.next_element()? {
-                    Some(file) => files.push(file),
-                    None => return Ok(files),
-                }
-            }
-            while list.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(files)
-        }
-    }
-    deserializer.deserialize_seq(Files)
 }
 
 /// What was deployed.

@@ -4,6 +4,7 @@
 //! the connection's `search_path`, so SQL in this crate is written unqualified.
 
 pub mod definition;
+pub mod external_task;
 pub mod instance;
 pub mod read;
 

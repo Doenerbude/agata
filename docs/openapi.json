@@ -62,6 +62,340 @@
         }
       }
     },
+    "/api/v1/external-tasks/fetch-and-lock": {
+      "post": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Locks tasks for a worker.",
+        "description": "Without a task, the request waits for one as long as `waitTimeout` says. The answer can\ncome some seconds later, so the time limit of the HTTP client should be at least 20 s\nlonger. It has at most 16 MiB. What does not fit into it is not locked, but there is\nalways one task. A value that does not fit even then is left out, with `omitted`.",
+        "operationId": "fetchAndLockExternalTasks",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FetchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The tasks, or an empty list if there is none in time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FetchedTasks"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`too-many-long-polls`: too many requests wait already. Other codes as for every request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-tasks/{id}/complete": {
+      "post": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Completes a task, and the process goes on.",
+        "description": "This also works after the lock has expired, as long as no other worker has got the\ntask.",
+        "operationId": "completeExternalTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalCompletion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The task is done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedInstance"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`task-not-locked`: another worker has the lock, or nobody",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`execution-failed`: the process cannot go on. The task still waits, with its lock",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-tasks/{id}/extend-lock": {
+      "post": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Gives a worker more time for a task.",
+        "description": "The lock must not have expired.",
+        "operationId": "extendExternalTaskLock",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LockExtension"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The lock ends later",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedTask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`task-not-locked`: another worker has the lock, or nobody. `lock-expired`: the worker had it, but its time is over",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-tasks/{id}/failure": {
+      "post": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Reports that a worker could not do a task.",
+        "description": "The worker says how often it can be tried again. The process does not go on, and\nnothing in it changes.",
+        "operationId": "failExternalTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Failure"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The failure is stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedTask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`task-not-locked`: another worker has the lock, or nobody",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-tasks/{id}/unlock": {
+      "post": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Takes a task away from its worker, so that everybody can get it at once.",
+        "description": "This needs no worker, because it helps with one that is gone. The number of retries\nstays as it is, so a task with 0 retries still waits. If nobody has the lock, nothing\nchanges.",
+        "operationId": "unlockExternalTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Nobody has the lock",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedTask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/info": {
       "get": {
         "tags": [
@@ -547,6 +881,35 @@
           }
         }
       },
+      "ChangedTask": {
+        "type": "object",
+        "description": "The task after a change of its lock.",
+        "required": [
+          "processInstanceId"
+        ],
+        "properties": {
+          "lockExpiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Until then, nobody else gets the task. `null` if everybody can have it."
+          },
+          "processInstanceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "retries": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`null` until the task has failed. With 0, no worker gets it."
+          }
+        }
+      },
       "Completion": {
         "type": "object",
         "description": "The result of a task.",
@@ -658,6 +1021,244 @@
           }
         },
         "additionalProperties": false
+      },
+      "ExternalCompletion": {
+        "type": "object",
+        "description": "The result of a worker.",
+        "required": [
+          "workerId"
+        ],
+        "properties": {
+          "localVariables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Only the conditions and output parameters of the task see them. Then they are\ngone.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "variables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Each one changes the variable of its name, or creates one in the process\ninstance.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "workerId": {
+            "type": "string"
+          }
+        }
+      },
+      "ExternalTask": {
+        "allOf": [
+          {
+            "type": "object",
+            "description": "The task itself.",
+            "required": [
+              "id",
+              "topic",
+              "workerId",
+              "lockExpiresAt",
+              "processInstanceId",
+              "definition",
+              "elementId",
+              "priority",
+              "notSet",
+              "createdAt"
+            ],
+            "properties": {
+              "businessKey": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "definition": {
+                "$ref": "#/components/schemas/Definition"
+              },
+              "elementId": {
+                "type": "string"
+              },
+              "errorMessage": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Of the last failure."
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "lockExpiresAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Until then, nobody else gets the task."
+              },
+              "moreVariables": {
+                "type": "boolean",
+                "description": "Set if there are so many variables that some are not even named here."
+              },
+              "notSet": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Fields of this object whose expression in the model gave no value: `priority`."
+              },
+              "priority": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "processInstanceId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "What is left after the last failure. `null` if there was none."
+              },
+              "topic": {
+                "type": "string"
+              },
+              "workerId": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "variables"
+            ],
+            "properties": {
+              "variables": {
+                "type": "object",
+                "description": "What the task sees, by name. Its own variables, such as those of its input\nparameters, hide those of the process instance.",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/Variable"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ],
+        "description": "An external task that a worker has locked."
+      },
+      "Failure": {
+        "type": "object",
+        "description": "What has gone wrong.",
+        "required": [
+          "workerId",
+          "retries"
+        ],
+        "properties": {
+          "errorDetails": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Such as a stack trace. More than 64 KiB are cut."
+          },
+          "errorMessage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For people. More than 1 KiB is cut."
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How often the task can be tried again. With 0, no worker gets it any more.",
+            "minimum": 0
+          },
+          "retryTimeout": {
+            "type": "integer",
+            "format": "int64",
+            "description": "After how many milliseconds a worker can get the task again; at once by default.",
+            "minimum": 0
+          },
+          "workerId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FetchRequest": {
+        "type": "object",
+        "description": "What a worker wants to do.",
+        "required": [
+          "workerId",
+          "topics"
+        ],
+        "properties": {
+          "maxTasks": {
+            "type": "integer",
+            "description": "From 1, which is the default, to 100.",
+            "minimum": 0
+          },
+          "numbers": {
+            "type": "string",
+            "description": "`text` returns every number as text, also those inside of a `json` value.\nOtherwise JavaScript rounds whole numbers above 2^53.",
+            "example": "text"
+          },
+          "topics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WantedTopic"
+            },
+            "description": "From 1 to 100 topics, each one once."
+          },
+          "waitTimeout": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many milliseconds to wait if there is no task, at most 60,000. By default the\nanswer comes at once.",
+            "minimum": 0
+          },
+          "workerId": {
+            "type": "string",
+            "description": "Who asks. Only the same worker can change the tasks that it gets, so every program\nneeds its own ID. At most 255 bytes."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FetchedTasks": {
+        "type": "object",
+        "description": "The tasks that a worker has now.",
+        "required": [
+          "tasks"
+        ],
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalTask"
+            },
+            "description": "The highest priority first, then the oldest. Empty if there are none."
+          }
+        }
       },
       "FormRef": {
         "type": "object",
@@ -816,6 +1417,26 @@
             }
           }
         }
+      },
+      "LockExtension": {
+        "type": "object",
+        "description": "More time for a worker.",
+        "required": [
+          "workerId",
+          "lockDuration"
+        ],
+        "properties": {
+          "lockDuration": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The lock ends so many milliseconds from now, at most 365 days.",
+            "minimum": 0
+          },
+          "workerId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "ModelDiagnostic": {
         "type": "object",
@@ -1114,7 +1735,7 @@
           },
           "omitted": {
             "type": "string",
-            "description": "Why the value is missing with `values=true`: `too-large` for an answer, or\n`unreadable`."
+            "description": "Why a value that was asked for is missing: `too-large` for an answer, or\n`unreadable`."
           },
           "size": {
             "type": "integer",
@@ -1126,7 +1747,7 @@
             "description": "`null`, `bool`, `string`, `number`, `decimal`, `date`, `datetime` or `json`. Whether a\nresult is a `number` or a `decimal` depends on its value."
           },
           "value": {
-            "description": "Only with `values=true`. Plain JSON; a `decimal`, `date` and `datetime` is a text."
+            "description": "Not there if the variable has a `size`. Plain JSON; a `decimal`, `date` and `datetime` is a text."
           }
         }
       },
@@ -1204,6 +1825,33 @@
             "description": "`worker`, `user`, `job`, or `paths` that have not arrived yet at a parallel join.\nThere can be more in later versions."
           }
         }
+      },
+      "WantedTopic": {
+        "type": "object",
+        "description": "Tasks that a worker can do.",
+        "required": [
+          "topic",
+          "lockDuration"
+        ],
+        "properties": {
+          "lockDuration": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For how many milliseconds nobody else gets the task, at most 365 days.",
+            "minimum": 0
+          },
+          "topic": {
+            "type": "string"
+          },
+          "variables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the variables that the worker needs, at most 100. Without it, all that\nthe task sees."
+          }
+        },
+        "additionalProperties": false
       }
     }
   }

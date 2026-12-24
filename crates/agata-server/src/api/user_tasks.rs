@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::types::{ChangedInstance, Definition, NewVariableSchema};
+use super::types::{ChangedInstance, Definition, NewVariableSchema, camel_case};
 use super::{Answer, Api, Id, changed};
 use crate::http::body::{Parsed, from_json};
 use crate::http::limits::Client;
@@ -67,18 +67,6 @@ fn field_name(name: &str) -> String {
         "form_version" => "formRef.version".into(),
         name => camel_case(name),
     }
-}
-
-/// The names of the database are not those of the API.
-fn camel_case(name: &str) -> String {
-    let mut words = name.split('_');
-    let mut text = words.next().unwrap_or_default().to_owned();
-    for word in words {
-        let mut letters = word.chars();
-        text.extend(letters.next().map(|first| first.to_ascii_uppercase()));
-        text.push_str(letters.as_str());
-    }
-    text
 }
 
 impl From<UserTaskView> for UserTask {

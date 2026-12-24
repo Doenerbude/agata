@@ -6,8 +6,8 @@ use agata_engine::core::CommandLimits;
 use agata_engine::expr::ExprOptions;
 use agata_engine::runtime::Completed;
 use agata_engine::services::DefinitionRef;
-use agata_engine::variable::{ReadBudget, Variable, read_variables, reading_memory};
-use serde::Serialize;
+use agata_engine::variable::{Numbers, ReadBudget, Variable, read_variables, reading_memory};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -34,14 +34,29 @@ impl Reader {
         kept: usize,
         share: &mut Share,
     ) -> Result<BTreeMap<String, Variable>, Problem> {
-        let json = json.map(RawValue::get);
-        let memory = json.map_or(0, reading_memory).saturating_add(kept);
+        let [variables] = self.read_all([json], kept, share)?;
+        Ok(variables)
+    }
+
+    /// As [`read`](Self::read), for several objects of one request. They share its limits.
+    pub fn read_all<const N: usize>(
+        &self,
+        objects: [Option<&RawValue>; N],
+        kept: usize,
+        share: &mut Share,
+    ) -> Result<[BTreeMap<String, Variable>; N], Problem> {
+        let texts = objects.map(|json| json.map(RawValue::get));
+        let memory = texts.iter().flatten().map(|json| reading_memory(json));
+        let memory = memory.fold(kept, usize::saturating_add);
         reserve(share, memory, self.max_memory)?;
-        let Some(json) = json else {
-            return Ok(BTreeMap::new());
-        };
         let mut budget = ReadBudget::new(CommandLimits::default().max_written);
-        Ok(read_variables(json, &self.options, &mut budget)?)
+        let mut all = std::array::from_fn(|_| BTreeMap::new());
+        for (variables, json) in all.iter_mut().zip(texts) {
+            if let Some(json) = json {
+                *variables = read_variables(json, &self.options, &mut budget)?;
+            }
+        }
+        Ok(all)
     }
 }
 
@@ -60,6 +75,48 @@ pub struct NewVariableSchema {
     /// Has no effect, so that an answer can be sent back.
     #[schema(nullable = false)]
     converted: Option<bool>,
+}
+
+/// A variable of an answer.
+#[derive(ToSchema)]
+#[schema(as = Variable)]
+#[allow(dead_code)] // Only for the description.
+pub struct VariableSchema {
+    /// `null`, `bool`, `string`, `number`, `decimal`, `date`, `datetime` or `json`. Whether a
+    /// result is a `number` or a `decimal` depends on its value.
+    #[schema(rename = "type")]
+    kind: String,
+    /// Not there if the variable has a `size`. Plain JSON; a `decimal`, `date` and `datetime` is a text.
+    #[schema(value_type = Option<serde_json::Value>)]
+    value: (),
+    /// Set if a decimal or a date inside of a `json` value has become a text.
+    #[schema(nullable = false)]
+    converted: Option<bool>,
+    /// In bytes, as the limits count it. Only without the value.
+    #[schema(nullable = false)]
+    size: Option<i64>,
+    /// Why a value that was asked for is missing: `too-large` for an answer, or
+    /// `unreadable`.
+    #[schema(nullable = false)]
+    omitted: Option<String>,
+}
+
+/// How an answer has numbers.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumbersAs {
+    #[default]
+    Json,
+    Text,
+}
+
+impl From<NumbersAs> for Numbers {
+    fn from(numbers: NumbersAs) -> Self {
+        match numbers {
+            NumbersAs::Json => Self::Json,
+            NumbersAs::Text => Self::Text,
+        }
+    }
 }
 
 /// A version of a process.
@@ -108,4 +165,16 @@ pub fn state(completed: Completed) -> &'static str {
     } else {
         "active"
     }
+}
+
+/// The names of the database are not those of the API.
+pub fn camel_case(name: &str) -> String {
+    let mut words = name.split('_');
+    let mut text = words.next().unwrap_or_default().to_owned();
+    for word in words {
+        let mut letters = word.chars();
+        text.extend(letters.next().map(|first| first.to_ascii_uppercase()));
+        text.push_str(letters.as_str());
+    }
+    text
 }

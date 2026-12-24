@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use agata_engine::core::{Command, CommandLimits, Ctx, Start, execute};
 use agata_engine::id::new_id;
 use agata_engine::runtime::{ModelFile, NewDeployment, load, lock, store};
-use agata_engine::variable::{Variable, VariableValue};
+use agata_engine::services::{Caller, Completion, FetchQuery, LockedTask, TopicQuery};
+use agata_engine::variable::{Numbers, Variable, VariableValue};
 use agata_engine::{Engine, EngineConfig, SystemClock};
 use agata_store_pg::begin;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -93,8 +94,8 @@ async fn measure(url: &str, schema: &str, time: Duration, callers: usize) -> Res
         definition,
         variables,
     });
-    for tasks in [0, 3] {
-        load_test(&node, tasks, time, callers).await?;
+    for batch in [0, 1, 10] {
+        load_test(&node, batch, time, callers).await?;
     }
     node.engine.shutdown().await;
     node.engine.pool().close().await;
@@ -107,78 +108,112 @@ struct Node {
     variables: Variables,
 }
 
+/// How long each command took.
+#[derive(Default)]
+struct Times {
+    start: Vec<Duration>,
+    fetch: Vec<Duration>,
+    complete: Vec<Duration>,
+}
+
 impl Node {
-    /// Starts an instance and completes this many of its tasks. Returns how long
-    /// each command took.
-    async fn instance(&self, tasks: usize) -> Result<Vec<Duration>, Failure> {
-        let commands = self.engine.commands();
-        let mut times = Vec::with_capacity(tasks + 1);
-        let start = Start {
-            variables: self.variables.clone(),
-            ..Start::default()
-        };
-        let begin = Instant::now();
-        let instance = commands.start(self.definition, start).await?.instance;
-        times.push(begin.elapsed());
-        for _ in 0..tasks {
-            // Stands for the worker that fetches the task.
-            let task = "SELECT id FROM external_task WHERE process_instance_id = $1";
-            let task: Uuid = sqlx::query_scalar(task)
-                .bind(instance)
-                .fetch_one(self.engine.pool())
-                .await?;
+    /// Starts so many instances and completes as many tasks as they have, whoever
+    /// has started them. With 0, it only starts one.
+    async fn work(&self, worker: &str, batch: usize, times: &mut Times) -> Result<(), Failure> {
+        let services = self.engine.services();
+        for _ in 0..batch.max(1) {
+            let start = Start {
+                variables: self.variables.clone(),
+                ..Start::default()
+            };
             let begin = Instant::now();
-            commands
-                .complete_external_task(task, Variables::new(), Variables::new())
-                .await?;
-            times.push(begin.elapsed());
+            self.engine.commands().start(self.definition, start).await?;
+            times.start.push(begin.elapsed());
         }
-        Ok(times)
+        let mut left = 3 * batch;
+        while left > 0 {
+            let query = query(worker, left.min(batch));
+            let begin = Instant::now();
+            let room = async |_, _| Some(());
+            let fetched = services.fetch_and_lock(Caller::ANONYMOUS, query, room, || Some(()));
+            let (tasks, _) = fetched.await?;
+            times.fetch.push(begin.elapsed());
+            left -= tasks.len();
+            for task in tasks {
+                let completion = Completion {
+                    worker: worker.into(),
+                    ..Completion::default()
+                };
+                let begin = Instant::now();
+                let caller = Caller::ANONYMOUS;
+                let done = services.complete_external_task(caller, task.id, completion, ());
+                done.await?;
+                times.complete.push(begin.elapsed());
+            }
+        }
+        Ok(())
     }
 }
 
-/// Many callers at once, each with one instance after another.
+fn query(worker: &str, max_tasks: usize) -> FetchQuery {
+    let topic = |topic: &str| TopicQuery {
+        topic: topic.into(),
+        lock: Duration::from_secs(600),
+        variables: None,
+    };
+    FetchQuery {
+        worker: worker.into(),
+        max_tasks,
+        // The last task first, so that instances end.
+        topics: ["c", "b", "a"].map(topic).into(),
+        numbers: Numbers::Json,
+        wait: Duration::from_secs(1),
+        max_len: 16 << 20,
+        max_memory: 128 << 20,
+        task_len: |_: &LockedTask| 500,
+    }
+}
+
+/// Many callers at once. Each one starts instances and is a worker, too.
 async fn load_test(
     node: &Arc<Node>,
-    tasks: usize,
+    batch: usize,
     time: Duration,
     callers: usize,
 ) -> Result<(), Failure> {
-    let before = node.engine.commands().waited();
     let begin = Instant::now();
     let mut running = JoinSet::new();
-    for _ in 0..callers {
+    for caller in 0..callers {
         let node = node.clone();
         running.spawn(async move {
-            let mut times = Vec::new();
+            let mut times = Times::default();
             while begin.elapsed() < time {
-                times.extend(node.instance(tasks).await?);
+                node.work(&format!("w{caller}"), batch, &mut times).await?;
             }
             Ok::<_, Failure>(times)
         });
     }
-    let mut times = Vec::new();
+    let mut all = Times::default();
     while let Some(caller) = running.join_next().await {
-        times.extend(caller??);
+        let times = caller??;
+        all.start.extend(times.start);
+        all.fetch.extend(times.fetch);
+        all.complete.extend(times.complete);
     }
     let seconds = begin.elapsed().as_secs_f64();
-    times.sort_unstable();
-    let commands = times.len();
-    println!(
-        "{tasks} tasks, {callers} callers: {:.0} instances/s, {:.0} commands/s, median {:?}, p99 {:?}",
-        (commands / (tasks + 1)) as f64 / seconds,
-        commands as f64 / seconds,
-        times.get(commands / 2).copied().unwrap_or_default(),
-        times.get(commands * 99 / 100).copied().unwrap_or_default(),
-    );
-    let after = node.engine.commands().waited();
-    let count = u32::try_from(commands.max(1))?;
-    println!(
-        "    on average {:?} for a database slot, {:?} for a computing slot, {:?} for all",
-        (after.database_slots - before.database_slots) / count,
-        (after.computing_slots - before.computing_slots) / count,
-        times.iter().sum::<Duration>() / count,
-    );
+    println!("{callers} callers, {batch} tasks per fetch:");
+    for (name, mut times) in [
+        ("start", all.start),
+        ("fetch", all.fetch),
+        ("complete", all.complete),
+    ] {
+        times.sort_unstable();
+        let at = |percent| times.get(times.len() * percent / 100);
+        if let (Some(median), Some(p99)) = (at(50), at(99)) {
+            let rate = times.len() as f64 / seconds;
+            println!("    {name}: {rate:.0}/s, median {median:?}, p99 {p99:?}");
+        }
+    }
     Ok(())
 }
 

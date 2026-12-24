@@ -1,7 +1,9 @@
 //! Reading requests from outside: with a limit for their length, for the time that
 //! they take, and for the memory of all of them together (NFR-15).
 
+use std::fmt;
 use std::future::poll_fn;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -9,7 +11,8 @@ use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
-use serde::Deserialize;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::{Duration, Instant, timeout_at};
@@ -29,6 +32,8 @@ const LARGE: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct Bodies {
     limits: Arc<Limits>,
+    /// The longest body.
+    max: usize,
     shares: Shares,
     parsing: Arc<Semaphore>,
     parsing_large: Arc<Semaphore>,
@@ -43,10 +48,19 @@ pub struct Parsed<T> {
 impl Bodies {
     pub fn new(limits: Arc<Limits>) -> Self {
         Self {
+            max: limits.max_body,
             shares: Shares::new(limits.requests),
             limits,
             parsing: Arc::new(Semaphore::new(PARSING)),
             parsing_large: Arc::new(Semaphore::new(PARSING_LARGE)),
+        }
+    }
+
+    /// The same, for a route whose bodies never need more than `max` bytes.
+    pub fn up_to(&self, max: usize) -> Self {
+        Self {
+            max: self.max.min(max),
+            ..self.clone()
         }
     }
 
@@ -104,7 +118,7 @@ impl Bodies {
         mut body: Body,
         mut share: Share,
     ) -> Result<(Vec<u8>, Share), Problem> {
-        let max = self.limits.max_body;
+        let max = self.max;
         let too_large = || {
             Problem::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -183,6 +197,36 @@ pub fn reserve(share: &mut Share, memory: usize, max: usize) -> Result<(), Probl
         ));
     }
     Err(Problem::busy())
+}
+
+/// Reads a list, but keeps only the first `MAX` entries. The others are skipped, because
+/// many small ones are a short text, but take a lot of memory. So whoever wants to refuse a
+/// longer list keeps one more than it can have.
+pub fn at_most<'de, D: Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct List<T, const MAX: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for List<T, MAX> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
+            let mut kept = Vec::new();
+            while kept.len() < MAX {
+                match list.next_element()? {
+                    Some(entry) => kept.push(entry),
+                    None => return Ok(kept),
+                }
+            }
+            while list.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(kept)
+        }
+    }
+    deserializer.deserialize_seq(List::<T, MAX>(PhantomData))
 }
 
 fn check_type(headers: &HeaderMap) -> Result<(), Problem> {
