@@ -68,7 +68,7 @@
           "external tasks"
         ],
         "summary": "Locks tasks for a worker.",
-        "description": "Without a task, the request waits for one as long as `waitTimeout` says. The answer can\ntake some seconds more, so the time limit of the HTTP client should be at least 20 s\nlonger. The answer has\nat most 16 MiB. What does not fit into it is not locked, but there is always one task.\nA value that does not fit even then is left out, with `omitted`.",
+        "description": "Without a task, the request waits for one as long as `waitTimeout` says. The answer can\ncome some seconds later, so the time limit of the HTTP client should be at least 20 s\nlonger. It has at most 16 MiB. What does not fit into it is not locked, but there is\nalways one task. A value that does not fit even then is left out, with `omitted`.",
         "operationId": "fetchAndLockExternalTasks",
         "requestBody": {
           "content": {
