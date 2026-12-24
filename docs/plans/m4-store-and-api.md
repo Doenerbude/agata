@@ -283,6 +283,94 @@ Done in #112. `Engine::commands` starts, completes and cancels; the server has n
 - Feature 7 also has to keep `Outcome::history`, which `Node::compute` drops for now.
 - **A machine with 256 MB** needs its own settings, because with the defaults, loading and writing (160 MiB), cached definitions (64) and computing (`max_written`, 64 for each of two slots) are too much together. For example, 32 MiB for commands, 16 for the cache and 8 for `max_written` can need up to about 80 + 16 + 2 × 8 MiB, and 3 for small commands. An instance can then have about 3 MiB of plain text. This is calculated, not measured, and leaves room for the 32 MiB for requests of feature 8.
 
+**Measured** with `examples/measure.rs`, release build, a small machine with 2 cores and PostgreSQL 17 on the same one, 5 small variables, 15 s for each number, two or three runs. This says nothing about NFR-1, which has 8 cores and PostgreSQL on another machine: #134 measures that.
+
+| 32 callers | instances/s | commands/s | median, p99 |
+|---|---|---|---|
+| only starts, first version | 320 to 334 | the same | 90 ms, 200 to 230 ms |
+| only starts, after #112 | 518 to 607 | the same | 49 to 57 ms, 109 to 144 ms |
+| three external tasks each, first version | 73 to 79 | 293 to 316 | 90 ms, 210 to 270 ms |
+| three external tasks each, after #112 | 111 to 125 | 442 to 498 | 58 to 65 ms, 132 to 164 ms |
+
+One completion alone: connection 0.01 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.3 to 0.4, load 0.4, core 0.02, write 1.4 to 1.7 (2.0 to 3.1 before), `COMMIT` 0.5 to 0.6. The three tasks include one query for each task, in place of the worker that fetches it.
+
+- **What has changed:** `agata_store_pg::begin` uses generic plans, because planning was about half of the time of the write statement, and makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for empty ones. A connection that was in use less than a second ago is not tested again when it is taken. The `ping` when it is given back stays: it removes connections that are broken.
+- **Where commands wait:** with 32 callers for 12 database slots, 33 to 43 ms of 53 to 70 ms are waiting for a database slot. Waiting for a computing slot takes 0.05 ms for starts and 4 to 5 ms with tasks, because a completion holds it while it locks and loads. With PostgreSQL on another machine, this part grows with the time of a round trip, so #134 has to look at it.
+- The largest single step is still the statement that writes. Not the disk: `synchronous_commit = off` changed nothing in the first version.
+- **Statement shapes (#135):** the statement has only the parts that a command needs, in 16 fixed shapes: new or existing instance, with or without external tasks, user tasks and variables. Measured on the same machine, eight runs of each version in turns, mean (lowest to highest):
+
+  | | one statement | shapes | change |
+  |---|---|---|---|
+  | only starts, commands/s | 497 (447 to 533) | 659 (618 to 703) | +33 % |
+  | three external tasks each, commands/s | 423 (396 to 460) | 491 (448 to 528) | +16 % |
+  | write step of one completion alone | 1.60 ms (1.36 to 1.74) | 1.15 ms (1.03 to 1.28) | −28 % |
+
+  The second row includes the start of each instance. Calculated from both rows, completions alone gain 12 to 13 %, including the query that finds the task. The machine was slower in this series than in the table above, so only the runs taken in turns can be compared. The issue asks for a gain of at least 15 %. That is read as starts and completions together, so the shapes stay (decided during the implementation, reported to the owner on 2026-12-24).
+  - Each connection keeps the plans of the shapes that it has used, at most 16. Few models need all of them. A small machine should have fewer connections.
+  - Feature 7 adds the history as one more part at the marked place in `write_statement`. If every command writes history, the number of shapes stays the same; a flag of its own would double it.
+- A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them. Longer runs belong to feature 12.
+- Not measured: `lz4` for large values.
+
+### Feature 7: history (ADR-0070, HIS-2)
+- the history of the random processes gives the same elements and end states as `Outcome::history`
+- final variables: completed, canceled, started and ended in one command; no variables of tasks
+- warnings, and fields that were not set, also after the task has ended
+- final variables of a command that ends the instance are not checked against the limit per instance, so they can be larger
+
+Done in #113. The decisions of the implementation are notes in ADR-0070 and ADR-0064. For later features:
+- Features 8 and 11: a missing row and an element that stays `active` in an instance that has ended are possible, so the end of the instance decides. The names of elements are not stored; they are in the definition.
+- Feature 10: an async boundary has no entry. An instance that was canceled there shows where it was only by its last element that has ended.
+- M6: `hist_element_instance`, `hist_variable` and `hist_warning` have no index on `root_instance_id`. Setting `removal_time` for a tree starts with its instances in `hist_process_instance`.
+- M6: `CREATE TABLE ... PARTITION OF` takes an `ACCESS EXCLUSIVE` lock on the partitioned table and on its `_open` partition, so it needs a short `lock_timeout` and repetition. The `_open` partitions need autovacuum settings of their own.
+- VAR-5: `hist_variable` needs an `encrypted` flag, too.
+- **What a `Cancel` writes:** the end of the instance, one row for each variable of the instance scope, copied by PostgreSQL, and one update for each element that waits.
+
+**Measured** like the shapes of feature 6, on the same kind of machine: eight runs of each version in turns, 10 s for each number, 32 callers, mean (lowest to highest):
+
+| | without history | with history | change |
+|---|---|---|---|
+| only starts, commands/s | 677 (605 to 707) | 590 (535 to 666) | −13 % |
+| three external tasks each, commands/s | 472 (427 to 506) | 427 (364 to 458) | −10 % |
+| write step of one completion alone | 1.15 ms (0.94 to 1.25) | 1.40 ms (1.32 to 1.68) | +22 % |
+
+- Inside PostgreSQL, adding an element and ending one take about 0.06 ms each, as much as a row of `element_instance`.
+- Writing directly to the open partitions instead of the partitioned tables gave no clear gain in five runs, so the statements name the tables.
+- The numbers are from before the index for elements that have not ended. Four runs of each version in turns showed no clear change with it (write step 1.10 and 1.11 ms).
+
+### Feature 8: HTTP basis (ADR-0068, ADR-0069)
+Deploy, start, cancel, complete a user task, one instance with its variables.
+- each error code with its status; no error contains a value of a variable
+- the committed OpenAPI file fits the code, and every route is in it; an `Idempotency-Key` is refused until feature 13
+- start-up on `0.0.0.0` and `[::]` without the permission; foreign `Host` and `Origin`; the UI on :5173
+- bodies that are too large, not UTF-8, not JSON, without a length, or stop halfway
+- the quickstart with Docker Compose starts a process
+- requests are parsed on a blocking thread, and the memory budget covers the parsed variables, not only the text
+- answers stop at the bytes that are really written
+
+Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-0068 and ADR-0069; the interface is described in `docs/api.md`. For later features:
+- **Every route** is in the list `routes()` in `crates/agata-server/src/api/mod.rs`. A test compares it with the OpenAPI file, which `OPENAPI_UPDATE=1 cargo test -p agata-server --lib` writes.
+- **Reads** go through `Services` in the engine, which get the caller as a parameter (M7). Their places for connections are in section 2.7.
+- **Feature 9:** the server speaks HTTP/1.1 only, so every waiting long poll holds a connection. 1,000 of them do not fit into 512 connections, and 256 for one client; decide there.
+- **Feature 13:** `refuse_idempotency_key` is the place where the header is refused.
+- **Memory and connections:** waiting belongs to the caller, and work owns everything that it uses until it is done. The rule is in the documentation of `agata_engine::services`; new services take a `guard` for the memory of their caller.
+- **IDs in answers** follow the note in ADR-0068.
+- **History:** retention comes with M6.
+- The limits of HTTP are constants (`Limits`), not settings.
+
+### Feature 9: external tasks with HTTP (ADR-0067, EXT-1 to EXT-3)
+- a worker in a script completes a process with three tasks; local variables are seen by conditions and then gone
+- 10 workers and 1,000 tasks of several topics and priorities: the right order, no double lock, an index for each topic
+- every operation with a wrong worker, an expired lock, a lock that another one took, a finished task
+- inputs hide process variables; only the variables asked for; an answer at its size limit, in bytes really written
+- long polling: woken by the same and by another node, a second waiting worker, timeout, client gone, too many
+- a model error after a task: `422` with element and cause, and the task is still there
+
+Done in #115. The decisions of the implementation are notes in ADR-0066 and ADR-0067; `docs/api.md` has a worker as a script. For later features:
+- **Feature 10:** a node has one task that sends messages, one that listens and one that looks for tasks (`runtime/background.rs`). Jobs can add fields to the message; nodes ignore those that they do not know. `poll_interval` in `EngineConfig` is 5 s.
+- **Feature 11:** `PUT /external-tasks/{id}/retries` has to wake waiting requests, like `unlock` (`Wakes::created`). Until then, a task with 0 retries goes on only if its worker sends `/failure` again with more.
+- **M5:** a fetch reads the variables of the task and of the instance. Subprocesses add scopes in between.
+- **M7:** `/engine-rest` can use the same services. Its `asyncResponseTimeout` may be longer than 60 s there. The filters of a topic that Camunda 7 has (such as the business key, the process definition and variables) are missing.
+
 **Measured** with `examples/measure.rs`, release build, 2 shared cores and PostgreSQL 17 on the same machine, 5 small variables, many waiting tasks, 32 callers that start instances with three tasks and are workers, too. Four runs of each version in turns, 12 s for each number, lowest to highest. The first two columns are from one series, the third one is from another:
 
 | | one index, two places for fetching | two indexes, two places | two indexes, one place (as built) |
@@ -294,7 +382,7 @@ Done in #112. `Engine::commands` starts, completes and cancels; the server has n
 
 - **One index or two** (ADR-0067, point 10): the first version was measured again in the second series, with 88 to 156 and 273 to 329 tasks per second.
 - **One place or two:** a second one brings about 20 % more with single tasks and nothing with ten. It would take the place from reads, deployments and definitions, or from commands, so there is one by default. More connections bring more places (section 2.7).
-- **The statement alone** for one task of 100 topics, with 200,000 tasks: 3 ms if all but 1,000 are locked, and 130 ms with one index. It took 10 ms if none has a lock, and 110 ms if all locks have expired, because it reads 1,000 for each topic. If other workers are fetching the first 100, the next try with 1,000 more takes 110 to 150 ms, and one with 5,000 more 160 to 250 ms.
+- **The statement alone** for one task of 100 topics, with 200,000 tasks: 3 ms if all but 1,000 are locked, and 130 ms with one index.
 - One caller alone, before the second index: 3.2 ms for a fetch of one task, 4.2 ms for one of ten, 3 to 4 ms for a completion (median). A fetch has several round trips, whatever its size, so **fetching ten at once does twice the work of single fetches.**
 - Runs at other times, with other load on the machine, had 65 to 154 single tasks per second. HTTP is not part of these numbers. They say nothing about NFR-1 (feature 12).
 
