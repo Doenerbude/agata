@@ -8,45 +8,69 @@
 //!
 //! Locks are set and compared with the clock of the database.
 
+use std::time::Duration;
+
 use jiff::Timestamp;
 use jiff_sqlx::ToSqlx;
 use sqlx::postgres::{PgConnection, PgListener, PgPoolOptions, PgRow};
 use sqlx::types::{Json, Uuid};
 use sqlx::{FromRow, Row};
+use tokio::time::timeout;
 
 use crate::{StoreConfig, StoreError, options};
 
-/// The condition of a task `t` that a worker can get. The index `external_task_fetch`
-/// has the first two parts.
-macro_rules! free {
+/// The condition of a task `t` that a worker can get, besides its lock. The indexes
+/// `external_task_never_locked` and `external_task_expiry` have it, too.
+macro_rules! ready {
     () => {
-        "NOT t.suspended AND (t.retries IS NULL OR t.retries > 0)
-             AND (t.lock_expires_at IS NULL OR t.lock_expires_at <= now())"
+        "NOT t.suspended AND (t.retries IS NULL OR t.retries > 0)"
     };
 }
 
-/// How many more tasks than wanted [`choose`] looks at first, and then if other workers
-/// are fetching all of them right now.
-const IN_WORK: [i64; 2] = [100, 5_000];
+/// How many expired locks of a topic a fetch reads at least, if there are as many.
+/// Those that expired first come first, so a fetch does not read all of them if very
+/// many expire at once. The priority decides among those that it has read.
+macro_rules! expired {
+    () => {
+        "1000"
+    };
+}
+
+/// How many more tasks than wanted [`choose`] looks at first, and then each time that
+/// other workers are fetching all of them right now.
+const IN_WORK: [i64; 3] = [100, 1_000, 5_000];
 
 /// The statement of [`choose`]; public only for tests of its plan. The first part
-/// takes the best tasks of all topics together, without locks. The second one goes
-/// through them in this order and stops when it has locked enough. So nothing else is
-/// locked, also with many topics, and what others are fetching is skipped.
+/// takes the best tasks of all topics together, without locks: those that nobody has
+/// locked, and those whose lock has expired. The second one goes through them in this
+/// order and stops when it has locked enough. So nothing else is locked, also with many
+/// topics, and what others are fetching is skipped.
+///
+/// The limit for expired locks is never less than the one for candidates. So fewer
+/// candidates than that are all that there are.
 #[doc(hidden)]
 pub const CHOOSE: &str = concat!(
     "WITH candidates AS MATERIALIZED (
-         SELECT t.*, w.lock_ms FROM unnest($1::text[], $2::bigint[]) AS w (topic, lock_ms)
+         SELECT f.*, w.lock_ms FROM unnest($1::text[], $2::bigint[]) AS w (topic, lock_ms)
          CROSS JOIN LATERAL (
-             SELECT t.id, t.priority, t.created_at FROM external_task t
-             WHERE t.topic = w.topic AND ",
-    free!(),
-    "        ORDER BY t.priority DESC, t.created_at LIMIT $4) t
-         ORDER BY t.priority DESC, t.created_at LIMIT $4
+             (SELECT t.id, t.priority, t.created_at FROM external_task t
+              WHERE t.topic = w.topic AND t.lock_expires_at IS NULL AND ",
+    ready!(),
+    "         ORDER BY t.priority DESC, t.created_at LIMIT $4)
+             UNION ALL
+             (SELECT e.id, e.priority, e.created_at FROM (
+                  SELECT t.id, t.priority, t.created_at FROM external_task t
+                  WHERE t.topic = w.topic AND t.lock_expires_at <= now() AND ",
+    ready!(),
+    "             ORDER BY t.lock_expires_at LIMIT greatest($4, ",
+    expired!(),
+    ")) e
+              ORDER BY e.priority DESC, e.created_at LIMIT $4)) f
+         ORDER BY f.priority DESC, f.created_at LIMIT $4
      ), locked AS MATERIALIZED (
          SELECT t.*, c.lock_ms FROM candidates c JOIN external_task t ON t.id = c.id
-         WHERE ",
-    free!(),
+         WHERE (t.lock_expires_at IS NULL OR t.lock_expires_at <= now()) AND ",
+    ready!(),
     "    ORDER BY c.priority DESC, c.created_at LIMIT $3
          FOR UPDATE OF t SKIP LOCKED
      )
@@ -304,6 +328,11 @@ pub async fn values(
     rows.into_iter().map(read).collect()
 }
 
+/// The statement of [`lock`]; public only for tests of its plan.
+#[doc(hidden)]
+pub const LOCK: &str = "UPDATE external_task t SET worker_id = $1, lock_expires_at = n.expires_at
+     FROM unnest($2::uuid[], $3::timestamptz[]) AS n (id, expires_at) WHERE t.id = n.id";
+
 /// Gives tasks that [`choose`] has returned in this transaction to a worker, each until
 /// its time. Returns how many there were.
 pub async fn lock(
@@ -311,15 +340,12 @@ pub async fn lock(
     worker: &str,
     tasks: &[(Uuid, Timestamp)],
 ) -> Result<u64, sqlx::Error> {
-    let done = sqlx::query(
-        "UPDATE external_task t SET worker_id = $1, lock_expires_at = n.expires_at
-         FROM unnest($2::uuid[], $3::timestamptz[]) AS n (id, expires_at) WHERE t.id = n.id",
-    )
-    .bind(worker)
-    .bind(tasks.iter().map(|(id, _)| *id).collect::<Vec<_>>())
-    .bind(tasks.iter().map(|(_, at)| at.to_sqlx()).collect::<Vec<_>>())
-    .execute(connection)
-    .await?;
+    let done = sqlx::query(LOCK)
+        .bind(worker)
+        .bind(tasks.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        .bind(tasks.iter().map(|(_, at)| at.to_sqlx()).collect::<Vec<_>>())
+        .execute(connection)
+        .await?;
     Ok(done.rows_affected())
 }
 
@@ -378,88 +404,120 @@ pub enum Changed {
 pub struct ChangedTask {
     pub instance: Uuid,
     pub topic: String,
+    /// `None` if everybody can have it.
     pub expires_at: Option<Timestamp>,
     pub retries: Option<i32>,
+    /// Whether anything was written. A task that nobody has locked cannot be unlocked.
+    pub is_written: bool,
 }
 
-/// Changes the row of one task if `$allowed`. It looks at the row and changes it in one
-/// statement, and does not wait for it.
+/// Changes the row of one task if it is `$needed` and the worker `$holds` the lock, in
+/// one statement that does not wait for the row. A lock that has ended is `$valid` for a
+/// failure, but not if it should end later.
 macro_rules! change_statement {
-    ($holds:literal, $valid:literal, $set:literal) => {
+    ($needed:literal, $holds:literal, $valid:literal, $set:literal) => {
         concat!(
-            "WITH task AS (
+            "WITH seen AS (
+                 SELECT process_instance_id, topic, lock_expires_at, retries, ",
+            $needed,
+            " AS needed FROM external_task WHERE id = $1
+             ), task AS (
                  SELECT id, ",
             $holds,
             " AS holds, ",
             $valid,
-            " AS valid FROM external_task WHERE id = $1 FOR UPDATE SKIP LOCKED
+            " AS valid FROM external_task WHERE id = $1 AND ",
+            $needed,
+            " FOR UPDATE SKIP LOCKED
              ), changed AS (
                  UPDATE external_task t SET ",
             $set,
             " FROM task WHERE t.id = task.id AND task.holds AND task.valid
                  RETURNING t.process_instance_id, t.topic, t.lock_expires_at, t.retries
+             ), result AS (
+                 SELECT * FROM changed UNION ALL
+                 SELECT process_instance_id, topic, lock_expires_at, retries FROM seen
+                 WHERE NOT needed
              )
-             SELECT EXISTS (SELECT FROM external_task WHERE id = $1) AS there,
-                    task.holds, task.valid, changed.*
-             FROM (SELECT 1) one LEFT JOIN task ON true LEFT JOIN changed ON true"
+             SELECT seen.needed, task.holds, task.valid, result.*
+             FROM (SELECT) one LEFT JOIN seen ON true LEFT JOIN task ON true
+             LEFT JOIN result ON true"
         )
     };
 }
 
+/// The statements of [`change`]; public only for tests of their plans.
+#[doc(hidden)]
+pub const EXTEND: &str = change_statement!(
+    "true",
+    "coalesce(worker_id = $2, false)",
+    "coalesce(lock_expires_at > clock_timestamp(), false)",
+    "lock_expires_at = clock_timestamp() + $3 * interval '1 millisecond'"
+);
+
+/// Without a pause, the task has no lock at all then, like a new one.
+#[doc(hidden)]
+pub const FAIL: &str = change_statement!(
+    "true",
+    "coalesce(worker_id = $2, false)",
+    "true",
+    "lock_expires_at =
+         CASE WHEN $3 > 0 THEN clock_timestamp() + $3 * interval '1 millisecond' END,
+     retries = $4, error_message = $5, error_details = $6"
+);
+
+#[doc(hidden)]
+pub const UNLOCK: &str = change_statement!(
+    "(worker_id IS NOT NULL OR lock_expires_at IS NOT NULL)",
+    "true",
+    "true",
+    "worker_id = NULL, lock_expires_at = NULL"
+);
+
+/// Changes the lock of a task, if its row is free and `change` is allowed.
 pub async fn change(
     connection: &mut PgConnection,
     task: Uuid,
     change: Change<'_>,
 ) -> Result<Changed, sqlx::Error> {
     let query = match change {
-        Change::Extend { worker, lock_ms } => sqlx::query(change_statement!(
-            "coalesce(worker_id = $2, false)",
-            "coalesce(lock_expires_at > clock_timestamp(), false)",
-            "lock_expires_at = clock_timestamp() + $3 * interval '1 millisecond'"
-        ))
-        .bind(task)
-        .bind(worker)
-        .bind(lock_ms),
+        Change::Extend { worker, lock_ms } => {
+            sqlx::query(EXTEND).bind(task).bind(worker).bind(lock_ms)
+        }
         Change::Fail {
             worker,
             retries,
             pause_ms,
             message,
             details,
-        } => sqlx::query(change_statement!(
-            "coalesce(worker_id = $2, false)",
-            "true",
-            "lock_expires_at = clock_timestamp() + $3 * interval '1 millisecond', retries = $4,
-             error_message = $5, error_details = $6"
-        ))
-        .bind(task)
-        .bind(worker)
-        .bind(pause_ms)
-        .bind(retries)
-        .bind(message)
-        .bind(details),
-        Change::Unlock => sqlx::query(change_statement!(
-            "true",
-            "true",
-            "worker_id = NULL, lock_expires_at = NULL"
-        ))
-        .bind(task),
+        } => sqlx::query(FAIL)
+            .bind(task)
+            .bind(worker)
+            .bind(pause_ms)
+            .bind(retries)
+            .bind(message)
+            .bind(details),
+        Change::Unlock => sqlx::query(UNLOCK).bind(task),
     };
     let row = query.fetch_one(connection).await?;
+    let Some(is_needed) = row.try_get::<Option<bool>, _>("needed")? else {
+        return Ok(Changed::NoSuchTask);
+    };
     let holds: Option<bool> = row.try_get("holds")?;
-    Ok(match (holds, row.try_get::<Option<bool>, _>("valid")?) {
+    let valid: Option<bool> = row.try_get("valid")?;
+    Ok(match (holds, valid) {
+        (None, _) if is_needed => Changed::Busy,
         (Some(false), _) => Changed::NotLocked,
         (_, Some(false)) => Changed::Expired,
-        (Some(true), _) => Changed::Done(ChangedTask {
+        _ => Changed::Done(ChangedTask {
             instance: row.try_get("process_instance_id")?,
             topic: row.try_get("topic")?,
             expires_at: row
                 .try_get::<Option<jiff_sqlx::Timestamp>, _>("lock_expires_at")?
                 .map(jiff_sqlx::Timestamp::to_jiff),
             retries: row.try_get("retries")?,
+            is_written: is_needed,
         }),
-        (None, _) if row.try_get("there")? => Changed::Busy,
-        (None, _) => Changed::NoSuchTask,
     })
 }
 
@@ -467,9 +525,17 @@ pub async fn change(
 #[doc(hidden)]
 pub const TOPICS_WITH_TASKS: &str = concat!(
     "SELECT w.topic FROM unnest($1::text[]) AS w (topic) CROSS JOIN LATERAL (
-         SELECT FROM external_task t WHERE t.topic = w.topic AND ",
-    free!(),
-    "    ORDER BY t.priority DESC, t.created_at LIMIT 1) t"
+         SELECT FROM (
+             (SELECT t.id FROM external_task t
+              WHERE t.topic = w.topic AND t.lock_expires_at IS NULL AND ",
+    ready!(),
+    "         ORDER BY t.priority DESC, t.created_at LIMIT 1)
+             UNION ALL
+             (SELECT t.id FROM external_task t
+              WHERE t.topic = w.topic AND t.lock_expires_at <= now() AND ",
+    ready!(),
+    "         ORDER BY t.lock_expires_at LIMIT 1)) f
+         LIMIT 1) t"
 );
 
 /// Those of the topics that have a free task.
@@ -481,6 +547,22 @@ pub async fn topics_with_tasks(
         .bind(topics)
         .fetch_all(connection)
         .await
+}
+
+/// From now on, the server ends each statement of this transaction after `left`. So it
+/// does not go on, with its locks, long after nobody waits for it any more: closing a
+/// connection does not stop a statement.
+pub async fn limit_statements(
+    connection: &mut PgConnection,
+    left: Duration,
+) -> Result<(), sqlx::Error> {
+    // 0 would be no limit.
+    let millis = left.as_millis().max(1);
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(millis.to_string())
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 /// The channel for messages between nodes. It belongs to the whole database, so each
@@ -505,4 +587,13 @@ pub async fn listen(config: &StoreConfig) -> Result<PgListener, StoreError> {
     let mut listener = PgListener::connect_with(&pool).await?;
     listener.listen(CHANNEL).await?;
     Ok(listener)
+}
+
+/// Whether the connection of a listener still works. Messages that arrive meanwhile are
+/// not lost.
+pub async fn check_listener(listener: &mut PgListener, limit: Duration) -> Result<(), StoreError> {
+    match timeout(limit, sqlx::raw_sql("SELECT").execute(listener)).await {
+        Ok(result) => Ok(result.map(|_| ())?),
+        Err(_) => Err(sqlx::Error::PoolTimedOut.into()),
+    }
 }
