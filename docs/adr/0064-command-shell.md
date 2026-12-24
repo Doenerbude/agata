@@ -48,6 +48,8 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
 7. **Few round trips:** all changes, the history, tasks and jobs are written by one statement.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** the transaction of a command sets `plan_cache_mode = force_generic_plan` and `enable_seqscan = off` together with its `BEGIN`. Planning took about half of the time of the write statement. The second setting makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for almost empty ones.
+
+   **Note (2026-12-24, #135; decided during the implementation, reported to the owner on 2026-12-24):** the statement has 16 fixed shapes, because PostgreSQL also sets up parts without rows: for a new or an existing instance, with or without external tasks, user tasks and variables. All are joined from literals (ADR-0003) and have the same parameters. The rows of a command choose the shape, and the same flags choose its SQL. A new instance has no part for rows to change or delete; such rows are reported as missing. Each connection prepares a shape once, when it first needs it.
 8. One deadline covers all waiting. A command that has started to compute is finished, also if the client is gone. Time limits of the database end the transaction of a node that has disappeared.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** a command without room for its result has changed nothing. It waits again within the same deadline, and stops if its client or the node does. A command with less than a tenth of its waiting time left, at most 1 s, does not begin an attempt and is `Busy`.

@@ -16,12 +16,13 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`jsonb` writes numbers out:** `1e300` comes back with 301 digits and `1e16` looks like an integer, but `5.0` keeps its zero. Write a whole `f64` with `.0` if the reader has to tell it from an integer.
 - **`CREATE SCHEMA IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` fail if two sessions run them at once** (`duplicate key value violates unique constraint "pg_namespace_nspname_index"`). Take an advisory lock first.
 - **Settings in the connection options (`-c name=value`) win over `ALTER DATABASE … SET` and `ALTER ROLE … SET`.** An unknown name ends the connection, such as `transaction_timeout` before PostgreSQL 17.
-- **`EXPLAIN` does not show the plans of foreign keys** (`ON DELETE CASCADE`), which run once for each deleted row. `pg_stat_xact_user_tables` counts the sequential scans of the current transaction, also those.
+- **`EXPLAIN` does not show the plans of foreign keys** (`ON DELETE CASCADE`), which run once for each deleted row. `pg_stat_xact_user_tables` counts the sequential scans of the current transaction, also those. Its numbers can include earlier transactions of the same connection that are not reported yet, so compare before and after.
 - **A server process that waits for a lock does not notice that its client is gone** (`client_connection_check_interval` is 0). Its transaction and its other locks stay until `statement_timeout` ends the statement.
 - **`SELECT` alone is a valid statement.** A test that replaces `COMMIT` on the wire to make it fail needs a word that is no statement.
 - **`ANALYZE` without tables locks every table of the database until its transaction ends**, also those in other schemas, and several statements in one `raw_sql` are one transaction. It can deadlock with the migration of another test. Name the tables.
 - **The migration lock of sqlx is for the whole database, not for a schema.** A test that holds it and then waits for a migration, also in another schema, hangs together with all other tests.
 - **A connection keeps bad plans.** A generic plan that was made while the tables were empty reads whole tables, and stays until the statistics change, also for the statements behind foreign keys. `SET LOCAL enable_seqscan = off` in the transaction prevents it. A test finds it with `seq_scan` in `pg_stat_user_tables`, after `pg_stat_force_next_flush()`.
+- **A statement may leave out some of its parameters, but only if their types are given.** `sqlx` sends the types of all bound values, so it works there. `PREPARE` without types fails with `could not determine data type of parameter`.
 - **A sequence is not rolled back.** A trigger that counts with `nextval` can therefore fail the first three times and then work, which tests repeating a transaction.
 
 ## Libraries

@@ -266,6 +266,29 @@ macro_rules! texts {
     };
 }
 
+/// `$sql` if the flag of its part is `true`, otherwise nothing.
+macro_rules! only_if {
+    (true, $($sql:expr),+) => { concat!($($sql),+) };
+    (false, $($sql:expr),+) => { "" };
+}
+
+/// As [`only_if`], but for the opposite flag.
+macro_rules! only_if_not {
+    (true, $($sql:expr),+) => { "" };
+    (false, $($sql:expr),+) => { concat!($($sql),+) };
+}
+
+/// The statement that writes a command, in the shape that the flags name: whether
+/// the instance is new, and whether external tasks, user tasks and variables
+/// change. PostgreSQL sets up every part of a statement, also one without rows,
+/// so the parts that a command does not need are left out. A new instance has no
+/// rows to change or delete.
+///
+/// Every shape has the same parameters with the same numbers. `sqlx` sends their
+/// types, so PostgreSQL accepts those that a shape does not use. No shape reads `$2`
+/// (`is_new`) any more; it keeps the numbers of the others. Only literals are joined
+/// here (ADR-0003).
+///
 /// Every part sees the rows as they were before the statement, and the parts have
 /// no fixed order. So no row may be in two of them. Foreign keys are checked when
 /// all parts are done.
@@ -274,20 +297,24 @@ macro_rules! texts {
 /// `coalesce`, no index can serve it, and PostgreSQL does not estimate that one
 /// row passes. Otherwise a plan for instances of usual size compares each row of
 /// a large one with the whole list of changes.
-#[doc(hidden)]
-pub const WRITE: &str = concat!(
-    "WITH new_instance AS (
+macro_rules! write_statement {
+    ($new:tt, $external_tasks:tt, $user_tasks:tt, $variables:tt) => {
+        concat!(
+            "WITH ",
+            only_if!($new, "instance AS (
         INSERT INTO process_instance
             (id, definition_id, business_key, root_instance_id, state, start_user, started_at,
              stuck, variables_size, variables_json_size)
-        SELECT $1, $3, $5, $1, 'active', $6, $10, $7, $8, $9 WHERE $2
+        VALUES ($1, $3, $5, $1, 'active', $6, $10, $7, $8, $9)
         RETURNING 1
-    ), old_instance AS (
+    )"),
+            only_if_not!($new, "instance AS (
         UPDATE process_instance
         SET revision = revision + 1, stuck = $7, variables_size = $8, variables_json_size = $9
-        WHERE id = $1 AND NOT $2
+        WHERE id = $1
         RETURNING 1
-    ), new_elements AS (
+    )"),
+            ", new_elements AS (
         INSERT INTO element_instance
             (id, process_instance_id, parent_id, element_id, element_type, kind, flow_id,
              join_arrivals, started_at)
@@ -298,7 +325,8 @@ pub const WRITE: &str = concat!(
         FROM UNNEST($11::uuid[], $12::uuid[], $13::text[], $14::text[], $15::text[], $16::text[],
                     $17::jsonb[])
             AS n (id, parent_id, element_id, element_type, kind, flow_id, arrivals)
-    ), changed_elements AS (
+    )",
+            only_if_not!($new, ", changed_elements AS (
         UPDATE element_instance e
         SET kind = n.kind, flow_id = n.flow_id,
             join_arrivals = CASE WHEN n.arrivals IS NOT NULL THEN ",
@@ -312,7 +340,8 @@ pub const WRITE: &str = concat!(
         DELETE FROM element_instance
         WHERE id = ANY($22) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
-    ), new_external_tasks AS (
+    )"),
+            only_if!($external_tasks, ", new_external_tasks AS (
         INSERT INTO external_task
             (id, topic, process_instance_id, element_id, definition_id, definition_key,
              business_key, priority, not_set, created_at)
@@ -321,10 +350,12 @@ pub const WRITE: &str = concat!(
     ", $10
         FROM UNNEST($23::uuid[], $24::text[], $25::text[], $26::integer[], $27::jsonb[])
             AS n (id, element_id, topic, priority, not_set)
-    ), deleted_external_tasks AS (
+    )"),
+            only_if!($external_tasks, only_if_not!($new, ", deleted_external_tasks AS (
         DELETE FROM external_task WHERE id = ANY($28) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
-    ), new_user_tasks AS (
+    )")),
+            only_if!($user_tasks, ", new_user_tasks AS (
         INSERT INTO user_task
             (id, process_instance_id, element_id, definition_id, assignee, candidate_users,
              candidate_groups, due_at, follow_up_at, priority, form_key, form_ref, form_binding,
@@ -342,17 +373,20 @@ pub const WRITE: &str = concat!(
                     $38::text[], $39::text[], $40::integer[], $41::text[], $42::jsonb[])
             AS n (id, element_id, assignee, users, groups, due_at, follow_up_at, priority,
                   form_key, form_ref, form_binding, form_version, form_version_tag, not_set)
-    ), deleted_user_tasks AS (
+    )"),
+            only_if!($user_tasks, only_if_not!($new, ", deleted_user_tasks AS (
         DELETE FROM user_task WHERE id = ANY($43) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
-    ), new_variables AS (
+    )")),
+            only_if!($variables, ", new_variables AS (
         INSERT INTO variable
             (id, process_instance_id, scope_id, name, type, value, size, json_size, updated_at)
         SELECT n.id, $1, n.scope_id, n.name, n.type, n.value::jsonb, n.size, n.json_size, $10
         FROM UNNEST($44::uuid[], $45::uuid[], $46::text[], $47::text[], $48::text[],
                     $49::bigint[], $50::bigint[])
             AS n (id, scope_id, name, type, value, size, json_size)
-    ), changed_variables AS (
+    )"),
+            only_if!($variables, only_if_not!($new, ", changed_variables AS (
         UPDATE variable v
         SET type = n.type, value = n.value::jsonb, size = n.size, json_size = n.json_size,
             revision = v.revision + 1, updated_at = $10
@@ -368,21 +402,141 @@ pub const WRITE: &str = concat!(
         WHERE v.scope_id = n.scope_id AND v.name = n.name
             AND coalesce(v.process_instance_id = $1, false)
         RETURNING 1
-    )
-    SELECT (SELECT count(*) FROM new_instance) + (SELECT count(*) FROM old_instance)
-         + (SELECT count(*) FROM changed_elements) + (SELECT count(*) FROM deleted_elements)
-         + (SELECT count(*) FROM deleted_external_tasks)
-         + (SELECT count(*) FROM deleted_user_tasks)
-         + (SELECT count(*) FROM changed_variables) + (SELECT count(*) FROM deleted_variables)"
-);
+    )")),
+            // The history (#113) will be one more part here.
+            "
+    SELECT (SELECT count(*) FROM instance)",
+            only_if_not!($new, "
+         + (SELECT count(*) FROM changed_elements) + (SELECT count(*) FROM deleted_elements)"),
+            only_if!($external_tasks, only_if_not!($new, "
+         + (SELECT count(*) FROM deleted_external_tasks)")),
+            only_if!($user_tasks, only_if_not!($new, "
+         + (SELECT count(*) FROM deleted_user_tasks)")),
+            only_if!($variables, only_if_not!($new, "
+         + (SELECT count(*) FROM changed_variables) + (SELECT count(*) FROM deleted_variables)")),
+        )
+    };
+}
 
-/// Writes all changes of a command with one statement.
+/// Which parts the statement of a command has.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub is_new: bool,
+    pub external_tasks: bool,
+    pub user_tasks: bool,
+    pub variables: bool,
+}
+
+impl Shape {
+    /// The smallest shape with every part that has rows. A new instance with rows
+    /// to change or delete has no part for them; [`write`] reports them as missing.
+    #[must_use]
+    pub fn of(write: &Write<'_>) -> Self {
+        // Every field, so that none can be forgotten.
+        let Write {
+            instance: _,
+            is_new,
+            definition: _,
+            definition_key: _,
+            business_key: _,
+            start_user: _,
+            stuck: _,
+            variables_size: _,
+            variables_json_size: _,
+            at: _,
+            // Every shape has the elements.
+            new_elements: _,
+            changed_elements: _,
+            deleted_elements: _,
+            new_external_tasks,
+            deleted_external_tasks,
+            new_user_tasks,
+            deleted_user_tasks,
+            new_variables,
+            changed_variables,
+            deleted_variables,
+        } = write;
+        Self {
+            is_new: *is_new,
+            external_tasks: !new_external_tasks.is_empty() || !deleted_external_tasks.is_empty(),
+            user_tasks: !new_user_tasks.is_empty() || !deleted_user_tasks.is_empty(),
+            variables: !new_variables.is_empty()
+                || !changed_variables.is_empty()
+                || !deleted_variables.is_empty(),
+        }
+    }
+
+    /// Its statement. The flags of each line are the pattern and also choose the
+    /// SQL, so they cannot disagree.
+    #[must_use]
+    pub fn statement(self) -> &'static str {
+        macro_rules! statements {
+            ($(($new:tt, $external_tasks:tt, $user_tasks:tt, $variables:tt))+) => {
+                match (self.is_new, self.external_tasks, self.user_tasks, self.variables) {
+                    $(($new, $external_tasks, $user_tasks, $variables) => {
+                        write_statement!($new, $external_tasks, $user_tasks, $variables)
+                    })+
+                }
+            };
+        }
+        statements! {
+            (true, true, true, true)
+            (true, true, true, false)
+            (true, true, false, true)
+            (true, true, false, false)
+            (true, false, true, true)
+            (true, false, true, false)
+            (true, false, false, true)
+            (true, false, false, false)
+            (false, true, true, true)
+            (false, true, true, false)
+            (false, true, false, true)
+            (false, true, false, false)
+            (false, false, true, true)
+            (false, false, true, false)
+            (false, false, false, true)
+            (false, false, false, false)
+        }
+    }
+}
+
+/// Writes all changes of a command with one statement, in the [`Shape`] that has
+/// the parts it needs.
 ///
 /// # Errors
 ///
 /// Besides those of the database, [`StoreError::RowsMissing`] if a row to change
 /// or delete does not exist. The caller must roll back then.
 pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<(), StoreError> {
+    write_as(connection, write, Shape::of(write)).await
+}
+
+/// As [`write`], with the parts for every kind of row; public only for tests.
+///
+/// # Errors
+///
+/// As for [`write`].
+#[doc(hidden)]
+pub async fn write_all_parts(
+    connection: &mut PgConnection,
+    write: &Write<'_>,
+) -> Result<(), StoreError> {
+    let shape = Shape {
+        is_new: write.is_new,
+        external_tasks: true,
+        user_tasks: true,
+        variables: true,
+    };
+    write_as(connection, write, shape).await
+}
+
+/// `shape` must have every part for which `write` has rows.
+async fn write_as(
+    connection: &mut PgConnection,
+    write: &Write<'_>,
+    shape: Shape,
+) -> Result<(), StoreError> {
     /// One column of all rows.
     fn column<'r, R, T>(rows: &'r [R], value: impl Fn(&'r R) -> T) -> Vec<T> {
         rows.iter().map(value).collect()
@@ -395,7 +549,7 @@ pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<(
         + write.deleted_user_tasks.len()
         + write.changed_variables.len()
         + write.deleted_variables.len();
-    let changed: i64 = sqlx::query_scalar(WRITE)
+    let changed: i64 = sqlx::query_scalar(shape.statement())
         .bind(write.instance)
         .bind(write.is_new)
         .bind(write.definition)
