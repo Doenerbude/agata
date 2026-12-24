@@ -57,7 +57,7 @@ macro_rules! lock_where {
 
 /// Locks an instance until the end of the transaction. `None` if there is no such
 /// instance or task, or if another transaction has locked it: this never waits.
-/// [`exists`] tells which.
+/// [`find`] tells which.
 pub async fn lock(
     connection: &mut PgConnection,
     target: Target,
@@ -79,22 +79,25 @@ pub async fn lock(
         .await
 }
 
-/// Whether there is such an instance or task, locked or not.
-pub async fn exists(connection: &mut PgConnection, target: Target) -> Result<bool, sqlx::Error> {
+/// The ID of the instance, locked or not, if there is such an instance or task.
+pub async fn find(
+    connection: &mut PgConnection,
+    target: Target,
+) -> Result<Option<Uuid>, sqlx::Error> {
     let (statement, id) = match target {
-        Target::Instance(id) => (
-            "SELECT EXISTS (SELECT FROM process_instance WHERE id = $1)",
-            id,
-        ),
+        Target::Instance(id) => ("SELECT id FROM process_instance WHERE id = $1", id),
         Target::ExternalTask(id) => (
-            "SELECT EXISTS (SELECT FROM external_task WHERE id = $1)",
+            "SELECT process_instance_id FROM external_task WHERE id = $1",
             id,
         ),
-        Target::UserTask(id) => ("SELECT EXISTS (SELECT FROM user_task WHERE id = $1)", id),
+        Target::UserTask(id) => (
+            "SELECT process_instance_id FROM user_task WHERE id = $1",
+            id,
+        ),
     };
     sqlx::query_scalar(statement)
         .bind(id)
-        .fetch_one(connection)
+        .fetch_optional(connection)
         .await
 }
 

@@ -11,8 +11,10 @@ mod cache;
 mod definitions;
 mod deployment;
 mod instance;
+mod logged;
 mod shell;
 mod slots;
+mod turns;
 
 pub use definitions::{
     DefinitionVersion, Definitions, LoadError, MAX_CACHED_MEMORY, MAX_DEFINITION_MEMORY,
@@ -26,5 +28,7 @@ pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
+#[doc(hidden)]
+pub use shell::Waited;
 pub use shell::{CommandError, CommandOptions, CommandOptionsError, Commands, Completed};
 pub use slots::ComputingSlots;

@@ -60,6 +60,14 @@ pub struct EngineConfig {
     pub auto_migrate: bool,
     /// Name of this node, used as lock owner. Defaults to a random id.
     pub node_id: Option<String>,
+    /// How many threads compute at once, for commands, deployments and loading
+    /// definitions; at least one. By default as many as there are cores, but at least
+    /// two, so that a slow command does not stop all others.
+    pub computing_slots: Option<usize>,
+    /// The memory for definitions that are kept, as
+    /// [`Definition::memory`](core::Definition::memory) estimates it; 64 MiB by
+    /// default and at least [`MAX_DEFINITION_MEMORY`](runtime::MAX_DEFINITION_MEMORY).
+    pub max_cached_memory: usize,
     /// Limits for commands. More database slots than connections, or too little
     /// memory, is an error at the start.
     pub commands: CommandOptions,
@@ -76,6 +84,8 @@ impl fmt::Debug for EngineConfig {
             max_connections,
             auto_migrate,
             node_id,
+            computing_slots,
+            max_cached_memory,
             commands,
             deployments: _,
         } = self;
@@ -84,6 +94,8 @@ impl fmt::Debug for EngineConfig {
             .field("max_connections", max_connections)
             .field("auto_migrate", auto_migrate)
             .field("node_id", node_id)
+            .field("computing_slots", computing_slots)
+            .field("max_cached_memory", max_cached_memory)
             .field("commands", commands)
             .finish_non_exhaustive()
     }
@@ -97,6 +109,8 @@ impl Default for EngineConfig {
             max_connections: 20,
             auto_migrate: true,
             node_id: None,
+            computing_slots: None,
+            max_cached_memory: MAX_CACHED_MEMORY,
             commands: CommandOptions::default(),
             deployments: DeploymentOptions::default(),
         }
@@ -126,9 +140,11 @@ impl Engine {
         }
         let pool = agata_store_pg::connect(&store).await?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let slots = ComputingSlots::default();
+        let slots = cfg
+            .computing_slots
+            .map_or_else(ComputingSlots::default, ComputingSlots::new);
         let expressions = cfg.deployments.expressions.clone();
-        let definitions = Definitions::new(pool.clone(), expressions, MAX_CACHED_MEMORY)
+        let definitions = Definitions::new(pool.clone(), expressions, cfg.max_cached_memory)
             .with_slots(slots.clone());
         let deployments = Deployments::new(pool.clone(), clock.clone(), cfg.deployments)
             .with_slots(slots.clone());
@@ -189,7 +205,7 @@ impl Engine {
 
     /// Checks database connectivity (readiness probe).
     pub async fn ping(&self) -> Result<(), EngineError> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        agata_store_pg::tested(&self.pool).await?;
         Ok(())
     }
 }
