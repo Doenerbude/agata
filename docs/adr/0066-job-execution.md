@@ -19,6 +19,8 @@ ADR-0014 fixes how jobs are acquired. Open are the clock, the meaning of an expi
 7. **One instance at a time:** a node acquires only as many jobs as it has free slots, only kinds and formats that it knows, and none of instances that it is working on. Acquired jobs of one instance run one after another; one with less than 30 s left of its lease is put back. If another node has the instance, the job is put back for 50 to 250 ms.
 8. **`NOTIFY` is sent after the commit**, by one task per node that bundles what is new. The payload has the name of the schema, because channels belong to the whole database, and for external tasks a short hash of the topic. The 5 s poll of ADR-0014 finds what is lost, and a node polls at once after `LISTEN` has reconnected.
 
+   **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** all nodes use the channel `agata`. The payload is a JSON object with `schema`, `node` and `topics`; nodes ignore fields that they do not know, so jobs can add theirs. The hash of a topic is FNV-1a with 64 bits and must stay the same. Two topics with the same hash only cost a fetch without a result.
+
 ## Consequences
 
 - A job that kills its node is stopped after at most four losses: the first one next to others, three alone. The other jobs keep all their attempts.

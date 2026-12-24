@@ -15,9 +15,21 @@ Workers of Camunda 7 should keep working, through `/engine-rest` from M7 on. The
 3. **Complete and failure** need the worker ID that holds the lock. An expired lock is accepted until another worker has fetched the task (`HandleExternalTaskCmd`). The row is locked while this is checked (ADR-0064).
 4. **Extend lock** also needs a lock that has not expired (`ExtendLockOnExternalTaskCmd`). **Unlock** needs no worker ID (`UnlockExternalTaskCmd`).
 5. **Failure** sets the number of retries that the worker sends, and the task can be fetched again after the time it sends. At 0 it waits until somebody sets its retries; an incident comes with M6. An expired lock does not change the retries.
+
+   **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** as in Camunda 7, the task keeps the ID of its worker after a failure. So the same worker can repeat the request, and also give a task with 0 retries new ones. The number of retries is required, and must not be negative.
 6. **Long polling** holds no connection of the database while it waits, for up to 60 s. Only one waiting request per node wakes up for a topic, and wakes the next one if its fetch left tasks. If too many requests wait, further ones get `503` with `Retry-After`, so that they do not come back at once.
+
+   **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** the server speaks HTTP/1.1, so a waiting request takes a connection. At most 256 wait on a node and 128 for one client, half of the connections, so that completing, `Cancel` and health checks always have some. Whoever finds a task at once is served without a place. A waiting request holds no memory for requests or answers and no place for fetching. When a node shuts down, all of them end at once with `503 shutting-down`.
+
+   **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** a node also looks for tasks when a fetch has skipped rows or found more than it could take. One query looks for all waiting requests together.
+
+   **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** if a client is gone before its fetch has committed, everything is rolled back. After that, the locks stay until they expire, as in Camunda 7: the server cannot know whether the worker has read the answer.
 7. **Local variables** of a worker are accepted when it completes a task, and only conditions and outputs of the task see them (ADR-0058).
 8. An answer is limited in size. What does not fit is not locked.
+
+   **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** room for the answer is found before tasks are locked, and the variables are read and written as JSON in the same transaction. So an error, or no room, leaves no task locked. The first task always comes, if need be without values that are too large (`omitted`).
+
+9. **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24), locks:** fetching, failure, extending and unlocking lock only rows of tasks, with `SKIP LOCKED`, and wait for none while they hold one. Only completing waits, first for the instance and then for the task (ADR-0064). So there is no deadlock, and a worker can extend its lock while another command works on the instance. A row that is locked at that moment is tried again for up to 10 s.
 
 ## Consequences
 

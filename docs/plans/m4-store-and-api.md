@@ -103,9 +103,9 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 ### 2.6 External tasks (ADR-0067)
 
 - **Fetch and lock:** highest priority first, then oldest, with an index scan per topic. The answer has the visible variables, or only those asked for. What does not fit into it is not locked, but it always has one task.
-- **Long polling** for up to 60 s holds no connection. New tasks wake one waiting request per topic, and that one wakes the next if tasks are left. Every 5 s, one query per node looks for topics with free tasks, which also finds expired locks.
+- **Long polling** for up to 60 s holds no connection. New tasks wake one waiting request per topic, and that one wakes the next if tasks are left. Every 5 s (`poll_interval`), one query per node looks for topics with free tasks, which also finds expired locks.
 - **Complete** takes `variables` and `localVariables`; only conditions and outputs of the task see the local ones (ADR-0058).
-- **Failure** sets the retries that the worker sends and the time until the next fetch. At 0, the task is listed as failed, and its retries can be set.
+- **Failure** sets the retries that the worker sends and the time until the next fetch. At 0, the task is listed as failed, and its retries can be set (feature 11); until then, only its worker can do that, with another failure.
 
 ### 2.7 Limits
 
@@ -121,7 +121,8 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Requests from reading until their command or deployment has ended, also without their client, with the memory of parsed variables | 32 MiB, one client 24 MiB | `503 busy` at once; `413` if one alone needs more than 24 MiB |
 | Connections | 512, one client 256 | closed at once |
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
-| Waiting long polls | 1,000 | `503` with `Retry-After` |
+| Waiting long polls: half of the connections, because each one has a connection | 256, one client 128 | `503 too-many-long-polls` with `Retry-After: 5` |
+| Fetches of external tasks at once; a quarter of the connections that commands leave work on them | 32, one client 8 | wait 10 s, then `503 busy` |
 
 | Other limit | Default | Exceeded |
 |---|---|---|
@@ -131,6 +132,9 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | One answer with variables, counted as the bytes that are written | 16 MiB | fewer entries |
 | Executable processes in one deployment | 1,000 | `400` |
 | Entries per page, tasks per fetch | 100 | `400` |
+| Topics of one fetch, names of variables for each topic; all these names together | 100, 100; 32 KiB | `400` |
+| Worker ID | 255 bytes | `400` |
+| Waiting for a task; lock and pause after a failure | 60 s; 365 days | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 
 - The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).

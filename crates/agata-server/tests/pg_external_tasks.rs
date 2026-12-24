@@ -347,6 +347,36 @@ async fn only_the_worker_with_the_lock_can_change_a_task() {
     .await;
 }
 
+/// Fetching and changing a lock never wait for an instance (ADR-0067 point 9).
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_locked_instance_does_not_stop_its_worker() {
+    with_server(async |test| {
+        test.deploy(ANY).await;
+        test.add("a", 0).await;
+        let mut holder = test
+            .hold("SELECT id FROM process_instance FOR UPDATE")
+            .await;
+        let task = test.fetch_one("w", "a").await;
+        for (what, body) in [
+            (
+                "extend-lock",
+                json!({"workerId": "w", "lockDuration": 1_000}),
+            ),
+            ("failure", json!({"workerId": "w", "retries": 1})),
+            ("unlock", json!({})),
+        ] {
+            let path = format!("/external-tasks/{}/{what}", text(&task["id"]));
+            test.post(&path, &body).await.ok(200);
+        }
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .expect("free");
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn a_failed_task_comes_back_after_its_pause_and_with_retries() {
@@ -480,6 +510,19 @@ async fn an_answer_ends_before_its_size_limit() {
         assert_eq!(found.len(), 3);
         assert_eq!(test.count("worker_id IS NOT NULL").await, 3);
         assert_eq!(test.fetch("w", 9, &["a"]).await.len(), 2);
+
+        // Of small tasks, the most bytes are not those of variables.
+        for _ in 0..30 {
+            test.add("s", 0).await;
+        }
+        let answer = test.post(FETCH, &fetch("w", 100, &["s"], 0)).await;
+        let count = tasks(&answer).len();
+        assert!(answer.body.len() <= 10_000, "{}", answer.body.len());
+        assert!((10..30).contains(&count), "{count}");
+        assert_eq!(
+            test.count("topic = 's' AND worker_id IS NOT NULL").await,
+            i64::try_from(count).expect("a small number")
+        );
 
         // Alone it is too long: the task comes without this value.
         test.start(json!({"t": {"value": "b"}, "p": {"value": 1},
@@ -743,10 +786,16 @@ async fn requests_that_wait_leave_everything_to_others() {
     };
     with_node(limits, async |test| {
         test.deploy(ANY).await;
-        let waiting: Vec<_> = (0..20)
-            .map(|_| test.long_poll(&fetch("w", 1, &["a"], 60_000)))
-            .collect();
-        test.until_waiting(20).await;
+        // Together they are longer than the memory for requests.
+        let mut body = fetch("w", 1, &["a"], 60_000);
+        let names: Vec<_> = (0..100).map(|n| format!("a long name {n:020}")).collect();
+        body["topics"][0]["variables"] = names.into();
+        assert!(20 * body.to_string().len() > 2 * 30_000);
+        let mut waiting = Vec::new();
+        for count in 1..=20 {
+            waiting.push(test.long_poll(&body));
+            test.until_waiting(count).await;
+        }
         // All connections are back.
         until("the pool is idle", async || {
             let pool = test.engine.pool();

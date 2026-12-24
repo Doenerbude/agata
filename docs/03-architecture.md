@@ -150,7 +150,7 @@ RETURNING *;
 
 - The `external_task` table is filled with `topic`, `priority`, `lock_owner`/`worker_id` and `lock_expires_at`.
 - **fetch-and-lock** uses the same `SKIP LOCKED` pattern, filtered by `topic = ANY($topics)` and the tenant.
-- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). On insert, `pg_notify('agata_ext_task', topic)` is sent. Every node listens, wakes its waiters for that topic, and they try to acquire again. *(ADR-0066 and ADR-0067: sent after the commit with a hash of the topic, and one waiter wakes at a time.)* Timeouts follow the client's `asyncResponseTimeout`.
+- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). On insert, `pg_notify('agata_ext_task', topic)` is sent. Every node listens, wakes its waiters for that topic, and they try to acquire again. *(ADR-0066 and ADR-0067: sent after the commit with a hash of the topic, and one waiter wakes at a time.)* Timeouts follow the client's `asyncResponseTimeout`; in the native API it is `waitTimeout`.
 - **complete / failure / bpmnError / extendLock / unlock** check `worker_id` and the lock. Then they run the matching `Command` on the instance.
 - **In-process Rust handlers** (library mode, D3) use the same mechanism through a local worker. The semantics stay identical whether embedded or remote, durability included.
 - **gRPC streaming** (S): the server pushes activated tasks over the stream, using the same broker underneath.
