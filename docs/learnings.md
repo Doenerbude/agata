@@ -30,6 +30,9 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 
 ## Libraries
 
+- **axum: `axum::serve` has no time limit for headers and keeps large buffers for each connection.** Use `hyper` directly (`http/mod.rs`). `header_read_timeout` needs a `timer`, and also ends idle connections.
+- **Vite: the short form of a proxy (`'/api': 'http://…'`) changes the `Host` header** (`changeOrigin: true`). Write an object with `changeOrigin: false` if the server compares `Host` and `Origin`.
+- **sqlx: it logs unknown parameters of a database URL with their values.** `parse_url` in `agata-store-pg` keeps these messages back and logs only the names.
 - **sqlx: a pool sends one more round trip when it gives out a connection and one when it gets it back** (`ping`). They count when round trips are counted; `test_before_acquire(false)` saves the first. Then the first statement can meet a connection that was lost, so a pool tests those that were idle for a while (`before_acquire`), and a transaction that cannot begin is tried again.
 - **tracing: with exactly one subscriber that is only set for its thread, a message can be off for good.** If a thread without a subscriber is the first to log it, `tracing` remembers that nobody wants it. A test that reads its log then fails, depending on the other tests. A second `Dispatch` that stays alive prevents it (`Log::new` in `tests/pg_commands.rs`).
 - **tokio: a test that fails while a `spawn_blocking` closure waits for something hangs forever**, because the runtime waits for the closure. Free it in a `Drop`.

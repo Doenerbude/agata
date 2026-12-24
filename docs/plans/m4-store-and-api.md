@@ -117,8 +117,9 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Commands that run or wait | 1,000, and 100 for one locked instance; `Cancel` has 100 more, and 3 for one instance | `503 busy` at once |
 | Definitions that are being loaded | 32, of these 2 at once | `503 busy` at once |
 | Loading and writing variables | 160 MiB, two and a half times the setting for one instance; commands that need at most 256 KiB do not count | wait, within the deadline |
-| Answers with variables | 64 MiB (feature 8) | wait, within the deadline |
-| Requests being read | 32 MiB | `503` |
+| Answers until they are received | 64 MiB, one client 48 MiB | wait 10 s, then `503 busy` |
+| Requests from reading until their command has ended, with the memory of parsed variables | 32 MiB, one client 24 MiB | `503 busy` at once; `413` if one alone needs more than 24 MiB |
+| Connections | 512, one client 256 | closed at once |
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls | 1,000 | `503` with `Retry-After` |
 
@@ -337,6 +338,14 @@ Deploy, start, cancel, complete a user task, one instance with its variables.
 - the quickstart with Docker Compose starts a process
 - requests are parsed on a blocking thread, and the memory budget covers the parsed variables, not only the text
 - answers stop at the bytes that are really written
+
+Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-0068 and ADR-0069; the interface is described in `docs/api.md`. For later features:
+- **Every route** is in the list `routes()` in `crates/agata-server/src/api/mod.rs`. A test compares it with the OpenAPI file, which `OPENAPI_UPDATE=1 cargo test -p agata-server --lib` writes.
+- **Reads** go through `Services` in the engine, which get the caller as a parameter (M7) and use at most half of the connections that commands leave.
+- **Feature 9:** the server speaks HTTP/1.1 only, so every waiting long poll holds a connection. 1,000 of them do not fit into 512 connections, and 256 for one client; decide there.
+- **Feature 13:** `refuse_idempotency_key` is the place where the header is refused.
+- **Not limited:** what many small requests leave in the history. That needs retention (M6). One address can stand for many clients, and many addresses for one.
+- The limits of HTTP are constants (`Limits`), not settings.
 
 ### Feature 9: external tasks with HTTP (ADR-0067, EXT-1 to EXT-3)
 - a worker in a script completes a process with three tasks; local variables are seen by conditions and then gone

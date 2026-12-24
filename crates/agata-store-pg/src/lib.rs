@@ -5,6 +5,7 @@
 
 pub mod definition;
 pub mod instance;
+pub mod read;
 
 use std::fmt;
 use std::pin::pin;
@@ -60,6 +61,23 @@ pub fn sqlstate(error: &sqlx::Error) -> Option<String> {
     Some(code.into_owned())
 }
 
+/// Whether the database cannot be reached, is overloaded or ends its work, so that
+/// trying again can help. Otherwise the statement is wrong.
+pub fn is_away(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        // Connections, resources, the operator, and a transaction that was idle.
+        error => sqlstate(error).is_some_and(|code| {
+            let classes = ["08", "53", "57", "25P03"];
+            classes.iter().any(|class| code.starts_with(class))
+        }),
+    }
+}
+
 #[derive(Clone)]
 pub struct StoreConfig {
     pub database_url: String,
@@ -99,13 +117,53 @@ fn check_schema(schema: &str) -> Result<(), StoreError> {
 /// role and the URL. A pooler must keep them (docs/03-architecture.md, §10).
 fn options(cfg: &StoreConfig) -> Result<PgConnectOptions, StoreError> {
     check_schema(&cfg.schema)?;
-    Ok(PgConnectOptions::from_str(&cfg.database_url)?
+    Ok(parse_url(&cfg.database_url)?
         .application_name("agata")
         .options([
             ("search_path", cfg.schema.as_str()),
             ("default_transaction_isolation", "read committed"),
             ("idle_in_transaction_session_timeout", "60s"),
         ]))
+}
+
+/// The parameters of a database URL that sqlx knows, besides `options[…]`.
+const URL_PARAMETERS: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// Reads the database URL. sqlx logs a parameter that it does not know together with
+/// its value, which can be a password with a typo in its name. So its messages are
+/// dropped, and only the name is logged here.
+fn parse_url(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    let quiet = tracing::subscriber::NoSubscriber::default();
+    let options = tracing::subscriber::with_default(quiet, || PgConnectOptions::from_str(url))?;
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    for (name, _) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        if !URL_PARAMETERS.contains(&name) && !name.starts_with("options") {
+            tracing::warn!(
+                name = %name.escape_debug(),
+                "the database URL has an unknown parameter, which has no effect"
+            );
+        }
+    }
+    Ok(options)
 }
 
 /// How long a connection of the pool can be idle before it is tested when somebody
@@ -271,7 +329,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        StoreConfig, StoreError, check_schema, connect, migrate, migration_connection, warn_if_slow,
+        StoreConfig, StoreError, check_schema, connect, migrate, migration_connection, parse_url,
+        warn_if_slow,
     };
 
     fn config(database_url: &str, schema: &str) -> StoreConfig {
@@ -347,6 +406,25 @@ mod tests {
         };
         assert_eq!(warn_if_slow(slow, Duration::from_millis(20), "a").await, 2);
         assert_eq!(text().matches("WARN").count(), 1, "{}", text());
+    }
+
+    #[test]
+    fn a_parameter_that_nobody_knows_is_logged_without_its_value() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let url = "postgres://a:secret1@h/d?pasword=secret2&sslmode=require&options[x]=secret3";
+        parse_url(url).expect("a URL");
+        let text = String::from_utf8(log.0.lock().expect("the log").clone()).expect("text");
+        assert_eq!(text.matches("WARN").count(), 1, "{text}");
+        assert!(
+            text.contains("pasword") && !text.contains("secret"),
+            "{text}"
+        );
     }
 
     #[test]

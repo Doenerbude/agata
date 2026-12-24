@@ -228,6 +228,10 @@ impl Deployments {
         self
     }
 
+    pub fn options(&self) -> &DeploymentOptions {
+        &self.options
+    }
+
     /// Checks and stores all files, or nothing. Every process that is executable
     /// gets the next version of its key.
     ///

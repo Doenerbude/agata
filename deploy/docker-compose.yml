@@ -20,7 +20,11 @@ services:
     environment:
       AGATA_DATABASE_URL: postgres://agata:agata@postgres:5432/agata
       AGATA_LOG_FORMAT: json
-    ports: ["127.0.0.1:8080:8080"]   # only this computer: there is no sign-in yet
+      # Docker reaches only a server that listens on all addresses of the container. The
+      # server refuses that without the permission, as there is no sign-in yet (ADR-0069).
+      AGATA_BIND: 0.0.0.0:8080
+      AGATA_ALLOW_UNAUTHENTICATED: "true"
+    ports: ["127.0.0.1:8080:8080"]   # keep 127.0.0.1: everybody who reaches it can use it
     depends_on:
       postgres: { condition: service_healthy }
     profiles: ["full"]   # `--profile full` also builds and runs the engine

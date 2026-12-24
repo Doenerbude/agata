@@ -15,6 +15,7 @@ pub mod core;
 pub mod expr;
 pub mod id;
 pub mod runtime;
+pub mod services;
 pub mod variable;
 
 /// The FEEL crate, whose types are part of this API.
@@ -32,6 +33,7 @@ use runtime::{
     CommandOptions, CommandOptionsError, Commands, ComputingSlots, Definitions, DeploymentOptions,
     Deployments, MAX_CACHED_MEMORY,
 };
+use services::Services;
 
 #[derive(thiserror::Error)]
 pub enum EngineError {
@@ -125,6 +127,7 @@ pub struct Engine {
     deployments: Deployments,
     definitions: Definitions,
     commands: Commands,
+    services: Services,
 }
 
 impl Engine {
@@ -168,12 +171,19 @@ impl Engine {
         .execute(&pool)
         .await?;
         tracing::info!(node_id, "engine node started");
+        let services = Services::new(
+            pool.clone(),
+            deployments.clone(),
+            definitions.clone(),
+            commands.clone(),
+        );
         Ok(Self {
             pool,
             node_id,
             deployments,
             definitions,
             commands,
+            services,
         })
     }
 
@@ -188,6 +198,11 @@ impl Engine {
     /// Starts, continues and cancels process instances.
     pub fn commands(&self) -> &Commands {
         &self.commands
+    }
+
+    /// What the API of the server offers, with its rules and errors.
+    pub fn services(&self) -> &Services {
+        &self.services
     }
 
     /// Finishes the commands that run, and refuses all others. Reads still work.

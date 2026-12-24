@@ -24,7 +24,9 @@
 | 500 | a mistake in Agata; the details are only in the log |
 | 503 | busy or not reachable; try again (`Retry-After`). The code `unknown-result` says that the change may have happened |
 
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** there are two more statuses for errors of HTTP itself, `405 method-not-allowed` and `408 request-timeout`. Creating something answers 201, and every other change 200. The codes are in `docs/api.md`. Texts of the database and of damaged rows are never sent, only written to the log.
 3. **Lists** return `{"items": […], "next": "…"}`, sorted by creation, newest first or with `order=asc`. `next` is an opaque text for `after`; it is missing on the last page. `limit` is 50 by default and at most 100. There are no total counts.
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** the variables of an instance are not such a list. They are an object by name, as in requests, sorted by name, with `next` and `after`; `limit` is 100. An answer with values ends before 16 MiB of written bytes, and a value that does not fit even alone is replaced by `"omitted": "too-large"`.
 4. **Open enumerations:** states, kinds, types, causes and codes can get new values at any time, and so can objects get new fields (ADR-0050). Clients must accept what they do not know. Removing something needs `/api/v2`.
 5. **Idempotency:** `POST` for deployments, starting an instance and completing a task accept `Idempotency-Key`, 1 to 255 visible ASCII characters.
    - A key belongs to a principal, before M7 always `anonymous`, and is valid for 24 h.
@@ -33,6 +35,7 @@
    - If a task is gone, the key is read again before `404`.
    - Failed requests are not stored. After `unknown-result`, a client sends the same request with the same key. Without a key, it has to look before it repeats, or a deployment can create a second version.
    - Until this is built, a request with the header is refused, not carried out without protection.
+   - **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** it is refused with `400 idempotency-key-not-supported`, on every route.
 6. **OpenAPI** is generated from the code with `utoipa`. The file is committed, and a test compares them, so every change of the API is visible in review.
 
 ## Consequences

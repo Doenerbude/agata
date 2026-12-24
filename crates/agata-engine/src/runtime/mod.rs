@@ -31,6 +31,7 @@ pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
+pub(crate) use logged::Logged;
 #[doc(hidden)]
 pub use shell::Waited;
 pub use shell::{CommandError, CommandOptions, CommandOptionsError, Commands, Completed};

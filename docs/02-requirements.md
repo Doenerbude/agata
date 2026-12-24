@@ -164,7 +164,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.14 API
 | ID | Req | Prio |
 |---|---|---|
-| API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code | M |
+| API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code *(M4: the first routes are done, see `api.md`)* | M |
 | API-2 | Consistent pagination (cursor-based), filtering and sorting on all list endpoints | M |
 | API-3 | Problem+JSON errors (RFC 9457) with stable error codes. Optimistic-locking conflicts return 409 | M |
 | API-4 | Idempotency keys for start instance, correlate message and complete task | S |
@@ -226,7 +226,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | NFR-12 | **Documentation**: user guide, API reference (OpenAPI), migration guide from Camunda 7 / Operaton | M |
 | NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions *(M1a: the parser reports unsupported elements, Java delegates and JUEL as diagnostics; the command is not built yet)* | S |
 | NFR-13 | **License**: Apache 2.0 | M |
-| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 (FEEL)* | M |
+| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 (FEEL), M4 (HTTP requests)* | M |
 
 ---
 
