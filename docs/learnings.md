@@ -23,6 +23,8 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **The migration lock of sqlx is for the whole database, not for a schema.** A test that holds it and then waits for a migration, also in another schema, hangs together with all other tests.
 - **A connection keeps bad plans.** A generic plan that was made while the tables were empty reads whole tables, and stays until the statistics change, also for the statements behind foreign keys. `SET LOCAL enable_seqscan = off` in the transaction prevents it. A test finds it with `seq_scan` in `pg_stat_user_tables`, after `pg_stat_force_next_flush()`.
 - **A statement may leave out some of its parameters, but only if their types are given.** `sqlx` sends the types of all bound values, so it works there. `PREPARE` without types fails with `could not determine data type of parameter`.
+- **In an index on `(a, b)`, PostgreSQL before 17 may use `b = ANY(…)` only as a filter** if it expects few rows for `a`. It then reads every row of `a`, however many there are. Find such rows by an index that starts with `b`, and put the check of `a` in `coalesce(a = $1, false)` (#113; from its sources, the tests here ran with 17).
+- **All parts of a statement with `WITH` see the rows as they were before it.** So one part can copy rows that a foreign key of another part deletes.
 - **A sequence is not rolled back.** A trigger that counts with `nextval` can therefore fail the first three times and then work, which tests repeating a transaction.
 
 ## Libraries

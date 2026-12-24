@@ -1140,6 +1140,7 @@ impl Checker {
                 HistoryEvent::InstanceEnded => {
                     assert_eq!(i, last, "a step after the end");
                     assert!(!outcome.state.is_running(), "it ends and still runs");
+                    self.check_end(command, outcome);
                     self.variables.clear();
                 }
             }
@@ -1151,6 +1152,36 @@ impl Checker {
         );
         let ends = matches!(outcome.history.last(), Some(HistoryEvent::InstanceEnded));
         assert_eq!(ends, !outcome.state.is_running(), "the end is not a step");
+        assert_eq!(ends, outcome.end.is_some());
+    }
+
+    /// What is known of the end: the variables of the instance as the history has
+    /// left them, and which of them this command has set.
+    fn check_end(&mut self, command: &Command, outcome: &Outcome) {
+        let end = outcome.end.as_ref().expect("an end");
+        let left = self.variables.iter();
+        let left = left.map(|((scope, name), value)| {
+            assert_eq!(*scope, INSTANCE, "a variable of a task is left");
+            (name.clone(), value.clone())
+        });
+        assert!(end.variables == left.collect(), "other final variables");
+        let set = outcome.history.iter().filter_map(|event| match event {
+            HistoryEvent::VariableSet { scope, name, .. } if *scope == INSTANCE => {
+                Some(name.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(end.changed, set.collect(), "other changed variables");
+        let is_start = matches!(command, Command::Start(_));
+        assert_eq!(end.started.is_some(), is_start);
+        assert_eq!(end.canceled, matches!(command, Command::Cancel));
+        assert_eq!(end.element.is_none(), end.canceled);
+        if end.changed.len() < end.variables.len() && !end.canceled {
+            self.reached.add("ended with an unchanged variable");
+        }
+        if !end.changed.is_empty() {
+            self.reached.add("ended with a changed variable");
+        }
     }
 
     fn close(&mut self, id: Uuid) -> ElementIdx {

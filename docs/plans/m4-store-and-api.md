@@ -39,7 +39,7 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 2. `BEGIN` (`READ COMMITTED`), lock the instance and read the size of its variables. If the row is locked, or the memory budget has no room: roll back and give everything back. Try again after 5 to 200 ms, one command per instance and node at a time, or as soon as there is room.
 3. **In a new statement**, lock the job or external task with a check of its owner, and load elements and variables.
 4. Run `core::execute` on a blocking thread, then give back the computing slot. If there is no room to write the result, roll back, give everything back, and compute again as soon as there is room.
-5. Write changes, history, tasks and jobs in one combined statement, and `COMMIT`.
+5. Write changes, history, tasks and jobs in one combined statement, and `COMMIT`. Only warnings need one more.
 6. After the commit, report new jobs and tasks to all nodes.
 
 - That is 5 round trips instead of about 12 with a statement per table. The definition is usually in the cache.
@@ -78,7 +78,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
 | `job` | new `compiled_format`, `lost_leases` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
-| `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`) |
+| `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition |
 
 - **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so they keep the defaults until feature 12 has measured longer ones. `lock_expires_at` gets no index, so changing a lock stays cheap.

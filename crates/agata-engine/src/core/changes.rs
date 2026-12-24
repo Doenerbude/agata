@@ -86,6 +86,8 @@ pub enum HistoryEvent {
     /// the same.
     MappingWarnings {
         id: Uuid,
+        /// The element of `id`, which can have started in an earlier command.
+        element: ElementIdx,
         direction: Direction,
         /// The name of the parameter.
         parameter: String,

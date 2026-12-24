@@ -10,10 +10,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use agata_engine::core::{Command, InstanceState, Start};
+use agata_engine::core::{Command, Definition, InstanceState, Outcome, Start};
 use agata_engine::runtime::{load, lock, store, writing_memory};
 use agata_engine::variable::{Variable, VariableValue as V};
-use agata_store_pg::{StoreConfig, connect, migrate};
+use agata_store_pg::{Pool, StoreConfig, connect, migrate};
 use common::{INSTANCE, definition, run};
 use database::with_schema;
 use sqlx::Connection;
@@ -116,31 +116,37 @@ fn shapes() -> Vec<(&'static str, Vec<V>)> {
     ]
 }
 
+/// The tables with one definition, and a pool with one connection.
+async fn with_definition(config: StoreConfig) -> (Pool, Uuid) {
+    migrate(&config).await.expect("the tables");
+    let config = StoreConfig {
+        max_connections: 1,
+        ..config
+    };
+    let pool = connect(&config).await.expect("a pool");
+    sqlx::raw_sql(
+        "INSERT INTO deployment (id, name) VALUES (gen_random_uuid(), 'd');
+         INSERT INTO resource (id, deployment_id, name, content, sha256)
+         SELECT gen_random_uuid(), id, 'r', '', '' FROM deployment;
+         INSERT INTO process_definition
+             (id, key, version, deployment_id, resource_id, compiled, compiled_format)
+         SELECT gen_random_uuid(), 'P', 1, deployment_id, id, '', 1 FROM resource;",
+    )
+    .execute(&pool)
+    .await
+    .expect("a definition");
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM process_definition")
+        .fetch_one(&pool)
+        .await
+        .expect("its ID");
+    (pool, id)
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn loading_and_writing_take_at_most_the_memory_that_is_known_before() {
     with_schema(async |config| {
-        migrate(&config).await.expect("the tables");
-        let config = StoreConfig {
-            max_connections: 1,
-            ..config
-        };
-        let pool = connect(&config).await.expect("a pool");
-        sqlx::raw_sql(
-            "INSERT INTO deployment (id, name) VALUES (gen_random_uuid(), 'd');
-             INSERT INTO resource (id, deployment_id, name, content, sha256)
-             SELECT gen_random_uuid(), id, 'r', '', '' FROM deployment;
-             INSERT INTO process_definition
-                 (id, key, version, deployment_id, resource_id, compiled, compiled_format)
-             SELECT gen_random_uuid(), 'P', 1, deployment_id, id, '', 1 FROM resource;",
-        )
-        .execute(&pool)
-        .await
-        .expect("a definition");
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM process_definition")
-            .fetch_one(&pool)
-            .await
-            .expect("its ID");
+        let (pool, id) = with_definition(config).await;
         let definition = definition(
             r#"<bpmn:startEvent id="S"/><bpmn:userTask id="A"/><bpmn:sequenceFlow id="f" sourceRef="S" targetRef="A"/>"#,
         );
@@ -165,7 +171,7 @@ async fn loading_and_writing_take_at_most_the_memory_that_is_known_before() {
                 .await
                 .expect("stored");
             let most = usize::try_from(MOST.get() - unused).expect("more than before");
-            let known = writing_memory(&outcome);
+            let known = writing_memory(&definition, &outcome);
             println!("writing {name}: known {known}, most {most} ({} %)", most * 100 / known);
             if most > known {
                 wrong.push(name);
@@ -202,6 +208,113 @@ async fn loading_and_writing_take_at_most_the_memory_that_is_known_before() {
                 .execute(&mut *connection)
                 .await
                 .expect("deleted");
+        }
+        pool.close().await;
+        assert_eq!(wrong, [""; 0]);
+    })
+    .await;
+}
+
+/// Processes whose history is most of what a command writes: 3,000 elements, and
+/// 9,600 warnings with a long expression.
+fn histories() -> Vec<(&'static str, String)> {
+    let chain = |count: usize, element: &dyn Fn(usize) -> String, end: &str| {
+        let elements: String = (0..count).map(element).collect();
+        let flow = |n: usize| {
+            format!(
+                r#"<bpmn:sequenceFlow id="f{n}" sourceRef="T{n}" targetRef="T{}"/>"#,
+                n + 1
+            )
+        };
+        let flows: String = (1..count).map(flow).collect();
+        format!(
+            r#"<bpmn:startEvent id="S"/>{elements}{end}{flows}
+            <bpmn:sequenceFlow id="f0" sourceRef="S" targetRef="T1"/>"#
+        )
+    };
+    let task = |n: usize| format!(r#"<bpmn:task id="T{}"/>"#, n + 1);
+    let long = |text: String| text.replace("\"T", &format!("\"{}", "T".repeat(250)));
+    let failing = format!("1 / 0 = {}", "1".repeat(30));
+    let failing = vec![failing; 40].join(" or ");
+    let gateway = |n: usize| {
+        format!(
+            r#"<bpmn:exclusiveGateway id="T{0}" default="f{0}"/>
+            <bpmn:sequenceFlow id="g{0}" sourceRef="T{0}" targetRef="E">
+            <bpmn:conditionExpression>={1}</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+            n + 1,
+            failing
+        )
+    };
+    let wait = |n: usize| {
+        format!(
+            r#"<bpmn:userTask id="U"/><bpmn:sequenceFlow id="f{n}" sourceRef="T{n}" targetRef="U"/>"#
+        )
+    };
+    let end = |n: usize| {
+        format!(
+            r#"<bpmn:endEvent id="E"/><bpmn:sequenceFlow id="f{n}" sourceRef="T{n}" targetRef="E"/>"#
+        )
+    };
+    vec![
+        ("elements", chain(3_000, &task, &wait(3_000))),
+        ("elements, ended", chain(3_000, &task, &end(3_000))),
+        ("long names", long(chain(3_000, &task, &wait(3_000)))),
+        ("warnings", chain(300, &gateway, &end(300))),
+    ]
+}
+
+/// The history of a command counts, and so do final variables. A `Cancel` needs no
+/// memory for either.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn writing_the_history_takes_at_most_the_memory_that_is_known_before() {
+    with_schema(async |config| {
+        let (pool, id) = with_definition(config).await;
+        let mut wrong = Vec::new();
+        let mut store_one = async |name: &str, definition: &Definition, outcome: Outcome| {
+            // The caller of `store` has the steps, too.
+            let known = writing_memory(definition, &outcome);
+            let mut transaction = pool.begin().await.expect("a transaction");
+            let before = USED.get();
+            MOST.set(before);
+            store(&mut transaction, id, definition, &outcome)
+                .await
+                .expect("stored");
+            let steps = size_of_val(outcome.history.as_slice());
+            let most = usize::try_from(MOST.get() - before).expect("more than before") + steps;
+            println!("history of {name}: known {known}, most {most}");
+            if most > known {
+                wrong.push(name.to_owned());
+            }
+            transaction.commit().await.expect("a commit");
+            outcome.state
+        };
+        for (name, body) in histories() {
+            let definition = definition(&body);
+            let start = Command::Start(Start::default());
+            let outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
+            assert!(outcome.history.len() > 600, "{name}");
+            store_one(name, &definition, outcome).await;
+            sqlx::query("DELETE FROM process_instance")
+                .execute(&pool)
+                .await
+                .expect("deleted");
+        }
+        let through = definition(
+            r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/><bpmn:sequenceFlow id="f" sourceRef="S" targetRef="E"/>"#,
+        );
+        for (name, values) in shapes() {
+            let limits = agata_feel::Limits::default();
+            let variables = (0..).map(|i| format!("v{i}")).zip(values);
+            let variables = variables
+                .map(|(name, value)| (name, Variable::new(value, &limits).expect("valid")))
+                .collect();
+            let start = Command::Start(Start {
+                variables,
+                ..Start::default()
+            });
+            let outcome = run(&through, InstanceState::new(INSTANCE), start).expect("it starts");
+            store_one(&format!("final {name}"), &through, outcome).await;
         }
         pool.close().await;
         assert_eq!(wrong, [""; 0]);

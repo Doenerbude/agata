@@ -272,6 +272,35 @@ impl Test {
         .expect("a value")
     }
 
+    /// The history of an instance: its state, its elements and its variables.
+    async fn history(&self, instance: Uuid) -> String {
+        sqlx::query_scalar(
+            "SELECT concat_ws(' ',
+                 (SELECT state || CASE WHEN ended_at IS NOT NULL THEN ':' ELSE '' END
+                  FROM hist_process_instance WHERE id = $1),
+                 (SELECT string_agg(element_id || '=' || state, ' ' ORDER BY element_id, id)
+                  FROM hist_element_instance WHERE process_instance_id = $1),
+                 (SELECT string_agg(name || '=' || left(value::text, 9), ' ' ORDER BY name)
+                  FROM hist_variable WHERE process_instance_id = $1))",
+        )
+        .bind(instance)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the history")
+    }
+
+    /// How many rows the history has.
+    async fn history_rows(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM hist_process_instance)
+                 + (SELECT count(*) FROM hist_element_instance)
+                 + (SELECT count(*) FROM hist_variable) + (SELECT count(*) FROM hist_warning)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("a count")
+    }
+
     async fn instances(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM process_instance")
             .fetch_one(&self.pool)
@@ -557,17 +586,41 @@ async fn an_instance_starts_goes_on_and_ends() {
     .await;
 }
 
-/// It writes nothing, and an error of the model changes nothing.
+/// It has only a history, and an error of the model changes nothing.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn an_instance_without_a_wait_state_and_an_error_leave_nothing() {
+async fn an_instance_without_a_wait_state_and_an_error_leave_no_rows() {
     with_test(async |test| {
         let node = test.node(patient()).await;
         let short = test
             .deploy(r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/><bpmn:sequenceFlow id="f" sourceRef="S" targetRef="E"/>"#)
             .await;
-        assert!(node.start(short, none()).await.expect("started").ended);
+        let start = Start {
+            variables: number("x", 1),
+            business_key: Some("order".into()),
+            start_user: Some("ann".into()),
+        };
+        let done = node.commands.start(short, start).await.expect("started");
+        assert!(done.ended);
         assert_eq!(test.instances().await, 0);
+        let history = test.history(done.instance).await;
+        assert_eq!(history, "completed: E=completed S=completed x=1");
+        let row: (Uuid, String, i32, String, String, String, bool) = sqlx::query_as(
+            "SELECT definition_id, definition_key, definition_version, business_key, start_user,
+                 end_element_id, started_at = ended_at AND removal_time IS NULL
+             FROM hist_process_instance WHERE id = $1",
+        )
+        .bind(done.instance)
+        .fetch_one(&test.pool)
+        .await
+        .expect("the instance");
+        let key: String = sqlx::query_scalar("SELECT key FROM process_definition WHERE id = $1")
+            .bind(short)
+            .fetch_one(&test.pool)
+            .await
+            .expect("the definition");
+        let [business_key, user, element] = ["order", "ann", "E"].map(String::from);
+        assert_eq!(row, (short, key, 1, business_key, user, element, true));
 
         let definition = test.deploy(PARALLEL).await;
         let instance = node.started(definition, none()).await;
@@ -578,10 +631,147 @@ async fn an_instance_without_a_wait_state_and_an_error_leave_nothing() {
         };
         assert_eq!(error.element.as_deref(), Some("B"));
         assert_eq!(test.tasks(instance).await["B"], task);
+        let history = test.history(instance).await;
+        assert_eq!(history, "active A=active B=active G=completed S=completed");
         node.commands
             .complete_user_task(task, number("x", 1))
             .await
             .expect("completed");
+    })
+    .await;
+}
+
+/// Two user tasks behind a gateway without a condition. `T` ends all.
+const TERMINATES: &str = r#"<bpmn:startEvent id="S"/><bpmn:userTask id="A"/>
+    <bpmn:userTask id="B"/>
+    <bpmn:endEvent id="T"><bpmn:terminateEventDefinition/></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="S" targetRef="B"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="A" targetRef="T"/>"#;
+
+/// Only `Cancel` makes it `terminated`. The variables of a task are not among the
+/// final ones, and those that nobody has changed are.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_history_says_how_an_instance_has_ended() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test.deploy(TERMINATES).await;
+        let variables = || {
+            let mut variables = number("x", 1);
+            variables.extend(number("y", 1));
+            variables
+        };
+        let instance = node.started(definition, variables()).await;
+        let task = test.tasks(instance).await["A"];
+        let mut new = number("y", 2);
+        new.extend(number("z", 3));
+        let done = node.commands.complete_user_task(task, new).await;
+        assert!(done.expect("completed").ended);
+        assert_eq!(
+            test.history(instance).await,
+            "completed: A=completed B=canceled S=completed T=completed x=1 y=2 z=3"
+        );
+
+        let instance = node.started(definition, variables()).await;
+        node.commands.cancel(instance).await.expect("canceled");
+        assert_eq!(
+            test.history(instance).await,
+            "terminated: A=canceled B=canceled S=completed x=1 y=1"
+        );
+
+        let local = test
+            .deploy(
+                r#"<bpmn:startEvent id="S"/><bpmn:userTask id="A"><bpmn:extensionElements>
+                <camunda:inputOutput><camunda:inputParameter name="own">1</camunda:inputParameter>
+                </camunda:inputOutput></bpmn:extensionElements></bpmn:userTask>
+                <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>"#,
+            )
+            .await;
+        for cancel in [true, false] {
+            let instance = node.started(local, number("x", 1)).await;
+            assert_eq!(
+                test.variable(instance, "own").await.as_deref(),
+                Some("\"1\"")
+            );
+            let expected = if cancel {
+                node.commands.cancel(instance).await.expect("canceled");
+                "terminated: A=canceled S=completed x=1"
+            } else {
+                let task = test.tasks(instance).await["A"];
+                let done = node.commands.complete_user_task(task, none()).await;
+                assert!(done.expect("completed").ended);
+                "completed: A=completed S=completed x=1"
+            };
+            assert_eq!(test.history(instance).await, expected);
+        }
+    })
+    .await;
+}
+
+/// Of an input, a field, a field without a value, an output and a condition. They stay when
+/// the task and the instance have ended.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test
+            .deploy(
+                r#"<bpmn:startEvent id="S"/>
+                <bpmn:userTask id="A" camunda:assignee="${x}" camunda:candidateUsers="=[if nobody = null then &quot;ann&quot; else &quot;bob&quot;]">
+                <bpmn:extensionElements><camunda:inputOutput>
+                    <camunda:inputParameter name="in">=1 / 0</camunda:inputParameter>
+                    <camunda:outputParameter name="out">=missing</camunda:outputParameter>
+                </camunda:inputOutput></bpmn:extensionElements></bpmn:userTask>
+                <bpmn:exclusiveGateway id="G" default="f4"/>
+                <bpmn:endEvent id="E"/><bpmn:endEvent id="F"/>
+                <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+                <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="G"/>
+                <bpmn:sequenceFlow id="f3" sourceRef="G" targetRef="E">
+                    <bpmn:conditionExpression>=1 / 0 = 1</bpmn:conditionExpression></bpmn:sequenceFlow>
+                <bpmn:sequenceFlow id="f4" sourceRef="G" targetRef="F"/>"#,
+            )
+            .await;
+        let instance = node.started(definition, one("x", VariableValue::Null)).await;
+        let warnings = async || -> Vec<(String, String, String, Option<String>, bool)> {
+            sqlx::query_as(
+                "SELECT w.element_id, source, name, expression, message IS NOT NULL
+                 FROM hist_warning w JOIN hist_element_instance e
+                     ON e.id = w.element_instance_id AND e.element_id = w.element_id
+                 WHERE w.process_instance_id = $1 ORDER BY w.id",
+            )
+            .bind(instance)
+            .fetch_all(&test.pool)
+            .await
+            .expect("the warnings")
+        };
+        let row = |element: &str, source: &str, name: &str, expression: &str, message| {
+            let expression = Some(expression.to_owned());
+            (element.to_owned(), source.to_owned(), name.to_owned(), expression, message)
+        };
+        let mut expected = vec![
+            row("A", "input", "in", "1 / 0", true),
+            row("A", "field_not_set", "assignee", "${x}", false),
+            row(
+                "A",
+                "field",
+                "candidate_users",
+                r#"[if nobody = null then "ann" else "bob"]"#,
+                true,
+            ),
+        ];
+        assert_eq!(warnings().await, expected);
+        let task = test.tasks(instance).await["A"];
+        let done = node.commands.complete_user_task(task, none()).await;
+        assert!(done.expect("completed").ended);
+        expected.push(row("A", "output", "out", "missing", true));
+        expected.push(row("G", "condition", "f3", "1 / 0 = 1", true));
+        assert_eq!(warnings().await, expected);
+        assert_eq!(
+            test.history(instance).await,
+            "completed: A=completed F=completed G=completed S=completed out=null x=null"
+        );
     })
     .await;
 }
@@ -787,7 +977,8 @@ async fn no_command_reads_a_whole_table() {
         let definition = test.deploy(PARALLEL).await;
         let external = test.deploy(TWO_KINDS).await;
         sqlx::raw_sql(
-            "VACUUM ANALYZE process_instance, element_instance, variable, external_task, user_task",
+            "VACUUM ANALYZE process_instance, element_instance, variable, external_task, user_task,
+             hist_process_instance, hist_element_instance, hist_variable",
         )
         .execute(&test.pool)
         .await
@@ -817,7 +1008,8 @@ async fn no_command_reads_a_whole_table() {
             sqlx::query_scalar::<_, i64>(
                 "SELECT sum(seq_scan)::bigint FROM pg_stat_user_tables
                  WHERE relid = ANY(ARRAY['process_instance', 'element_instance', 'variable',
-                     'external_task', 'user_task']::regclass[])",
+                     'external_task', 'user_task', 'hist_process_instance_open',
+                     'hist_element_instance_open', 'hist_variable_open']::regclass[])",
             )
             .fetch_one(&mut *connection)
             .await
@@ -1119,6 +1311,8 @@ async fn large_instances_wait_for_room_but_a_cancel_does_not() {
         node.gate.set(false);
         quick.await.expect("no panic").expect("completed");
         assert!(cancel.await.expect("no panic").expect("canceled").ended);
+        let history = test.history(third).await;
+        assert_eq!(history, "terminated: S=completed X=canceled x=\"xxxxxxxx");
         first.await.expect("no panic").expect("completed");
         second.await.expect("no panic").expect("completed");
 
@@ -1342,6 +1536,23 @@ async fn an_instance_cannot_grow_above_the_budget() {
             }
             commands.cancel(instance).await.expect("canceled");
         }
+
+        // The end sends only what the command has set, so an instance that is too
+        // large can end, but not with a result that is.
+        let instance = large.started(definition, text("x", 190_000)).await;
+        let task = test.tasks(instance).await["X"];
+        let done = large.complete_external(task, none()).await;
+        done.expect("no panic").expect("completed");
+        let task = test.tasks(instance).await["U"];
+        let huge = commands.complete_user_task(task, text("y", 300_000)).await;
+        assert!(
+            matches!(huge, Err(CommandError::TooLarge { .. })),
+            "{huge:?}"
+        );
+        let done = commands.complete_user_task(task, number("y", 1)).await;
+        assert!(done.expect("completed").ended);
+        let history = test.history(instance).await;
+        assert!(history.ends_with("x=\"xxxxxxxx y=1"), "{history}");
     })
     .await;
 }
@@ -1358,9 +1569,11 @@ async fn every_damaged_instance_can_be_canceled() {
             "UPDATE process_instance SET variables_size = 9223372036854775807",
             "UPDATE process_definition SET compiled = '{'",
             "UPDATE process_definition SET compiled_format = 1000",
+            "UPDATE variable SET type = '?', value = NULL",
+            "DELETE FROM hist_process_instance",
         ] {
             let definition = test.deploy(TWO_KINDS).await;
-            let instance = node.started(definition, none()).await;
+            let instance = node.started(definition, number("x", 1)).await;
             sqlx::query(damage)
                 .execute(&test.pool)
                 .await
@@ -1370,6 +1583,16 @@ async fn every_damaged_instance_can_be_canceled() {
             let done = other.commands.cancel(instance).await;
             assert!(done.expect(damage).ended);
             assert_eq!(test.instances().await, 0, "{damage}");
+            // What is still there is in the history, also without the definition.
+            let expected = match damage {
+                "DELETE FROM element_instance" => "terminated: S=completed X=active x=1",
+                "UPDATE variable SET type = '?', value = NULL" => {
+                    "terminated: S=completed X=canceled"
+                }
+                "DELETE FROM hist_process_instance" => "S=completed X=canceled x=1",
+                _ => "terminated: S=completed X=canceled x=1",
+            };
+            assert_eq!(test.history(instance).await, expected, "{damage}");
         }
     })
     .await;
@@ -1529,6 +1752,7 @@ async fn a_lost_connection_loses_nothing_else() {
                 .await;
             let instance = starter.started(definition, none()).await;
             let task = test.tasks(instance).await["X"];
+            let written = test.history_rows().await;
             *cut.lock().expect("the cut") = Some(Cut { text, passes });
             let commands = &node.commands;
             let result = commands.complete_external_task(task, none(), none()).await;
@@ -1544,6 +1768,9 @@ async fn a_lost_connection_loses_nothing_else() {
                 stored,
                 "{case}"
             );
+            // The task that starts.
+            let written = test.history_rows().await - written;
+            assert_eq!(written, i64::from(stored), "{case}: history");
             node.check_free(definition).await;
 
             // Also a start.
@@ -1552,6 +1779,7 @@ async fn a_lost_connection_loses_nothing_else() {
                 let node = test
                     .node_with(config.clone(), ExprOptions::default(), patient())
                     .await;
+                let written = test.history_rows().await;
                 *cut.lock().expect("the cut") = Some(Cut { text, passes });
                 let result = node.start(definition, none()).await;
                 assert_eq!(
@@ -1560,6 +1788,9 @@ async fn a_lost_connection_loses_nothing_else() {
                     "{case}"
                 );
                 assert_eq!(test.instances().await - before, i64::from(stored), "{case}");
+                // The instance, the start event and the task.
+                let written = test.history_rows().await - written;
+                assert_eq!(written, 3 * i64::from(stored), "{case}: history");
             }
             node.pool.close().await;
         }

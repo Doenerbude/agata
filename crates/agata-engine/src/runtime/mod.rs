@@ -10,6 +10,7 @@ mod budget;
 mod cache;
 mod definitions;
 mod deployment;
+mod history;
 mod instance;
 mod logged;
 mod shell;
