@@ -266,7 +266,7 @@ Start, complete both kinds of tasks, cancel.
 - compiling a deployment and loading a definition count in the computing slots
 
 Done in #112. `Engine::commands` starts, completes and cancels; the server has no endpoint and no settings for it yet. For later features:
-- Feature 7 writes the history in the statement of `store_sized`, and counts it in `Sizes::written`.
+- Feature 7 writes the history in the statement of `store_sized` (`write_statement` in `agata-store-pg`), and counts it in `Sizes::written`.
 - Feature 8 counts the variables of a request in the limit for requests.
 - Feature 9 locks the external task in `Node::prepare`, right after the instance, and checks its worker. Until then, `complete_external_task` checks nobody. Feature 10 does the same for a job, and gives `ContinueAsync` a method.
 - `CommandError::Busy`, `NotCompiled` and `TooLargeForNode` put a job back without an attempt.
@@ -279,16 +279,26 @@ Done in #112. `Engine::commands` starts, completes and cancels; the server has n
 | 32 callers | instances/s | commands/s | median, p99 |
 |---|---|---|---|
 | only starts, first version | 320 to 334 | the same | 90 ms, 200 to 230 ms |
-| only starts, now | 518 to 607 | the same | 49 to 57 ms, 109 to 144 ms |
+| only starts, after #112 | 518 to 607 | the same | 49 to 57 ms, 109 to 144 ms |
 | three external tasks each, first version | 73 to 79 | 293 to 316 | 90 ms, 210 to 270 ms |
-| three external tasks each, now | 111 to 125 | 442 to 498 | 58 to 65 ms, 132 to 164 ms |
+| three external tasks each, after #112 | 111 to 125 | 442 to 498 | 58 to 65 ms, 132 to 164 ms |
 
 One completion alone: connection 0.01 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.3 to 0.4, load 0.4, core 0.02, write 1.4 to 1.7 (2.0 to 3.1 before), `COMMIT` 0.5 to 0.6. The three tasks include one query for each task, in place of the worker that fetches it.
 
 - **What has changed:** `agata_store_pg::begin` uses generic plans, because planning was about half of the time of the write statement, and makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for empty ones. A connection that was in use less than a second ago is not tested again when it is taken. The `ping` when it is given back stays: it removes connections that are broken.
 - **Where commands wait:** with 32 callers for 12 database slots, 33 to 43 ms of 53 to 70 ms are waiting for a database slot. Waiting for a computing slot takes 0.05 ms for starts and 4 to 5 ms with tasks, because a completion holds it while it locks and loads. With PostgreSQL on another machine, this part grows with the time of a round trip, so #134 has to look at it.
 - The largest single step is still the statement that writes. Not the disk: `synchronous_commit = off` changed nothing in the first version.
-- **Proposal, not done here:** leave out the parts of this statement that have no rows, with one prepared statement for each combination (#135).
+- **Statement shapes (#135):** the statement has only the parts that a command needs, in 16 fixed shapes: new or existing instance, with or without external tasks, user tasks and variables. Measured on the same machine, eight runs of each version in turns, mean (lowest to highest):
+
+  | | one statement | shapes | change |
+  |---|---|---|---|
+  | only starts, commands/s | 497 (447 to 533) | 659 (618 to 703) | +33 % |
+  | three external tasks each, commands/s | 423 (396 to 460) | 491 (448 to 528) | +16 % |
+  | write step of one completion alone | 1.60 ms (1.36 to 1.74) | 1.15 ms (1.03 to 1.28) | −28 % |
+
+  The second row includes the start of each instance. Calculated from both rows, completions alone gain 12 to 13 %, including the query that finds the task. The machine was slower in this series than in the table above, so only the runs taken in turns can be compared. The issue asks for a gain of at least 15 %. That is read as starts and completions together, so the shapes stay (decided during the implementation, reported to the owner on 2026-12-24).
+  - Each connection keeps the plans of the shapes that it has used, at most 16. Few models need all of them. A small machine should have fewer connections.
+  - Feature 7 adds the history as one more part at the marked place in `write_statement`. If every command writes history, the number of shapes stays the same; a flag of its own would double it.
 - A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them. Longer runs belong to feature 12.
 - Not measured: `lz4` for large values.
 

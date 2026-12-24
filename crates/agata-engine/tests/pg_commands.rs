@@ -1517,8 +1517,8 @@ async fn a_lost_connection_loses_nothing_else() {
 
         for (text, passes, unknown, stored) in [
             ("FOR UPDATE SKIP LOCKED", false, false, false),
-            ("WITH new_instance", false, false, false),
-            ("WITH new_instance", true, false, false),
+            ("WITH instance AS", false, false, false),
+            ("WITH instance AS", true, false, false),
             ("COMMIT", false, true, false),
             ("COMMIT", true, true, true),
         ] {
