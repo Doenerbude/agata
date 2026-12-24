@@ -6,7 +6,7 @@ mod database;
 #[path = "common/models.rs"]
 mod models;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::str::FromStr;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -34,6 +34,9 @@ use uuid::Uuid;
 /// For what has to happen at some time, also on a busy machine. Only a mistake
 /// takes this long.
 const PATIENT: Duration = Duration::from_secs(60);
+
+/// Who has locked every external task.
+const WORKER: &str = "w";
 
 type Variables = BTreeMap<String, Variable>;
 type Result<T> = std::result::Result<T, CommandError>;
@@ -169,6 +172,13 @@ async fn with_test(test: impl AsyncFnOnce(Test)) {
     with_schema(async |config| {
         migrate(&config).await.expect("the tables");
         let pool = connect(&config).await.expect("a pool");
+        // As if this worker had fetched each task at once.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE external_task ALTER COLUMN worker_id SET DEFAULT '{WORKER}'"
+        )))
+        .execute(&pool)
+        .await
+        .expect("a worker");
         let own = pool.clone();
         test(Test { config, pool }).await;
         own.close().await;
@@ -400,7 +410,7 @@ impl TestNode {
         let commands = self.commands.clone();
         tokio::spawn(async move {
             commands
-                .complete_external_task(task, variables, none())
+                .complete_external_task(task, WORKER.into(), variables, none())
                 .await
         })
     }
@@ -459,7 +469,9 @@ impl TestNode {
         let task = sqlx::query_scalar(task).bind(instance);
         let task: Uuid = task.fetch_one(&mut *connection).await.expect("a task");
         drop(connection);
-        let done = self.commands.complete_external_task(task, large, none());
+        let done = self
+            .commands
+            .complete_external_task(task, WORKER.into(), large, none());
         done.await.expect("completed");
         self.commands.cancel(instance).await.expect("canceled");
         let mut all = Vec::new();
@@ -547,7 +559,7 @@ async fn an_instance_starts_goes_on_and_ends() {
         assert!(matches!(wrong, Err(CommandError::NoSuchTask(id)) if id == external));
         let done = node
             .commands
-            .complete_external_task(external, number("x", 2), none())
+            .complete_external_task(external, WORKER.into(), number("x", 2), none())
             .await
             .expect("completed");
         assert_eq!(
@@ -578,7 +590,7 @@ async fn an_instance_starts_goes_on_and_ends() {
         for gone in [external, user] {
             let again = node
                 .commands
-                .complete_external_task(gone, none(), none())
+                .complete_external_task(gone, WORKER.into(), none(), none())
                 .await;
             assert!(matches!(again, Err(CommandError::NoSuchTask(id)) if id == gone));
         }
@@ -587,6 +599,70 @@ async fn an_instance_starts_goes_on_and_ends() {
             unknown,
             Err(CommandError::Definition(LoadError::NotFound(_)))
         ));
+    })
+    .await;
+}
+
+/// Also after the lock has expired, until another worker has the task (ADR-0067).
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn only_the_worker_with_the_lock_completes_a_task() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test.deploy(TWO_KINDS).await;
+        let instance = node.started(definition, none()).await;
+        let task = test.tasks(instance).await["X"];
+        let complete = |worker: &str| {
+            let done =
+                node.commands
+                    .complete_external_task(task, worker.into(), number("x", 1), none());
+            tokio::time::timeout(PATIENT, done)
+        };
+        for lock in [
+            "worker_id = NULL, lock_expires_at = NULL",
+            "worker_id = 'other', lock_expires_at = now() + interval '1 hour'",
+            "worker_id = 'other', lock_expires_at = now() - interval '1 hour'",
+        ] {
+            let lock = AssertSqlSafe(format!("UPDATE external_task SET {lock}"));
+            sqlx::raw_sql(lock).execute(&test.pool).await.expect("SQL");
+            let refused = complete(WORKER).await.expect("an answer");
+            assert!(matches!(refused, Err(CommandError::NotLocked(id)) if id == task));
+        }
+        assert_eq!(test.variable(instance, "x").await, None);
+        assert!(test.is_free(instance).await);
+
+        // Somebody fetches the task right now. This waits without holding the instance.
+        let mut fetching = plain_connection().await;
+        let schema = &test.config.schema;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "BEGIN; SELECT FROM {schema}.external_task FOR UPDATE"
+        )))
+        .execute(&mut fetching)
+        .await
+        .expect("locked");
+        let commands = node.commands.clone();
+        let waiting = tokio::spawn(async move {
+            let done = commands.complete_external_task(task, "other".into(), none(), none());
+            done.await
+        });
+        // Each attempt waits for a slot. So the first ones have ended, although the task
+        // is still locked.
+        let mut attempts = BTreeSet::from([node.commands.waited().database_slots]);
+        until("three attempts", async || {
+            attempts.insert(node.commands.waited().database_slots);
+            attempts.len() > 3
+        })
+        .await;
+        test.until_free(instance).await;
+        assert!(!waiting.is_finished());
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut fetching)
+            .await
+            .expect("free");
+        assert!(
+            waiting.await.expect("no panic").is_ok(),
+            "the lock has expired"
+        );
     })
     .await;
 }
@@ -1231,7 +1307,7 @@ async fn a_command_keeps_its_guard_until_it_is_done() {
             let held = Arc::downgrade(&guard);
             let commands = node.commands.with_guard(guard);
             let run = tokio::spawn(async move {
-                let done = commands.complete_external_task(task, variables, none());
+                let done = commands.complete_external_task(task, WORKER.into(), variables, none());
                 done.await
             });
             (run, held)
@@ -1844,7 +1920,8 @@ async fn an_instance_cannot_grow_above_the_budget() {
         let instance = node.started(definition, text("x", 50_000)).await;
         let task = test.tasks(instance).await["X"];
         let commands = node.commands.clone();
-        let grown = commands.complete_external_task(task, text("y", 100_000), none());
+        let grown =
+            commands.complete_external_task(task, WORKER.into(), text("y", 100_000), none());
         assert!(matches!(grown.await, Err(CommandError::TooLarge { .. })));
         assert_eq!(test.tasks(instance).await["X"], task);
 
@@ -1861,7 +1938,7 @@ async fn an_instance_cannot_grow_above_the_budget() {
         // More than twice the budget is not even loaded.
         let instance = large.started(definition, text("x", 300_000)).await;
         let task = test.tasks(instance).await["X"];
-        let huge = commands.complete_external_task(task, text("x", 1), none());
+        let huge = commands.complete_external_task(task, WORKER.into(), text("x", 1), none());
         let error = huge.await.expect_err("too large").to_string();
         assert!(error.contains("this node"), "{error}");
         commands.cancel(instance).await.expect("canceled");
@@ -1869,10 +1946,16 @@ async fn an_instance_cannot_grow_above_the_budget() {
         for shrinks in [true, false] {
             let instance = large.started(definition, text("x", 190_000)).await;
             let task = test.tasks(instance).await["X"];
-            let more = commands.complete_external_task(task, text("y", 1_000), none());
+            let more =
+                commands.complete_external_task(task, WORKER.into(), text("y", 1_000), none());
             assert!(matches!(more.await, Err(CommandError::TooLarge { .. })));
             if shrinks {
-                let less = commands.complete_external_task(task, text("x", 180_000), none());
+                let less = commands.complete_external_task(
+                    task,
+                    WORKER.into(),
+                    text("x", 180_000),
+                    none(),
+                );
                 less.await.expect("smaller than before");
             }
             commands.cancel(instance).await.expect("canceled");
@@ -1961,10 +2044,11 @@ async fn a_caller_that_gives_up_loses_nothing() {
         // It computes, so it is finished.
         node.gate.set(true);
         let commands = node.commands.clone();
-        let computing =
-            tokio::spawn(
-                async move { commands.complete_external_task(task, none(), none()).await },
-            );
+        let computing = tokio::spawn(async move {
+            commands
+                .complete_external_task(task, WORKER.into(), none(), none())
+                .await
+        });
         node.gate.until_inside(1).await;
         computing.abort();
         assert!(computing.await.expect_err("aborted").is_cancelled());
@@ -1991,7 +2075,7 @@ async fn a_panic_in_the_core_loses_nothing() {
         for _ in 0..5 {
             let lost = node
                 .commands
-                .complete_external_task(task, none(), none())
+                .complete_external_task(task, WORKER.into(), none(), none())
                 .await;
             assert!(matches!(lost, Err(CommandError::Lost)), "{lost:?}");
             let lost = node.start(definition, none()).await;
@@ -2000,7 +2084,7 @@ async fn a_panic_in_the_core_loses_nothing() {
         node.check_free(definition).await;
         assert!(test.is_free(instance).await, "the lock is gone, too");
         node.commands
-            .complete_external_task(task, none(), none())
+            .complete_external_task(task, WORKER.into(), none(), none())
             .await
             .expect("completed");
     })
@@ -2162,7 +2246,9 @@ async fn a_lost_connection_loses_nothing_else() {
             let written = test.history_rows().await;
             *cut.lock().expect("the cut") = Some(Cut { text, passes });
             let commands = &node.commands;
-            let result = commands.complete_external_task(task, none(), none()).await;
+            let result = commands
+                .complete_external_task(task, WORKER.into(), none(), none())
+                .await;
             assert!(cut.lock().expect("the cut").is_none(), "{case}: no cut");
             match result {
                 Err(CommandError::UnknownResult) => assert!(unknown, "{case}"),
@@ -2289,7 +2375,10 @@ async fn an_error_that_changed_nothing_is_repeated_three_times() {
             fail(3).await;
             let instance = node.started(definition, none()).await;
             let task = test.tasks(instance).await["X"];
-            let complete = || node.commands.complete_external_task(task, none(), none());
+            let complete = || {
+                node.commands
+                    .complete_external_task(task, WORKER.into(), none(), none())
+            };
 
             fail(4).await;
             let failed = complete().await;

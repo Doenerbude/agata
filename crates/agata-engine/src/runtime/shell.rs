@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agata_model::diagnostics::quote;
+use agata_store_pg::external_task;
 use agata_store_pg::instance::{self as rows, Target};
 use agata_store_pg::{Pool, StoreError, begin, sqlstate};
 use sqlx::{Connection, PgConnection, PgTransaction};
@@ -173,6 +174,10 @@ pub enum CommandError {
     /// It never existed, or somebody has completed it, or its instance has ended.
     #[error("there is no task {0}")]
     NoSuchTask(Uuid),
+    /// The external task waits, but this worker does not hold its lock: it never had
+    /// it, somebody has unlocked the task, or another worker has fetched it since.
+    #[error("the task {0} is not locked by this worker")]
+    NotLocked(Uuid),
     /// Waiting took too long: for the instance, a slot, room or a connection.
     /// Trying again later can help.
     #[error("the engine or the process instance is busy")]
@@ -358,6 +363,8 @@ enum Work {
     },
     ExternalTask {
         id: Uuid,
+        /// Who has to hold its lock.
+        worker: String,
         variables: BTreeMap<String, Variable>,
         local_variables: BTreeMap<String, Variable>,
     },
@@ -407,9 +414,13 @@ impl Work {
     fn least_memory(&self) -> usize {
         match self {
             Self::Start { start, .. } => memory_for(&start.variables),
-            Self::ExternalTask { variables, .. } | Self::UserTask { variables, .. } => {
-                memory_for(variables)
-            }
+            // The local ones are never written, but take as much memory while it computes.
+            Self::ExternalTask {
+                variables,
+                local_variables,
+                ..
+            } => memory_for(variables).saturating_add(memory_for(local_variables)),
+            Self::UserTask { variables, .. } => memory_for(variables),
             Self::Cancel(_) => 0,
         }
     }
@@ -436,6 +447,7 @@ impl Work {
                 id,
                 variables,
                 local_variables,
+                ..
             } => Command::CompleteExternalTask {
                 element_instance: *id,
                 variables: variables.clone(),
@@ -577,20 +589,23 @@ impl Commands {
         self.run(Work::Start { definition, start }).await
     }
 
-    /// Completes an external task. Nothing checks yet who has locked it: that comes
-    /// with fetching (M4, feature 9).
+    /// Completes an external task that `worker` has locked. A lock that has expired is
+    /// enough as long as no other worker has fetched the task (ADR-0067). Conditions
+    /// and outputs of the task also see the `local_variables`, and then they are gone.
     ///
     /// # Errors
     ///
-    /// A [`CommandError`].
+    /// A [`CommandError`], such as [`CommandError::NotLocked`].
     pub async fn complete_external_task(
         &self,
         task: Uuid,
+        worker: String,
         variables: BTreeMap<String, Variable>,
         local_variables: BTreeMap<String, Variable>,
     ) -> Result<Completed, CommandError> {
         let work = Work::ExternalTask {
             id: task,
+            worker,
             variables,
             local_variables,
         };
@@ -1007,6 +1022,17 @@ impl Node {
         if !work.is_cancel() && self.turns.goes_after_others(instance.id, has_turn) {
             return Ok(Err(Step::Locked(instance.id)));
         }
+        if let Work::ExternalTask { id, worker, .. } = work {
+            match external_task::hold(transaction, *id, worker).await? {
+                Some(true) => {}
+                Some(false) => return Err(CommandError::NotLocked(*id)),
+                // A worker is fetching it right now, which is short.
+                None if rows::find(transaction, target).await?.is_some() => {
+                    return Ok(Err(Step::Locked(instance.id)));
+                }
+                None => return Err(work.not_found()),
+            }
+        }
         let id = instance.definition();
         let definition = match known.filter(|known| known.id == id) {
             Some(known) => known.definition,
@@ -1019,8 +1045,7 @@ impl Node {
             let work = None;
             return Ok(Ok(Ready { instance, work }));
         };
-        // Feature 9 locks the external task here and checks its worker, and
-        // feature 10 the job.
+        // Feature 10 locks the job before this, as the external task.
         let loaded = if work.is_cancel() {
             Loaded::Cancel(load_to_cancel(transaction, &instance, &definition).await?)
         } else {

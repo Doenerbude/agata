@@ -425,7 +425,9 @@ async fn an_instance_says_what_it_waits_for() {
 
         let task = text(&waiting["W"]["id"]).parse().expect("a UUID");
         let commands = test.engine.commands();
-        let done = commands.complete_external_task(task, BTreeMap::new(), BTreeMap::new());
+        test.sql("UPDATE external_task SET worker_id = 'w'").await;
+        let none = BTreeMap::new;
+        let done = commands.complete_external_task(task, "w".into(), none(), none());
         assert!(done.await.expect("completed").stuck);
         let instance = test.instance(&id).await;
         assert_eq!(instance["stuck"], true);
