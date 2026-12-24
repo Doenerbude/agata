@@ -7,7 +7,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// The computing slots of a node. Commands, deployments and the loading of
 /// definitions share them, so clones have the same slots.
 ///
-/// Whoever holds one never waits for another command, only for the database.
+/// Whoever holds one waits only for the database, or for room to write, which needs
+/// no computing slot to become free.
 #[derive(Debug, Clone)]
 pub struct ComputingSlots(Arc<Semaphore>);
 

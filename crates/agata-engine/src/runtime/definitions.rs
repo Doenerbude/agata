@@ -1,19 +1,19 @@
 //! The definitions that this node uses, loaded from the database (DEP-6,
 //! ADR-0063).
 
-use std::collections::HashSet;
 use std::fmt::{self, Write as _};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agata_model::Diagnostic;
 use agata_model::diagnostics::quote;
-use agata_store_pg::Pool;
 use agata_store_pg::definition as rows;
+use agata_store_pg::{Pool, tested};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::cache::{Cache, Failure};
+use super::logged::Logged;
 use super::slots::ComputingSlots;
 use crate::core::{DecodeError, Definition, MAX_STORED_LEN};
 use crate::expr::ExprOptions;
@@ -33,8 +33,9 @@ const LOADS: usize = 2;
 /// for a computing slot.
 const LOAD_LIMIT: Duration = Duration::from_secs(30);
 
-/// How many definitions the log remembers, so that it names each only once.
-const REMEMBERED: usize = 10_000;
+/// How many definitions can be loaded or wait for it. A load goes on when its
+/// caller has given up, so many unknown IDs could pile up otherwise.
+const MAX_LOADING: usize = 32;
 
 /// The definitions of this node. Cheap to clone; all clones share one cache.
 ///
@@ -62,6 +63,9 @@ pub enum LoadError {
     /// [`DecodeError::TimeZone`] can be different on another node.
     #[error("the process definition {id} cannot be loaded: {}", without_values(.cause))]
     Unusable { id: Uuid, cause: Arc<DecodeError> },
+    /// Too many other definitions are being loaded. Trying again later can help.
+    #[error("too many process definitions are being loaded")]
+    Busy,
     /// The database was too slow, or other definitions that are being loaded.
     #[error("the process definition was not loaded in time")]
     Timeout,
@@ -92,7 +96,10 @@ impl Definitions {
     /// is [`MAX_CACHED_MEMORY`], and the smallest one [`MAX_DEFINITION_MEMORY`].
     pub fn new(pool: Pool, options: ExprOptions, max_memory: usize) -> Self {
         Self {
-            cache: Arc::new(Cache::new(max_memory.max(MAX_DEFINITION_MEMORY))),
+            cache: Arc::new(Cache::new(
+                max_memory.max(MAX_DEFINITION_MEMORY),
+                MAX_LOADING,
+            )),
             source: Source {
                 pool,
                 options: Arc::new(options),
@@ -132,6 +139,7 @@ impl Definitions {
             .await
             .map_err(|failure| match failure {
                 Failure::Load(error) => error,
+                Failure::Full => LoadError::Busy,
                 Failure::Lost => LoadError::Lost,
             })
     }
@@ -142,7 +150,7 @@ impl Definitions {
     ///
     /// Only those of the database.
     pub async fn latest(&self, key: &str) -> Result<Option<DefinitionVersion>, sqlx::Error> {
-        let mut connection = self.source.pool.acquire().await?;
+        let mut connection = tested(&self.source.pool).await?;
         let latest = rows::latest(&mut connection, key).await?;
         Ok(latest.map(|(id, version)| DefinitionVersion { id, version }))
     }
@@ -155,7 +163,7 @@ struct Source {
     options: Arc<ExprOptions>,
     loads: Arc<Semaphore>,
     slots: ComputingSlots,
-    logged: Arc<Mutex<HashSet<Uuid>>>,
+    logged: Arc<Logged<Uuid>>,
 }
 
 impl Source {
@@ -172,7 +180,7 @@ impl Source {
             Err(_) => return Err(LoadError::Timeout),
         };
         if row.has_tenant {
-            if self.is_new(id) {
+            if self.logged.is_new(id) {
                 let (key, version) = (quote(&row.key), row.version);
                 tracing::error!(definition = %id, key, version, "a process definition belongs to a tenant and is not loaded");
             }
@@ -210,7 +218,7 @@ impl Source {
         .map_err(|_| LoadError::Lost)?;
         match decoded {
             Ok((definition, diagnostics)) => {
-                if !diagnostics.is_empty() && self.is_new(id) {
+                if !diagnostics.is_empty() && self.logged.is_new(id) {
                     let (key, elements) = (quote(&key), elements(&diagnostics));
                     tracing::warn!(definition = %id, key, version, elements, "this node cannot evaluate some expressions of a process definition");
                 }
@@ -218,7 +226,7 @@ impl Source {
                 Ok((definition, memory))
             }
             Err(cause) => {
-                if self.is_new(id) {
+                if self.logged.is_new(id) {
                     let (key, cause) = (quote(&key), without_values(&cause));
                     tracing::error!(definition = %id, key, version, cause, "a process definition cannot be loaded");
                 }
@@ -229,18 +237,9 @@ impl Source {
     }
 
     async fn row(&self, id: Uuid) -> Result<Option<rows::Stored>, sqlx::Error> {
-        let mut connection = self.pool.acquire().await?;
+        let mut connection = tested(&self.pool).await?;
         let max_len = i32::try_from(MAX_STORED_LEN).unwrap_or(i32::MAX);
         rows::load(&mut connection, id, max_len).await
-    }
-
-    /// Whether the log has not named the definition yet.
-    fn is_new(&self, id: Uuid) -> bool {
-        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
-        if logged.len() >= REMEMBERED {
-            logged.clear();
-        }
-        logged.insert(id)
     }
 }
 

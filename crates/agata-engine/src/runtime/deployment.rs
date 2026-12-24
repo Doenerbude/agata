@@ -294,7 +294,7 @@ impl Deployments {
 
     async fn store(&self, new: &Prepared, max_wait: Duration) -> Result<Deployed, DeployError> {
         let deadline = Instant::now() + max_wait;
-        let mut connection = match timeout_at(deadline, self.pool.acquire()).await {
+        let mut connection = match timeout_at(deadline, agata_store_pg::tested(&self.pool)).await {
             Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(DeployError::Busy),
             Ok(connection) => connection?,
         };
