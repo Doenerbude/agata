@@ -3,10 +3,16 @@ mod cli;
 mod config;
 
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Context;
+use axum::Router;
 use clap::{Parser, Subcommand};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -107,15 +113,51 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive()); // TODO(M7): restrict once auth lands
 
-    let listener = tokio::net::TcpListener::bind(cfg.bind)
+    let listener = TcpListener::bind(cfg.bind)
         .await
         .with_context(|| format!("binding {}", cfg.bind))?;
     tracing::info!(addr = %cfg.bind, "agata listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    engine.shutdown().await;
+    serve_until(
+        shutdown_signal(),
+        listener,
+        app,
+        async move { engine.shutdown().await },
+        SHUTDOWN_LIMIT,
+    )
+    .await?;
     Ok(())
+}
+
+/// How long requests and commands may take after the signal. Docker and Kubernetes
+/// kill a process after 10 s and 30 s, unless they are told otherwise.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(25);
+
+/// Serves until `signal`. Then `finish` runs while the requests end, because they
+/// can wait for the commands that it stops.
+async fn serve_until(
+    signal: impl Future<Output = ()>,
+    listener: TcpListener,
+    app: Router,
+    finish: impl Future<Output = ()>,
+    limit: Duration,
+) -> std::io::Result<()> {
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = stopped.await;
+    });
+    let mut server = pin!(server.into_future());
+    tokio::select! {
+        ended = &mut server => return ended,
+        () = signal => {}
+    }
+    let _ = stop.send(());
+    match timeout(limit, async { tokio::join!(server, finish) }).await {
+        Ok((ended, ())) => ended,
+        Err(_) => {
+            tracing::warn!("requests or commands were still running at the end");
+            Ok(())
+        }
+    }
 }
 
 fn init_tracing(format: &str) {
@@ -147,4 +189,70 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+
+    use super::serve_until;
+
+    /// Only a mistake takes this long.
+    const PATIENT: Duration = Duration::from_secs(60);
+
+    /// Sends the signal while a request waits for `finished`, and returns the answer.
+    /// Commands end only if `finishes`.
+    async fn stop_during_a_request(finishes: bool, limit: Duration) -> String {
+        let (asked, finished) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (in_request, end) = (asked.clone(), finished.clone());
+        let handler = get(move || async move {
+            in_request.notify_one();
+            end.notified().await;
+            "done"
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let client = tokio::spawn(async move {
+            let mut client = TcpStream::connect(address).await.expect("a connection");
+            let request = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+            client.write_all(request).await.expect("sent");
+            let mut answer = String::new();
+            let _ = client.read_to_string(&mut answer).await;
+            answer
+        });
+        let finish = async move {
+            if finishes {
+                finished.notify_one();
+            }
+        };
+        let signal = async move { asked.notified().await };
+        let app = Router::new().route("/", handler);
+        let served = serve_until(signal, listener, app, finish, limit);
+        let served = tokio::time::timeout(PATIENT, served).await;
+        served.expect("it ends").expect("no error");
+        if finishes {
+            client.await.expect("no panic")
+        } else {
+            client.abort();
+            String::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_are_stopped_while_requests_still_wait_for_them() {
+        let answer = stop_during_a_request(true, PATIENT * 2).await;
+        assert!(answer.ends_with("done"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_ends_does_not_stop_the_shutdown() {
+        stop_during_a_request(false, Duration::from_millis(50)).await;
+    }
 }
