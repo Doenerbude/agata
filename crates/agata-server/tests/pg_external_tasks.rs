@@ -487,6 +487,28 @@ async fn a_worker_gets_only_the_variables_that_it_asks_for() {
     .await;
 }
 
+/// A stored value that cannot be read stops neither its task nor others.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_damaged_variable_does_not_stop_its_task() {
+    with_server(async |test| {
+        test.deploy(ANY).await;
+        for _ in 0..2 {
+            test.add("a", 0).await;
+        }
+        test.sql("UPDATE variable SET type = 'number' WHERE name = 't'")
+            .await;
+        let found = test.fetch("w", 9, &["a"]).await;
+        assert_eq!(found.len(), 2);
+        for task in found {
+            assert_eq!(task["variables"]["t"]["omitted"], "unreadable");
+            assert_eq!(task["variables"]["t"].get("value"), None);
+            assert_eq!(task["variables"]["p"]["value"], 0);
+        }
+    })
+    .await;
+}
+
 /// The bytes of the whole answer count. What does not fit is not locked, but there is
 /// always one task.
 #[tokio::test]
