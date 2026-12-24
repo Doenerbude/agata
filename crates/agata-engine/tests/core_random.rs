@@ -83,6 +83,8 @@ fn the_random_cases_reach_everything() {
         ("started", 500),
         ("went on", 1_500),
         ("ended by itself", 180),
+        ("ended with an unchanged variable", 140),
+        ("ended with a changed variable", 70),
         ("without loops", 150),
         ("loop", 60),
         ("boundary before the start", 70),

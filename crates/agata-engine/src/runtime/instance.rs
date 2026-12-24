@@ -16,13 +16,14 @@ use agata_model::diagnostics::quote;
 use agata_model::model::{Behavior, BusinessRule, ElementIdx, FlowIdx, GatewayKind};
 use agata_store_pg::StoreError;
 use agata_store_pg::instance::{self as rows, LoadedElement, LoadedRow, LoadedVariable, Target};
+use jiff::Timestamp;
 use sqlx::PgTransaction;
 use uuid::Uuid;
 
+use super::history;
 use crate::core::{
-    Changes, Ctx, Definition, ElementInstance, ExecutionError, ExternalTaskRow, Field, Form,
-    FormBinding, InstanceRow, InstanceState, Kind, Outcome, RowChange, UserTaskRow, cancel,
-    check_joins,
+    Changes, Ctx, Definition, ElementInstance, End, ExecutionError, ExternalTaskRow, Field, Form,
+    FormBinding, InstanceState, Kind, Outcome, RowChange, UserTaskRow, cancel, check_joins,
 };
 use crate::id::new_id;
 use crate::variable::{JsonError, Variable};
@@ -194,7 +195,8 @@ pub struct ToCancel(InstanceState);
 
 impl ToCancel {
     /// Does the same as [`Command::Cancel`](crate::core::Command::Cancel).
-    /// [`store`] then deletes the instance.
+    /// [`store`] then deletes the instance and completes its history, also with the
+    /// variables that were not loaded.
     ///
     /// # Errors
     ///
@@ -207,7 +209,8 @@ impl ToCancel {
 /// Loads what is needed to cancel an instance: only its elements, and of these
 /// only what the history names. No damage of the rows stands in the way: an
 /// element that nobody knows any more is left out, and the log says so. [`store`]
-/// deletes everything all the same.
+/// deletes everything all the same, and the history says that all of it was
+/// canceled.
 ///
 /// # Errors
 ///
@@ -460,20 +463,39 @@ pub(super) struct Sizes {
     /// The sums of [`Variable::written`] and [`Variable::json_len`]; 0 if the
     /// instance has ended.
     variables: (usize, usize),
+    /// The sum of [`Variable::written`] of the final variables.
+    last_variables: usize,
     /// The bytes of the new and changed rows: the JSON of variables, and texts.
     written: usize,
+    /// The memory for the steps and warnings of the history.
+    history: usize,
 }
 
 impl Sizes {
-    pub(super) fn new(outcome: &Outcome) -> Self {
-        if !outcome.state.is_running() {
+    pub(super) fn new(process: &CompiledProcess, outcome: &Outcome) -> Self {
+        let Some(end) = &outcome.end else {
+            let variables = outcome.state.variables.values().map(Variable::json_len);
+            let json_size = variables.fold(0, usize::saturating_add);
+            return Self {
+                variables: (outcome.state.variables_size(), json_size),
+                last_variables: 0,
+                written: written(&outcome.changes),
+                history: history::writing_memory(process, &outcome.history),
+            };
+        };
+        // PostgreSQL copies the variables, so this sends nothing that grows.
+        if end.canceled {
             return Self::default();
         }
-        let variables = outcome.state.variables.values().map(Variable::json_len);
-        let json_size = variables.fold(0, usize::saturating_add);
+        let last = end.variables.iter();
+        let last = last.map(|(name, variable)| variable.written(name));
+        let sent = changed_variables(end)
+            .map(|(name, variable)| variable.json_len().saturating_add(name.len() + ROW));
         Self {
-            variables: (outcome.state.variables_size(), json_size),
-            written: written(&outcome.changes),
+            variables: (0, 0),
+            last_variables: last.fold(0, usize::saturating_add),
+            written: sent.fold(ROW, usize::saturating_add),
+            history: history::writing_memory(process, &outcome.history),
         }
     }
 
@@ -488,15 +510,17 @@ impl Sizes {
     pub(super) fn writing_memory(self) -> usize {
         self.variables
             .0
+            .saturating_add(self.last_variables)
             .saturating_mul(6)
             .saturating_add(self.written.saturating_mul(6))
+            .saturating_add(self.history)
     }
 }
 
 /// What a command reserves before it writes; public only for tests.
 #[doc(hidden)]
-pub fn writing_memory(outcome: &Outcome) -> usize {
-    Sizes::new(outcome).writing_memory()
+pub fn writing_memory(definition: &Definition, outcome: &Outcome) -> usize {
+    Sizes::new(definition.process(), outcome).writing_memory()
 }
 
 /// More than the columns and lists of a row without its texts and JSON.
@@ -563,9 +587,9 @@ fn written(changes: &Changes) -> usize {
         .fold(rows.saturating_mul(ROW), usize::saturating_add)
 }
 
-/// Stores what a command has changed. `definition_id` is the row of
-/// `definition`. If the instance has ended, all its rows are deleted; if it has
-/// started and ended in this command, there is nothing to store.
+/// Stores what a command has changed, and its history (ADR-0070). `definition_id`
+/// is the row of `definition`. If the instance has ended, all its rows are deleted,
+/// and only the history is left.
 ///
 /// # Errors
 ///
@@ -577,12 +601,14 @@ pub async fn store(
     definition: &Definition,
     outcome: &Outcome,
 ) -> Result<(), RuntimeError> {
-    let sizes = Sizes::new(outcome);
-    store_sized(transaction, definition_id, definition, outcome, sizes).await
+    let sizes = Sizes::new(definition.process(), outcome);
+    store_rows(transaction, definition_id, definition, outcome, sizes).await?;
+    store_warnings(transaction, definition, outcome).await
 }
 
-/// As [`store`], with the [`Sizes`] of the outcome.
-pub(super) async fn store_sized(
+/// The first part of [`store`], with the [`Sizes`] of the outcome: everything but
+/// the warnings, in one statement.
+pub(super) async fn store_rows(
     transaction: &mut PgTransaction<'_>,
     definition_id: Uuid,
     definition: &Definition,
@@ -590,16 +616,104 @@ pub(super) async fn store_sized(
     sizes: Sizes,
 ) -> Result<(), RuntimeError> {
     let instance = outcome.state.id;
-    let start = match &outcome.changes.instance {
-        Some(RowChange::Delete) => return Ok(rows::delete(transaction, instance).await?),
-        None if !outcome.state.is_running() => return Ok(()),
-        None => None,
-        Some(RowChange::Insert(row)) => Some(row),
-        Some(RowChange::Update(_)) => return Err(RuntimeError::UnexpectedChange(instance)),
-    };
-    let write = changed_rows(definition_id, definition.process(), outcome, sizes, start)
+    let process = definition.process();
+    let unexpected = || RuntimeError::UnexpectedChange(instance);
+    let steps = history::steps(process, &outcome.history).ok_or_else(unexpected)?;
+    match (&outcome.end, &outcome.changes.instance) {
+        (Some(end), row) if end.started.is_some() == row.is_none() => {
+            let end = ended_rows(definition_id, process, outcome, end, steps);
+            let known = rows::end(transaction, &end.ok_or_else(unexpected)?).await?;
+            warn_of_missing(instance, usize::from(!known));
+        }
+        (None, None | Some(RowChange::Insert(_))) => {
+            let write = changed_rows(definition_id, process, outcome, sizes, steps);
+            let missing = rows::write(transaction, &write.ok_or_else(unexpected)?).await?;
+            warn_of_missing(instance, missing);
+        }
+        _ => return Err(unexpected()),
+    }
+    Ok(())
+}
+
+/// The second part of [`store`]: one more statement if there are warnings.
+pub(super) async fn store_warnings(
+    transaction: &mut PgTransaction<'_>,
+    definition: &Definition,
+    outcome: &Outcome,
+) -> Result<(), RuntimeError> {
+    let instance = outcome.state.id;
+    let warnings = history::warnings(definition.process(), &outcome.history)
         .ok_or(RuntimeError::UnexpectedChange(instance))?;
-    Ok(rows::write(transaction, &write).await?)
+    Ok(rows::write_warnings(transaction, instance, outcome.at, &warnings).await?)
+}
+
+/// Ends an instance whose definition cannot be loaded, as a `Cancel` does.
+pub(super) async fn end_without_definition(
+    transaction: &mut PgTransaction<'_>,
+    instance: &LockedInstance,
+    at: Timestamp,
+) -> Result<(), RuntimeError> {
+    let end = rows::End {
+        instance: instance.id,
+        start: None,
+        state: rows::TERMINATED,
+        element: None,
+        at,
+        steps: rows::Steps::default(),
+        variables: Vec::new(),
+    };
+    let known = rows::end(transaction, &end).await?;
+    warn_of_missing(instance.id, usize::from(!known));
+    Ok(())
+}
+
+/// The history is no reason to stop an instance. It can lack rows only if somebody
+/// has deleted them, or if an earlier version has written the instance.
+fn warn_of_missing(instance: Uuid, rows: usize) {
+    if rows > 0 {
+        tracing::warn!(%instance, rows, "the history of a process instance lacks rows");
+    }
+}
+
+/// The final variables that have no row with their value.
+fn changed_variables(end: &End) -> impl Iterator<Item = (&String, &Variable)> {
+    let changed = end.changed.iter();
+    changed.filter_map(|name| end.variables.get_key_value(name))
+}
+
+/// `None` if the end does not fit to the process.
+fn ended_rows<'a>(
+    definition: Uuid,
+    process: &'a CompiledProcess,
+    outcome: &'a Outcome,
+    end: &'a End,
+    steps: rows::Steps<'a>,
+) -> Option<rows::End<'a>> {
+    let instance = outcome.state.id;
+    let start = end.started.as_ref();
+    Some(rows::End {
+        instance,
+        start: start.map(|row| rows::Started {
+            definition,
+            definition_key: &process.key,
+            business_key: row.business_key.as_deref(),
+            start_user: row.start_user.as_deref(),
+        }),
+        state: if end.canceled {
+            rows::TERMINATED
+        } else {
+            rows::COMPLETED
+        },
+        element: match end.element {
+            Some(element) => Some(element_id(process, element)?),
+            None => None,
+        },
+        at: outcome.at,
+        steps,
+        variables: changed_variables(end)
+            .map(|(name, variable)| (new_id(), variable_row(instance, name, variable)))
+            .collect(),
+    })
 }
 
 /// `None` if the changes do not fit together.
@@ -608,17 +722,21 @@ fn changed_rows<'a>(
     process: &'a CompiledProcess,
     outcome: &'a Outcome,
     sizes: Sizes,
-    start: Option<&'a InstanceRow>,
+    history: rows::Steps<'a>,
 ) -> Option<rows::Write<'a>> {
     let Outcome { state, changes, .. } = outcome;
     // Every field, so that none can be forgotten.
     let Changes {
-        instance: _,
+        instance,
         elements,
         external_tasks,
         user_tasks,
         variables,
     } = changes;
+    let start = match instance {
+        Some(RowChange::Insert(row)) => Some(row),
+        _ => None,
+    };
     let mut write = rows::Write {
         instance: state.id,
         is_new: start.is_some(),
@@ -640,6 +758,7 @@ fn changed_rows<'a>(
         new_variables: Vec::new(),
         changed_variables: Vec::new(),
         deleted_variables: Vec::new(),
+        history,
     };
     for (id, change) in elements {
         match change {
@@ -718,7 +837,7 @@ fn element_row<'a>(
     })
 }
 
-fn element_id(process: &CompiledProcess, idx: ElementIdx) -> Option<&str> {
+pub(super) fn element_id(process: &CompiledProcess, idx: ElementIdx) -> Option<&str> {
     Some(process.get_element(idx)?.id.as_str())
 }
 
@@ -815,7 +934,7 @@ fn kind_name(kind: &Kind) -> &'static str {
 
 /// The element of BPMN that behaves like this. A send task is a `serviceTask`,
 /// as the compiled process does not tell them apart.
-fn type_name(behavior: &Behavior) -> &'static str {
+pub(super) fn type_name(behavior: &Behavior) -> &'static str {
     match behavior {
         Behavior::StartEvent(_) => "startEvent",
         Behavior::EndEvent(_) => "endEvent",
@@ -842,7 +961,11 @@ fn binding_name(binding: &FormBinding) -> &'static str {
 }
 
 fn field_names(fields: &[Field]) -> Vec<&'static str> {
-    let name = |field: &Field| match field {
+    fields.iter().copied().map(field_name).collect()
+}
+
+pub(super) fn field_name(field: Field) -> &'static str {
+    match field {
         Field::Topic => "topic",
         Field::Priority => "priority",
         Field::ProcessPriority => "process_priority",
@@ -854,8 +977,7 @@ fn field_names(fields: &[Field]) -> Vec<&'static str> {
         Field::FormKey => "form_key",
         Field::FormRef => "form_ref",
         Field::FormVersion => "form_version",
-    };
-    fields.iter().map(name).collect()
+    }
 }
 
 #[cfg(test)]
