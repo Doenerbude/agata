@@ -353,8 +353,9 @@ macro_rules! only_if_not {
 /// no fixed order. So no row may be in two of them. Foreign keys are checked when
 /// all parts are done.
 ///
-/// The history is no reason to fail: a row of it that is missing is only counted.
-/// `removal_time IS NULL` keeps its updates in the open partition (ADR-0070).
+/// The history of an instance that exists is no reason to fail: a row of it that is
+/// missing is only counted. `removal_time IS NULL` keeps its updates in the open
+/// partition (ADR-0070), and `ended_at IS NULL` lets them use its small index.
 ///
 /// Rows are found by their own key, and the instance is only a check. In
 /// `coalesce`, no index can serve it, and PostgreSQL does not estimate that one
@@ -470,15 +471,16 @@ macro_rules! write_statement {
         INSERT INTO hist_process_instance
             (id, definition_id, definition_key, definition_version, business_key,
              root_instance_id, state, start_user, started_at)
-        VALUES ($1, $3, $4, (SELECT version FROM process_definition WHERE id = $3), $5,
-                $1, 'active', $6, $10)
+        SELECT $1, $3, $4, version, $5, $1, 'active', $6, $10
+        FROM process_definition WHERE id = $3
+        RETURNING 1
     )"),
             history_of_started!("$59", "$60", "$61", "$62", "$63", "$10"),
             only_if_not!($new, ", hist_ended AS (
         UPDATE hist_element_instance
         SET state = CASE WHEN id = ANY($65) THEN 'canceled' ELSE 'completed' END, ended_at = $10
         WHERE id = ANY($64) AND coalesce(process_instance_id = $1, false)
-            AND removal_time IS NULL
+            AND ended_at IS NULL AND removal_time IS NULL
         RETURNING 1
     )"),
             "
@@ -491,7 +493,8 @@ macro_rules! write_statement {
          + (SELECT count(*) FROM deleted_user_tasks)")),
             only_if!($variables, only_if_not!($new, "
          + (SELECT count(*) FROM changed_variables) + (SELECT count(*) FROM deleted_variables)")),
-            only_if!($new, ", 0::bigint"),
+            only_if!($new, "
+         + (SELECT count(*) FROM hist_instance), 0::bigint"),
             only_if_not!($new, ", (SELECT count(*) FROM hist_ended)"),
         )
     };
@@ -588,7 +591,7 @@ impl Shape {
 /// # Errors
 ///
 /// Besides those of the database, [`StoreError::RowsMissing`] if a row to change
-/// or delete does not exist. The caller must roll back then.
+/// or delete does not exist, or the definition of a new instance. The caller must roll back then.
 pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<usize, StoreError> {
     write_as(connection, write, Shape::of(write)).await
 }
@@ -624,7 +627,9 @@ async fn write_as(
     shape: Shape,
 ) -> Result<usize, StoreError> {
     let time = |at: Option<Timestamp>| at.map(timestamptz);
+    // A new instance has a second row, in the history.
     let expected = 1
+        + usize::from(write.is_new)
         + write.changed_elements.len()
         + write.deleted_elements.len()
         + write.deleted_external_tasks.len()
@@ -755,6 +760,9 @@ pub struct Started<'a> {
 /// The statement of [`end`], for an instance without or with rows. Its own rows go
 /// by their foreign keys, except for its jobs. The history is written as in
 /// [`write_statement`], and every part still sees the rows that go.
+///
+/// Lists that are compared with many rows are subqueries, because PostgreSQL hashes
+/// those. In a generic plan, it compares each row with all of `ANY($5)`.
 macro_rules! end_statement {
     ($new:tt) => {
         concat!(
@@ -765,8 +773,8 @@ macro_rules! end_statement {
         INSERT INTO hist_process_instance
             (id, definition_id, definition_key, definition_version, business_key,
              root_instance_id, state, start_user, started_at, ended_at, end_element_id)
-        VALUES ($1, $17, $18, (SELECT version FROM process_definition WHERE id = $17), $19,
-                $1, $2, $20, $4, $4, $3)
+        SELECT $1, $17, $18, version, $19, $1, $2, $20, $4, $4, $3
+        FROM process_definition WHERE id = $17
         RETURNING 1
     )"
             ),
@@ -783,16 +791,19 @@ macro_rules! end_statement {
         RETURNING 1
     ), hist_ended AS (
         UPDATE hist_element_instance
-        SET state = CASE WHEN id = ANY($5) THEN 'completed' ELSE 'canceled' END, ended_at = $4
+        SET state = CASE WHEN id IN (SELECT unnest($5::uuid[])) THEN 'completed'
+                ELSE 'canceled' END,
+            ended_at = $4
         WHERE id = ANY(ARRAY(SELECT id FROM element_instance WHERE process_instance_id = $1))
-            AND coalesce(process_instance_id = $1, false) AND removal_time IS NULL
+            AND coalesce(process_instance_id = $1, false)
+            AND ended_at IS NULL AND removal_time IS NULL
     ), kept_variables AS (
         INSERT INTO hist_variable
             (id, process_instance_id, root_instance_id, name, type, value, size, json_size,
              created_at)
         SELECT id, $1, $1, name, type, value, size, json_size, $4
         FROM variable
-        WHERE scope_id = $1 AND name <> ALL($12)
+        WHERE scope_id = $1 AND name NOT IN (SELECT unnest($12::text[]))
             AND coalesce(process_instance_id = $1, false)
     )"
             ),
@@ -872,7 +883,8 @@ pub struct Warning<'a> {
     pub id: Uuid,
     pub element_instance: Uuid,
     pub element: &'a str,
-    /// `condition`, `input`, `output`, `field` or `field_not_set`.
+    /// `condition`, `input`, `output`, `field`, `field_not_set`, or `more` for the
+    /// last row of a command that had more warnings than are kept.
     pub source: &'static str,
     /// Of the flow, the parameter or the field.
     pub name: &'a str,

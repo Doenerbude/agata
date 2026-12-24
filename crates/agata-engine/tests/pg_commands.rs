@@ -9,18 +9,18 @@ mod models;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::str::FromStr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use agata_engine::core::{CommandLimits, Start};
 use agata_engine::expr::ExprOptions;
 use agata_engine::runtime::{
     CommandError, CommandOptions, Commands, Completed, ComputingSlots, Definitions, DeployError,
-    DeploymentOptions, Deployments, LoadError, MAX_CACHED_MEMORY,
+    DeploymentOptions, Deployments, LoadError, MAX_CACHED_MEMORY, RuntimeError,
 };
 use agata_engine::variable::{Variable, VariableValue};
 use agata_engine::{Clock, Engine, EngineConfig, SystemClock};
-use agata_store_pg::{Pool, StoreConfig, connect, migrate};
+use agata_store_pg::{Pool, StoreConfig, StoreError, connect, migrate};
 use database::{database_url, plain_connection, with_schema};
 use jiff::Timestamp;
 use models::{deployment, document, file};
@@ -505,6 +505,11 @@ impl Log {
     /// Everything that this thread logs from now on. A test has only one thread
     /// besides those that compute.
     fn new() -> (Self, tracing::subscriber::DefaultGuard) {
+        // With only one subscriber, a message that another thread logs first, without
+        // a subscriber, would be off for good, also on this one.
+        static SECOND: LazyLock<tracing::Dispatch> =
+            LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        LazyLock::force(&SECOND);
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -709,8 +714,8 @@ async fn the_history_says_how_an_instance_has_ended() {
     .await;
 }
 
-/// Of an input, a field, a field without a value, an output and a condition. They stay when
-/// the task and the instance have ended.
+/// Of an input, a field, fields without a value, an output and a condition. They
+/// stay when the task and the instance have ended.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
@@ -719,7 +724,7 @@ async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
         let definition = test
             .deploy(
                 r#"<bpmn:startEvent id="S"/>
-                <bpmn:userTask id="A" camunda:assignee="${x}" camunda:candidateUsers="=[if nobody = null then &quot;ann&quot; else &quot;bob&quot;]">
+                <bpmn:userTask id="A" camunda:assignee="${x}" camunda:candidateUsers="=[if nobody = null then &quot;ann&quot; else &quot;bob&quot;]" camunda:candidateGroups="${groups},${groups}">
                 <bpmn:extensionElements><camunda:inputOutput>
                     <camunda:inputParameter name="in">=1 / 0</camunda:inputParameter>
                     <camunda:outputParameter name="out">=missing</camunda:outputParameter>
@@ -733,7 +738,9 @@ async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
                 <bpmn:sequenceFlow id="f4" sourceRef="G" targetRef="F"/>"#,
             )
             .await;
-        let instance = node.started(definition, one("x", VariableValue::Null)).await;
+        let mut variables = one("x", VariableValue::Null);
+        variables.extend(one("groups", VariableValue::List(Vec::new())));
+        let instance = node.started(definition, variables).await;
         let warnings = async || -> Vec<(String, String, String, Option<String>, bool)> {
             sqlx::query_as(
                 "SELECT w.element_id, source, name, expression, message IS NOT NULL
@@ -747,7 +754,7 @@ async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
             .expect("the warnings")
         };
         let row = |element: &str, source: &str, name: &str, expression: &str, message| {
-            let expression = Some(expression.to_owned());
+            let expression = Some(expression.to_owned()).filter(|text| !text.is_empty());
             (element.to_owned(), source.to_owned(), name.to_owned(), expression, message)
         };
         let mut expected = vec![
@@ -760,6 +767,8 @@ async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
                 r#"[if nobody = null then "ann" else "bob"]"#,
                 true,
             ),
+            // It has two expressions, so none of them is named.
+            row("A", "field_not_set", "candidate_groups", "", false),
         ];
         assert_eq!(warnings().await, expected);
         let task = test.tasks(instance).await["A"];
@@ -770,8 +779,256 @@ async fn the_history_keeps_warnings_and_fields_that_were_not_set() {
         assert_eq!(warnings().await, expected);
         assert_eq!(
             test.history(instance).await,
-            "completed: A=completed F=completed G=completed S=completed out=null x=null"
+            "completed: A=completed F=completed G=completed S=completed groups=[] out=null x=null"
         );
+    })
+    .await;
+}
+
+/// An element that the same command starts and cancels has no row that tells how it
+/// ended.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_element_that_starts_and_is_canceled_in_one_command_is_not_active() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let terminate = r#"<bpmn:endEvent id="T"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#;
+        let at_once = test
+            .deploy(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:userTask id="A"/>{terminate}
+                <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+                <bpmn:sequenceFlow id="f2" sourceRef="S" targetRef="T"/>"#
+            ))
+            .await;
+        let done = node.start(at_once, none()).await.expect("started");
+        assert!(done.ended);
+        assert_eq!(
+            test.history(done.instance).await,
+            "completed: A=canceled S=completed T=completed"
+        );
+
+        let later = test
+            .deploy(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:userTask id="A"/><bpmn:userTask id="B"/>
+                <bpmn:userTask id="C"/>{terminate}
+                <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+                <bpmn:sequenceFlow id="f2" sourceRef="S" targetRef="C"/>
+                <bpmn:sequenceFlow id="f3" sourceRef="A" targetRef="B"/>
+                <bpmn:sequenceFlow id="f4" sourceRef="A" targetRef="T"/>"#
+            ))
+            .await;
+        let instance = node.started(later, none()).await;
+        let task = test.tasks(instance).await["A"];
+        let done = node.commands.complete_user_task(task, none()).await;
+        assert!(done.expect("completed").ended);
+        assert_eq!(
+            test.history(instance).await,
+            "completed: A=completed B=canceled C=canceled S=completed T=completed"
+        );
+    })
+    .await;
+}
+
+/// Exclusive gateways one after another, each with a condition that has ten
+/// warnings.
+fn warning_gateways(count: usize) -> String {
+    let condition = ["1 / 0 = 1"; 10].join(" or ");
+    let gateways: String = (1..=count)
+        .map(|n| {
+            let next = if n == count { "E".to_owned() } else { format!("G{}", n + 1) };
+            format!(
+                r#"<bpmn:exclusiveGateway id="G{n}" default="f{n}"/>
+                <bpmn:sequenceFlow id="f{n}" sourceRef="G{n}" targetRef="{next}"/>
+                <bpmn:sequenceFlow id="g{n}" sourceRef="G{n}" targetRef="E">
+                <bpmn:conditionExpression>={condition}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>{gateways}
+        <bpmn:sequenceFlow id="f0" sourceRef="S" targetRef="G1"/>"#
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_command_stores_a_limited_number_of_warnings() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        // Exactly the limit, and one gateway more.
+        for (gateways, more) in [(100, 0), (101, 1), (150, 1)] {
+            let definition = test.deploy(&warning_gateways(gateways)).await;
+            let done = node.start(definition, none()).await.expect("started");
+            assert!(done.ended);
+            let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT element_id, source, name, expression, message
+                 FROM hist_warning WHERE process_instance_id = $1 ORDER BY id",
+            )
+            .bind(done.instance)
+            .fetch_all(&test.pool)
+            .await
+            .expect("the warnings");
+            assert_eq!(rows.len(), 1_000 + more, "{gateways} gateways");
+            assert!(rows[..1_000].iter().all(|row| row.1 == "condition"));
+            // The first one that was dropped says so.
+            if let Some(row) = rows.get(1_000) {
+                let [element, source, name, message] =
+                    ["G101", "more", "g101", "there are more warnings"].map(String::from);
+                assert_eq!(*row, (element, source, name, None, message));
+            }
+        }
+    })
+    .await;
+}
+
+/// Its commands have warnings when it starts, when `A` ends and when `B` ends it.
+const WARNS: &str = r#"<bpmn:startEvent id="S"/>
+    <bpmn:userTask id="A"><bpmn:extensionElements><camunda:inputOutput>
+        <camunda:inputParameter name="in">=1 / 0</camunda:inputParameter>
+        <camunda:outputParameter name="out">=1 / 0</camunda:outputParameter>
+    </camunda:inputOutput></bpmn:extensionElements></bpmn:userTask>
+    <bpmn:userTask id="B"><bpmn:extensionElements><camunda:inputOutput>
+        <camunda:outputParameter name="last">=1 / 0</camunda:outputParameter>
+    </camunda:inputOutput></bpmn:extensionElements></bpmn:userTask>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>"#;
+
+/// They are written by a statement of their own, after everything else.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_command_whose_warnings_cannot_be_written_changes_nothing() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test.deploy(WARNS).await;
+        let run = async |sql: &'static str| {
+            sqlx::raw_sql(sql).execute(&test.pool).await.expect("done");
+        };
+        run(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'refused'; END $$;",
+        )
+        .await;
+        let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON hist_warning
+             FOR EACH STATEMENT EXECUTE FUNCTION refuse()";
+        let allow = "DROP TRIGGER refuse ON hist_warning";
+        let failed = |result: Result<Completed>| {
+            assert!(
+                matches!(result, Err(CommandError::Runtime(_))),
+                "{result:?}"
+            );
+        };
+
+        run(refuse).await;
+        failed(node.start(definition, number("x", 1)).await);
+        assert_eq!((test.instances().await, test.history_rows().await), (0, 0));
+        run(allow).await;
+        let instance = node.started(definition, number("x", 1)).await;
+
+        for element in ["A", "B"] {
+            let state = async || {
+                (
+                    test.tasks(instance).await,
+                    test.history(instance).await,
+                    test.history_rows().await,
+                    test.variable(instance, "x").await,
+                )
+            };
+            let before = state().await;
+            let task = before.0[element];
+            run(refuse).await;
+            failed(node.commands.complete_user_task(task, number("x", 2)).await);
+            assert_eq!(state().await, before, "{element}");
+            run(allow).await;
+            let done = node.commands.complete_user_task(task, number("x", 2)).await;
+            assert_eq!(done.expect("completed").ended, element == "B");
+        }
+        assert_eq!(
+            test.history(instance).await,
+            "completed: A=completed B=completed S=completed last=null out=null x=2"
+        );
+    })
+    .await;
+}
+
+/// Both statements together take longer than the limit, and each alone does not.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_time_to_store_is_limited_for_each_statement() {
+    with_test(async |test| {
+        let options = |max_store| CommandOptions {
+            max_store,
+            ..patient()
+        };
+        let node = test.node(options(Duration::from_secs(4))).await;
+        let definition = test.deploy(WARNS).await;
+        let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$;
+             CREATE TRIGGER slow AFTER INSERT OR UPDATE ON process_instance
+                 FOR EACH STATEMENT EXECUTE FUNCTION slow();
+             CREATE TRIGGER slow AFTER INSERT ON hist_warning
+                 FOR EACH STATEMENT EXECUTE FUNCTION slow();";
+        sqlx::raw_sql(slow).execute(&test.pool).await.expect("slow");
+        let instance = node.started(definition, none()).await;
+        let task = test.tasks(instance).await["A"];
+        let done = node.commands.complete_user_task(task, none()).await;
+        assert!(!done.expect("completed").ended);
+
+        // The second statement has a limit, too.
+        sqlx::raw_sql("DROP TRIGGER slow ON process_instance")
+            .execute(&test.pool)
+            .await
+            .expect("dropped");
+        let node = test.node(options(Duration::from_secs(1))).await;
+        let late = node.start(definition, none()).await;
+        assert!(matches!(late, Err(CommandError::Timeout)), "{late:?}");
+        let task = test.tasks(instance).await["B"];
+        let late = node.commands.complete_user_task(task, none()).await;
+        assert!(matches!(late, Err(CommandError::Timeout)), "{late:?}");
+        assert_eq!(test.instances().await, 1);
+        node.check_free(test.deploy(TWO_KINDS).await).await;
+    })
+    .await;
+}
+
+/// The node still has it in its cache. No error has a value of the start.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_start_of_a_definition_that_is_gone_is_an_error_without_values() {
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let short = test.deploy(&warning_gateways(1)).await;
+        let waits = test.deploy(TWO_KINDS).await;
+        node.start(short, none()).await.expect("started");
+        let instance = node.started(waits, none()).await;
+        node.commands.cancel(instance).await.expect("canceled");
+        sqlx::query("DELETE FROM process_definition")
+            .execute(&test.pool)
+            .await
+            .expect("deleted");
+        let before = test.history_rows().await;
+        let start = || Start {
+            variables: none(),
+            business_key: Some("private".into()),
+            start_user: Some("private".into()),
+        };
+        let gone = node.commands.start(short, start()).await;
+        assert!(
+            matches!(
+                gone,
+                Err(CommandError::Runtime(RuntimeError::Store(
+                    StoreError::RowsMissing(_)
+                )))
+            ),
+            "{gone:?}"
+        );
+        // The foreign key of the instance is checked first.
+        let gone = node.commands.start(waits, start()).await;
+        let Err(CommandError::Runtime(RuntimeError::Store(StoreError::Db(error)))) = &gone else {
+            panic!("{gone:?}");
+        };
+        assert!(!format!("{error:?}").contains("private"), "{error:?}");
+        assert_eq!(test.instances().await, 0);
+        assert_eq!(test.history_rows().await, before);
     })
     .await;
 }
@@ -1719,22 +1976,88 @@ async fn cutting(listener: TcpListener, cut: Arc<Mutex<Option<Cut>>>) {
     }
 }
 
+/// The configuration of a node whose connections can be cut.
+async fn through_proxy(test: &Test) -> (StoreConfig, Arc<Mutex<Option<Cut>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let cut = Arc::new(Mutex::new(None));
+    let proxy = tokio::spawn(cutting(listener, cut.clone()));
+    let target = PgConnectOptions::from_str(&database_url()).expect("a database URL");
+    let direct = format!("{}:{}", target.get_host(), target.get_port());
+    let config = StoreConfig {
+        database_url: database_url().replace(&direct, &format!("127.0.0.1:{port}")),
+        ..test.config.clone()
+    };
+    assert_ne!(config.database_url, database_url(), "the URL needs a port");
+    (config, cut, proxy)
+}
+
+/// The statement with the final variables and the one with the warnings are in the
+/// same transaction, also for an instance that starts and ends at once.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_lost_commit_stores_all_of_the_end_or_nothing() {
+    with_test(async |test| {
+        let (config, cut, proxy) = through_proxy(&test).await;
+        let short = test.deploy(&warning_gateways(1)).await;
+        let waits = test.deploy(WARNS).await;
+        let starter = test.node(patient()).await;
+        for (text, passes, unknown, stored) in [
+            ("INSERT INTO hist_warning", false, false, false),
+            ("INSERT INTO hist_warning", true, false, false),
+            ("COMMIT", false, true, false),
+            ("COMMIT", true, true, true),
+        ] {
+            let instance = starter.started(waits, number("x", 1)).await;
+            let task = test.tasks(instance).await["A"];
+            let done = starter.commands.complete_user_task(task, none()).await;
+            done.expect("completed");
+            let task = test.tasks(instance).await["B"];
+            for is_start in [true, false] {
+                let case = format!("{text} {passes}, start: {is_start}");
+                // The texts of statements are only sent on a new connection.
+                let node = test
+                    .node_with(config.clone(), ExprOptions::default(), patient())
+                    .await;
+                let before = test.history_rows().await;
+                *cut.lock().expect("the cut") = Some(Cut { text, passes });
+                let result = if is_start {
+                    node.start(short, number("x", 1)).await
+                } else {
+                    node.commands.complete_user_task(task, none()).await
+                };
+                assert!(cut.lock().expect("the cut").is_none(), "{case}: no cut");
+                assert_eq!(
+                    matches!(result, Err(CommandError::UnknownResult)),
+                    unknown,
+                    "{case}: {result:?}"
+                );
+                assert!(result.is_err(), "{case}");
+                if !is_start && !stored {
+                    test.until_free(instance).await;
+                }
+                // The instance, three elements, a variable and ten warnings, or three
+                // variables and one warning.
+                let rows = if is_start { 15 } else { 4 };
+                let written = test.history_rows().await - before;
+                assert_eq!(written, rows * i64::from(stored), "{case}");
+                node.pool.close().await;
+            }
+            let state = if stored { "completed:" } else { "active" };
+            let history = test.history(instance).await;
+            assert!(history.starts_with(state), "{text} {passes}: {history}");
+        }
+        proxy.abort();
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn a_lost_connection_loses_nothing_else() {
     let (log, _guard) = Log::new();
     with_test(async |test| {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-        let port = listener.local_addr().expect("an address").port();
-        let cut = Arc::new(Mutex::new(None));
-        let proxy = tokio::spawn(cutting(listener, cut.clone()));
-        let target = PgConnectOptions::from_str(&database_url()).expect("a database URL");
-        let direct = format!("{}:{}", target.get_host(), target.get_port());
-        let config = StoreConfig {
-            database_url: database_url().replace(&direct, &format!("127.0.0.1:{port}")),
-            ..test.config.clone()
-        };
-        assert_ne!(config.database_url, database_url(), "the URL needs a port");
+        let (config, cut, proxy) = through_proxy(&test).await;
         let definition = test.deploy(TWO_KINDS).await;
         let starter = test.node(patient()).await;
 

@@ -602,11 +602,13 @@ pub async fn store(
     outcome: &Outcome,
 ) -> Result<(), RuntimeError> {
     let sizes = Sizes::new(definition.process(), outcome);
-    store_sized(transaction, definition_id, definition, outcome, sizes).await
+    store_rows(transaction, definition_id, definition, outcome, sizes).await?;
+    store_warnings(transaction, definition, outcome).await
 }
 
-/// As [`store`], with the [`Sizes`] of the outcome.
-pub(super) async fn store_sized(
+/// The first part of [`store`], with the [`Sizes`] of the outcome: everything but
+/// the warnings, in one statement.
+pub(super) async fn store_rows(
     transaction: &mut PgTransaction<'_>,
     definition_id: Uuid,
     definition: &Definition,
@@ -617,7 +619,6 @@ pub(super) async fn store_sized(
     let process = definition.process();
     let unexpected = || RuntimeError::UnexpectedChange(instance);
     let steps = history::steps(process, &outcome.history).ok_or_else(unexpected)?;
-    let warnings = history::warnings(process, &outcome.history).ok_or_else(unexpected)?;
     match (&outcome.end, &outcome.changes.instance) {
         (Some(end), row) if end.started.is_some() == row.is_none() => {
             let end = ended_rows(definition_id, process, outcome, end, steps);
@@ -631,6 +632,18 @@ pub(super) async fn store_sized(
         }
         _ => return Err(unexpected()),
     }
+    Ok(())
+}
+
+/// The second part of [`store`]: one more statement if there are warnings.
+pub(super) async fn store_warnings(
+    transaction: &mut PgTransaction<'_>,
+    definition: &Definition,
+    outcome: &Outcome,
+) -> Result<(), RuntimeError> {
+    let instance = outcome.state.id;
+    let warnings = history::warnings(definition.process(), &outcome.history)
+        .ok_or(RuntimeError::UnexpectedChange(instance))?;
     Ok(rows::write_warnings(transaction, instance, outcome.at, &warnings).await?)
 }
 

@@ -78,8 +78,8 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
 | `job` | new `compiled_format`, `lost_leases` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
-| `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` in place of the one on `root_instance_id` |
-| `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition |
+| `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
+| `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
 
 - **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so they keep the defaults until feature 12 has measured longer ones. `lock_expires_at` gets no index, so changing a lock stays cheap.
 - Each list of the API has an index for the filters that it offers, and for no others.
@@ -266,7 +266,7 @@ Start, complete both kinds of tasks, cancel.
 - compiling a deployment and loading a definition count in the computing slots
 
 Done in #112. `Engine::commands` starts, completes and cancels; the server has no endpoint and no settings for it yet. For later features:
-- Feature 7 writes the history in the statement of `store_sized` (`write_statement` in `agata-store-pg`), and counts it in `Sizes::written`.
+- Feature 7 writes the history in the statement of `store_rows` (`write_statement` in `agata-store-pg`), and counts it in `Sizes::written`.
 - Feature 8 counts the variables of a request in the limit for requests.
 - Feature 9 locks the external task in `Node::prepare`, right after the instance, and checks its worker. Until then, `complete_external_task` checks nobody. Feature 10 does the same for a job, and gives `ContinueAsync` a method.
 - `CommandError::Busy`, `NotCompiled` and `TooLargeForNode` put a job back without an attempt.
@@ -311,8 +311,10 @@ One completion alone: connection 0.01 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.3 t
 Done in #113. The decisions of the implementation are notes in ADR-0070 and ADR-0064. For later features:
 - Features 8 and 11: a missing row and an element that stays `active` in an instance that has ended are possible, so the end of the instance decides. The names of elements are not stored; they are in the definition.
 - Feature 10: an async boundary has no entry. An instance that was canceled there shows where it was only by its last element that has ended.
-- M6: `hist_element_instance` has no index on `root_instance_id`. Setting `removal_time` for a tree starts with its instances in `hist_process_instance`.
-- **What a `Cancel` writes:** one row for each variable of the instance, copied by PostgreSQL, and one update for each element that waits. The limits of the commands before it apply: 10,000 waiting paths, and the size of the variables. `Cancel` itself has no limit but `statement_timeout`, and stayed far below it with the largest instance that these limits allow.
+- M6: `hist_element_instance`, `hist_variable` and `hist_warning` have no index on `root_instance_id`. Setting `removal_time` for a tree starts with its instances in `hist_process_instance`.
+- M6: `CREATE TABLE ... PARTITION OF` takes an `ACCESS EXCLUSIVE` lock on the partitioned table and on its `_open` partition, so it needs a short `lock_timeout` and repetition. The `_open` partitions need autovacuum settings of their own.
+- VAR-5: `hist_variable` needs an `encrypted` flag, too.
+- **What a `Cancel` writes:** the end of the instance, one row for each variable of the instance scope, copied by PostgreSQL, and one update for each element that waits.
 
 **Measured** like the shapes of feature 6, on the same kind of machine: eight runs of each version in turns, 10 s for each number, 32 callers, mean (lowest to highest):
 
