@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Runs the same processes in Camunda 7.24.0 and in Agata and compares the results
+# (docs/migration-from-camunda-7.md). Not part of the normal tests or of CI.
+#
+#   AGATA_TEST_DATABASE_URL  a PostgreSQL database that is only for tests
+#   AGATA_COMPARE_IMAGE      an image with Camunda 7.24.0 that serves /engine-rest on
+#                            port 8080. There is no default: Camunda no longer
+#                            publishes one.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+: "${AGATA_TEST_DATABASE_URL:?set it to a PostgreSQL database that is only for tests (CONTRIBUTING.md)}"
+: "${AGATA_COMPARE_IMAGE:?set it to an image with Camunda 7.24.0 (docs/migration-from-camunda-7.md)}"
+
+dir=$(mktemp -d)
+pulled=
+# Removes only what this run has started or pulled.
+clean_up() {
+    trap - EXIT INT TERM
+    if [ -s "$dir/container" ]; then
+        docker rm --force "$(cat "$dir/container")" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$pulled" ]; then
+        docker image rm "$AGATA_COMPARE_IMAGE" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$dir"
+}
+trap clean_up EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Before Camunda starts, so that both do not need memory at the same time.
+cargo test --locked -p agata-server --test compare_camunda --no-run
+
+if ! docker image inspect "$AGATA_COMPARE_IMAGE" >/dev/null 2>&1; then
+    pulled=1
+    docker pull --quiet "$AGATA_COMPARE_IMAGE"
+fi
+docker run --detach --rm --cidfile "$dir/container" --name "agata-compare-camunda-$$" \
+    --memory 1g --publish 127.0.0.1::8080 --env JAVA_OPTS=-Xmx512m \
+    "$AGATA_COMPARE_IMAGE" >/dev/null
+container=$(cat "$dir/container")
+address=$(docker port "$container" 8080/tcp) || {
+    echo "error: the container has ended at once" >&2
+    exit 1
+}
+
+echo "Waiting for Camunda 7 at $address"
+SECONDS=0
+until curl --silent --fail --max-time 5 --output /dev/null "http://$address/engine-rest/version"; do
+    if [ "$SECONDS" -gt 900 ] || ! docker inspect "$container" >/dev/null 2>&1; then
+        echo "error: Camunda 7 does not answer" >&2
+        exit 1
+    fi
+    sleep 1
+done
+
+AGATA_COMPARE_CAMUNDA=$address cargo test --locked -p agata-server --test compare_camunda -- \
+    --ignored --exact --nocapture camunda_and_agata

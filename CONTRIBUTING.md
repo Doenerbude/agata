@@ -71,6 +71,12 @@ scripts/test-pg.sh             # all of them
 scripts/test-pg.sh migration   # only tests with this in their name
 ```
 
+**Comparison with Camunda 7:** `scripts/compare-camunda.sh` runs the cases in `crates/agata-server/tests/compare/cases.rs` in both engines, see [the migration guide](docs/migration-from-camunda-7.md#how-the-list-is-checked). It is not part of CI. A deliberate difference needs an entry in `expected.rs` and a section in the guide. Without Camunda 7, this runs all cases in Agata and shows the results:
+
+```sh
+cargo test -p agata-server --test compare_camunda -- --ignored --nocapture agata_alone
+```
+
 If `dev` moved in the meantime, run `git fetch && git merge origin/dev` on your branch and push again.
 
 ### A release: `dev` → `main`

@@ -6,6 +6,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 
 - **`TCK_UPDATE=1` ends in a failed assertion** although it has rewritten `tck-expected-failures.txt`. Run the TCK test again without the variable to see the real result.
 - **`cargo` is not found in Git Bash on Windows:** `export PATH="$HOME/.cargo/bin:$PATH"`.
+- **The image `camunda/camunda-bpm-platform` is gone from Docker Hub** (404 for the whole repository, December 2026, after the end of the Community Edition). The source is still at the tag `7.24.0` of the archived GitHub repository (#125).
 
 ## PostgreSQL
 
