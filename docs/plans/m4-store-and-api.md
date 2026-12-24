@@ -326,6 +326,7 @@ Done in #113. The decisions of the implementation are notes in ADR-0070 and ADR-
 
 - Inside PostgreSQL, adding an element and ending one take about 0.06 ms each, as much as a row of `element_instance`.
 - Writing directly to the open partitions instead of the partitioned tables gave no clear gain in five runs, so the statements name the tables.
+- The numbers are from before the index for elements that have not ended. Four runs of each version in turns showed no clear change with it (write step 1.10 and 1.11 ms).
 
 ### Feature 8: HTTP basis (ADR-0068, ADR-0069)
 Deploy, start, cancel, complete a user task, one instance with its variables.
