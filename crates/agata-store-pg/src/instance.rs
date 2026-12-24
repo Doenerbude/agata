@@ -591,7 +591,8 @@ impl Shape {
 /// # Errors
 ///
 /// Besides those of the database, [`StoreError::RowsMissing`] if a row to change
-/// or delete does not exist, or the definition of a new instance. The caller must roll back then.
+/// or delete does not exist, or the definition of a new instance. The caller must
+/// roll back then.
 pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<usize, StoreError> {
     write_as(connection, write, Shape::of(write)).await
 }
