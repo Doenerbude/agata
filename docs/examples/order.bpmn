@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="order-model" targetNamespace="http://example.com/order">
+  <bpmn:process id="order" isExecutable="true">
+    <bpmn:startEvent id="Ordered"/>
+    <bpmn:sequenceFlow id="ToCheck" sourceRef="Ordered" targetRef="Large"/>
+    <bpmn:exclusiveGateway id="Large" default="Small"/>
+    <bpmn:sequenceFlow id="Big" sourceRef="Large" targetRef="Approve">
+      <bpmn:conditionExpression>=amount &gt; 1000</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="Small" sourceRef="Large" targetRef="Done"/>
+    <bpmn:userTask id="Approve" name="Approve the order"/>
+    <bpmn:sequenceFlow id="Approved" sourceRef="Approve" targetRef="Done"/>
+    <bpmn:endEvent id="Done"/>
+  </bpmn:process>
+</bpmn:definitions>

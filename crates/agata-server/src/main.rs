@@ -1,23 +1,22 @@
-mod api;
 mod cli;
-mod config;
 
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
+use agata_server::config::Config;
+use agata_server::http::limits::Limits;
+use agata_server::{api, http};
 use anyhow::Context;
 use axum::Router;
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-
-use config::Config;
 
 #[derive(Parser)]
 #[command(name = "agata", version, about = "Agata – BPMN/DMN workflow engine")]
@@ -118,33 +117,42 @@ async fn migrate(cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long requests and commands may take after the signal. Docker and Kubernetes
+/// kill a process after 10 s and 30 s, unless they are told otherwise.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(25);
+
 async fn serve(cfg: Config) -> anyhow::Result<()> {
+    // Before anything else happens: nobody must reach the server by mistake.
+    let access = cfg.access()?;
+    if access.is_open {
+        tracing::warn!(
+            addr = %cfg.bind,
+            "there is no sign-in yet, and other computers can reach this address: everybody who does can deploy, start and cancel processes"
+        );
+    }
     let engine = agata_engine::Engine::start(cfg.engine())
         .await
         .context("starting engine")?;
-
-    let app = api::router(engine.clone())
-        .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive()); // TODO(M7): restrict once auth lands
-
+    let limits = Arc::new(Limits::default());
+    // Clients cause most errors, so only the engine logs its own.
+    let trace = TraceLayer::new_for_http().on_failure(());
+    let app = api::router(engine.clone(), access.allowed, limits.clone()).layer(trace);
     let listener = TcpListener::bind(cfg.bind)
         .await
         .with_context(|| format!("binding {}", cfg.bind))?;
-    tracing::info!(addr = %cfg.bind, "agata listening");
+    let addr = listener.local_addr().context("the own address")?;
+    tracing::info!(%addr, "agata listening");
     serve_until(
         shutdown_signal(),
         listener,
         app,
+        limits,
         async move { engine.shutdown().await },
         SHUTDOWN_LIMIT,
     )
-    .await?;
+    .await;
     Ok(())
 }
-
-/// How long requests and commands may take after the signal. Docker and Kubernetes
-/// kill a process after 10 s and 30 s, unless they are told otherwise.
-const SHUTDOWN_LIMIT: Duration = Duration::from_secs(25);
 
 /// Serves until `signal`. Then `finish` runs while the requests end, because they
 /// can wait for the commands that it stops.
@@ -152,25 +160,24 @@ async fn serve_until(
     signal: impl Future<Output = ()>,
     listener: TcpListener,
     app: Router,
+    limits: Arc<Limits>,
     finish: impl Future<Output = ()>,
     limit: Duration,
-) -> std::io::Result<()> {
+) {
     let (stop, stopped) = oneshot::channel::<()>();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+    let mut server = pin!(http::serve(listener, app, limits, async {
         let _ = stopped.await;
-    });
-    let mut server = pin!(server.into_future());
+    }));
     tokio::select! {
-        ended = &mut server => return ended,
+        () = &mut server => return,
         () = signal => {}
     }
     let _ = stop.send(());
-    match timeout(limit, async { tokio::join!(server, finish) }).await {
-        Ok((ended, ())) => ended,
-        Err(_) => {
-            tracing::warn!("requests or commands were still running at the end");
-            Ok(())
-        }
+    if timeout(limit, async { tokio::join!(server, finish) })
+        .await
+        .is_err()
+    {
+        tracing::warn!("requests or commands were still running at the end");
     }
 }
 
@@ -216,7 +223,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
 
-    use super::serve_until;
+    use super::{Limits, serve_until};
 
     /// Only a mistake takes this long.
     const PATIENT: Duration = Duration::from_secs(60);
@@ -248,9 +255,16 @@ mod tests {
         };
         let signal = async move { asked.notified().await };
         let app = Router::new().route("/", handler);
-        let served = serve_until(signal, listener, app, finish, limit);
+        let served = serve_until(
+            signal,
+            listener,
+            app,
+            Arc::new(Limits::default()),
+            finish,
+            limit,
+        );
         let served = tokio::time::timeout(PATIENT, served).await;
-        served.expect("it ends").expect("no error");
+        served.expect("it ends");
         if finishes {
             client.await.expect("no panic")
         } else {

@@ -23,6 +23,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::definitions::MAX_DEFINITION_MEMORY;
+use super::guard::Guard;
 use super::slots::ComputingSlots;
 use crate::Clock;
 use crate::core::{DecodeError, Definition, DefinitionError, EncodeError, MAX_STORED_LEN};
@@ -49,6 +50,9 @@ pub struct DeploymentOptions {
     /// Length of the names of the deployment and its files in bytes; 255 by
     /// default.
     pub max_name_len: usize,
+    /// Executable processes of all files together; 1,000 by default. The result names
+    /// each of them.
+    pub max_processes: usize,
     /// Errors and warnings of all files together; 200 by default. Errors are kept
     /// before warnings, and `too-many-diagnostics` says that some are missing.
     pub max_diagnostics: usize,
@@ -76,6 +80,7 @@ impl Default for DeploymentOptions {
             max_files: 100,
             max_total_size: 16 * 1024 * 1024,
             max_name_len: 255,
+            max_processes: 1_000,
             max_diagnostics: 200,
             max_stored_size: MAX_STORED_LEN,
             max_waiting: 4,
@@ -147,6 +152,8 @@ pub enum DeployError {
     TooManyFiles { max: usize },
     #[error("the files of the deployment have more than {max} bytes together")]
     TooLarge { max: usize },
+    #[error("the deployment has more than {max} executable processes")]
+    TooManyProcesses { max: usize },
     /// Counted from 1.
     #[error("the name of file {number} cannot be used: {error}")]
     FileName {
@@ -206,6 +213,8 @@ pub struct Deployments {
     places: Arc<Semaphore>,
     turn: Arc<Semaphore>,
     slots: ComputingSlots,
+    /// Only held: [`run`](Self::run) owns a clone of all this.
+    _guard: Option<Guard>,
 }
 
 impl Deployments {
@@ -218,6 +227,17 @@ impl Deployments {
             options: Arc::new(options),
             turn: Arc::new(Semaphore::new(1)),
             slots: ComputingSlots::default(),
+            _guard: None,
+        }
+    }
+
+    /// The same queue. What is deployed through the result keeps `guard` until its
+    /// files are not needed any more, also if the caller has given up.
+    #[must_use]
+    pub fn with_guard(&self, guard: Guard) -> Self {
+        Self {
+            _guard: Some(guard),
+            ..self.clone()
         }
     }
 
@@ -226,6 +246,10 @@ impl Deployments {
     pub fn with_slots(mut self, slots: ComputingSlots) -> Self {
         self.slots = slots;
         self
+    }
+
+    pub fn options(&self) -> &DeploymentOptions {
+        &self.options
     }
 
     /// Checks and stores all files, or nothing. Every process that is executable
@@ -474,6 +498,7 @@ fn prepare(
         options,
         budget: CompileBudget::new(&options.expressions),
         keys: HashMap::new(),
+        processes_left: options.max_processes,
         definitions: Vec::new(),
         stored_left: options.max_stored_size,
         reports: Reports::new(options.max_diagnostics),
@@ -594,6 +619,8 @@ struct Batch<'o> {
     budget: CompileBudget,
     /// The file and line of each process.
     keys: HashMap<String, (usize, u32)>,
+    /// How many there may still be.
+    processes_left: usize,
     definitions: Vec<PreparedDefinition>,
     /// How many bytes the stored forms may still have together.
     stored_left: usize,
@@ -616,6 +643,10 @@ impl Batch<'_> {
                     processes,
                     warnings: mut diagnostics,
                 } = parsed;
+                let left = self.processes_left.checked_sub(processes.len());
+                self.processes_left = left.ok_or(DeployError::TooManyProcesses {
+                    max: self.options.max_processes,
+                })?;
                 let options = &self.options.expressions;
                 let (tables, found) = compile_within(&processes, options, &mut self.budget);
                 diagnostics.extend(found);

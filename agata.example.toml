@@ -3,5 +3,16 @@ database_url = "postgres://agata:agata@localhost:5432/agata"
 schema = "agata"
 max_connections = 20
 auto_migrate = true
-bind = "0.0.0.0:8080"
 log_format = "pretty"   # or "json"
+
+# There is no sign-in yet: everybody who reaches the server can deploy, start and cancel
+# processes, and read all variables. So it listens only for programs on this computer. A
+# reverse proxy or a tunnel (nginx, ngrok, ssh -R) on this computer opens it for everybody
+# who reaches the proxy, and the server cannot notice that: the proxy has to check who asks.
+bind = "127.0.0.1:8080"
+# Needed for every other address. Only for networks in which you trust everybody.
+allow_unauthenticated = false
+# Names of this server in URLs, besides localhost and addresses, such as "agata.internal".
+allowed_hosts = []
+# Other websites that can use the API from a browser, such as "https://app.example.com".
+allowed_origins = []

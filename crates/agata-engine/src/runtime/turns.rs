@@ -67,6 +67,11 @@ impl Turns {
         })
     }
 
+    /// Whether a command waits for any instance.
+    pub(super) fn is_anybody_waiting(&self) -> bool {
+        !self.lock().is_empty()
+    }
+
     /// Whether a command has to give back the instance that it has just locked,
     /// because others have waited longer. `is_first` says that it has its turn.
     pub(super) fn goes_after_others(&self, instance: Uuid, is_first: bool) -> bool {
@@ -144,11 +149,13 @@ mod tests {
     fn one_is_first_and_a_cancel_goes_before_it() {
         let turns = Arc::new(Turns::default());
         assert!(!turns.goes_after_others(ID, false), "nobody waits");
+        assert!(!turns.is_anybody_waiting());
         let mut first = turns.join(ID, false).expect("a place");
         let mut second = turns.join(ID, false).expect("a place");
         assert!(is_first(&mut first));
         assert!(is_first(&mut first), "it stays the first one");
         assert!(!is_first(&mut second));
+        assert!(turns.is_anybody_waiting());
         assert!(turns.goes_after_others(ID, false));
         assert!(!turns.goes_after_others(ID, true));
         assert!(!turns.goes_after_others(Uuid::from_u128(2), false));

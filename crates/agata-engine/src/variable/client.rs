@@ -148,6 +148,34 @@ impl ReadBudget {
     }
 }
 
+/// The most memory that [`read_variables`] takes for this text at once, its result
+/// included. It only looks at the text once, so the caller can make room before
+/// anything is built. The factors are measured (`tests/reading_memory.rs`).
+pub fn reading_memory(json: &str) -> usize {
+    /// Even for the smallest ones.
+    const BASE: usize = 2_048;
+
+    let (mut parts, mut in_text, mut is_escaped) = (BASE, false, false);
+    for byte in json.bytes() {
+        if is_escaped {
+            is_escaped = false;
+        } else if byte == b'"' {
+            in_text = !in_text;
+        } else if in_text {
+            is_escaped = byte == b'\\';
+        } else {
+            parts = parts.saturating_add(match byte {
+                // Another value of a list, a list or object, and an entry.
+                b',' => 128,
+                b'[' | b'{' => 170,
+                b':' => 250,
+                _ => 0,
+            });
+        }
+    }
+    parts.saturating_add(json.len().saturating_mul(2))
+}
+
 /// Reads `{"name": {"type": …, "value": …}}`. Without `type`, a number is
 /// converted without rounding and a text stays a text. `converted` is accepted,
 /// so that a client can send back what it got, and has no effect. A `decimal` is

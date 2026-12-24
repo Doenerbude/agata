@@ -27,12 +27,13 @@
 //! its own for everything else, but not for 6.
 //!
 //! An attempt runs in a task of its own, so a caller that gives up stops only
-//! waiting.
+//! waiting. The attempt keeps the [`Guard`] of its command until it has ended.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem::{Discriminant, discriminant};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -48,6 +49,7 @@ use uuid::Uuid;
 
 use super::budget::{Budget, Room, SMALL};
 use super::definitions::{Definitions, LoadError};
+use super::guard::Guard;
 use super::history;
 use super::instance::{
     LockedInstance, RuntimeError, Sizes, ToCancel, end_without_definition, load, load_to_cancel,
@@ -305,7 +307,10 @@ pub struct Waited {
 
 /// Runs commands of this node. Cheap to clone; all clones share the limits.
 #[derive(Clone)]
-pub struct Commands(Arc<Node>);
+pub struct Commands {
+    node: Arc<Node>,
+    guard: Option<Guard>,
+}
 
 struct Node {
     pool: Pool,
@@ -361,6 +366,20 @@ enum Work {
         variables: BTreeMap<String, Variable>,
     },
     Cancel(Uuid),
+}
+
+/// A command with what its caller wants to keep as long as anything uses it.
+struct Guarded {
+    work: Work,
+    _guard: Option<Guard>,
+}
+
+impl Deref for Guarded {
+    type Target = Work;
+
+    fn deref(&self) -> &Work {
+        &self.work
+    }
 }
 
 impl Work {
@@ -509,7 +528,7 @@ impl Commands {
         if options.memory < SMALL {
             return Err(CommandOptionsError::Memory { least: SMALL });
         }
-        Ok(Self(Arc::new(Node {
+        let node = Arc::new(Node {
             pool,
             definitions,
             clock,
@@ -527,7 +546,26 @@ impl Commands {
             logged: Logged::again_after(LOG_AGAIN),
             waited: Default::default(),
             options,
-        })))
+        });
+        Ok(Self { node, guard: None })
+    }
+
+    /// The same commands. Those that are run through the result keep `guard` until
+    /// nothing uses their variables any more, also if their caller has given up.
+    #[must_use]
+    pub fn with_guard(&self, guard: Guard) -> Self {
+        Self {
+            node: self.node.clone(),
+            guard: Some(guard),
+        }
+    }
+
+    async fn run(&self, work: Work) -> Result<Completed, CommandError> {
+        let guarded = Guarded {
+            work,
+            _guard: self.guard.clone(),
+        };
+        self.node.clone().run(Arc::new(guarded)).await
     }
 
     /// Starts an instance of a definition, with an ID that nobody can choose.
@@ -536,7 +574,7 @@ impl Commands {
     ///
     /// A [`CommandError`].
     pub async fn start(&self, definition: Uuid, start: Start) -> Result<Completed, CommandError> {
-        self.0.clone().run(Work::Start { definition, start }).await
+        self.run(Work::Start { definition, start }).await
     }
 
     /// Completes an external task. Nothing checks yet who has locked it: that comes
@@ -556,7 +594,7 @@ impl Commands {
             variables,
             local_variables,
         };
-        self.0.clone().run(work).await
+        self.run(work).await
     }
 
     /// Completes a user task.
@@ -573,7 +611,7 @@ impl Commands {
             id: task,
             variables,
         };
-        self.0.clone().run(work).await
+        self.run(work).await
     }
 
     /// Ends an instance at once. This needs no room for variables, and works with
@@ -583,23 +621,28 @@ impl Commands {
     ///
     /// A [`CommandError`].
     pub async fn cancel(&self, instance: Uuid) -> Result<Completed, CommandError> {
-        self.0.clone().run(Work::Cancel(instance)).await
+        self.run(Work::Cancel(instance)).await
     }
 
     /// Stops commands that wait, and waits for those that run. Later ones are
     /// [`CommandError::ShuttingDown`].
     pub async fn shutdown(&self) {
-        self.0.closing.send_replace(true);
+        self.node.closing.send_replace(true);
         // Whoever waits for a place gives up now, so this gets all of them as soon
         // as the running commands have ended.
-        let all = self.0.places.acquire_many(self.0.all_places).await;
-        let cancels = self.0.cancel_places.acquire_many(CANCELS_AT_ONCE).await;
+        let all = self.node.places.acquire_many(self.node.all_places).await;
+        let cancels = self.node.cancel_places.acquire_many(CANCELS_AT_ONCE).await;
         drop((all, cancels));
+    }
+
+    /// How many connections commands use at most, besides a `Cancel`.
+    pub fn database_slots(&self) -> u32 {
+        self.node.all_places
     }
 
     #[doc(hidden)]
     pub fn waited(&self) -> Waited {
-        let [database, computing] = &self.0.waited;
+        let [database, computing] = &self.node.waited;
         let time = |waited: &AtomicU64| Duration::from_nanos(waited.load(Ordering::Relaxed));
         Waited {
             database_slots: time(database),
@@ -615,13 +658,12 @@ fn most_to_write(memory: usize) -> usize {
 }
 
 impl Node {
-    async fn run(self: Arc<Self>, work: Work) -> Result<Completed, CommandError> {
+    async fn run(self: Arc<Self>, work: Arc<Guarded>) -> Result<Completed, CommandError> {
         let deadline = Instant::now() + self.options.max_wait;
         let _command = self.enter(work.is_cancel())?;
-        let work = Arc::new(work);
         let mut turn: Option<Turn> = None;
         let mut needs = Needs::Cached;
-        match &*work {
+        match &work.work {
             Work::Cancel(instance) => turn = Some(self.join(*instance, true)?),
             Work::Start { definition, .. } if self.definitions.cached(*definition).is_none() => {
                 needs = Needs::Definition(*definition);
@@ -831,7 +873,7 @@ impl Node {
     /// after which it runs again is none.
     async fn logged_attempt(
         self: Arc<Self>,
-        work: Arc<Work>,
+        work: Arc<Guarded>,
         known: Option<Known>,
         has_turn: bool,
         held: Held,
@@ -851,7 +893,7 @@ impl Node {
     /// ends.
     async fn attempt(
         &self,
-        work: &Arc<Work>,
+        work: &Arc<Guarded>,
         known: Option<Known>,
         has_turn: bool,
         mut held: Held,
@@ -885,7 +927,7 @@ impl Node {
     async fn attempt_on(
         &self,
         connection: &mut PgConnection,
-        (work, target): (&Arc<Work>, Target),
+        (work, target): (&Arc<Guarded>, Target),
         known: Option<Known>,
         has_turn: bool,
         held: &mut Held,
@@ -946,6 +988,16 @@ impl Node {
         has_turn: bool,
         held: &mut Held,
     ) -> Result<Result<Ready, Step>, CommandError> {
+        if !has_turn && self.turns.is_anybody_waiting() {
+            // Locking would only disturb those that wait for the same instance.
+            match rows::find(transaction, target).await? {
+                Some(instance) if self.turns.goes_after_others(instance, false) => {
+                    return Ok(Err(Step::Locked(instance)));
+                }
+                Some(_) => {}
+                None => return Err(work.not_found()),
+            }
+        }
         let Some(instance) = lock_target(transaction, target).await? else {
             return match rows::find(transaction, target).await? {
                 Some(instance) => Ok(Err(Step::Locked(instance))),
@@ -994,7 +1046,7 @@ impl Node {
     async fn change(
         &self,
         transaction: &mut PgTransaction<'_>,
-        work: &Arc<Work>,
+        work: &Arc<Guarded>,
         ready: Ready,
         held: &mut Held,
     ) -> Result<Result<Completed, usize>, CommandError> {
@@ -1037,7 +1089,7 @@ impl Node {
     /// connection only to write.
     async fn start_now(
         &self,
-        work: &Arc<Work>,
+        work: &Arc<Guarded>,
         known: Option<Known>,
         held: &mut Held,
     ) -> Result<Step, CommandError> {
@@ -1064,7 +1116,7 @@ impl Node {
         &self,
         definition: &Arc<Definition>,
         loaded: Loaded,
-        work: &Arc<Work>,
+        work: &Arc<Guarded>,
         before: usize,
     ) -> Result<(Outcome, Sizes), CommandError> {
         let definition = definition.clone();
