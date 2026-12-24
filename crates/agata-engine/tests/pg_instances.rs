@@ -18,8 +18,8 @@ use agata_engine::runtime::{
 };
 use agata_engine::variable::{MAX_STORED_DEPTH, Variable, VariableValue};
 use agata_store_pg::{
-    Pool, StoreConfig, StoreError, connect,
-    instance::{DELETE, WRITE},
+    Pool, StoreConfig, StoreError, begin, connect,
+    instance::{self, DELETE, Shape, Write, write, write_all_parts},
     migrate,
 };
 use common::{INSTANCE, OnceClock, definition, flows, run, run_with};
@@ -972,6 +972,237 @@ async fn a_row_that_is_missing_is_an_error() {
     .await;
 }
 
+// ---- The shapes of the statement that writes ----
+
+const AT: jiff::Timestamp = jiff::Timestamp::UNIX_EPOCH;
+
+/// Rows in the lists that `lists` names, by the bits from the right: elements,
+/// external tasks, user tasks and variables, each new, changed (not for tasks) and
+/// deleted. The rows to change and delete are those of `lists = NEW_ROWS`.
+fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
+    let id = |kind: u128, row: u128| Uuid::from_u128((kind << 8) + row + u128::from(!is_new) * 9);
+    let old = |kind: u128, row: u128| Uuid::from_u128((kind << 8) + row);
+    let element = |id, kind, arrivals| instance::Element {
+        id,
+        parent: None,
+        element: "A",
+        element_type: "task",
+        kind,
+        flow: None,
+        arrivals,
+    };
+    let external_task = |id| instance::ExternalTask {
+        id,
+        element: "A",
+        topic: "t",
+        priority: 7,
+        not_set: vec!["priority"],
+    };
+    let user_task = |id| instance::UserTask {
+        id,
+        element: "A",
+        assignee: Some("ann"),
+        priority: 8,
+        ..instance::UserTask::default()
+    };
+    let variable = |name, value: &str| instance::Variable {
+        scope: INSTANCE,
+        name,
+        kind: "integer",
+        value: value.into(),
+        size: 64,
+        json_size: 1,
+    };
+    let names = if is_new { ["a", "b"] } else { ["c", "d"] };
+    let mut write = Write {
+        instance: INSTANCE,
+        is_new,
+        definition: DEFINITION,
+        definition_key: "P",
+        business_key: Some("order"),
+        start_user: is_new.then_some("ann"),
+        stuck: !is_new,
+        variables_size: 128,
+        variables_json_size: 2,
+        at: AT,
+        new_elements: vec![
+            element(id(1, 1), "join", None),
+            element(id(1, 2), "join", None),
+        ],
+        changed_elements: vec![element(old(1, 1), "join", Some(vec!["f1", "f2"]))],
+        deleted_elements: vec![old(1, 2)],
+        new_external_tasks: vec![external_task(id(2, 1)), external_task(id(2, 2))],
+        deleted_external_tasks: vec![old(2, 1)],
+        new_user_tasks: vec![user_task(id(3, 1)), user_task(id(3, 2))],
+        deleted_user_tasks: vec![old(3, 1)],
+        new_variables: vec![
+            (id(4, 1), variable(names[0], "1")),
+            (id(4, 2), variable(names[1], "2")),
+        ],
+        changed_variables: vec![variable("a", "3")],
+        deleted_variables: vec![(INSTANCE, "b")],
+    };
+    let left_out = |list: u32| lists & (1 << list) == 0;
+    if left_out(0) {
+        write.new_elements.clear();
+    }
+    if left_out(1) {
+        write.changed_elements.clear();
+    }
+    if left_out(2) {
+        write.deleted_elements.clear();
+    }
+    if left_out(3) {
+        write.new_external_tasks.clear();
+    }
+    if left_out(4) {
+        write.deleted_external_tasks.clear();
+    }
+    if left_out(5) {
+        write.new_user_tasks.clear();
+    }
+    if left_out(6) {
+        write.deleted_user_tasks.clear();
+    }
+    if left_out(7) {
+        write.new_variables.clear();
+    }
+    if left_out(8) {
+        write.changed_variables.clear();
+    }
+    if left_out(9) {
+        write.deleted_variables.clear();
+    }
+    write
+}
+
+/// How many lists `some_rows` has, and those with new rows.
+const LISTS: u32 = 10;
+const NEW_ROWS: u32 = 0b00_1010_1001;
+
+/// Every row of every table that a command writes, with all columns.
+async fn all_rows(connection: &mut PgConnection) -> Vec<Vec<Row>> {
+    let mut tables = Vec::new();
+    for table in RUNTIME {
+        let rows = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT to_jsonb(t) FROM {table} t ORDER BY id"
+        )));
+        tables.push(rows.fetch_all(&mut *connection).await.expect("the rows"));
+    }
+    tables
+}
+
+/// How often this connection has read a whole table, also for foreign keys.
+async fn whole_reads(connection: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(seq_scan), 0)::bigint FROM pg_stat_xact_user_tables
+         WHERE schemaname = current_schema()",
+    )
+    .fetch_one(connection)
+    .await
+    .expect("the statistics")
+}
+
+/// Every combination of lists with and without rows, and so every shape: it
+/// writes the same as the statement with all parts, reads no whole table, and is
+/// prepared once.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
+    with_store(async |pool| {
+        let mut connection = pool.acquire().await.expect("a connection");
+        let mut shapes = Vec::new();
+        for is_new in [true, false] {
+            if !is_new {
+                write(&mut connection, &some_rows(true, NEW_ROWS))
+                    .await
+                    .expect("the rows to change and delete");
+            }
+            let before = rows(&mut connection).await;
+            for lists in 0..1 << LISTS {
+                if is_new && lists & !NEW_ROWS != 0 {
+                    continue;
+                }
+                let changes = some_rows(is_new, lists);
+                let shape = Shape::of(&changes);
+                if !shapes.contains(&shape) {
+                    shapes.push(shape);
+                }
+
+                let mut transaction = begin(&mut connection).await.expect("a transaction");
+                // The numbers also have those of earlier transactions.
+                let scans = whole_reads(&mut transaction).await;
+                write(&mut transaction, &changes).await.expect("written");
+                let scans = whole_reads(&mut transaction).await - scans;
+                assert_eq!(scans, 0, "{shape:?} reads a whole table");
+                let written = all_rows(&mut transaction).await;
+                transaction.rollback().await.expect("a rollback");
+
+                let mut transaction = begin(&mut connection).await.expect("a transaction");
+                write_all_parts(&mut transaction, &changes)
+                    .await
+                    .expect("written");
+                let expected = all_rows(&mut transaction).await;
+                transaction.rollback().await.expect("a rollback");
+                assert_eq!(written, expected, "{shape:?}, lists {lists:b}");
+
+                // Both could leave out the same.
+                let list = |number: u32| i64::from(lists >> number & 1);
+                let counts = [
+                    i64::from(is_new),
+                    2 * list(0) - list(2),
+                    2 * list(7) - list(9),
+                    0,
+                    2 * list(3) - list(4),
+                    2 * list(5) - list(6),
+                    0,
+                    0,
+                ];
+                for (table, count) in counts.into_iter().enumerate() {
+                    let rows = i64::try_from(written[table].len()).expect("a few rows");
+                    assert_eq!(rows, before[table] + count, "{shape:?}, {}", RUNTIME[table]);
+                }
+                let changed = |rows: &[Row], field: &str, value: Row| {
+                    rows.iter().filter(|row| row[field] == value).count() as i64
+                };
+                let arrivals = serde_json::json!(["f1", "f2"]);
+                assert_eq!(changed(&written[1], "join_arrivals", arrivals), list(1));
+                assert_eq!(changed(&written[2], "value", 3.into()), list(8));
+            }
+        }
+        assert_eq!(shapes.len(), 16);
+        let prepared: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'WITH instance%'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .expect("a count");
+        assert_eq!(prepared, 16, "each shape is prepared once");
+    })
+    .await;
+}
+
+/// The statement for a new instance has no part for such rows.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_new_instance_with_rows_to_change_or_delete_is_an_error() {
+    with_store(async |pool| {
+        let old_rows = (0..LISTS).filter(|list| NEW_ROWS & (1 << list) == 0);
+        let mut tried = 0;
+        for list in old_rows {
+            let mut transaction = pool.begin().await.expect("a transaction");
+            let result = write(&mut transaction, &some_rows(true, NEW_ROWS | 1 << list)).await;
+            assert!(
+                matches!(result, Err(StoreError::RowsMissing(INSTANCE))),
+                "list {list}: {result:?}"
+            );
+            tried += 1;
+        }
+        assert_eq!(tried, 6);
+    })
+    .await;
+}
+
 // ---- Damaged rows ----
 
 #[tokio::test]
@@ -1195,7 +1426,18 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
                 SELECT id, process_instance_id, id, 'v', 'null', 65, 4
                 FROM element_instance WHERE element_id = 'B';
                 SET plan_cache_mode = force_generic_plan;";
-            for sql in [small, large.into(), format!("PREPARE command AS {WRITE}")] {
+            let all_parts = Shape {
+                is_new: false,
+                external_tasks: true,
+                user_tasks: true,
+                variables: true,
+            };
+            // The types of $2 and $6, which only a new instance has, cannot be inferred.
+            let prepare = format!(
+                "PREPARE command (uuid, boolean, uuid, text, text, text) AS {}",
+                all_parts.statement()
+            );
+            for sql in [small, large.into(), prepare] {
                 sqlx::raw_sql(AssertSqlSafe(sql))
                     .execute(&mut *connection)
                     .await
@@ -1212,11 +1454,13 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            // Without $2, the statement leaves the row of the instance alone.
             let mut values = vec!["NULL".to_owned(); 58];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));
+            set(7, "false");
+            set(8, "0");
+            set(9, "0");
             set(10, "now()");
             set(18, &changed);
             set(19, &all("'join'::text"));
