@@ -2,7 +2,7 @@
 
 Agata runs process models and external-task workers in the way of Camunda 7. This page lists where a model that works in Camunda 7.24.0 behaves differently in Agata, why, and what you can do. It grows with Agata.
 
-> **State of this page.** The behavior of Camunda 7 described here was read in its source code. A comparison that runs the same processes in both engines exists (see [below](#how-the-list-is-checked)), but has not been run against Camunda 7 yet, so there can be differences that are not listed. The behavior of Agata is tested.
+> **State of this page.** A comparison that runs the same processes in Camunda 7.24.0 and in Agata has confirmed every difference listed here. It covers only what its small processes do, so there can be others, see [below](#how-the-list-is-checked).
 
 `agata check` finds elements and expressions of a model that Agata does not support yet, see [cli.md](cli.md). Agata does not have the REST API of Camunda 7 yet, so workers use [its own](api.md).
 
@@ -15,6 +15,38 @@ Agata runs process models and external-task workers in the way of Camunda 7. Thi
 *Why:* otherwise the process can continue while a parallel path, such as an approval, is not finished.
 
 *What to do:* look for joins behind a loop, or behind paths that come together without a join of their own. If the process relied on the count, it now waits at the join; the instance shows which flows are missing. Join the paths with a parallel gateway first. ([ADR-0057](adr/0057-parallel-join-per-path.md))
+
+### A parallel join is one entry in the history
+
+**Camunda 7** writes one entry into the history for each path that arrives at a parallel join. **Agata** writes one for each time that the join continues. If a flow delivers twice, the second path has an entry of its own, because it waits for the next round.
+
+*Why:* the history shows how often the process went on there, not how many paths came in, which the model already says.
+
+*What to do:* nothing, unless a report counts the entries of joins. ([ADR-0070](adr/0070-history-before-m6.md))
+
+### A canceled task does not set its output parameters
+
+If an instance is canceled, or a terminate end event ends it while a task still waits, **Camunda 7** evaluates the output parameters of that task and sets the variables. **Agata** does not.
+
+*Why:* this is not final and will be decided together with subprocesses. The task has not been done, so its outputs have no result to work with.
+
+*What to do:* do not rely on variables that only such an output sets. ([ADR-0058](adr/0058-variable-scopes-and-mappings.md))
+
+### A task field must not be blank or missing
+
+In both engines, an assignee that is `null` leaves the user task without one. If the assignee is an empty text, **Camunda 7** keeps the empty text. If its expression reads a key or a position that does not exist, such as `${order.assignee}` or `${people[0]}`, Camunda 7 treats it as `null`. In **Agata**, both are errors, and the process does not go on.
+
+*Why:* a task with an empty or misspelled assignee is easily missed by everybody.
+
+*What to do:* send `null` instead of an empty text, and set optional keys to `null` instead of leaving them out. ([ADR-0061](adr/0061-null-in-task-fields.md))
+
+### An external task needs a topic
+
+If the topic of an external task is an expression that gives `null`, **Camunda 7** creates a task without a topic. **Agata** reports an error.
+
+*Why:* no worker could fetch such a task by its topic, so the process would wait without a sign.
+
+*What to do:* make sure that the variable of the topic is set. ([ADR-0061](adr/0061-null-in-task-fields.md))
 
 ### Text is not converted in conditions
 
@@ -66,7 +98,7 @@ Agata runs process models and external-task workers in the way of Camunda 7. Thi
 
 ### An external task can have no priority
 
-If the priority of an external task is an expression that gives `null`, **Camunda 7** reports an error. **Agata** uses the priority of the process, or 0.
+If the priority of an external task is an expression that gives `null`, **Camunda 7** reports an error. **Agata** uses the priority of the process. If that one is `null` too, Camunda 7 reports an error as well, and Agata uses 0.
 
 *Why:* user tasks treat an empty priority as "not set" in both engines, so both kinds of tasks follow one rule.
 
@@ -76,11 +108,15 @@ If the priority of an external task is an expression that gives `null`, **Camund
 
 `scripts/compare-camunda.sh` runs the same small processes in Camunda 7.24.0 and in Agata, with the same variables and the same work, over their REST APIs. It compares which elements ran and how they ended, the variables, the state of the instance, what users and workers get, and which requests are refused. It fails if there is a difference that this page does not explain, and also if an explained one no longer occurs.
 
-It needs Docker, a PostgreSQL database only for tests, and an image with Camunda 7.24.0 that serves `/engine-rest` on port 8080. Camunda no longer publishes one, so you have to name yours:
+Whole numbers, `Long` and `Double` count as the same if their value is the same, because Agata has one kind of number.
+
+It needs Docker and a PostgreSQL database only for tests:
 
 ```sh
 export AGATA_TEST_DATABASE_URL=postgres://agata:agata@localhost:5432/agata_test
-AGATA_COMPARE_IMAGE=<your image> scripts/compare-camunda.sh
+scripts/compare-camunda.sh
 ```
+
+The first run downloads "Camunda 7 Run" from Camunda and builds an image from it, about 230 MB of downloads. The image stays for the next run; `docker image rm agata-compare-camunda:7.24.0` removes it. With `AGATA_COMPARE_IMAGE`, the script uses another image that serves `/engine-rest` of 7.24.0 on port 8080.
 
 "Camunda" belongs to its owner. Agata is an independent project.

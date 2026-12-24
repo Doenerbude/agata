@@ -228,6 +228,37 @@ fn flows() -> Vec<Case> {
         ),
         amount("exclusive-no-match", None, &[("amount", In::Int(5))]),
         case(
+            "task-no-match",
+            model(&[task("A"), when("A>B", "${n > 1}"), ends("B")], "S>A"),
+            &[("n", In::Int(0))],
+            vec![],
+        ),
+        case(
+            // `B` still waits when the instance ends.
+            "terminate-outputs",
+            model(
+                &[
+                    parallel("Fork"),
+                    user("A", ""),
+                    external("B", "", &["out late=${kept}"]),
+                    terminate.into(),
+                    ends("E"),
+                ],
+                "S>Fork Fork>A Fork>B A>T B>E",
+            ),
+            &[("kept", In::Text("yes"))],
+            vec![Step::User("A", &[])],
+        ),
+        case(
+            "cancel-outputs",
+            model(
+                &[external("B", "", &["out late=${kept}"]), ends("E")],
+                "S>B B>E",
+            ),
+            &[("kept", In::Text("yes"))],
+            vec![Step::Cancel],
+        ),
+        case(
             "exclusive-only-flow-has-condition",
             model(
                 &[choice("G", None), when("G>E", "${true}"), ends("E")],
@@ -440,6 +471,30 @@ fn user_tasks() -> Vec<Case> {
             &[],
             vec![],
         ),
+        one_user(
+            "user-assignee-blank",
+            r#"camunda:assignee="${who}""#,
+            &[("who", In::Text(""))],
+            vec![],
+        ),
+        one_user(
+            "user-assignee-missing-key",
+            r#"camunda:assignee="${a.who}""#,
+            &[("a", In::Object(r#"{"b":1}"#))],
+            vec![],
+        ),
+        one_user(
+            "user-assignee-missing-position",
+            r#"camunda:assignee="${a[0]}""#,
+            &[("a", In::Object("[]"))],
+            vec![],
+        ),
+        one_user(
+            "user-candidates-null",
+            r#"camunda:candidateUsers="${who}""#,
+            &[("who", In::Null)],
+            vec![],
+        ),
         one_user("user-due-invalid", r#"camunda:dueDate="soon""#, &[], vec![]),
         one_user(
             "user-name",
@@ -579,6 +634,29 @@ fn external_tasks() -> Vec<Case> {
             &[],
             &[("p", In::Null)],
             vec![take("w1")],
+        ),
+        Case {
+            process: r#"camunda:taskPriority="${p}""#,
+            ..one_external(
+                "external-priority-of-process-null",
+                "",
+                &[],
+                &[("p", In::Null)],
+                vec![take("w1")],
+            )
+        },
+        case(
+            "external-topic-null",
+            model(
+                &[
+                    r#"<bpmn:serviceTask id="X" camunda:type="external" camunda:topic="${t}"/>"#
+                        .to_owned(),
+                    ends("E"),
+                ],
+                "S>X X>E",
+            ),
+            &[("t", In::Null)],
+            vec![],
         ),
         one_external(
             "external-failure",
