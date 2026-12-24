@@ -46,6 +46,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- Starting instances and completing tasks is faster: the statement that writes a command contains only the parts that this command needs (instance, external tasks, user tasks, variables). On a small machine, 33 % more starts per second and 16 % more commands per second in a process with three external tasks (NFR-1, ADR-0064, #135).
 - `CLAUDE.md` names the current status: M4 is in progress (#132).
 - The README says that Agata is an independent project and not connected to Camunda or Operaton (#128).
 - Each path that waits at a parallel join counts the length of the ID of its sequence flow, and at least 64 bytes, towards the 64 MiB that a command may write (ADR-0059, #110).
