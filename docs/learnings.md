@@ -21,9 +21,13 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`SELECT` alone is a valid statement.** A test that replaces `COMMIT` on the wire to make it fail needs a word that is no statement.
 - **`ANALYZE` without tables locks every table of the database until its transaction ends**, also those in other schemas, and several statements in one `raw_sql` are one transaction. It can deadlock with the migration of another test. Name the tables.
 - **The migration lock of sqlx is for the whole database, not for a schema.** A test that holds it and then waits for a migration, also in another schema, hangs together with all other tests.
+- **A connection keeps bad plans.** A generic plan that was made while the tables were empty reads whole tables, and stays until the statistics change, also for the statements behind foreign keys. `SET LOCAL enable_seqscan = off` in the transaction prevents it. A test finds it with `seq_scan` in `pg_stat_user_tables`, after `pg_stat_force_next_flush()`.
+- **A sequence is not rolled back.** A trigger that counts with `nextval` can therefore fail the first three times and then work, which tests repeating a transaction.
 
 ## Libraries
 
+- **sqlx: a pool sends one more round trip when it gives out a connection and one when it gets it back** (`ping`). They count when round trips are counted; `test_before_acquire(false)` saves the first. Then the first statement can meet a connection that was lost, so a pool tests those that were idle for a while (`before_acquire`), and a transaction that cannot begin is tried again.
+- **tokio: a test that fails while a `spawn_blocking` closure waits for something hangs forever**, because the runtime waits for the closure. Free it in a `Drop`.
 - **sqlx: a dropped `Transaction` is rolled back only when its connection is used again or returns to the pool in the background.** Until then its locks stay, and `SKIP LOCKED` skips the row. Call `rollback().await`.
 - **sqlx: while it receives one large value, its buffers take several times the size of the value.** Measure memory with an allocator that counts (`tests/pg_memory.rs`), not from the length of the value.
 - **sqlx: a connection of a pool keeps its largest buffers.** `connect` calls `shrink_buffers()` in `after_release`; a pool built in another way has to do the same. A transaction that was dropped is rolled back only after that, so its unread rows can fill the buffers again.

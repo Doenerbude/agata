@@ -1,5 +1,5 @@
-//! `LockedInstance::loading_memory` against what the allocator hands out
-//! (ADR-0064 point 6). In a file of its own, because the allocator counts for the
+//! `LockedInstance::loading_memory` and `writing_memory` against what the allocator
+//! hands out (ADR-0064 point 6). In a file of its own, because the allocator counts for the
 //! whole program.
 
 mod common;
@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use agata_engine::core::{Command, InstanceState, Start};
-use agata_engine::runtime::{load, lock, store};
+use agata_engine::runtime::{load, lock, store, writing_memory};
 use agata_engine::variable::{Variable, VariableValue as V};
 use agata_store_pg::{StoreConfig, connect, migrate};
 use common::{INSTANCE, definition, run};
@@ -118,7 +118,7 @@ fn shapes() -> Vec<(&'static str, Vec<V>)> {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn loading_takes_at_most_the_memory_that_is_known_before() {
+async fn loading_and_writing_take_at_most_the_memory_that_is_known_before() {
     with_schema(async |config| {
         migrate(&config).await.expect("the tables");
         let config = StoreConfig {
@@ -146,6 +146,7 @@ async fn loading_takes_at_most_the_memory_that_is_known_before() {
         );
         let mut wrong = Vec::new();
         for (name, values) in shapes() {
+            let unused = USED.get();
             let limits = agata_feel::Limits::default();
             let variables: BTreeMap<String, Variable> = (0..)
                 .map(|i| format!("v{i}"))
@@ -159,9 +160,16 @@ async fn loading_takes_at_most_the_memory_that_is_known_before() {
             let outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
             let size = outcome.state.variables_size();
             let mut transaction = pool.begin().await.expect("a transaction");
+            MOST.set(USED.get());
             store(&mut transaction, id, &definition, &outcome)
                 .await
                 .expect("stored");
+            let most = usize::try_from(MOST.get() - unused).expect("more than before");
+            let known = writing_memory(&outcome);
+            println!("writing {name}: known {known}, most {most} ({} %)", most * 100 / known);
+            if most > known {
+                wrong.push(name);
+            }
             transaction.commit().await.expect("a commit");
             drop(outcome);
 
