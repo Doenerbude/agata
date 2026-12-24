@@ -8,7 +8,6 @@ use agata_engine::runtime::DeploymentOptions;
 use agata_engine::services::{
     InstanceView, NewInstance, READ_MEMORY, VariableQuery, WaitingElement, WaitsFor, Which,
 };
-use agata_engine::variable::Numbers;
 use axum::Extension;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -18,7 +17,7 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::types::{Definition, NewVariableSchema, Reader, state};
+use super::types::{Definition, NewVariableSchema, NumbersAs, Reader, VariableSchema, state};
 use super::{Answer, Api, Id, Parameters, changed};
 use crate::http::body::{Parsed, from_json};
 use crate::http::held_answer;
@@ -330,14 +329,6 @@ pub struct Wanted {
     limit: Option<usize>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum NumbersAs {
-    #[default]
-    Json,
-    Text,
-}
-
 /// The variables of a process instance.
 #[derive(ToSchema)]
 #[allow(dead_code)] // Only for the description: the answer is written directly.
@@ -347,30 +338,6 @@ struct Variables {
     /// If there are more: the value for `after`.
     #[schema(nullable = false)]
     next: Option<String>,
-}
-
-/// A variable of an answer.
-#[derive(ToSchema)]
-#[schema(as = Variable)]
-#[allow(dead_code)] // Only for the description.
-struct VariableSchema {
-    /// `null`, `bool`, `string`, `number`, `decimal`, `date`, `datetime` or `json`. Whether a
-    /// result is a `number` or a `decimal` depends on its value.
-    #[schema(rename = "type")]
-    kind: String,
-    /// Only with `values=true`. Plain JSON; a `decimal`, `date` and `datetime` is a text.
-    #[schema(value_type = Option<serde_json::Value>)]
-    value: (),
-    /// Set if a decimal or a date inside of a `json` value has become a text.
-    #[schema(nullable = false)]
-    converted: Option<bool>,
-    /// In bytes, as the limits count it. Only without the value.
-    #[schema(nullable = false)]
-    size: Option<i64>,
-    /// Why the value is missing with `values=true`: `too-large` for an answer, or
-    /// `unreadable`.
-    #[schema(nullable = false)]
-    omitted: Option<String>,
 }
 
 /// Reads the variables of a process instance, sorted by name. After its end, these are
@@ -401,10 +368,7 @@ pub async fn variables(
     let after = wanted.after.as_deref().map(from_cursor).transpose()?;
     let query = VariableQuery {
         with_values: wanted.values,
-        numbers: match wanted.numbers {
-            NumbersAs::Json => Numbers::Json,
-            NumbersAs::Text => Numbers::Text,
-        },
+        numbers: wanted.numbers.into(),
         after,
         limit,
         max_len: api.limits.max_variables,

@@ -23,7 +23,7 @@ use crate::variable::{Numbers, Variable};
 const TRIES_AGAIN: usize = 3;
 
 /// The memory for a variable without its value, which its name decides.
-const fn entry_memory(name: usize) -> usize {
+pub(super) const fn entry_memory(name: usize) -> usize {
     4 * name + 512
 }
 
@@ -215,13 +215,14 @@ impl Chosen {
 
 /// What reading and writing some variables needs.
 #[derive(Debug, Clone, Copy, Default)]
-struct Needs {
-    entries: usize,
+pub(super) struct Needs {
+    /// The memory for everything but values.
+    pub entries: usize,
     /// The JSON of all values.
-    json: usize,
+    pub json: usize,
     /// The most for one value while it is received or read (`loading_memory` in
     /// `runtime/instance.rs`).
-    one: usize,
+    pub one: usize,
 }
 
 impl Needs {
@@ -240,18 +241,18 @@ impl Needs {
     }
 
     /// The text of all values, the page that grows from them, and one more value.
-    fn memory(self) -> usize {
+    pub fn memory(self) -> usize {
         let json = self.json.saturating_mul(3);
         json.saturating_add(self.one).saturating_add(self.entries)
     }
 }
 
-fn len(size: i64) -> usize {
+pub(super) fn len(size: i64) -> usize {
     usize::try_from(size).unwrap_or(usize::MAX)
 }
 
 /// A text that ends with an error before it is longer than `max`.
-struct Limited<'a> {
+pub(super) struct Limited<'a> {
     text: &'a mut Vec<u8>,
     max: usize,
 }
@@ -270,17 +271,42 @@ impl Write for Limited<'_> {
     }
 }
 
+/// Appends a variable to an object that has begun, or returns `false` and leaves the text
+/// as it was if it would become longer than `max`.
+pub(super) fn append(
+    json: &mut Vec<u8>,
+    max: usize,
+    name: &str,
+    value: &dyn Fn(&mut Limited<'_>) -> serde_json::Result<()>,
+) -> bool {
+    let before = json.len();
+    let mut text = Limited { text: json, max };
+    let written = (|| {
+        if before > 1 {
+            text.write_all(b",").map_err(serde_json::Error::io)?;
+        }
+        serde_json::to_writer(&mut text, name)?;
+        text.write_all(b":").map_err(serde_json::Error::io)?;
+        value(&mut text)
+    })();
+    if written.is_err() {
+        json.truncate(before);
+    }
+    written.is_ok()
+}
+
 /// A variable without its value.
-struct Bare<'a> {
-    info: &'a VariableInfo,
-    omitted: Option<&'static str>,
+pub(super) struct Bare<'a> {
+    pub kind: &'a str,
+    pub size: i64,
+    pub omitted: Option<&'static str>,
 }
 
 impl Serialize for Bare<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("type", &self.info.kind)?;
-        map.serialize_entry("size", &self.info.size)?;
+        map.serialize_entry("type", self.kind)?;
+        map.serialize_entry("size", &self.size)?;
         if let Some(reason) = self.omitted {
             map.serialize_entry("omitted", reason)?;
         }
@@ -303,25 +329,18 @@ fn write(query: &VariableQuery, found: Found) -> (VariablePage, Vec<String>) {
         let variable = values
             .remove(&info.name)
             .and_then(|text| Variable::from_stored(&text.kind, text.value.as_deref()?).ok());
+        // The end of the object needs a byte, too.
+        let max = max_len.saturating_sub(1);
         let mut entry = |value: &dyn Fn(&mut Limited<'_>) -> serde_json::Result<()>| {
-            json.truncate(before);
-            // The end of the object needs a byte, too.
-            let mut text = Limited {
-                text: &mut json,
-                max: max_len.saturating_sub(1),
-            };
-            let written = (|| {
-                if before > 1 {
-                    text.write_all(b",").map_err(serde_json::Error::io)?;
-                }
-                serde_json::to_writer(&mut text, &info.name)?;
-                text.write_all(b":").map_err(serde_json::Error::io)?;
-                value(&mut text)
-            })();
-            written.is_ok()
+            append(&mut json, max, &info.name, value)
         };
         let bare = |omitted| {
-            move |text: &mut Limited<'_>| serde_json::to_writer(text, &Bare { info, omitted })
+            let bare = Bare {
+                kind: &info.kind,
+                size: info.size,
+                omitted,
+            };
+            move |text: &mut Limited<'_>| serde_json::to_writer(text, &bare)
         };
         let fits = if !query.with_values {
             entry(&bare(None))
@@ -337,7 +356,6 @@ fn write(query: &VariableQuery, found: Found) -> (VariablePage, Vec<String>) {
             entry(&bare(Some("unreadable")))
         };
         if !fits {
-            json.truncate(before);
             more = true;
             break;
         }

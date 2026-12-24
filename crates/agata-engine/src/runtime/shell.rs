@@ -29,7 +29,7 @@
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting. The attempt keeps the [`Guard`] of its command until it has ended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem::{Discriminant, discriminant};
@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agata_model::diagnostics::quote;
+use agata_store_pg::external_task;
 use agata_store_pg::instance::{self as rows, Target};
 use agata_store_pg::{Pool, StoreError, begin, sqlstate};
 use sqlx::{Connection, PgConnection, PgTransaction};
@@ -56,12 +57,14 @@ use super::instance::{
     lock_target, memory_for, store_rows, store_warnings,
 };
 use super::logged::Logged;
+use super::places::Places;
 use super::slots::ComputingSlots;
 use super::turns::{Turn, Turns};
+use super::wakes::Wakes;
 use crate::Clock;
 use crate::core::{
     Cause, Command, CommandLimits, Ctx, Definition, ExecutionError, InstanceState, MappingError,
-    Outcome, Start, execute,
+    Outcome, RowChange, Start, execute,
 };
 use crate::expr::ExprError;
 use crate::id::new_id;
@@ -81,9 +84,6 @@ const LOADING: usize = 4;
 /// How many `Cancel`s can run and wait, besides the other commands.
 const MAX_CANCELS: usize = 100;
 
-/// How many of them use the database at once.
-const CANCELS_AT_ONCE: u32 = 2;
-
 /// How often the log repeats a problem of the same instance or definition.
 const LOG_AGAIN: Duration = Duration::from_secs(60 * 60);
 
@@ -91,8 +91,8 @@ const LOG_AGAIN: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug, Clone)]
 pub struct CommandOptions {
     /// Commands that use the database at once. By default 60 % of the connections,
-    /// so 12 of 20: the others are left for reads. Two more are only for
-    /// [`Commands::cancel`].
+    /// so 12 of 20: the others are left for reads and for fetching external tasks. If
+    /// there are enough, two of those are only for [`Commands::cancel`].
     pub database_slots: Option<u32>,
     /// Commands that run or wait; 1,000 by default. One more is
     /// [`CommandError::Busy`] at once. The caller limits the size of the variables.
@@ -137,6 +137,23 @@ impl Default for CommandOptions {
     }
 }
 
+impl CommandOptions {
+    /// The database slots for so many connections.
+    fn slots(&self, connections: u32) -> Result<u32, CommandOptionsError> {
+        let default = u32::try_from(u64::from(connections) * 3 / 5).unwrap_or(connections);
+        match self.database_slots.unwrap_or(default.max(1)) {
+            0 => Err(CommandOptionsError::NoSlots),
+            slots if slots > connections => Err(CommandOptionsError::Slots { slots, connections }),
+            slots => Ok(slots),
+        }
+    }
+
+    /// The connections that commands leave to all others.
+    pub(crate) fn connections_left(&self, connections: u32) -> Result<u32, CommandOptionsError> {
+        Ok(connections - self.slots(connections)?)
+    }
+}
+
 /// Settings that do not fit together.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -173,6 +190,10 @@ pub enum CommandError {
     /// It never existed, or somebody has completed it, or its instance has ended.
     #[error("there is no task {0}")]
     NoSuchTask(Uuid),
+    /// The external task waits, but this worker does not hold its lock: it never had
+    /// it, somebody has unlocked the task, or another worker has fetched it since.
+    #[error("the task {0} is not locked by this worker")]
+    NotLocked(Uuid),
     /// Waiting took too long: for the instance, a slot, room or a connection.
     /// Trying again later can help.
     #[error("the engine or the process instance is busy")]
@@ -322,6 +343,7 @@ struct Node {
     all_places: u32,
     /// Those that are only for a `Cancel`.
     cancel_places: Arc<Semaphore>,
+    all_cancel_places: u32,
     /// Of commands that run or wait, and of `Cancel`s.
     commands: Semaphore,
     cancels: Semaphore,
@@ -330,6 +352,8 @@ struct Node {
     /// The same for a `Cancel`.
     cancel_definition_place: Arc<Semaphore>,
     turns: Arc<Turns>,
+    /// Who waits for external tasks.
+    wakes: Wakes,
     computing: ComputingSlots,
     /// For loading and writing.
     memory: Budget,
@@ -358,6 +382,8 @@ enum Work {
     },
     ExternalTask {
         id: Uuid,
+        /// Who has to hold its lock.
+        worker: String,
         variables: BTreeMap<String, Variable>,
         local_variables: BTreeMap<String, Variable>,
     },
@@ -407,9 +433,13 @@ impl Work {
     fn least_memory(&self) -> usize {
         match self {
             Self::Start { start, .. } => memory_for(&start.variables),
-            Self::ExternalTask { variables, .. } | Self::UserTask { variables, .. } => {
-                memory_for(variables)
-            }
+            // The local ones are never written, but take as much memory while it computes.
+            Self::ExternalTask {
+                variables,
+                local_variables,
+                ..
+            } => memory_for(variables).saturating_add(memory_for(local_variables)),
+            Self::UserTask { variables, .. } => memory_for(variables),
             Self::Cancel(_) => 0,
         }
     }
@@ -436,6 +466,7 @@ impl Work {
                 id,
                 variables,
                 local_variables,
+                ..
             } => Command::CompleteExternalTask {
                 element_instance: *id,
                 variables: variables.clone(),
@@ -516,15 +547,28 @@ impl Commands {
         computing: ComputingSlots,
         options: CommandOptions,
     ) -> Result<Self, CommandOptionsError> {
+        let left = options.connections_left(pool.options().get_max_connections())?;
+        Self::with_places(
+            pool,
+            definitions,
+            clock,
+            computing,
+            options,
+            &Places::new(left),
+        )
+    }
+
+    /// As [`new`](Self::new), with places that the rest of the node uses, too.
+    pub(crate) fn with_places(
+        pool: Pool,
+        definitions: Definitions,
+        clock: Arc<dyn Clock>,
+        computing: ComputingSlots,
+        options: CommandOptions,
+        places: &Places,
+    ) -> Result<Self, CommandOptionsError> {
         let connections = pool.options().get_max_connections();
-        let default = u32::try_from(u64::from(connections) * 3 / 5).unwrap_or(connections);
-        let slots = options.database_slots.unwrap_or(default.max(1));
-        if slots == 0 {
-            return Err(CommandOptionsError::NoSlots);
-        }
-        if slots > connections {
-            return Err(CommandOptionsError::Slots { slots, connections });
-        }
+        let slots = options.slots(connections)?;
         if options.memory < SMALL {
             return Err(CommandOptionsError::Memory { least: SMALL });
         }
@@ -534,12 +578,14 @@ impl Commands {
             clock,
             places: Arc::new(Semaphore::new(slots as usize)),
             all_places: slots,
-            cancel_places: Arc::new(Semaphore::new(CANCELS_AT_ONCE as usize)),
+            cancel_places: places.cancels.clone(),
+            all_cancel_places: places.all_cancels,
             commands: Semaphore::new(options.max_commands.clamp(1, Semaphore::MAX_PERMITS)),
             cancels: Semaphore::new(MAX_CANCELS),
             definition_places: Arc::new(Semaphore::new(LOADING)),
             cancel_definition_place: Arc::new(Semaphore::new(1)),
             turns: Arc::default(),
+            wakes: Wakes::new(),
             computing,
             memory: Budget::new(options.memory.saturating_add(most_to_write(options.memory))),
             closing: watch::Sender::new(false),
@@ -577,20 +623,23 @@ impl Commands {
         self.run(Work::Start { definition, start }).await
     }
 
-    /// Completes an external task. Nothing checks yet who has locked it: that comes
-    /// with fetching (M4, feature 9).
+    /// Completes an external task that `worker` has locked. A lock that has expired is
+    /// enough as long as no other worker has fetched the task (ADR-0067). Conditions
+    /// and outputs of the task also see the `local_variables`, and then they are gone.
     ///
     /// # Errors
     ///
-    /// A [`CommandError`].
+    /// A [`CommandError`], such as [`CommandError::NotLocked`].
     pub async fn complete_external_task(
         &self,
         task: Uuid,
+        worker: String,
         variables: BTreeMap<String, Variable>,
         local_variables: BTreeMap<String, Variable>,
     ) -> Result<Completed, CommandError> {
         let work = Work::ExternalTask {
             id: task,
+            worker,
             variables,
             local_variables,
         };
@@ -628,16 +677,18 @@ impl Commands {
     /// [`CommandError::ShuttingDown`].
     pub async fn shutdown(&self) {
         self.node.closing.send_replace(true);
+        self.node.wakes.close();
         // Whoever waits for a place gives up now, so this gets all of them as soon
         // as the running commands have ended.
         let all = self.node.places.acquire_many(self.node.all_places).await;
-        let cancels = self.node.cancel_places.acquire_many(CANCELS_AT_ONCE).await;
+        let cancels = &self.node.cancel_places;
+        let cancels = cancels.acquire_many(self.node.all_cancel_places).await;
         drop((all, cancels));
     }
 
-    /// How many connections commands use at most, besides a `Cancel`.
-    pub fn database_slots(&self) -> u32 {
-        self.node.all_places
+    /// Who waits for the external tasks that commands create.
+    pub(crate) fn wakes(&self) -> &Wakes {
+        &self.node.wakes
     }
 
     #[doc(hidden)]
@@ -844,6 +895,8 @@ impl Node {
         let loaded = self.wait(deadline, async {
             if work.is_cancel() {
                 let place = self.cancel_definition_place.clone().acquire_owned().await;
+                // It loads with the connection of a `Cancel`.
+                let _connection = self.cancel_places.acquire().await;
                 (place.ok(), self.definitions.get_to_cancel(id).await)
             } else {
                 let place = self.definition_places.clone().acquire_owned().await;
@@ -960,8 +1013,9 @@ impl Node {
         let changed = self.change(&mut transaction, work, ready, held).await;
         let limit = self.options.max_store;
         match changed {
-            Ok(Ok(completed)) => {
+            Ok(Ok((completed, topics))) => {
                 let (reusable, result) = self.commit(transaction).await;
+                self.announce(&result, topics);
                 (reusable, result.map(|()| Step::Done(completed)))
             }
             Ok(Err(bytes)) => match timeout(limit, transaction.rollback()).await {
@@ -1007,6 +1061,17 @@ impl Node {
         if !work.is_cancel() && self.turns.goes_after_others(instance.id, has_turn) {
             return Ok(Err(Step::Locked(instance.id)));
         }
+        if let Work::ExternalTask { id, worker, .. } = work {
+            match external_task::hold(transaction, *id, worker).await? {
+                Some(true) => {}
+                Some(false) => return Err(CommandError::NotLocked(*id)),
+                // A worker is fetching it right now, which is short.
+                None if rows::find(transaction, target).await?.is_some() => {
+                    return Ok(Err(Step::Locked(instance.id)));
+                }
+                None => return Err(work.not_found()),
+            }
+        }
         let id = instance.definition();
         let definition = match known.filter(|known| known.id == id) {
             Some(known) => known.definition,
@@ -1019,8 +1084,7 @@ impl Node {
             let work = None;
             return Ok(Ok(Ready { instance, work }));
         };
-        // Feature 9 locks the external task here and checks its worker, and
-        // feature 10 the job.
+        // Feature 10 locks the job before this, as the external task.
         let loaded = if work.is_cancel() {
             Loaded::Cancel(load_to_cancel(transaction, &instance, &definition).await?)
         } else {
@@ -1041,6 +1105,13 @@ impl Node {
         Ok(Ok(Ready { instance, work }))
     }
 
+    /// Wakes who waits for the new external tasks, if they are or may be stored.
+    fn announce(&self, stored: &Result<(), CommandError>, topics: HashSet<String>) {
+        if matches!(stored, Ok(()) | Err(CommandError::UnknownResult)) {
+            self.wakes.created(topics.iter().map(String::as_str));
+        }
+    }
+
     /// Runs the core and writes what it has changed. If there is no room to write, it
     /// returns how much memory the whole command needs.
     async fn change(
@@ -1049,17 +1120,18 @@ impl Node {
         work: &Arc<Guarded>,
         ready: Ready,
         held: &mut Held,
-    ) -> Result<Result<Completed, usize>, CommandError> {
+    ) -> Result<Result<(Completed, HashSet<String>), usize>, CommandError> {
         let Ready { instance, work: go } = ready;
         let Some((definition, loaded)) = go else {
             let limit = self.options.max_store;
             let end = end_without_definition(transaction, &instance, self.clock.now());
             timeout_of(limit, end).await??;
-            return Ok(Ok(Completed {
+            let completed = Completed {
                 instance: instance.id,
                 ended: true,
                 stuck: false,
-            }));
+            };
+            return Ok(Ok((completed, HashSet::new())));
         };
         let before = match loaded {
             Loaded::Go(_) => instance.loading_memory()?,
@@ -1082,7 +1154,7 @@ impl Node {
         let id = instance.definition();
         self.store(transaction, id, &definition, &outcome, sizes)
             .await?;
-        Ok(Ok(completed(&outcome)))
+        Ok(Ok((completed(&outcome), new_topics(&outcome))))
     }
 
     /// An attempt to start an instance. It has no row to lock, so it takes its
@@ -1106,7 +1178,9 @@ impl Node {
             return Ok(Step::NoRoom(memory));
         }
         held.slot = None;
-        self.insert(id, &definition, &outcome, sizes).await?;
+        let inserted = self.insert(id, &definition, &outcome, sizes).await;
+        self.announce(&inserted, new_topics(&outcome));
+        inserted?;
         Ok(Step::Done(completed(&outcome)))
     }
 
@@ -1224,6 +1298,17 @@ fn completed(outcome: &Outcome) -> Completed {
         ended: !outcome.state.is_running(),
         stuck: outcome.stuck.is_some(),
     }
+}
+
+/// The topics of the external tasks that a command has created.
+/// Each topic once, however many tasks it has.
+fn new_topics(outcome: &Outcome) -> HashSet<String> {
+    let tasks = outcome.changes.external_tasks.values();
+    let new = tasks.filter_map(|change| match change {
+        RowChange::Insert(task) => Some(task.topic.clone()),
+        RowChange::Update(_) | RowChange::Delete => None,
+    });
+    new.collect()
 }
 
 /// Somebody else has completed the task before the instance was locked.

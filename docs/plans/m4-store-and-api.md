@@ -103,16 +103,17 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 ### 2.6 External tasks (ADR-0067)
 
 - **Fetch and lock:** highest priority first, then oldest, with an index scan per topic. The answer has the visible variables, or only those asked for. What does not fit into it is not locked, but it always has one task.
-- **Long polling** for up to 60 s holds no connection. New tasks wake one waiting request per topic, and that one wakes the next if tasks are left. Every 5 s, one query per node looks for topics with free tasks, which also finds expired locks.
+- **Long polling** for up to 60 s holds no connection. New tasks wake one waiting request per topic, and that one wakes the next if tasks are left. Every 5 s (`poll_interval`), one query per node looks for topics with free tasks, which also finds expired locks.
 - **Complete** takes `variables` and `localVariables`; only conditions and outputs of the task see the local ones (ADR-0058).
-- **Failure** sets the retries that the worker sends and the time until the next fetch. At 0, the task is listed as failed, and its retries can be set.
+- **Failure** sets the retries that the worker sends and the time until the next fetch. At 0, the task is listed as failed, and its retries can be set (feature 11); until then, only its worker can do that, with another failure.
 
 ### 2.7 Limits
 
 | Limit per node | Default | Exceeded |
 |---|---|---|
 | Database connections | 20, and one for `LISTEN` | – |
-| Database slots for commands | 12, of these 8 for jobs; two more for `Cancel` | wait, within the deadline |
+| Database slots for commands | 12, of these 8 for jobs | wait, within the deadline |
+| The other 8 connections | 2 for `Cancel`; 2 for reads, deployments and loading definitions; one each for fetching external tasks, changing their locks, messages and looking for tasks, and the health check | wait, within the deadline |
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
 | Commands that run or wait | 1,000, and 100 for one locked instance; `Cancel` has 100 more, and 3 for one instance | `503 busy` at once |
 | Definitions that are being loaded | 32, of these 2 at once | `503 busy` at once |
@@ -121,7 +122,9 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Requests from reading until their command or deployment has ended, also without their client, with the memory of parsed variables | 32 MiB, one client 24 MiB | `503 busy` at once; `413` if one alone needs more than 24 MiB |
 | Connections | 512, one client 256 | closed at once |
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
-| Waiting long polls | 1,000 | `503` with `Retry-After` |
+| Waiting long polls: half of the connections, because each one has a connection | 256, one client 128 | `503 too-many-long-polls` with `Retry-After: 5` |
+| Fetches of external tasks at once; one of them works, or more with more connections | 32, one client 8 | wait 10 s, then `503 busy` |
+| Changes of locks at once; one of them works | 512, one client 4 | wait 10 s, then `503 busy` |
 
 | Other limit | Default | Exceeded |
 |---|---|---|
@@ -131,10 +134,14 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | One answer with variables, counted as the bytes that are written | 16 MiB | fewer entries |
 | Executable processes in one deployment | 1,000 | `400` |
 | Entries per page, tasks per fetch | 100 | `400` |
+| Topics of one fetch, names of variables for each topic; all these names together, each with 32 bytes more | 100, 100; 32 KiB | `400` |
+| Body of a fetch, or for extending a lock | 256 KiB | `413` |
+| Worker ID | 255 bytes | `400` |
+| Waiting for a task; lock and pause after a failure | 60 s; 365 days | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 
 - The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).
-- The other 8 connections serve reads, fetching and acquiring. The limits of commands, the computing slots and the size of the cache can be set in `EngineConfig`; more slots than connections is an error at startup.
+- **The places for connections** are in `runtime/places.rs`: together they are never more than the connections. With other settings, a quarter of what is left after the single ones is for fetching and the rest for reads. If commands leave fewer than 7, some share a place; the table is there. Acquiring jobs (feature 10) needs a place, too. The limits of commands, the computing slots and the size of the cache can be set in `EngineConfig`; more slots than connections is an error at startup.
 - `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
 - `statement_timeout` counts for each statement, so the command shell (feature 6) needs a total time limit of its own.
 - `LISTEN` and these settings need a direct connection or a pooler in session mode, not PgBouncer in transaction mode. After `LISTEN` has reconnected, the node polls once.
@@ -342,7 +349,7 @@ Deploy, start, cancel, complete a user task, one instance with its variables.
 
 Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-0068 and ADR-0069; the interface is described in `docs/api.md`. For later features:
 - **Every route** is in the list `routes()` in `crates/agata-server/src/api/mod.rs`. A test compares it with the OpenAPI file, which `OPENAPI_UPDATE=1 cargo test -p agata-server --lib` writes.
-- **Reads** go through `Services` in the engine, which get the caller as a parameter (M7) and use at most half of the connections that commands leave.
+- **Reads** go through `Services` in the engine, which get the caller as a parameter (M7). Their places for connections are in section 2.7.
 - **Feature 9:** the server speaks HTTP/1.1 only, so every waiting long poll holds a connection. 1,000 of them do not fit into 512 connections, and 256 for one client; decide there.
 - **Feature 13:** `refuse_idempotency_key` is the place where the header is refused.
 - **Memory and connections:** waiting belongs to the caller, and work owns everything that it uses until it is done. The rule is in the documentation of `agata_engine::services`; new services take a `guard` for the memory of their caller.
@@ -357,6 +364,27 @@ Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-006
 - inputs hide process variables; only the variables asked for; an answer at its size limit, in bytes really written
 - long polling: woken by the same and by another node, a second waiting worker, timeout, client gone, too many
 - a model error after a task: `422` with element and cause, and the task is still there
+
+Done in #115. The decisions of the implementation are notes in ADR-0066 and ADR-0067; `docs/api.md` has a worker as a script. For later features:
+- **Feature 10:** a node has one task that sends messages, one that listens and one that looks for tasks (`runtime/background.rs`). Jobs can add fields to the message; nodes ignore those that they do not know. `poll_interval` in `EngineConfig` is 5 s.
+- **Feature 11:** `PUT /external-tasks/{id}/retries` has to wake waiting requests, like `unlock` (`Wakes::created`). Until then, a task with 0 retries goes on only if its worker sends `/failure` again with more.
+- **M5:** a fetch reads the variables of the task and of the instance. Subprocesses add scopes in between.
+- **M7:** `/engine-rest` can use the same services. Its `asyncResponseTimeout` may be longer than 60 s there. The filters of a topic that Camunda 7 has (such as the business key, the process definition and variables) are missing.
+
+**Measured** with `examples/measure.rs`, release build, 2 shared cores and PostgreSQL 17 on the same machine, 5 small variables, many waiting tasks, 32 callers that start instances with three tasks and are workers, too. Four runs of each version in turns, 12 s for each number, lowest to highest. The first two columns are from one series, the third one is from another:
+
+| | one index, two places for fetching | two indexes, two places | two indexes, one place (as built) |
+|---|---|---|---|
+| one task per fetch: tasks fetched and completed per second | 88 to 145 | 149 to 157 | 121 to 134 |
+| – median of a fetch, with waiting for its place; of a completion | 187 to 337 ms; 10 to 11 ms | 180 to 184 ms; 10 ms | 218 to 239 ms; 6 ms |
+| ten tasks per fetch: tasks completed per second | 268 to 304 | 280 to 325 | 299 to 329 |
+| – median of a fetch, with waiting for its place; of a completion | 84 to 655 ms; 29 to 78 ms | 60 to 201 ms; 61 to 68 ms | 407 to 636 ms; 20 to 36 ms |
+
+- **One index or two** (ADR-0067, point 10): the first version was measured again in the second series, with 88 to 156 and 273 to 329 tasks per second.
+- **One place or two:** a second one brings about 20 % more with single tasks and nothing with ten. It would take the place from reads, deployments and definitions, or from commands, so there is one by default. More connections bring more places (section 2.7).
+- **The statement alone** for one task of 100 topics, with 200,000 tasks: 3 ms if all but 1,000 are locked, and 130 ms with one index.
+- One caller alone, before the second index: 3.2 ms for a fetch of one task, 4.2 ms for one of ten, 3 to 4 ms for a completion (median). A fetch has several round trips, whatever its size, so **fetching ten at once does twice the work of single fetches.**
+- Runs at other times, with other load on the machine, had 65 to 154 single tasks per second. HTTP is not part of these numbers. They say nothing about NFR-1 (feature 12).
 
 ### Feature 10: jobs with HTTP (ADR-0066, JOB-1 to JOB-5, JOB-7, ENG-10)
 Async boundaries can be deployed from here on.

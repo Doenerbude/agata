@@ -212,6 +212,8 @@ pub struct Deployments {
     /// One place for each deployment that waits or has its turn.
     places: Arc<Semaphore>,
     turn: Arc<Semaphore>,
+    /// Places for a connection, which others use, too. `None` if nobody limits them.
+    connections: Option<Arc<Semaphore>>,
     slots: ComputingSlots,
     /// Only held: [`run`](Self::run) owns a clone of all this.
     _guard: Option<Guard>,
@@ -226,6 +228,7 @@ impl Deployments {
             places: Arc::new(Semaphore::new(places.min(Semaphore::MAX_PERMITS))),
             options: Arc::new(options),
             turn: Arc::new(Semaphore::new(1)),
+            connections: None,
             slots: ComputingSlots::default(),
             _guard: None,
         }
@@ -245,6 +248,13 @@ impl Deployments {
     #[must_use]
     pub fn with_slots(mut self, slots: ComputingSlots) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// Takes its connection from these places, which others use, too.
+    #[must_use]
+    pub(crate) fn with_connections(mut self, connections: Arc<Semaphore>) -> Self {
+        self.connections = Some(connections);
         self
     }
 
@@ -318,6 +328,13 @@ impl Deployments {
 
     async fn store(&self, new: &Prepared, max_wait: Duration) -> Result<Deployed, DeployError> {
         let deadline = Instant::now() + max_wait;
+        let _place = match &self.connections {
+            Some(places) => match timeout_at(deadline, places.acquire()).await {
+                Ok(place) => place.ok(),
+                Err(_) => return Err(DeployError::Busy),
+            },
+            None => None,
+        };
         let mut connection = match timeout_at(deadline, agata_store_pg::tested(&self.pool)).await {
             Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(DeployError::Busy),
             Ok(connection) => connection?,
