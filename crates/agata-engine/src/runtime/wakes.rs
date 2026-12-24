@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, watch};
@@ -42,6 +43,8 @@ struct Inner {
     has_news: Notify,
     /// There is something in [`State::to_check`].
     has_checks: Notify,
+    /// Whether other nodes are heard; only for tests.
+    listening: AtomicBool,
 }
 
 #[derive(Default)]
@@ -59,6 +62,8 @@ struct Waiting {
     wake: Arc<Notify>,
     /// What it was woken for and has not noticed yet.
     owed: Vec<Topic>,
+    /// It has found nothing and waits for a task.
+    is_idle: bool,
 }
 
 /// What other nodes do not know yet.
@@ -96,6 +101,7 @@ impl Wakes {
             closing: watch::Sender::new(false),
             has_news: Notify::new(),
             has_checks: Notify::new(),
+            listening: AtomicBool::new(false),
         }))
     }
 
@@ -120,6 +126,7 @@ impl Wakes {
             names,
             wake: wake.clone(),
             owed: Vec::new(),
+            is_idle: false,
         };
         state.waiting.insert(number, waiting);
         Ticket {
@@ -153,7 +160,7 @@ impl Wakes {
     }
 
     /// Another node, or a look at the database, has found tasks of these topics.
-    pub fn from_others(&self, topics: impl IntoIterator<Item = Topic>) {
+    pub fn heard(&self, topics: impl IntoIterator<Item = Topic>) {
         let mut state = self.state();
         for topic in topics {
             state.wake(topic);
@@ -209,6 +216,21 @@ impl Wakes {
         self.0.closing.send_replace(true);
     }
 
+    /// All requests, and those of them that have found nothing yet; only for tests.
+    pub fn count(&self) -> (usize, usize) {
+        let state = self.state();
+        let idle = state.waiting.values().filter(|waiting| waiting.is_idle);
+        (state.waiting.len(), idle.count())
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.0.listening.load(Ordering::Relaxed)
+    }
+
+    pub fn set_listening(&self, listening: bool) {
+        self.0.listening.store(listening, Ordering::Relaxed);
+    }
+
     pub fn is_closing(&self) -> bool {
         *self.0.closing.borrow()
     }
@@ -245,6 +267,7 @@ impl Ticket {
     /// [`has_looked`](Self::has_looked).
     pub async fn woken(&mut self) -> Result<(), Closing> {
         let mut closing = self.wakes.0.closing.subscribe();
+        self.set_idle(true);
         tokio::select! {
             biased;
             _ = closing.wait_for(|closing| *closing) => return Err(Closing),
@@ -253,7 +276,14 @@ impl Ticket {
         if let Some(waiting) = self.wakes.state().waiting.get_mut(&self.number) {
             self.taken.append(&mut waiting.owed);
         }
+        self.set_idle(false);
         Ok(())
+    }
+
+    fn set_idle(&self, is_idle: bool) {
+        if let Some(waiting) = self.wakes.state().waiting.get_mut(&self.number) {
+            waiting.is_idle = is_idle;
+        }
     }
 
     /// A look that began after the last [`woken`](Self::woken) has succeeded.
@@ -287,7 +317,7 @@ impl Drop for Ticket {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Closing, MAX_NEWS, News, Ticket, ToCheck, Topic, Wakes};
+    use super::{Closing, MAX_NEWS, News, Ticket, Topic, Wakes};
 
     fn names(names: &[&str]) -> Arc<Vec<String>> {
         Arc::new(names.iter().map(|&name| name.to_owned()).collect())
@@ -389,7 +419,7 @@ mod tests {
         assert_eq!(news.topics, [topic("a"), topic("b")].into());
         assert!(!news.all);
         // Those of other nodes are not sent again.
-        wakes.from_others([topic("c")]);
+        wakes.heard([topic("c")]);
         wakes.created((0..=MAX_NEWS as u64).map(Topic));
         let news = wakes.next_news().await;
         assert!(news.all && news.topics.is_empty());

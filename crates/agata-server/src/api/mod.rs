@@ -2,6 +2,7 @@
 //! compares it with the OpenAPI file.
 
 mod deployments;
+mod external_tasks;
 mod instances;
 mod types;
 mod user_tasks;
@@ -46,6 +47,8 @@ pub struct Api {
     engine: Engine,
     bodies: Bodies,
     answers: Shares,
+    long_polls: Shares,
+    fetches: Shares,
     limits: Arc<Limits>,
     probes: Arc<Semaphore>,
 }
@@ -67,6 +70,11 @@ pub struct Api {
         instances::variables,
         user_tasks::read,
         user_tasks::complete,
+        external_tasks::fetch_and_lock,
+        external_tasks::complete,
+        external_tasks::fail,
+        external_tasks::extend_lock,
+        external_tasks::unlock,
     )
 )]
 struct Document;
@@ -99,6 +107,26 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
             "/api/v1/user-tasks/{id}/complete",
             post(user_tasks::complete),
         ),
+        (
+            "/api/v1/external-tasks/fetch-and-lock",
+            post(external_tasks::fetch_and_lock),
+        ),
+        (
+            "/api/v1/external-tasks/{id}/complete",
+            post(external_tasks::complete),
+        ),
+        (
+            "/api/v1/external-tasks/{id}/failure",
+            post(external_tasks::fail),
+        ),
+        (
+            "/api/v1/external-tasks/{id}/extend-lock",
+            post(external_tasks::extend_lock),
+        ),
+        (
+            "/api/v1/external-tasks/{id}/unlock",
+            post(external_tasks::unlock),
+        ),
     ]
 }
 
@@ -109,6 +137,8 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         engine,
         bodies: Bodies::new(limits.clone()),
         answers: Shares::new(limits.answers),
+        long_polls: Shares::new(limits.long_polls),
+        fetches: Shares::new(limits.fetches),
         limits,
         probes: Arc::new(Semaphore::new(PROBES)),
     };

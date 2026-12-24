@@ -21,6 +21,7 @@ use utoipa::ToSchema;
 const MAX_DETAIL: usize = 1024;
 
 const UNKNOWN_RESULT: &str = "unknown-result";
+const TOO_MANY_LONG_POLLS: &str = "too-many-long-polls";
 
 /// An error as `application/problem+json` (RFC 9457).
 #[derive(Debug, Serialize, ToSchema)]
@@ -180,7 +181,12 @@ impl IntoResponse for Problem {
         );
         // Whoever repeats a change without looking could do it twice.
         if status == StatusCode::SERVICE_UNAVAILABLE && self.0.code != UNKNOWN_RESULT {
-            headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            // The places of long polls are not free again soon.
+            let seconds = match self.0.code {
+                TOO_MANY_LONG_POLLS => "5",
+                _ => "1",
+            };
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(seconds));
         }
         response
     }
@@ -213,6 +219,24 @@ impl From<ServiceError> for Problem {
                 "no-such-task",
                 format!("There is no task {id}, or it is done."),
             ),
+            ServiceError::NotLocked(id) => Self::new(
+                StatusCode::CONFLICT,
+                "task-not-locked",
+                format!(
+                    "This worker does not hold the lock of the task {id}: another worker has it, or nobody. Nothing has changed."
+                ),
+            ),
+            ServiceError::LockExpired(id) => Self::new(
+                StatusCode::CONFLICT,
+                "lock-expired",
+                format!(
+                    "The lock of the task {id} has expired, so it cannot be extended. The task can still be completed until another worker gets it."
+                ),
+            ),
+            ServiceError::TooManyWaiting => Self::unavailable(
+                TOO_MANY_LONG_POLLS,
+                "Too many requests wait for tasks. There is no task now; try again later, or without waiting.",
+            ),
             ServiceError::Busy => Self::busy(),
             ServiceError::Command(error) => error.into(),
             ServiceError::Deploy(error) => error.into(),
@@ -230,6 +254,7 @@ impl From<CommandError> for Problem {
         match error {
             CommandError::NoSuchInstance(id) => ServiceError::NoSuchInstance(id).into(),
             CommandError::NoSuchTask(id) => ServiceError::NoSuchTask(id).into(),
+            CommandError::NotLocked(id) => ServiceError::NotLocked(id).into(),
             CommandError::Busy => Self::busy(),
             CommandError::ShuttingDown => Self::unavailable(
                 "shutting-down",

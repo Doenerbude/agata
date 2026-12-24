@@ -36,7 +36,14 @@ pub struct Limits {
     /// can need at most, and then the answer itself until it is sent. Answers of
     /// changes are small and do not count.
     pub answers: (usize, usize),
-    /// How long an answer waits for room.
+    /// Requests at once that wait for a task, for all clients and for one. Each one has a
+    /// connection. So this is at most half of `connections`, and the other half stays
+    /// for other requests.
+    pub long_polls: (usize, usize),
+    /// Requests that look for tasks at once, for all clients and for one. The others
+    /// wait, so one client cannot fill the queue for the database.
+    pub fetches: (usize, usize),
+    /// How long an answer waits for room, and a request for its look for tasks.
     pub wait: Duration,
     /// The longest JSON of variables in one answer.
     pub max_variables: usize,
@@ -55,6 +62,8 @@ impl Default for Limits {
             max_body: 16 * MIB,
             requests: (32 * MIB, 24 * MIB),
             answers: (64 * MIB, 48 * MIB),
+            long_polls: (256, 128),
+            fetches: (32, 8),
             wait: Duration::from_secs(10),
             max_variables: 16 * MIB,
         }
@@ -220,10 +229,18 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use super::{Client, Shares};
+    use super::{Client, Limits, Shares};
 
     fn client(address: &str) -> Client {
         address.parse::<SocketAddr>().expect("an address").into()
+    }
+
+    #[test]
+    fn long_polls_leave_connections_for_others() {
+        let limits = Limits::default();
+        assert!(2 * limits.long_polls.0 <= limits.connections.0);
+        assert!(2 * limits.long_polls.1 <= limits.connections.1);
+        assert!(2 * limits.long_polls.1 <= limits.long_polls.0);
     }
 
     #[test]

@@ -59,10 +59,11 @@ use super::instance::{
 use super::logged::Logged;
 use super::slots::ComputingSlots;
 use super::turns::{Turn, Turns};
+use super::wakes::{Topic, Wakes};
 use crate::Clock;
 use crate::core::{
     Cause, Command, CommandLimits, Ctx, Definition, ExecutionError, InstanceState, MappingError,
-    Outcome, Start, execute,
+    Outcome, RowChange, Start, execute,
 };
 use crate::expr::ExprError;
 use crate::id::new_id;
@@ -335,6 +336,8 @@ struct Node {
     /// The same for a `Cancel`.
     cancel_definition_place: Arc<Semaphore>,
     turns: Arc<Turns>,
+    /// Who waits for external tasks.
+    wakes: Wakes,
     computing: ComputingSlots,
     /// For loading and writing.
     memory: Budget,
@@ -552,6 +555,7 @@ impl Commands {
             definition_places: Arc::new(Semaphore::new(LOADING)),
             cancel_definition_place: Arc::new(Semaphore::new(1)),
             turns: Arc::default(),
+            wakes: Wakes::new(),
             computing,
             memory: Budget::new(options.memory.saturating_add(most_to_write(options.memory))),
             closing: watch::Sender::new(false),
@@ -643,11 +647,17 @@ impl Commands {
     /// [`CommandError::ShuttingDown`].
     pub async fn shutdown(&self) {
         self.node.closing.send_replace(true);
+        self.node.wakes.close();
         // Whoever waits for a place gives up now, so this gets all of them as soon
         // as the running commands have ended.
         let all = self.node.places.acquire_many(self.node.all_places).await;
         let cancels = self.node.cancel_places.acquire_many(CANCELS_AT_ONCE).await;
         drop((all, cancels));
+    }
+
+    /// Who waits for the external tasks that commands create.
+    pub(crate) fn wakes(&self) -> &Wakes {
+        &self.node.wakes
     }
 
     /// How many connections commands use at most, besides a `Cancel`.
@@ -975,8 +985,9 @@ impl Node {
         let changed = self.change(&mut transaction, work, ready, held).await;
         let limit = self.options.max_store;
         match changed {
-            Ok(Ok(completed)) => {
+            Ok(Ok((completed, topics))) => {
                 let (reusable, result) = self.commit(transaction).await;
+                self.announce(&result, topics);
                 (reusable, result.map(|()| Step::Done(completed)))
             }
             Ok(Err(bytes)) => match timeout(limit, transaction.rollback()).await {
@@ -1066,6 +1077,13 @@ impl Node {
         Ok(Ok(Ready { instance, work }))
     }
 
+    /// Wakes who waits for the new external tasks, if they are or may be stored.
+    fn announce(&self, stored: &Result<(), CommandError>, topics: Vec<Topic>) {
+        if matches!(stored, Ok(()) | Err(CommandError::UnknownResult)) {
+            self.wakes.created(topics);
+        }
+    }
+
     /// Runs the core and writes what it has changed. If there is no room to write, it
     /// returns how much memory the whole command needs.
     async fn change(
@@ -1074,17 +1092,18 @@ impl Node {
         work: &Arc<Guarded>,
         ready: Ready,
         held: &mut Held,
-    ) -> Result<Result<Completed, usize>, CommandError> {
+    ) -> Result<Result<(Completed, Vec<Topic>), usize>, CommandError> {
         let Ready { instance, work: go } = ready;
         let Some((definition, loaded)) = go else {
             let limit = self.options.max_store;
             let end = end_without_definition(transaction, &instance, self.clock.now());
             timeout_of(limit, end).await??;
-            return Ok(Ok(Completed {
+            let completed = Completed {
                 instance: instance.id,
                 ended: true,
                 stuck: false,
-            }));
+            };
+            return Ok(Ok((completed, Vec::new())));
         };
         let before = match loaded {
             Loaded::Go(_) => instance.loading_memory()?,
@@ -1107,7 +1126,7 @@ impl Node {
         let id = instance.definition();
         self.store(transaction, id, &definition, &outcome, sizes)
             .await?;
-        Ok(Ok(completed(&outcome)))
+        Ok(Ok((completed(&outcome), new_topics(&outcome))))
     }
 
     /// An attempt to start an instance. It has no row to lock, so it takes its
@@ -1131,7 +1150,9 @@ impl Node {
             return Ok(Step::NoRoom(memory));
         }
         held.slot = None;
-        self.insert(id, &definition, &outcome, sizes).await?;
+        let inserted = self.insert(id, &definition, &outcome, sizes).await;
+        self.announce(&inserted, new_topics(&outcome));
+        inserted?;
         Ok(Step::Done(completed(&outcome)))
     }
 
@@ -1249,6 +1270,16 @@ fn completed(outcome: &Outcome) -> Completed {
         ended: !outcome.state.is_running(),
         stuck: outcome.stuck.is_some(),
     }
+}
+
+/// The topics of the external tasks that a command has created.
+fn new_topics(outcome: &Outcome) -> Vec<Topic> {
+    let tasks = outcome.changes.external_tasks.values();
+    let new = tasks.filter_map(|change| match change {
+        RowChange::Insert(task) => Some(Topic::new(&task.topic)),
+        RowChange::Update(_) | RowChange::Delete => None,
+    });
+    new.collect()
 }
 
 /// Somebody else has completed the task before the instance was locked.
