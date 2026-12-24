@@ -17,6 +17,7 @@ mod logged;
 mod shell;
 mod slots;
 mod turns;
+mod wakes;
 
 pub use definitions::{
     DefinitionVersion, Definitions, LoadError, MAX_CACHED_MEMORY, MAX_DEFINITION_MEMORY,
