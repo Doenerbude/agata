@@ -35,10 +35,10 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
 
 ### 2.2 One command, step by step (ADR-0064)
 
-1. Wait for a database slot, then for a computing slot. Only the turn in the queue of a locked instance, room in the memory budget, or the definition can be held meanwhile (the order is in `runtime/shell.rs`).
+1. Wait for a database slot, then for a computing slot. Only the turn in the queue of a locked instance, room in the memory budget and the definition can be held meanwhile (the order is in `runtime/shell.rs`).
 2. `BEGIN` (`READ COMMITTED`), lock the instance and read the size of its variables. If the row is locked, or the memory budget has no room: roll back and give everything back. Try again after 5 to 200 ms, one command per instance and node at a time, or as soon as there is room.
 3. **In a new statement**, lock the job or external task with a check of its owner, and load elements and variables.
-4. Run `core::execute` on a blocking thread. Wait for room to write, then give back the computing slot.
+4. Run `core::execute` on a blocking thread, then give back the computing slot. If there is no room to write the result, roll back, give everything back, and compute again as soon as there is room.
 5. Write changes, history, tasks and jobs in one combined statement, and `COMMIT`.
 6. After the commit, report new jobs and tasks to all nodes.
 
@@ -112,12 +112,12 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Limit per node | Default | Exceeded |
 |---|---|---|
 | Database connections | 20, and one for `LISTEN` | – |
-| Database slots for commands | 12, of these 8 for jobs; one more for `Cancel` | wait, within the deadline |
+| Database slots for commands | 12, of these 8 for jobs; two more for `Cancel` | wait, within the deadline |
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
-| Commands that run or wait | 1,000, and 100 for one instance | `503 busy` at once |
+| Commands that run or wait | 1,000, and 100 for one locked instance; `Cancel` has 100 more, and 3 for one instance | `503 busy` at once |
 | Definitions that are being loaded | 32, of these 2 at once | `503 busy` at once |
-| Loaded variables, answers with variables included | 64 MiB; commands with at most 256 KiB do not count | wait, within the deadline |
-| Writing variables | half as much again, the same setting | wait, up to 20 s |
+| Loading and writing variables | 160 MiB, two and a half times the setting for one instance; commands that need at most 256 KiB do not count | wait, within the deadline |
+| Answers with variables | 64 MiB (feature 8) | wait, within the deadline |
 | Requests being read | 32 MiB | `503` |
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls | 1,000 | `503` with `Retry-After` |
@@ -125,7 +125,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Other limit | Default | Exceeded |
 |---|---|---|
 | Variables of one instance when a command ends, counted as in ADR-0059 | 32 MiB | the command fails; making them smaller and `Cancel` always work |
-| Memory for loading one instance afterwards, and for writing it | the budgets for loading and writing | the same. With 64 MiB, this is the limit that is reached first, at about 6 MiB of plain text |
+| Memory for loading one instance afterwards, and for writing it | 64 MiB for loading, 96 MiB for writing | the same. With 64 MiB, this is the limit that is reached first, at about 6 MiB of plain text |
 | One request | 16 MiB | `413` |
 | One answer with variables, counted as the bytes that are written | 16 MiB | fewer entries |
 | Entries per page, tasks per fetch | 100 | `400` |
@@ -267,12 +267,12 @@ Start, complete both kinds of tasks, cancel.
 
 Done in #112. `Engine::commands` starts, completes and cancels; the server has no endpoint and no settings for it yet. For later features:
 - Feature 7 writes the history in the statement of `store_sized`, and counts it in `Sizes::written`.
-- Feature 8 has to count the variables of a request: a command shares them, but does not reserve memory for them.
+- Feature 8 counts the variables of a request in the limit for requests.
 - Feature 9 locks the external task in `Node::prepare`, right after the instance, and checks its worker. Until then, `complete_external_task` checks nobody. Feature 10 does the same for a job, and gives `ContinueAsync` a method.
 - `CommandError::Busy`, `NotCompiled` and `TooLargeForNode` put a job back without an attempt.
-- The budgets count loaded variables and writing. The memory for computing is limited separately, by `max_written` and the number of computing slots.
+- The budget counts loaded variables and writing. The memory for computing is limited separately, by `max_written` and the number of computing slots.
 - Feature 7 also has to keep `Outcome::history`, which `Node::compute` drops for now.
-- **A machine with 256 MB** needs its own settings, because with the defaults, loading (64 MiB), writing (96), cached definitions (64) and computing (`max_written`, 64 for each of two slots) are too much together. For example, 32 MiB for commands, 16 for the cache and 8 for `max_written` can need up to about 32 + 48 + 16 + 2 × 8 MiB, and 6 for small commands. An instance can then have about 3 MiB of plain text. This is calculated, not measured, and leaves room for the 32 MiB for requests of feature 8.
+- **A machine with 256 MB** needs its own settings, because with the defaults, loading and writing (160 MiB), cached definitions (64) and computing (`max_written`, 64 for each of two slots) are too much together. For example, 32 MiB for commands, 16 for the cache and 8 for `max_written` can need up to about 80 + 16 + 2 × 8 MiB, and 3 for small commands. An instance can then have about 3 MiB of plain text. This is calculated, not measured, and leaves room for the 32 MiB for requests of feature 8.
 
 **Measured** with `examples/measure.rs`, release build, a small machine with 2 cores and PostgreSQL 17 on the same one, 5 small variables, 15 s for each number, two runs. This says nothing about NFR-1, which has 8 cores and PostgreSQL on another machine: #134 measures that.
 
@@ -285,10 +285,10 @@ Done in #112. `Engine::commands` starts, completes and cancels; the server has n
 
 One completion alone: connection 0.03 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.4, load 0.4, core 0.02, write 1.6 to 1.7 (2.0 to 3.1 before), `COMMIT` 0.6. The three tasks include one query for each task, in place of the worker that fetches it.
 
-- **What has changed:** `agata_store_pg::begin` uses generic plans, because planning was about half of the time of the write statement, and forbids to read whole tables, because a connection keeps the plans that it has made for empty ones. A connection that was in use less than a second ago is not tested again when it is taken. The `ping` when it is given back stays: it removes connections that are broken.
+- **What has changed:** `agata_store_pg::begin` uses generic plans, because planning was about half of the time of the write statement, and makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for empty ones. A connection that was in use less than a second ago is not tested again when it is taken. The `ping` when it is given back stays: it removes connections that are broken.
 - **Where commands wait:** with 32 callers for 12 database slots, 36 to 43 ms of 58 to 70 ms are waiting for a database slot. Waiting for a computing slot takes 0.05 ms for starts and 4 to 5 ms with tasks, because a completion holds it while it locks and loads. With PostgreSQL on another machine, this part grows with the time of a round trip, so #134 has to look at it.
 - The largest single step is still the statement that writes. Not the disk: `synchronous_commit = off` changed nothing in the first version.
-- **Proposal, not done here:** leave out the parts of this statement that have no rows, with one prepared statement for each combination.
+- **Proposal, not done here:** leave out the parts of this statement that have no rows, with one prepared statement for each combination (#135).
 - A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them. Longer runs belong to feature 12.
 - Not measured: `lz4` for large values.
 
@@ -335,6 +335,7 @@ Instances, user tasks, external tasks and jobs, with their filters.
 ### Feature 12: crash tests and measurements (NFR-1, NFR-2, NFR-3)
 - nodes are killed at random moments under load: every instance ends, no step is lost, every effect is there once
 - the three-step process with workers over HTTP: instances per second and p99 of reads, with one and with two nodes. The numbers go into this plan
+- in long runs, watch `mxid_age(relminmxid)`: starts share a lock on the row of their definition
 
 ### Feature 13: idempotency keys (API-4, contract in ADR-0068)
 - the same key again, at once and later: the same answer, one instance; also if the task is already gone
