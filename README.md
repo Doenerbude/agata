@@ -89,6 +89,7 @@ deploy/                Dockerfile, docker-compose
 - [03 – Architecture](docs/03-architecture.md)
 - [04 – Design system](docs/04-design-system.md)
 - [REST API](docs/api.md)
+- [Moving from Camunda 7](docs/migration-from-camunda-7.md)
 - [Command line](docs/cli.md)
 - [Architecture Decision Records](docs/adr/README.md)
 
