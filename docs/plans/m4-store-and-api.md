@@ -308,6 +308,23 @@ One completion alone: connection 0.01 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.3 t
 - warnings, and fields that were not set, also after the task has ended
 - final variables of a command that ends the instance are not checked against the limit per instance, so they can be larger
 
+Done in #113. The decisions of the implementation are notes in ADR-0070 and ADR-0064. For later features:
+- Features 8 and 11: a missing row and an element that stays `active` in an instance that has ended are possible, so the end of the instance decides. The names of elements are not stored; they are in the definition.
+- Feature 10: an async boundary has no entry. An instance that was canceled there shows where it was only by its last element that has ended.
+- M6: `hist_element_instance` has no index on `root_instance_id`. Setting `removal_time` for a tree starts with its instances in `hist_process_instance`.
+- **What a `Cancel` writes:** one row for each variable of the instance, copied by PostgreSQL, and one update for each element that waits. The limits of the commands before it apply: 10,000 waiting paths, and the size of the variables. `Cancel` itself has no limit but `statement_timeout`, and stayed far below it with the largest instance that these limits allow.
+
+**Measured** like the shapes of feature 6, on the same kind of machine: eight runs of each version in turns, 10 s for each number, 32 callers, mean (lowest to highest):
+
+| | without history | with history | change |
+|---|---|---|---|
+| only starts, commands/s | 677 (605 to 707) | 590 (535 to 666) | −13 % |
+| three external tasks each, commands/s | 472 (427 to 506) | 427 (364 to 458) | −10 % |
+| write step of one completion alone | 1.15 ms (0.94 to 1.25) | 1.40 ms (1.32 to 1.68) | +22 % |
+
+- Inside PostgreSQL, adding an element and ending one take about 0.06 ms each, as much as a row of `element_instance`.
+- Writing directly to the open partitions instead of the partitioned tables gave no clear gain in five runs, so the statements name the tables.
+
 ### Feature 8: HTTP basis (ADR-0068, ADR-0069)
 Deploy, start, cancel, complete a user task, one instance with its variables.
 - each error code with its status; no error contains a value of a variable
