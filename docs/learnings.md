@@ -26,6 +26,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **For an index on `(a, b)`, PostgreSQL 15 and 16 also consider a plan that uses `b = ANY(…)` only as a filter,** and choose it if they expect few rows for `a`. It then reads every row of `a`. From 17 on, the condition is always part of the index search (`skip_lower_saop` in `indxpath.c`; read in the sources, not tested on 15 or 16). Find such rows by an index that starts with `b`, and put the check of `a` in `coalesce(a = $1, false)` (#113).
 - **In a generic plan, `x = ANY($1)` and `x <> ALL($1)` compare each row with the whole list,** unless an index finds the rows. PostgreSQL hashes only lists that are constant when it plans. `x IN (SELECT unnest($1::text[]))` and `NOT IN` are hashed; `EXPLAIN` shows `hashed SubPlan` (#113).
 - **All parts of a statement with `WITH` see the rows as they were before it.** So one part can copy rows that a foreign key of another part deletes.
+- **Compare two versions only in turns.** The same measurement had 65 fetches per second at one time and 154 at another, because the machine is shared. Runs of one version after those of the other could therefore not tell which is faster. Four rounds in turns had a spread of about 10 % (#115).
 - **A sequence is not rolled back.** A trigger that counts with `nextval` can therefore fail the first three times and then work, which tests repeating a transaction.
 
 ## Libraries

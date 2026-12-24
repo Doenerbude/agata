@@ -362,6 +362,25 @@ Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-006
 - long polling: woken by the same and by another node, a second waiting worker, timeout, client gone, too many
 - a model error after a task: `422` with element and cause, and the task is still there
 
+Done in #115. The decisions of the implementation are notes in ADR-0066 and ADR-0067; `docs/api.md` has a worker as a script. For later features:
+- **Feature 10:** a node has one task that sends messages, one that listens and one that looks for tasks (`runtime/background.rs`). Jobs can add fields to the message; nodes ignore those that they do not know. `poll_interval` in `EngineConfig` is 5 s.
+- **Feature 11:** `PUT /external-tasks/{id}/retries` has to wake waiting requests, like `unlock` (`Wakes::created`). Until then, a task with 0 retries goes on only if its worker sends `/failure` again with more.
+- **M5:** a fetch reads the variables of the task and of the instance. Subprocesses add scopes in between.
+- **M7:** `/engine-rest` can use the same services. Its `asyncResponseTimeout` may be longer than 60 s there.
+
+**Measured** with `examples/measure.rs`, release build, 2 shared cores and PostgreSQL 17 on the same machine, 5 small variables, about 8,000 waiting tasks, 32 callers that start instances with three tasks and are workers, too. Four runs of each version in turns, 12 s for each number, lowest to highest:
+
+| | one place for fetching (as built) | three places |
+|---|---|---|
+| one task per fetch: tasks fetched and completed per second | 134 to 146 | 155 to 165 |
+| – median of a fetch, with waiting for its place; of a completion | 200 to 214 ms; 6 ms | 152 to 167 ms; 16 to 17 ms |
+| ten tasks per fetch: tasks completed per second | 293 to 312 | 306 to 328 |
+| – median of a fetch, with waiting for its place; of a completion | 427 to 578 ms; 27 to 37 ms | 32 to 66 ms; 68 to 72 ms |
+
+- A quarter of the 6 connections that commands leave is one place. Three would bring about 15 % with single tasks and 3 % with ten, but leave no connection for deployments and definitions when reads are busy, so it stays at a quarter. It grows with `max_connections`.
+- One caller alone: 3.2 ms for a fetch of one task, 4.2 ms for one of ten, 3 to 4 ms for a completion (median). A fetch has several round trips, whatever its size, so **fetching ten at once does twice the work of single fetches.**
+- Runs at other times, with other load on the machine, had 65 to 154 single tasks per second. HTTP is not part of these numbers. They say nothing about NFR-1 (feature 12).
+
 ### Feature 10: jobs with HTTP (ADR-0066, JOB-1 to JOB-5, JOB-7, ENG-10)
 Async boundaries can be deployed from here on.
 - async before and after, also at the start event; cancel removes the jobs

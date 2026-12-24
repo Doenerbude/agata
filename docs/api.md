@@ -82,7 +82,7 @@ while true; do
 done
 ```
 
-- **Fetch:** the highest priority comes first, then the oldest task. `maxTasks` is 1 by default and at most 100. Ask only for as many tasks as you can do within `lockDuration`, and only for the `variables` you need.
+- **Fetch:** the highest priority comes first, then the oldest task. `maxTasks` is 1 by default and at most 100. Ask only for the `variables` you need, and only for as many tasks as you can do within `lockDuration`. If the tasks are short, several at once are much faster than one after another.
 - **Long polling:** with `waitTimeout`, a request without a task waits up to 60 seconds and answers as soon as there is one. This is faster and cheaper than asking again and again. An empty list means that the time is over: ask again.
 - **Variables:** a task sees the variables of its process. Its own ones, such as its input parameters, hide those of the same name.
 - **Complete:** `variables` go to the process. `localVariables` are only for the conditions and output parameters of the task. If the process cannot go on, the answer is `422 execution-failed`, and the task is still yours.
