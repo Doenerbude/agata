@@ -1,4 +1,4 @@
-//! The memory of commands that wait for room to write (ADR-0064 point 6). In a file
+//! The memory of commands that wait for room (ADR-0064 point 6). In a file
 //! of its own, because the allocator counts for the whole program.
 
 #[path = "../../agata-store-pg/tests/common/mod.rs"]
@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 
 use agata_engine::core::Start;
 use agata_engine::runtime::{
-    CommandOptions, Commands, ComputingSlots, Definitions, DeployError, DeploymentOptions,
-    Deployments, MAX_CACHED_MEMORY,
+    CommandOptions, Commands, ComputingSlots, Definitions, DeploymentOptions, Deployments,
+    MAX_CACHED_MEMORY,
 };
-use agata_engine::{SystemClock, expr::ExprOptions};
+use agata_engine::{Clock, SystemClock, expr::ExprOptions};
 use agata_store_pg::{connect, migrate};
 use database::{plain_connection, with_schema};
-use models::{body, deployment, document, file};
+use jiff::Timestamp;
+use models::{deployment, document, file};
 use sqlx::{AssertSqlSafe, Connection};
 
 struct Counting;
@@ -49,16 +50,28 @@ const PATIENT: Duration = Duration::from_secs(60);
 /// The text that each start makes, so that nothing of it comes from the caller.
 const TEXT: usize = 400_000;
 
-/// Twelve starts at once, of which one writes, and one more for each computing slot
-/// keeps its result.
+/// Counts how often the core has run.
+#[derive(Default)]
+struct Runs(AtomicUsize);
+
+impl Clock for Runs {
+    fn now(&self) -> Timestamp {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Timestamp::now()
+    }
+}
+
+/// Twelve starts at once, of which one writes. The others have run, too, but what
+/// they have made is dropped until there is room.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn only_as_many_results_as_computing_slots_wait_to_be_written() {
+async fn results_without_room_are_not_kept() {
     with_schema(async |config| {
         migrate(&config).await.expect("the tables");
         let pool = connect(&config).await.expect("a pool");
         let slots = ComputingSlots::new(2);
         let clock = Arc::new(SystemClock);
+        let runs = Arc::new(Runs::default());
         let definitions = Definitions::new(pool.clone(), ExprOptions::default(), MAX_CACHED_MEMORY)
             .with_slots(slots.clone());
         let options = CommandOptions {
@@ -76,7 +89,7 @@ async fn only_as_many_results_as_computing_slots_wait_to_be_written() {
         let commands = Commands::new(
             pool_of_node.clone(),
             definitions,
-            clock.clone(),
+            runs.clone(),
             slots.clone(),
             options,
         )
@@ -91,17 +104,16 @@ async fn only_as_many_results_as_computing_slots_wait_to_be_written() {
             <bpmn:sequenceFlow id="f" sourceRef="S" targetRef="A"/>"#,
             TEXT / 10
         );
-        let deployments = |max_wait| {
-            let options = DeploymentOptions {
-                max_wait,
-                ..DeploymentOptions::default()
-            };
-            Deployments::new(pool.clone(), clock.clone(), options).with_slots(slots.clone())
+        let options = DeploymentOptions {
+            max_wait: PATIENT,
+            ..DeploymentOptions::default()
         };
+        let deployments = Deployments::new(pool.clone(), clock, options);
         let new = deployment(vec![file("p.bpmn", document(&[("P", &model)]))]);
-        let deployed = deployments(PATIENT).deploy(new).await.expect("deployed");
+        let deployed = deployments.deploy(new).await.expect("deployed");
         let id = deployed.definitions[0].id;
         let first = commands.start(id, Start::default()).await.expect("started");
+        let once = runs.0.load(Ordering::Relaxed);
         commands.cancel(first.instance).await.expect("canceled");
 
         let mut holder = plain_connection().await;
@@ -113,28 +125,25 @@ async fn only_as_many_results_as_computing_slots_wait_to_be_written() {
         .await
         .expect("locked");
         let before = USED.load(Ordering::Relaxed);
+        runs.0.store(0, Ordering::Relaxed);
         let starts: Vec<_> = (0..12)
             .map(|_| {
                 let commands = commands.clone();
                 tokio::spawn(async move { commands.start(id, Start::default()).await })
             })
             .collect();
-        // Nobody finds a computing slot any more, and the first one writes.
+        // The writer has its result and buffers, about seven times the text.
         let begin = Instant::now();
         loop {
-            assert!(begin.elapsed() < PATIENT, "the slots are free again");
-            let other = document(&[("Q", &body("Q", "${user}"))]);
-            let other = deployment(vec![file("q.bpmn", other)]);
-            match deployments(Duration::from_secs(3)).deploy(other).await {
-                Err(DeployError::Busy) => break,
-                other => drop(other.expect("deployed")),
+            let used = USED.load(Ordering::Relaxed).saturating_sub(before);
+            let all_have_run = runs.0.load(Ordering::Relaxed) >= 12 * once;
+            if all_have_run && used < 10 * TEXT {
+                assert!(starts.iter().all(|start| !start.is_finished()));
+                break;
             }
+            assert!(begin.elapsed() < PATIENT, "{all_have_run}, {used} bytes");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let used = USED.load(Ordering::Relaxed).saturating_sub(before);
-        println!("{used} bytes for twelve starts");
-        // The writer has its result and buffers, the two others only their result.
-        assert!(used > 3 * TEXT, "{used}");
-        assert!(used < 11 * TEXT, "{used}");
         holder.close().await.expect("free");
         for start in starts {
             start.await.expect("no panic").expect("started");

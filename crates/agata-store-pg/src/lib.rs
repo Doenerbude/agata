@@ -115,8 +115,9 @@ const UNTESTED: Duration = Duration::from_secs(1);
 /// Begins the transaction of a command, in one round trip.
 ///
 /// Its statements use generic plans, because planning takes about as long as
-/// running them. No plan may read a whole table: a connection keeps its plans, also
-/// those that it has made while the tables were almost empty.
+/// running them. The plans avoid to read whole tables if there is another way: a
+/// connection keeps its plans, also those that it has made while the tables were
+/// almost empty.
 ///
 /// # Errors
 ///
@@ -135,14 +136,18 @@ pub async fn begin(connection: &mut PgConnection) -> Result<PgTransaction<'_>, S
 ///
 /// # Errors
 ///
-/// Those of the pool.
+/// Those of the pool, and the last one if more connections are lost than the pool can
+/// have.
 pub async fn tested(pool: &Pool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    let mut left = pool.options().get_max_connections();
     loop {
         let mut connection = pool.acquire().await?;
-        // Every lost connection leaves the pool here, so this ends.
         match connection.ping().await {
             Ok(()) => return Ok(connection),
-            Err(_) => drop(connection.detach()),
+            Err(error) => {
+                drop(connection.detach());
+                left = left.checked_sub(1).ok_or(error)?;
+            }
         }
     }
 }

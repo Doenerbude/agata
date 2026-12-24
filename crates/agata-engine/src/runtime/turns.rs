@@ -11,6 +11,9 @@ use uuid::Uuid;
 /// `Cancel`.
 const MAX_WAITING: usize = 100;
 
+/// The same for a `Cancel`: a second one has nothing to do if the first one works.
+const MAX_CANCELING: usize = 3;
+
 /// The queues of all instances that commands of this node wait for. In each, only
 /// the first command tries to lock the instance, and at most one `Cancel`, which
 /// goes before all others.
@@ -46,7 +49,11 @@ impl Turns {
             members: 0,
         });
         let canceling = *queue.canceling.borrow();
+        // A full queue has members, so none is left behind empty.
         if is_cancel {
+            if canceling >= MAX_CANCELING {
+                return None;
+            }
             queue.canceling.send_replace(canceling + 1);
         } else if queue.members - canceling >= MAX_WAITING {
             return None;
@@ -124,7 +131,7 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{MAX_WAITING, Turn, Turns};
+    use super::{MAX_CANCELING, MAX_WAITING, Turn, Turns};
 
     const ID: Uuid = Uuid::from_u128(1);
 
@@ -165,15 +172,17 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_has_an_end_but_not_for_a_cancel() {
+    fn a_queue_has_an_end_and_another_one_for_a_cancel() {
         let turns = Arc::new(Turns::default());
         let cancel = turns.join(ID, true).expect("a place");
         let all: Vec<_> = (0..MAX_WAITING).map(|_| turns.join(ID, false)).collect();
         assert!(all.iter().all(Option::is_some));
         assert!(turns.join(ID, false).is_none());
-        assert!(turns.join(ID, true).is_some());
+        let cancels: Vec<_> = (1..MAX_CANCELING).map(|_| turns.join(ID, true)).collect();
+        assert!(cancels.iter().all(Option::is_some));
+        assert!(turns.join(ID, true).is_none());
         assert!(turns.join(Uuid::from_u128(2), false).is_some());
-        drop((all, cancel));
+        drop((all, cancel, cancels));
         assert!(turns.lock().is_empty());
     }
 }
