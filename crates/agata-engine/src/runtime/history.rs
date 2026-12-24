@@ -4,7 +4,7 @@
 //!
 //! The names in the rows are kept for good, as those in `instance.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agata_model::CompiledProcess;
 use agata_model::expr::ExprId;
@@ -27,18 +27,37 @@ const COPIES: usize = 6;
 /// it: the definition has all of it.
 const MAX_EXPRESSION: usize = 1024;
 
-/// Drops the steps that are not stored before M6, some of which have values.
-pub(super) fn keep_stored(outcome: &mut Outcome) {
-    // How it ends is known without its steps, also for those that wait.
+/// The most warnings and fields without a value that one command stores. One more
+/// row says that there were more.
+const MAX_WARNINGS: usize = 1_000;
+
+/// Drops the steps that are not stored: those that wait for M6, some of which have
+/// values, and warnings above [`MAX_WARNINGS`]. Public only for tests.
+pub fn keep_stored(outcome: &mut Outcome) {
     let ended = outcome.end.is_some();
+    let mut started = BTreeSet::new();
+    let mut warnings = 0_usize;
+    // The first ones above the limit stay, so that it is known that there were more.
+    let mut has_room = |count: usize| {
+        let has_room = warnings <= MAX_WARNINGS;
+        warnings += count;
+        has_room
+    };
     outcome.history.retain(|event| match event {
-        HistoryEvent::ElementStarted { .. }
-        | HistoryEvent::ElementEnded { .. }
-        | HistoryEvent::ConditionWarnings { .. }
-        | HistoryEvent::MappingWarnings { .. }
-        | HistoryEvent::FieldWarnings { .. }
-        | HistoryEvent::FieldNotSet { .. } => true,
-        HistoryEvent::ElementCanceled { .. } => !ended,
+        HistoryEvent::ElementStarted { id, .. } => {
+            if ended {
+                started.insert(*id);
+            }
+            true
+        }
+        HistoryEvent::ElementEnded { .. } => true,
+        // The end of an instance finds the elements that were waiting by their rows.
+        // Those that have started in the same command have none.
+        HistoryEvent::ElementCanceled { id } => !ended || started.contains(id),
+        HistoryEvent::ConditionWarnings { warnings, .. }
+        | HistoryEvent::MappingWarnings { warnings, .. }
+        | HistoryEvent::FieldWarnings { warnings, .. } => has_room(warnings.len()),
+        HistoryEvent::FieldNotSet { .. } => has_room(1),
         HistoryEvent::InstanceStarted(_)
         | HistoryEvent::VariableSet { .. }
         | HistoryEvent::ExternalTaskCreated { .. }
@@ -88,8 +107,9 @@ pub(super) fn steps<'a>(
     Some(steps)
 }
 
-/// The warnings, and the fields without a value. `None` if they do not belong to
-/// the process.
+/// The warnings, and the fields without a value, up to [`MAX_WARNINGS`]. The first
+/// one above it becomes the row that says that there were more. `None` if they do
+/// not belong to the process.
 pub(super) fn warnings<'a>(
     process: &'a CompiledProcess,
     history: &'a [HistoryEvent],
@@ -104,20 +124,29 @@ pub(super) fn warnings<'a>(
         let Some(entry) = entry(process, &started, event)? else {
             continue;
         };
-        let mut add = |message| {
+        let messages: Vec<Option<&str>> = match entry.messages {
+            None => vec![None],
+            Some(warnings) => warnings.iter().map(|w| Some(&*w.message)).collect(),
+        };
+        for message in messages {
+            let is_full = all.len() == MAX_WARNINGS;
             all.push(rows::Warning {
                 id: new_id(),
                 element_instance: entry.id,
                 element: entry.element,
-                source: entry.source,
+                source: if is_full { "more" } else { entry.source },
                 name: entry.name,
-                expression: entry.expression,
-                message,
+                expression: entry.expression.filter(|_| !is_full),
+                message: if is_full {
+                    // As in the warnings of one evaluation.
+                    Some("there are more warnings")
+                } else {
+                    message
+                },
             });
-        };
-        match entry.messages {
-            None => add(None),
-            Some(warnings) => warnings.iter().for_each(|w| add(Some(&w.message))),
+            if is_full {
+                return Some(all);
+            }
         }
     }
     Some(all)

@@ -14,7 +14,7 @@ use agata_engine::core::{
     HistoryEvent, InstanceState, Kind, Outcome, RowChange, Start,
 };
 use agata_engine::runtime::{
-    LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
+    LockedInstance, RuntimeError, ToCancel, keep_stored, load, load_to_cancel, lock, store,
 };
 use agata_engine::variable::{MAX_STORED_DEPTH, Variable, VariableValue};
 use agata_store_pg::{
@@ -401,6 +401,15 @@ impl Told {
     }
 }
 
+/// Stores the outcome with the steps that a command keeps.
+async fn store_kept(connection: &mut PgTransaction<'_>, definition: &Definition, all: &Outcome) {
+    let mut outcome = all.clone();
+    keep_stored(&mut outcome);
+    store(connection, DEFINITION, definition, &outcome)
+        .await
+        .expect("stored");
+}
+
 /// Stores each outcome in one transaction, and compares what is loaded then.
 /// `cancel` also tries a `Cancel` after each of them, and rolls it back.
 async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reached) {
@@ -408,9 +417,7 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
     let mut told = Told::default();
     let mut transaction = pool.begin().await.expect("a transaction");
     for outcome in &checker.outcomes {
-        store(&mut transaction, DEFINITION, definition, outcome)
-            .await
-            .expect("stored");
+        store_kept(&mut transaction, definition, outcome).await;
         told.add(definition, outcome);
         told.check(&mut transaction, definition, outcome, reached)
             .await;
@@ -444,9 +451,7 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
         let expected = run_with(definition, state, Command::Cancel, &NOTHING);
         let expected = expected.expect("it ends");
         assert_eq!(ended.history, expected.history);
-        store(&mut savepoint, DEFINITION, definition, &ended)
-            .await
-            .expect("stored");
+        store_kept(&mut savepoint, definition, &ended).await;
         assert_eq!(rows(&mut savepoint).await, [0; 8], "rows are left");
         // Its variables were not loaded, but the history has them.
         let mut told = told.clone();
@@ -1631,20 +1636,52 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
                 .await
                 .expect("prepared");
         }
-        // The deletes of the foreign keys are no part of this plan.
-        let nulls = ["NULL"; 16].join(", ");
-        let plan: Vec<String> =
-            sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN EXECUTE ending ({nulls})")))
+        let continuing = Shape {
+            is_new: false,
+            external_tasks: true,
+            user_tasks: true,
+            variables: true,
+        };
+        // As in `each_list_of_changes_is_read_once_in_a_large_instance`.
+        let prepare = format!(
+            "PREPARE going_on (uuid, boolean, uuid, text, text, text) AS {}",
+            continuing.statement()
+        );
+        sqlx::raw_sql(AssertSqlSafe(prepare))
+            .execute(&mut *connection)
+            .await
+            .expect("prepared");
+        let ids = "array_fill(gen_random_uuid(), ARRAY[1000])";
+        let mut ending = vec!["NULL".to_owned(); 16];
+        ending[0] = format!("'{INSTANCE}'");
+        ending[1] = "'completed'".to_owned();
+        ending[3] = "now()".to_owned();
+        ending[4] = ids.to_owned();
+        ending[10] = ids.to_owned();
+        ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
+        let mut going_on = vec!["NULL".to_owned(); 65];
+        going_on[0] = format!("'{INSTANCE}'");
+        going_on[9] = "now()".to_owned();
+        going_on[63] = ids.to_owned();
+        going_on[64] = ids.to_owned();
+        for (statement, values, lists) in [("ending", ending, 2), ("going_on", going_on, 0)] {
+            // The deletes of the foreign keys are no part of this plan.
+            let explain = format!(
+                "EXPLAIN (VERBOSE) EXECUTE {statement} ({})",
+                values.join(", ")
+            );
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(explain))
                 .fetch_all(&mut *connection)
                 .await
                 .expect("a plan");
-        let plan = plan.join("\n");
-        assert!(
-            plan.contains("Index") && !plan.contains("Seq Scan"),
-            "{plan}"
-        );
-        assert!(plan.contains("hist_element_instance_open"), "{plan}");
-        assert!(!plan.contains("_later"), "a closed partition:\n{plan}");
+            let plan = plan.join("\n");
+            assert!(!plan.contains("Seq Scan"), "{plan}");
+            assert!(plan.contains("hist_element_instance_open_id "), "{plan}");
+            assert!(!plan.contains("_later"), "a closed partition:\n{plan}");
+            // Otherwise, each row is compared with the whole list.
+            let hashed = plan.matches("hashed SubPlan").count();
+            assert_eq!(hashed, lists, "{plan}");
+        }
 
         let mut transaction = pool.begin().await.expect("a transaction");
         let instance = locked(&mut transaction).await;

@@ -23,7 +23,8 @@
 //! gets a connection.
 //!
 //! A `Cancel` evaluates nothing, and PostgreSQL copies the variables to the history
-//! without sending them, so it needs no room and no computing slot. It has places of its own for everything else, but not for 6.
+//! without sending them, so it needs no room and no computing slot. It has places of
+//! its own for everything else, but not for 6.
 //!
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting.
@@ -50,7 +51,7 @@ use super::definitions::{Definitions, LoadError};
 use super::history;
 use super::instance::{
     LockedInstance, RuntimeError, Sizes, ToCancel, end_without_definition, load, load_to_cancel,
-    lock_target, memory_for, store_sized,
+    lock_target, memory_for, store_rows, store_warnings,
 };
 use super::logged::Logged;
 use super::slots::ComputingSlots;
@@ -111,9 +112,11 @@ pub struct CommandOptions {
     /// How long a command waits for everything together before it is
     /// [`CommandError::Busy`]; 10 s by default.
     pub max_wait: Duration,
-    /// How long the database may take to store a command, and again to commit it;
-    /// 40 s by default. Afterwards the connection is closed. The time limits of
-    /// the server are shorter, so this is for one that does not answer.
+    /// How long the database may take for each statement that stores a command, and
+    /// again to commit it; 40 s by default. There are two statements if the command
+    /// has warnings, otherwise one. Afterwards the connection is closed. The time
+    /// limit of the server for a statement is shorter, so this is for a server that
+    /// does not answer.
     pub max_store: Duration,
     /// The limits of the core.
     pub limits: CommandLimits,
@@ -996,8 +999,8 @@ impl Node {
         held: &mut Held,
     ) -> Result<Result<Completed, usize>, CommandError> {
         let Ready { instance, work: go } = ready;
-        let limit = self.options.max_store;
         let Some((definition, loaded)) = go else {
+            let limit = self.options.max_store;
             let end = end_without_definition(transaction, &instance, self.clock.now());
             timeout_of(limit, end).await??;
             return Ok(Ok(Completed {
@@ -1024,14 +1027,9 @@ impl Node {
             return Ok(Err(memory));
         }
         held.slot = None;
-        let stored = store_sized(
-            transaction,
-            instance.definition(),
-            &definition,
-            &outcome,
-            sizes,
-        );
-        timeout_of(limit, stored).await??;
+        let id = instance.definition();
+        self.store(transaction, id, &definition, &outcome, sizes)
+            .await?;
         Ok(Ok(completed(&outcome)))
     }
 
@@ -1100,6 +1098,23 @@ impl Node {
         computed.await.unwrap_or(Err(CommandError::Lost))
     }
 
+    /// Writes what a command has changed. Each statement has a time limit of its own.
+    /// After a [`CommandError::Timeout`], the connection cannot be used any more.
+    async fn store(
+        &self,
+        transaction: &mut PgTransaction<'_>,
+        id: Uuid,
+        definition: &Definition,
+        outcome: &Outcome,
+        sizes: Sizes,
+    ) -> Result<(), CommandError> {
+        let limit = self.options.max_store;
+        let rows = store_rows(transaction, id, definition, outcome, sizes);
+        timeout_of(limit, rows).await??;
+        let warnings = store_warnings(transaction, definition, outcome);
+        Ok(timeout_of(limit, warnings).await??)
+    }
+
     /// Stores a new instance, or only its history if it has already ended.
     async fn insert(
         &self,
@@ -1113,20 +1128,27 @@ impl Node {
             Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(CommandError::Busy),
             Ok(connection) => connection?,
         };
+        // An error comes with whether the state of the connection is known.
         let written = async {
-            let mut transaction = begin(&mut connection).await.map_err(RuntimeError::from)?;
-            match store_sized(&mut transaction, id, definition, outcome, sizes).await {
+            let begun = timeout_of(limit, begin(&mut connection)).await;
+            let begun = begun.map_err(|error| (false, error))?;
+            let mut transaction = begun.map_err(|error| {
+                let error = CommandError::from(RuntimeError::from(error));
+                (!error.is_begin(), error)
+            })?;
+            let stored = self.store(&mut transaction, id, definition, outcome, sizes);
+            match stored.await {
                 Ok(()) => Ok(transaction),
+                Err(CommandError::Timeout) => Err((false, CommandError::Timeout)),
                 Err(error) => {
-                    let _ = transaction.rollback().await;
-                    Err(CommandError::from(error))
+                    let rolled_back = timeout(limit, transaction.rollback()).await;
+                    Err((rolled_back.is_ok(), error))
                 }
             }
         };
-        let (reusable, result) = match timeout(limit, written).await {
-            Ok(Ok(transaction)) => self.commit(transaction).await,
-            Ok(Err(error)) => (!error.is_begin(), Err(error)),
-            Err(_) => (false, Err(CommandError::Timeout)),
+        let (reusable, result) = match written.await {
+            Ok(transaction) => self.commit(transaction).await,
+            Err((reusable, error)) => (reusable, Err(error)),
         };
         if !reusable {
             drop(connection.detach());

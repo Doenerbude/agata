@@ -25,6 +25,8 @@ pub use deployment::{
     ModelFile, NewDeployment,
 };
 #[doc(hidden)]
+pub use history::keep_stored;
+#[doc(hidden)]
 pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,

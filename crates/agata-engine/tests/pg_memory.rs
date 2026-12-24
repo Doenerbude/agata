@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use agata_engine::core::{Command, Definition, InstanceState, Outcome, Start};
-use agata_engine::runtime::{load, lock, store, writing_memory};
+use agata_engine::runtime::{keep_stored, load, lock, store, writing_memory};
 use agata_engine::variable::{Variable, VariableValue as V};
 use agata_store_pg::{Pool, StoreConfig, connect, migrate};
 use common::{INSTANCE, definition, run};
@@ -216,7 +216,7 @@ async fn loading_and_writing_take_at_most_the_memory_that_is_known_before() {
 }
 
 /// Processes whose history is most of what a command writes: 3,000 elements, and
-/// 9,600 warnings with a long expression.
+/// as many warnings as are kept, with a long expression.
 fn histories() -> Vec<(&'static str, String)> {
     let chain = |count: usize, element: &dyn Fn(usize) -> String, end: &str| {
         let elements: String = (0..count).map(element).collect();
@@ -292,7 +292,9 @@ async fn writing_the_history_takes_at_most_the_memory_that_is_known_before() {
         for (name, body) in histories() {
             let definition = definition(&body);
             let start = Command::Start(Start::default());
-            let outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
+            let started = run(&definition, InstanceState::new(INSTANCE), start);
+            let mut outcome = started.expect("it starts");
+            keep_stored(&mut outcome);
             assert!(outcome.history.len() > 600, "{name}");
             store_one(name, &definition, outcome).await;
             sqlx::query("DELETE FROM process_instance")
