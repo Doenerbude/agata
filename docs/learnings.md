@@ -31,6 +31,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 ## Libraries
 
 - **axum: `axum::serve` has no time limit for headers and keeps large buffers for each connection.** Use `hyper` directly (`http/mod.rs`). `header_read_timeout` needs a `timer`, and also ends idle connections.
+- **hyper: it drops the future of a handler when the client closes the connection.** Tasks, `spawn_blocking` closures and statements that have begun go on. Permits and connections belong into the work, not into the handler (`agata_engine::services`).
 - **Vite: the short form of a proxy (`'/api': 'http://…'`) changes the `Host` header** (`changeOrigin: true`). Write an object with `changeOrigin: false` if the server compares `Host` and `Origin`.
 - **sqlx: it logs unknown parameters of a database URL with their values.** `parse_url` in `agata-store-pg` keeps these messages back and logs only the names.
 - **sqlx: a pool sends one more round trip when it gives out a connection and one when it gets it back** (`ping`). They count when round trips are counted; `test_before_acquire(false)` saves the first. Then the first statement can meet a connection that was lost, so a pool tests those that were idle for a while (`before_acquire`), and a transaction that cannot begin is tried again.

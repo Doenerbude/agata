@@ -7,7 +7,7 @@
 use jiff::Timestamp;
 use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
-use sqlx::{Connection, FromRow, Row};
+use sqlx::{Connection, FromRow, PgTransaction, Row};
 
 /// No `Debug`: the business key can be personal data.
 pub struct Instance {
@@ -34,20 +34,29 @@ pub struct Waiting {
     pub kind: String,
     /// Only of an external task.
     pub topic: Option<String>,
-    /// The length of the IDs of the flows that have arrived, together.
-    pub arrivals_size: i64,
+    /// The flows that have arrived at a join. `None` if there are too many or if the
+    /// list is damaged, and for everything else.
+    #[sqlx(skip)]
+    pub arrivals: Option<Vec<String>>,
+}
+
+/// A transaction in which every statement sees the same moment.
+pub async fn snapshot(connection: &mut PgConnection) -> Result<PgTransaction<'_>, sqlx::Error> {
+    connection
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await
 }
 
 /// One instance, running or not, with at most `max_waiting` of the elements that
-/// wait in it. Both are of the same moment.
+/// wait in it, all of the same moment. The flows that have arrived at joins take at
+/// most `max_arrivals` bytes of memory together; the joins after that have none.
 pub async fn instance(
     connection: &mut PgConnection,
     id: Uuid,
     max_waiting: i64,
+    max_arrivals: i64,
 ) -> Result<Option<Instance>, sqlx::Error> {
-    let mut transaction = connection
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .await?;
+    let mut transaction = snapshot(connection).await?;
     let row = sqlx::query(
         "SELECT p.definition_id, d.key, d.version, p.business_key, p.state, p.started_at,
                 NULL::timestamptz AS ended_at, p.stuck
@@ -67,10 +76,12 @@ pub async fn instance(
         transaction.rollback().await?;
         return Ok(None);
     };
-    let waiting = sqlx::query_as(
+    // Each entry of a list takes about 64 bytes besides its text.
+    let rows = sqlx::query(
         "SELECT e.id, e.element_id, e.element_type, e.kind, t.topic,
-                coalesce(octet_length(array_to_string(e.join_arrivals, '')), 0)::bigint
-                    AS arrivals_size
+                CASE WHEN sum(octet_length(array_to_string(e.join_arrivals, ''))
+                              + 64 * cardinality(e.join_arrivals)) OVER (ORDER BY e.id) <= $3
+                     THEN e.join_arrivals END AS join_arrivals
          FROM (SELECT * FROM element_instance WHERE process_instance_id = $1
                ORDER BY id LIMIT $2) e
          LEFT JOIN external_task t ON t.id = e.id
@@ -78,8 +89,17 @@ pub async fn instance(
     )
     .bind(id)
     .bind(max_waiting)
+    .bind(max_arrivals)
     .fetch_all(&mut *transaction)
     .await?;
+    let mut waiting = Vec::with_capacity(rows.len());
+    for row in rows {
+        waiting.push(Waiting {
+            // A list that is damaged cannot be read as one of texts.
+            arrivals: row.try_get("join_arrivals").unwrap_or_default(),
+            ..Waiting::from_row(&row)?
+        });
+    }
     transaction.rollback().await?;
     Ok(Some(Instance {
         definition: row.try_get("definition_id")?,
@@ -100,26 +120,6 @@ fn time(at: jiff_sqlx::Timestamp) -> Timestamp {
     at.to_jiff()
 }
 
-/// The flows that have arrived at joins. A join is missing if it does not wait any
-/// more or if its row is damaged.
-pub async fn arrivals(
-    connection: &mut PgConnection,
-    joins: &[Uuid],
-) -> Result<Vec<(Uuid, Vec<String>)>, sqlx::Error> {
-    let rows = sqlx::query("SELECT id, join_arrivals FROM element_instance WHERE id = ANY($1)")
-        .bind(joins)
-        .fetch_all(connection)
-        .await?;
-    let mut arrivals = Vec::with_capacity(rows.len());
-    for row in rows {
-        // A list that is damaged cannot be read as one of texts.
-        if let Ok(flows) = row.try_get::<Vec<String>, _>("join_arrivals") {
-            arrivals.push((row.try_get("id")?, flows));
-        }
-    }
-    Ok(arrivals)
-}
-
 /// Where the variables of an instance are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -138,22 +138,20 @@ pub struct VariableInfo {
 }
 
 /// The variables of the instance scope by name, after the name `after`. `None` if
-/// there is no such instance.
+/// there is no such instance. The values are of the same moment in the same
+/// [`snapshot`].
 pub async fn variables(
-    connection: &mut PgConnection,
+    snapshot: &mut PgTransaction<'_>,
     instance: Uuid,
     after: Option<&str>,
     limit: i64,
 ) -> Result<Option<(Place, Vec<VariableInfo>)>, sqlx::Error> {
-    let mut transaction = connection
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .await?;
     let (runs, has_run): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT FROM process_instance WHERE id = $1),
                 EXISTS (SELECT FROM hist_process_instance WHERE id = $1)",
     )
     .bind(instance)
-    .fetch_one(&mut *transaction)
+    .fetch_one(&mut **snapshot)
     .await?;
     let (place, statement) = if runs {
         (
@@ -170,16 +168,14 @@ pub async fn variables(
              ORDER BY name LIMIT $3",
         )
     } else {
-        transaction.rollback().await?;
         return Ok(None);
     };
     let variables = sqlx::query_as(statement)
         .bind(instance)
         .bind(after)
         .bind(limit)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **snapshot)
         .await?;
-    transaction.rollback().await?;
     Ok(Some((place, variables)))
 }
 
@@ -192,19 +188,18 @@ pub struct VariableText {
     #[sqlx(rename = "type")]
     pub kind: String,
     pub size: i64,
-    /// `None` if it is longer than `json_size` of the wanted one, or if the row has
-    /// no value.
+    /// `None` if the row is damaged: it has no value, or a longer one than its
+    /// `json_size` says.
     pub value: Option<String>,
 }
 
-/// The values of these variables, in any order. One that is not there any more is
-/// missing, and so is the value of one that has grown: the caller has made room only
-/// for what it knows.
+/// The values of these variables, in any order. `wanted` comes from [`variables`] in
+/// the same [`snapshot`].
 pub async fn values(
-    connection: &mut PgConnection,
+    snapshot: &mut PgTransaction<'_>,
     instance: Uuid,
     place: Place,
-    wanted: &[VariableInfo],
+    wanted: &[&VariableInfo],
 ) -> Result<Vec<VariableText>, sqlx::Error> {
     let statement = match place {
         Place::Running => {
@@ -228,7 +223,7 @@ pub async fn values(
         .bind(instance)
         .bind(names)
         .bind(sizes)
-        .fetch_all(connection)
+        .fetch_all(&mut **snapshot)
         .await
 }
 

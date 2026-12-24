@@ -117,8 +117,8 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Commands that run or wait | 1,000, and 100 for one locked instance; `Cancel` has 100 more, and 3 for one instance | `503 busy` at once |
 | Definitions that are being loaded | 32, of these 2 at once | `503 busy` at once |
 | Loading and writing variables | 160 MiB, two and a half times the setting for one instance; commands that need at most 256 KiB do not count | wait, within the deadline |
-| Answers until they are received | 64 MiB, one client 48 MiB | wait 10 s, then `503 busy` |
-| Requests from reading until their command has ended, with the memory of parsed variables | 32 MiB, one client 24 MiB | `503 busy` at once; `413` if one alone needs more than 24 MiB |
+| Reading and answers until they are received; answers of changes do not count | 64 MiB, one client 48 MiB; a single variable that needs more gets no company | wait 10 s, then `503 busy` |
+| Requests from reading until their command or deployment has ended, also without their client, with the memory of parsed variables | 32 MiB, one client 24 MiB | `503 busy` at once; `413` if one alone needs more than 24 MiB |
 | Connections | 512, one client 256 | closed at once |
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls | 1,000 | `503` with `Retry-After` |
@@ -129,6 +129,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Memory for loading one instance afterwards, and for writing it | 64 MiB for loading, 96 MiB for writing | the same. With 64 MiB, this is the limit that is reached first, at about 6 MiB of plain text |
 | One request | 16 MiB | `413` |
 | One answer with variables, counted as the bytes that are written | 16 MiB | fewer entries |
+| Executable processes in one deployment | 1,000 | `400` |
 | Entries per page, tasks per fetch | 100 | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 
@@ -344,7 +345,9 @@ Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-006
 - **Reads** go through `Services` in the engine, which get the caller as a parameter (M7) and use at most half of the connections that commands leave.
 - **Feature 9:** the server speaks HTTP/1.1 only, so every waiting long poll holds a connection. 1,000 of them do not fit into 512 connections, and 256 for one client; decide there.
 - **Feature 13:** `refuse_idempotency_key` is the place where the header is refused.
-- **Not limited:** what many small requests leave in the history. That needs retention (M6). One address can stand for many clients, and many addresses for one.
+- **Memory and connections:** waiting belongs to the caller, and work owns everything that it uses until it is done. The rule is in the documentation of `agata_engine::services`; new services take a `guard` for the memory of their caller.
+- **IDs in answers** follow the note in ADR-0068.
+- **History:** retention comes with M6.
 - The limits of HTTP are constants (`Limits`), not settings.
 
 ### Feature 9: external tasks with HTTP (ADR-0067, EXT-1 to EXT-3)

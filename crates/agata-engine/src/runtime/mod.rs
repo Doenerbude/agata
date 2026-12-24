@@ -10,6 +10,7 @@ mod budget;
 mod cache;
 mod definitions;
 mod deployment;
+mod guard;
 mod history;
 mod instance;
 mod logged;
@@ -24,6 +25,7 @@ pub use deployment::{
     DeployError, Deployed, DeployedDefinition, DeploymentOptions, Deployments, FileDiagnostics,
     ModelFile, NewDeployment,
 };
+pub use guard::Guard;
 #[doc(hidden)]
 pub use history::keep_stored;
 #[doc(hidden)]

@@ -213,6 +213,7 @@
           "process instances"
         ],
         "summary": "Cancels a process instance: it ends at once, and nothing in it goes on.",
+        "description": "The body can be left out.",
         "operationId": "cancelProcessInstance",
         "parameters": [
           {
@@ -225,13 +226,29 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Cancellation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "It has ended",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChangedInstance"
+                  "$ref": "#/components/schemas/CanceledInstance"
                 }
               }
             }
@@ -265,7 +282,7 @@
           "process instances"
         ],
         "summary": "Reads the variables of a process instance, sorted by name. After its end, these are\nthe final ones.",
-        "description": "Variables that belong to a single task are not listed. One answer has at most 16 MiB\nof variables, so with values it can have fewer than `limit`.",
+        "description": "Variables that belong to a single task are not listed. One answer has at most 16 MiB\nof variables, so with values it can have fewer than `limit`. All of it is of the same\nmoment.",
         "operationId": "getProcessInstanceVariables",
         "parameters": [
           {
@@ -484,9 +501,32 @@
   },
   "components": {
     "schemas": {
+      "CanceledInstance": {
+        "type": "object",
+        "description": "A process instance that was canceled.",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "description": "Always `terminated`."
+          }
+        }
+      },
+      "Cancellation": {
+        "type": "object",
+        "description": "How to cancel a process instance. There is nothing to say yet.",
+        "additionalProperties": false
+      },
       "ChangedInstance": {
         "type": "object",
-        "description": "A process instance after a change.",
+        "description": "The process instance after a change of something in it.",
         "required": [
           "processInstanceId",
           "state",
@@ -499,7 +539,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`active`, `completed` or `terminated`. There can be more in later versions."
+            "description": "`active` or `completed`. There can be more in later versions."
           },
           "stuck": {
             "type": "boolean",
@@ -579,29 +619,7 @@
           }
         }
       },
-      "DeploymentRequest": {
-        "type": "object",
-        "description": "Models that are deployed together.",
-        "required": [
-          "name",
-          "files"
-        ],
-        "properties": {
-          "files": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/File"
-            },
-            "description": "At most 100."
-          },
-          "name": {
-            "type": "string",
-            "description": "A name for people."
-          }
-        },
-        "additionalProperties": false
-      },
-      "File": {
+      "DeploymentFile": {
         "type": "object",
         "required": [
           "name",
@@ -615,6 +633,28 @@
           "name": {
             "type": "string",
             "description": "Only once in a deployment, such as `order.bpmn`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DeploymentRequest": {
+        "type": "object",
+        "description": "Models that are deployed together.",
+        "required": [
+          "name",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentFile"
+            },
+            "description": "At most 100, with at most 1,000 executable processes together."
+          },
+          "name": {
+            "type": "string",
+            "description": "A name for people."
           }
         },
         "additionalProperties": false
@@ -1042,14 +1082,14 @@
               "string",
               "null"
             ],
-            "description": "As in the model."
+            "description": "As in the model. `null` also if this server cannot use the definition, for example\nbecause a newer version has stored it."
           },
           "notSet": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Fields of the model whose expression gave no value."
+            "description": "Fields of this object whose expression in the model gave no value, such as `dueAt`\nor `formRef.version`."
           },
           "priority": {
             "type": "integer",
@@ -1143,7 +1183,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Of a join: the sequence flows that are still missing, at most 20. Not there if\nthey are not known."
+            "description": "Of a join: the sequence flows that are still missing, at most 20. Not there if\nthey are not known, for example because this server cannot use the definition."
           },
           "moreMissingFlows": {
             "type": [

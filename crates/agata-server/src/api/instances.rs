@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 
 use agata_engine::core::Start;
+use agata_engine::model::identifier::IdentifierError;
+use agata_engine::runtime::DeploymentOptions;
 use agata_engine::services::{
-    InstanceView, NewInstance, VariableQuery, WaitingElement, WaitsFor, Which,
+    InstanceView, NewInstance, READ_MEMORY, VariableQuery, WaitingElement, WaitsFor, Which,
 };
 use agata_engine::variable::Numbers;
 use axum::Extension;
@@ -16,12 +18,12 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::types::{ChangedInstance, Definition, NewVariableSchema, Nothing, Reader};
-use super::{Answer, Api, Id, Parameters};
+use super::types::{Definition, NewVariableSchema, Reader, state};
+use super::{Answer, Api, Id, Parameters, changed};
 use crate::http::body::{Parsed, from_json};
+use crate::http::held_answer;
 use crate::http::limits::{Client, Share};
 use crate::http::problem::{Details, Problem};
-use crate::http::{held_answer, room};
 
 /// The most variables of one answer, as in every list.
 const MAX_VARIABLES: usize = 100;
@@ -53,8 +55,41 @@ struct Body<'a> {
     variables: Option<&'a RawValue>,
 }
 
-fn parse(text: &str, share: &mut Share, reader: &Reader) -> Result<NewInstance, Problem> {
+/// The longest texts of a start, as for deployments and for the engine.
+#[derive(Clone, Copy)]
+struct MaxLen {
+    definition_key: usize,
+    business_key: usize,
+}
+
+impl MaxLen {
+    fn new(options: &DeploymentOptions) -> Self {
+        Self {
+            definition_key: options.parse.limits.max_id_len,
+            business_key: options.expressions.max_identifier_len,
+        }
+    }
+}
+
+fn parse(
+    text: &str,
+    share: &mut Share,
+    reader: &Reader,
+    max_len: MaxLen,
+) -> Result<NewInstance, Problem> {
     let body: Body<'_> = from_json(text)?;
+    let len = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    if len(&body.definition_key) > max_len.definition_key {
+        return Err(Problem::malformed(format!(
+            "'definitionKey' is longer than {} bytes.",
+            max_len.definition_key
+        )));
+    }
+    if len(&body.business_key) > max_len.business_key {
+        let max = max_len.business_key;
+        return Err(Problem::business_key(&IdentifierError::TooLong { max }));
+    }
+    let kept = len(&body.definition_key) + len(&body.business_key);
     let definition = match (
         body.definition_id,
         body.definition_key,
@@ -71,7 +106,7 @@ fn parse(text: &str, share: &mut Share, reader: &Reader) -> Result<NewInstance, 
     };
     let start = Start {
         business_key: body.business_key,
-        variables: reader.read(body.variables, share)?,
+        variables: reader.read(body.variables, kept, share)?,
         // Nobody could check one before there is a sign-in (M7).
         start_user: None,
     };
@@ -111,31 +146,43 @@ pub async fn start(
     request: Request,
 ) -> Answer {
     let reader = api.reader();
-    let parse = move |text: &str, share: &mut Share| parse(text, share, &reader);
+    let max_len = MaxLen::new(api.services().deployment_options());
+    let parse = move |text: &str, share: &mut Share| parse(text, share, &reader, max_len);
     let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
-    let started = api.services().start(api.caller(), value).await?;
-    // The variables were in memory until now, also while the command waited.
-    drop(share);
+    let started = api.services().start(api.caller(), value, share).await?;
     let completed = started.completed;
     let answer = StartedInstance {
         id: completed.instance,
         definition_id: started.definition,
-        state: if completed.ended {
-            "completed"
-        } else {
-            "active"
-        },
+        state: state(completed),
         stuck: completed.stuck,
     };
-    api.answer(client, StatusCode::CREATED, &answer).await
+    changed(StatusCode::CREATED, &answer)
+}
+
+/// How to cancel a process instance. There is nothing to say yet.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cancellation {}
+
+/// A process instance that was canceled.
+#[derive(Serialize, ToSchema)]
+struct CanceledInstance {
+    id: Uuid,
+    /// Always `terminated`.
+    #[schema(value_type = String)]
+    state: &'static str,
 }
 
 /// Cancels a process instance: it ends at once, and nothing in it goes on.
+///
+/// The body can be left out.
 #[utoipa::path(
     post, path = "/api/v1/process-instances/{id}/cancel", operation_id = "cancelProcessInstance", tag = "process instances",
     params(("id" = Uuid, Path)),
+    request_body = Option<Cancellation>,
     responses(
-        (status = 200, description = "It has ended", body = ChangedInstance),
+        (status = 200, description = "It has ended", body = CanceledInstance),
         (status = 404, description = "`no-such-instance`: it never existed, or it has ended", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
@@ -149,14 +196,17 @@ pub async fn cancel(
     let parse = |text: &str, _: &mut Share| {
         // Somebody who sends more expects something of it.
         if !text.is_empty() {
-            from_json::<Nothing>(text)?;
+            from_json::<Cancellation>(text)?;
         }
         Ok(())
     };
     api.bodies.read(client, request, parse).await?;
     let canceled = api.services().cancel(api.caller(), id).await?;
-    let answer = ChangedInstance::new(canceled, "terminated");
-    api.answer(client, StatusCode::OK, &answer).await
+    let answer = CanceledInstance {
+        id: canceled.instance,
+        state: "terminated",
+    };
+    changed(StatusCode::OK, &answer)
 }
 
 /// A process instance.
@@ -197,7 +247,7 @@ struct Waiting {
     #[serde(skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
     /// Of a join: the sequence flows that are still missing, at most 20. Not there if
-    /// they are not known.
+    /// they are not known, for example because this server cannot use the definition.
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_flows: Option<Vec<String>>,
     /// Whether more flows are missing than those in `missingFlows`.
@@ -257,9 +307,9 @@ pub async fn read(
     Extension(client): Extension<Client>,
     Id(id): Id,
 ) -> Answer {
-    let instance = api.services().instance(api.caller(), id).await?;
-    let instance = Instance::from(instance);
-    api.answer(client, StatusCode::OK, &instance).await
+    let room = api.room(client, READ_MEMORY).await?;
+    let (instance, room) = api.services().instance(api.caller(), id, room).await?;
+    api.answer(StatusCode::OK, &Instance::from(instance), room)
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -327,7 +377,8 @@ struct VariableSchema {
 /// the final ones.
 ///
 /// Variables that belong to a single task are not listed. One answer has at most 16 MiB
-/// of variables, so with values it can have fewer than `limit`.
+/// of variables, so with values it can have fewer than `limit`. All of it is of the same
+/// moment.
 #[utoipa::path(
     get, path = "/api/v1/process-instances/{id}/variables", operation_id = "getProcessInstanceVariables", tag = "process instances",
     params(("id" = Uuid, Path), Wanted),
@@ -357,12 +408,11 @@ pub async fn variables(
         after,
         limit,
         max_len: api.limits.max_variables,
+        max_memory: api.answers.max_each(),
     };
-    let services = api.services();
-    let plan = services.variables(api.caller(), id, query).await?;
-    // Before the values are read.
-    let mut share = room(&api.answers, client, plan.memory(), &api.limits).await?;
-    let page = services.variable_page(api.caller(), plan).await?;
+    let room = async |memory| api.room(client, memory).await.ok();
+    let page = api.services().variables(api.caller(), id, query, room);
+    let (page, mut share) = page.await?;
     let mut json = page.json;
     json.splice(0..0, *br#"{"variables":"#);
     if let Some(next) = page.next {
@@ -396,7 +446,43 @@ fn from_cursor(cursor: &str) -> Result<String, Problem> {
 
 #[cfg(test)]
 mod tests {
-    use super::{from_cursor, to_cursor};
+    use std::net::SocketAddr;
+
+    use agata_engine::runtime::DeploymentOptions;
+    use agata_engine::variable::reading_memory;
+    use serde_json::json;
+
+    use super::{MaxLen, Reader, from_cursor, parse, to_cursor};
+    use crate::http::limits::Shares;
+
+    /// Everything that is kept of a request counts, not only its variables.
+    #[test]
+    fn the_keys_count_with_the_variables() {
+        let options = DeploymentOptions::default();
+        let max_len = MaxLen::new(&options);
+        let reader = Reader {
+            options: options.expressions,
+            max_memory: 100_000,
+        };
+        let shares = Shares::new((100_000, 100_000));
+        let client = SocketAddr::from(([127, 0, 0, 1], 1)).into();
+        let (definition, business) = ("d".repeat(200), "b".repeat(1_000));
+        let variables = json!({"a": {"value": 1}});
+        for (variables, memory) in [
+            (Some(&variables), reading_memory(&variables.to_string())),
+            (None, 0),
+        ] {
+            let mut body = json!({"definitionKey": definition, "businessKey": business});
+            if let Some(variables) = variables {
+                body["variables"] = variables.clone();
+            }
+            let mut share = shares.try_take(client, 50_000).expect("room");
+            let new = parse(&body.to_string(), &mut share, &reader, max_len);
+            new.expect("a start");
+            assert_eq!(share.amount(), 1_200 + memory);
+        }
+        assert!(shares.is_unused());
+    }
 
     #[test]
     fn a_cursor_returns_the_name() {

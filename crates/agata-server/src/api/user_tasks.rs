@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agata_engine::services::UserTaskView;
+use agata_engine::services::{READ_MEMORY, UserTaskView};
 use axum::Extension;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::types::{ChangedInstance, Definition, NewVariableSchema};
-use super::{Answer, Api, Id};
+use super::{Answer, Api, Id, changed};
 use crate::http::body::{Parsed, from_json};
 use crate::http::limits::Client;
 use crate::http::problem::Details;
@@ -28,7 +28,8 @@ struct UserTask {
     /// The deployment of the definition, to find its forms.
     deployment_id: Uuid,
     element_id: String,
-    /// As in the model.
+    /// As in the model. `null` also if this server cannot use the definition, for example
+    /// because a newer version has stored it.
     name: Option<String>,
     assignee: Option<String>,
     candidate_users: Vec<String>,
@@ -40,7 +41,8 @@ struct UserTask {
     follow_up_at: Option<Timestamp>,
     form_key: Option<String>,
     form_ref: Option<FormRef>,
-    /// Fields of the model whose expression gave no value.
+    /// Fields of this object whose expression in the model gave no value, such as `dueAt`
+    /// or `formRef.version`.
     not_set: Vec<String>,
     #[schema(value_type = String, format = DateTime)]
     created_at: Timestamp,
@@ -55,6 +57,16 @@ struct FormRef {
     binding: String,
     version: Option<i32>,
     version_tag: Option<String>,
+}
+
+/// The field of the API for a field of the model without a value.
+fn field_name(name: &str) -> String {
+    match name {
+        "due_date" => "dueAt".into(),
+        "follow_up_date" => "followUpAt".into(),
+        "form_version" => "formRef.version".into(),
+        name => camel_case(name),
+    }
 }
 
 /// The names of the database are not those of the API.
@@ -97,7 +109,7 @@ impl From<UserTaskView> for UserTask {
                 version: row.form_version,
                 version_tag: row.form_version_tag,
             }),
-            not_set: row.not_set.iter().map(|name| camel_case(name)).collect(),
+            not_set: row.not_set.iter().map(|name| field_name(name)).collect(),
             created_at: row.created_at,
         }
     }
@@ -134,9 +146,9 @@ pub async fn read(
     Extension(client): Extension<Client>,
     Id(id): Id,
 ) -> Answer {
-    let task = api.services().user_task(api.caller(), id).await?;
-    api.answer(client, StatusCode::OK, &UserTask::from(task))
-        .await
+    let room = api.room(client, READ_MEMORY).await?;
+    let (task, room) = api.services().user_task(api.caller(), id, room).await?;
+    api.answer(StatusCode::OK, &UserTask::from(task), room)
 }
 
 /// Completes a user task, and the process goes on.
@@ -164,27 +176,37 @@ pub async fn complete(
         if text.is_empty() {
             return Ok(BTreeMap::new());
         }
-        reader.read(from_json::<Body<'_>>(text)?.variables, share)
+        reader.read(from_json::<Body<'_>>(text)?.variables, 0, share)
     };
     let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
     let completed = api
         .services()
-        .complete_user_task(api.caller(), id, value)
+        .complete_user_task(api.caller(), id, value, share)
         .await?;
-    // The variables were in memory until now, also while the command waited.
-    drop(share);
-    let answer = ChangedInstance::new(completed, "completed");
-    api.answer(client, StatusCode::OK, &answer).await
+    changed(StatusCode::OK, &ChangedInstance::from(completed))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::camel_case;
+    use super::{camel_case, field_name};
 
     #[test]
     fn names_of_the_database_become_those_of_the_api() {
         assert_eq!(camel_case("follow_up_date"), "followUpDate");
         assert_eq!(camel_case("topic"), "topic");
         assert_eq!(camel_case(""), "");
+        for (stored, field) in [
+            ("due_date", "dueAt"),
+            ("follow_up_date", "followUpAt"),
+            ("assignee", "assignee"),
+            ("candidate_users", "candidateUsers"),
+            ("candidate_groups", "candidateGroups"),
+            ("priority", "priority"),
+            ("form_key", "formKey"),
+            ("form_ref", "formRef"),
+            ("form_version", "formRef.version"),
+        ] {
+            assert_eq!(field_name(stored), field);
+        }
     }
 }

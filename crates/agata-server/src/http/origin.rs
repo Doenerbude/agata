@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::http::header::{HOST, ORIGIN};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -58,7 +58,7 @@ impl Allowed {
         values.filter_map(|origin| origin.parse().ok()).collect()
     }
 
-    fn check(&self, uri: &Uri, headers: &HeaderMap) -> Result<(), Problem> {
+    fn check(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<(), Problem> {
         let host = the_only(headers, &HOST);
         // A request can name the server in its first line, too.
         let of_uri = uri.authority().map(|authority| authority.as_str());
@@ -70,8 +70,25 @@ impl Allowed {
                 "The Host header is missing or names another server. The setting allowed_hosts adds names.",
             ));
         }
+        let other_website = || {
+            Err(Problem::new(
+                StatusCode::FORBIDDEN,
+                "origin-not-allowed",
+                "The request comes from another website. The setting allowed_origins adds addresses.",
+            ))
+        };
         if !headers.contains_key(ORIGIN) {
-            return Ok(());
+            // A browser leaves the origin out, for example for an image, but says this.
+            let is = |name, value| headers.get(name).is_some_and(|v| v == value);
+            // Somebody follows a link. The other website sees nothing of the answer.
+            let is_link = matches!(*method, Method::GET | Method::HEAD)
+                && is("sec-fetch-mode", "navigate")
+                && is("sec-fetch-dest", "document");
+            return if is("sec-fetch-site", "cross-site") && !is_link {
+                other_website()
+            } else {
+                Ok(())
+            };
         }
         let origin = the_only(headers, &ORIGIN).and_then(Origin::parse);
         let is_allowed = origin.is_some_and(|origin| {
@@ -80,15 +97,7 @@ impl Allowed {
             origin.scheme == "http" && Some(&origin.host) == own.as_ref()
                 || self.origins.contains(&origin.to_string())
         });
-        if is_allowed {
-            Ok(())
-        } else {
-            Err(Problem::new(
-                StatusCode::FORBIDDEN,
-                "origin-not-allowed",
-                "The request comes from another website. The setting allowed_origins adds addresses.",
-            ))
-        }
+        if is_allowed { Ok(()) } else { other_website() }
     }
 
     fn is_own(&self, host: &Host) -> bool {
@@ -177,7 +186,7 @@ impl std::fmt::Display for Origin {
 
 /// Refuses requests from other websites before anything else looks at them.
 pub async fn guard(State(allowed): State<Arc<Allowed>>, request: Request, next: Next) -> Response {
-    match allowed.check(request.uri(), request.headers()) {
+    match allowed.check(request.method(), request.uri(), request.headers()) {
         Ok(()) => next.run(request).await,
         Err(problem) => problem.into_response(),
     }
@@ -185,7 +194,7 @@ pub async fn guard(State(allowed): State<Arc<Allowed>>, request: Request, next: 
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{HeaderMap, HeaderValue, Uri};
+    use axum::http::{HeaderMap, HeaderValue, Method, Uri};
 
     use super::{Allowed, AllowedError};
 
@@ -197,12 +206,17 @@ mod tests {
 
     #[track_caller]
     fn check(uri: &str, headers: &[(&'static str, &str)]) -> &'static str {
+        check_method(&Method::GET, uri, headers)
+    }
+
+    #[track_caller]
+    fn check_method(method: &Method, uri: &str, headers: &[(&'static str, &str)]) -> &'static str {
         let mut map = HeaderMap::new();
         for (name, value) in headers {
             map.append(*name, HeaderValue::from_str(value).expect("a header"));
         }
         let uri: Uri = uri.parse().expect("a URI");
-        match allowed().check(&uri, &map) {
+        match allowed().check(method, &uri, &map) {
             Ok(()) => "ok",
             Err(problem) => problem.code(),
         }
@@ -285,6 +299,42 @@ mod tests {
         let own = "http://localhost";
         let twice = [("host", "localhost"), ("origin", own), ("origin", own)];
         assert_eq!(check("/", &twice), "origin-not-allowed");
+    }
+
+    #[test]
+    fn a_request_without_an_origin_can_still_be_from_another_website() {
+        let host = ("host", "localhost");
+        let from = |site| check("/", &[host, ("sec-fetch-site", site)]);
+        for site in ["same-origin", "same-site", "none"] {
+            assert_eq!(from(site), "ok", "{site}");
+        }
+        assert_eq!(from("cross-site"), "origin-not-allowed");
+
+        let site = ("sec-fetch-site", "cross-site");
+        let load = |method, mode, dest| {
+            let headers = [
+                host,
+                site,
+                ("sec-fetch-mode", mode),
+                ("sec-fetch-dest", dest),
+            ];
+            check_method(&method, "/", &headers)
+        };
+        assert_eq!(load(Method::GET, "navigate", "document"), "ok");
+        for (method, mode, dest) in [
+            (Method::GET, "navigate", "iframe"),
+            (Method::GET, "no-cors", "image"),
+            (Method::GET, "no-cors", "document"),
+            (Method::POST, "navigate", "document"),
+        ] {
+            assert_eq!(
+                load(method, mode, dest),
+                "origin-not-allowed",
+                "{mode} {dest}"
+            );
+        }
+        let origin = ("origin", "https://app.example.com");
+        assert_eq!(check("/", &[host, site, origin]), "ok");
     }
 
     #[test]
