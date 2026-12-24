@@ -1432,7 +1432,8 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
                 user_tasks: true,
                 variables: true,
             };
-            // The types of $2 and $6, which only a new instance has, cannot be inferred.
+            // No shape reads $2 and only a new instance reads $6, so their types cannot be
+            // inferred.
             let prepare = format!(
                 "PREPARE command (uuid, boolean, uuid, text, text, text) AS {}",
                 all_parts.statement()
