@@ -1,0 +1,543 @@
+//! What Agata offers to everybody outside: the REST API today, later also MCP
+//! (ADR-0051) and `/engine-rest`. All of them have the same rules and errors.
+//!
+//! Every service gets the [`Caller`] from the start, although nobody can sign in
+//! before M7.
+//!
+//! # Who owns what, and until when
+//!
+//! A caller counts the memory of its requests and can leave at any time. So
+//! **waiting belongs to the caller, and work owns everything that it uses**:
+//!
+//! - Who waits, for a place, for room or for its turn, holds nothing that others need
+//!   and stops as soon as its caller leaves.
+//! - Work that has begun is finished in a task or thread of its own. It owns its place,
+//!   its connection and the `guard` of the caller, which stands for the memory, and
+//!   gives them back when it is done, also if nobody wants the result any more.
+//! - A read returns the guard with its result, because the result still needs the
+//!   memory. A command and a deployment drop it with their data.
+//! - So room is taken before the work, for the most that it can need. After a change,
+//!   there is nothing left to wait for that could fail.
+
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agata_store_pg::definition as definition_rows;
+use agata_store_pg::read as rows;
+use agata_store_pg::{Pool, sqlstate, tested};
+use jiff::Timestamp;
+use sqlx::PgConnection;
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
+use uuid::Uuid;
+
+use crate::core::{Definition, Start};
+use crate::runtime::{
+    CommandError, Commands, Completed, Definitions, DeployError, Deployed, DeploymentOptions,
+    Deployments, LoadError, Logged, NewDeployment,
+};
+use crate::variable::Variable;
+
+mod variables;
+
+pub use variables::{VariablePage, VariableQuery};
+
+/// How long a read waits for a connection and the database together.
+const READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// How many elements that wait an instance shows. It can have 10,000.
+pub const MAX_WAITING_SHOWN: usize = 100;
+
+/// How many missing flows a join shows.
+pub const MAX_FLOWS_SHOWN: usize = 20;
+
+/// The most memory that [`Services::instance`] and [`Services::user_task`] take with
+/// the result and its JSON, if the texts have the usual limits.
+pub const READ_MEMORY: usize = 4 * 1024 * 1024;
+
+/// The most memory for the flows that have arrived at joins. The others are not known
+/// then.
+const MAX_ARRIVALS: i64 = 512 * 1024;
+
+/// How often the log repeats that the database has the same problem.
+const LOG_AGAIN: Duration = Duration::from_secs(60);
+
+/// Who uses a service. Before M7 that is always [`Caller::ANONYMOUS`], who may do
+/// everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller(());
+
+impl Caller {
+    pub const ANONYMOUS: Self = Self(());
+}
+
+/// Why a service has not done what it should.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServiceError {
+    #[error("there is no such process definition")]
+    NoSuchDefinition,
+    /// It never existed. One that has ended can be read, but not changed.
+    #[error("there is no process instance {0}")]
+    NoSuchInstance(Uuid),
+    /// It never existed, or it is done.
+    #[error("there is no task {0}")]
+    NoSuchTask(Uuid),
+    /// Trying again later can help. Nothing was changed.
+    #[error("the engine is busy")]
+    Busy,
+    #[error(transparent)]
+    Command(CommandError),
+    #[error(transparent)]
+    Deploy(#[from] DeployError),
+    /// A read has failed.
+    #[error("the database has reported an error: {0}")]
+    Db(#[from] sqlx::Error),
+    /// A mistake in Agata. Nothing was changed.
+    #[error("reading has ended without a result")]
+    Lost,
+}
+
+impl From<CommandError> for ServiceError {
+    fn from(error: CommandError) -> Self {
+        match error {
+            CommandError::NoSuchInstance(id) => Self::NoSuchInstance(id),
+            CommandError::NoSuchTask(id) => Self::NoSuchTask(id),
+            CommandError::Definition(LoadError::NotFound(_)) => Self::NoSuchDefinition,
+            CommandError::Busy | CommandError::Definition(LoadError::Busy | LoadError::Timeout) => {
+                Self::Busy
+            }
+            error => Self::Command(error),
+        }
+    }
+}
+
+/// Which definition an instance is started from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Which {
+    Id(Uuid),
+    Latest(String),
+    Version(String, i32),
+}
+
+/// `Debug` shows neither the business key nor values.
+#[derive(Debug, Clone)]
+pub struct NewInstance {
+    pub definition: Which,
+    pub start: Start,
+}
+
+/// What a new instance has become.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Started {
+    pub definition: Uuid,
+    pub completed: Completed,
+}
+
+/// A version of a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionRef {
+    pub id: Uuid,
+    pub key: String,
+    pub version: i32,
+}
+
+/// An instance, running or ended.
+///
+/// No `Debug`: the business key can be personal data.
+pub struct InstanceView {
+    pub id: Uuid,
+    pub definition: DefinitionRef,
+    pub business_key: Option<String>,
+    /// `active`, `completed` or `terminated`; later versions have more.
+    pub state: String,
+    pub started_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
+    /// Only joins wait that nothing can reach (ADR-0057).
+    pub stuck: bool,
+    /// The oldest ones, at most [`MAX_WAITING_SHOWN`].
+    pub waiting: Vec<WaitingElement>,
+    /// Whether there are more.
+    pub more_waiting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingElement {
+    /// Of a task, this is also the ID of the task.
+    pub id: Uuid,
+    pub element: String,
+    pub element_type: String,
+    pub waits_for: WaitsFor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WaitsFor {
+    /// An external task.
+    Worker { topic: Option<String> },
+    /// A user task.
+    User,
+    /// An async boundary.
+    Job,
+    /// Other paths. `None` if the missing ones are not known: too many have arrived,
+    /// or this node cannot use the definition.
+    Paths { missing: Option<MissingFlows> },
+    /// Something that this version does not know.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingFlows {
+    /// In document order, at most [`MAX_FLOWS_SHOWN`].
+    pub flows: Vec<String>,
+    /// Whether there are more.
+    pub more: bool,
+}
+
+/// A user task that waits.
+///
+/// No `Debug`: users and groups can be personal data.
+pub struct UserTaskView {
+    pub id: Uuid,
+    /// `None` also if this node cannot use the definition.
+    pub name: Option<String>,
+    pub definition: DefinitionRef,
+    pub row: rows::UserTask,
+}
+
+/// The services of a node. Cheap to clone.
+#[derive(Clone)]
+pub struct Services {
+    pool: Pool,
+    deployments: Deployments,
+    definitions: Definitions,
+    commands: Commands,
+    /// Of reads that use the database. They must leave connections for commands.
+    reads: Arc<Semaphore>,
+    logged: Arc<Logged<String>>,
+}
+
+/// A statement or several ones with a connection.
+type Statement<'c, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'c>>;
+
+impl Services {
+    pub(crate) fn new(
+        pool: Pool,
+        deployments: Deployments,
+        definitions: Definitions,
+        commands: Commands,
+    ) -> Self {
+        let connections = pool.options().get_max_connections();
+        let free = connections.saturating_sub(commands.database_slots());
+        Self {
+            pool,
+            deployments,
+            definitions,
+            commands,
+            // The other half is for `Cancel`, deployments and definitions.
+            reads: Arc::new(Semaphore::new((free / 2).max(1) as usize)),
+            logged: Arc::new(Logged::again_after(LOG_AGAIN)),
+        }
+    }
+
+    /// The limits for deployments on this node.
+    pub fn deployment_options(&self) -> &DeploymentOptions {
+        self.deployments.options()
+    }
+
+    /// Deploys all files or nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Deploy`].
+    pub async fn deploy(
+        &self,
+        _caller: Caller,
+        deployment: NewDeployment,
+        guard: impl Any + Send + Sync,
+    ) -> Result<Deployed, ServiceError> {
+        let deployments = self.deployments.with_guard(Arc::new(guard));
+        self.logged(deployments.deploy(deployment).await)
+    }
+
+    /// Starts an instance.
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn start(
+        &self,
+        _caller: Caller,
+        new: NewInstance,
+        guard: impl Any + Send + Sync,
+    ) -> Result<Started, ServiceError> {
+        let definition = match new.definition {
+            Which::Id(id) => id,
+            Which::Latest(key) => {
+                let latest = self.read((), move |connection| {
+                    Box::pin(async move { definition_rows::latest(connection, &key).await })
+                });
+                latest.await?.0.ok_or(ServiceError::NoSuchDefinition)?.0
+            }
+            Which::Version(key, version) => {
+                let found = self.read((), move |connection| {
+                    let found =
+                        async move { definition_rows::version(connection, &key, version).await };
+                    Box::pin(found)
+                });
+                found.await?.0.ok_or(ServiceError::NoSuchDefinition)?
+            }
+        };
+        let commands = self.commands.with_guard(Arc::new(guard));
+        let completed = self.logged(commands.start(definition, new.start).await)?;
+        Ok(Started {
+            definition,
+            completed,
+        })
+    }
+
+    /// Ends an instance at once. This works with every damaged instance.
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn cancel(&self, _caller: Caller, instance: Uuid) -> Result<Completed, ServiceError> {
+        self.logged(self.commands.cancel(instance).await)
+    }
+
+    /// Completes a user task.
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn complete_user_task(
+        &self,
+        _caller: Caller,
+        task: Uuid,
+        variables: BTreeMap<String, Variable>,
+        guard: impl Any + Send + Sync,
+    ) -> Result<Completed, ServiceError> {
+        let commands = self.commands.with_guard(Arc::new(guard));
+        self.logged(commands.complete_user_task(task, variables).await)
+    }
+
+    /// An instance with what it waits for, all of the same moment. Damaged rows are no
+    /// error: they are shown as they are. `guard` stands for [`READ_MEMORY`].
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn instance<G: Send + 'static>(
+        &self,
+        _caller: Caller,
+        id: Uuid,
+        guard: G,
+    ) -> Result<(InstanceView, G), ServiceError> {
+        // One more tells whether there are more.
+        let limit = i64::try_from(MAX_WAITING_SHOWN + 1).unwrap_or(i64::MAX);
+        let row = self.read(guard, move |connection| {
+            Box::pin(rows::instance(connection, id, limit, MAX_ARRIVALS))
+        });
+        let (row, guard) = row.await?;
+        let mut row = row.ok_or(ServiceError::NoSuchInstance(id))?;
+        let more_waiting = row.waiting.len() > MAX_WAITING_SHOWN;
+        row.waiting.truncate(MAX_WAITING_SHOWN);
+        let mut missing = self.missing(&row).await?;
+        let waiting = row
+            .waiting
+            .into_iter()
+            .map(|waiting| WaitingElement {
+                id: waiting.id,
+                waits_for: match waiting.kind.as_str() {
+                    "external_task" => WaitsFor::Worker {
+                        topic: waiting.topic,
+                    },
+                    "user_task" => WaitsFor::User,
+                    "async_before" | "async_after" => WaitsFor::Job,
+                    "join" => WaitsFor::Paths {
+                        missing: missing.remove(&waiting.id),
+                    },
+                    _ => WaitsFor::Unknown,
+                },
+                element: waiting.element_id,
+                element_type: waiting.element_type,
+            })
+            .collect();
+        let view = InstanceView {
+            id,
+            definition: DefinitionRef {
+                id: row.definition,
+                key: row.definition_key,
+                version: row.definition_version,
+            },
+            business_key: row.business_key,
+            state: row.state,
+            started_at: row.started_at,
+            ended_at: row.ended_at,
+            stuck: row.stuck,
+            waiting,
+            more_waiting,
+        };
+        Ok((view, guard))
+    }
+
+    /// The flows that the joins still need. A join that is not in it is one where
+    /// they are not known.
+    async fn missing(
+        &self,
+        row: &rows::Instance,
+    ) -> Result<HashMap<Uuid, MissingFlows>, ServiceError> {
+        let joins: Vec<_> = row
+            .waiting
+            .iter()
+            .filter(|waiting| waiting.kind == "join")
+            .filter_map(|join| Some((join, join.arrivals.as_ref()?)))
+            .collect();
+        if joins.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let Some(definition) = self.usable_definition(row.definition).await? else {
+            return Ok(HashMap::new());
+        };
+        let process = definition.process();
+        let missing_at = |element: &str, arrived: &[String]| {
+            let element = *process.by_id.get(element)?;
+            let arrived: HashSet<&str> = arrived.iter().map(String::as_str).collect();
+            let incoming = process.get_element(element)?.incoming.iter();
+            let mut missing = incoming
+                .filter_map(|flow| Some(process.get_flow(*flow)?.id.as_str()))
+                .filter(|flow| !arrived.contains(flow));
+            let flows = missing.by_ref().take(MAX_FLOWS_SHOWN);
+            Some(MissingFlows {
+                flows: flows.map(str::to_owned).collect(),
+                more: missing.next().is_some(),
+            })
+        };
+        Ok(joins
+            .into_iter()
+            .filter_map(|(join, arrived)| Some((join.id, missing_at(&join.element_id, arrived)?)))
+            .collect())
+    }
+
+    /// `None` if this node cannot use the definition, so trying again does not help.
+    /// It needs a connection of its own, so call it before you hold one.
+    async fn usable_definition(&self, id: Uuid) -> Result<Option<Arc<Definition>>, ServiceError> {
+        match self.definitions.get(id).await {
+            Ok(definition) => Ok(Some(definition)),
+            Err(LoadError::NotFound(_) | LoadError::Tenant(_) | LoadError::Unusable { .. }) => {
+                Ok(None)
+            }
+            Err(error) => self.logged(Err(CommandError::from(error))),
+        }
+    }
+
+    /// A user task that waits. `guard` stands for [`READ_MEMORY`].
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn user_task<G: Send + 'static>(
+        &self,
+        _caller: Caller,
+        id: Uuid,
+        guard: G,
+    ) -> Result<(UserTaskView, G), ServiceError> {
+        let row = self.read(guard, move |connection| {
+            Box::pin(rows::user_task(connection, id))
+        });
+        let (row, guard) = row.await?;
+        let row = row.ok_or(ServiceError::NoSuchTask(id))?;
+        let name = match self.usable_definition(row.definition).await? {
+            Some(definition) => {
+                let process = definition.process();
+                let element = process.by_id.get(&row.element);
+                let element = element.and_then(|idx| process.get_element(*idx));
+                element.and_then(|element| element.name.clone())
+            }
+            None => None,
+        };
+        let view = UserTaskView {
+            id,
+            name,
+            definition: DefinitionRef {
+                id: row.definition,
+                key: row.definition_key.clone(),
+                version: row.definition_version,
+            },
+            row,
+        };
+        Ok((view, guard))
+    }
+
+    /// Runs a read with a connection that is meant for reads. A caller that gives up
+    /// stops only the waiting for it: a read that has begun keeps its place, the
+    /// connection and `guard` until it has ended.
+    async fn read<T: Send + 'static, G: Send + 'static>(
+        &self,
+        guard: G,
+        statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, T> + Send + 'static,
+    ) -> Result<(T, G), ServiceError> {
+        let deadline = Instant::now() + READ_LIMIT;
+        let place = timeout_at(deadline, self.reads.clone().acquire_owned()).await;
+        let Ok(Ok(place)) = place else {
+            return Err(ServiceError::Busy);
+        };
+        let mut connection = match timeout_at(deadline, tested(&self.pool)).await {
+            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(ServiceError::Busy),
+            Ok(connection) => self.logged(connection)?,
+        };
+        let read = tokio::spawn(async move {
+            let result = timeout_at(deadline, statement(&mut connection)).await;
+            if result.is_err() {
+                // Nobody knows its state, so it is closed.
+                drop(connection.detach());
+            } else {
+                drop(connection);
+            }
+            drop(place);
+            (result, guard)
+        });
+        match read.await {
+            Ok((Ok(result), guard)) => Ok((self.logged(result)?, guard)),
+            Ok((Err(_), _)) => Err(ServiceError::Busy),
+            Err(_) => self.logged(Err(ServiceError::Lost)),
+        }
+    }
+
+    /// Logs what a caller must not see, but not for every request. The shell of the
+    /// commands logs its own errors.
+    fn logged<T, E: Into<ServiceError>>(&self, result: Result<T, E>) -> Result<T, ServiceError> {
+        result.map_err(|error| {
+            let error = error.into();
+            let database = match &error {
+                ServiceError::Db(error) | ServiceError::Deploy(DeployError::Db(error)) => {
+                    Some(error)
+                }
+                ServiceError::Command(CommandError::Definition(LoadError::Db(error))) => {
+                    Some(&**error)
+                }
+                ServiceError::Deploy(
+                    DeployError::Settings(_)
+                    | DeployError::NotStorable { .. }
+                    | DeployError::Timeout
+                    | DeployError::UnknownResult
+                    | DeployError::Lost,
+                )
+                | ServiceError::Lost => None,
+                _ => return error,
+            };
+            let problem = match database {
+                Some(error) => sqlstate(error).unwrap_or_else(|| "database".into()),
+                None => error.to_string(),
+            };
+            if self.logged.is_new(problem) {
+                let sqlstate = database.and_then(sqlstate);
+                tracing::error!(sqlstate, %error, "a request has failed");
+            }
+            error
+        })
+    }
+}

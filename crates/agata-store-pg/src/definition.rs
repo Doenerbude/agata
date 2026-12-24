@@ -156,6 +156,25 @@ pub async fn latest(
     .await
 }
 
+/// The ID of one version of a key, without tenants.
+pub async fn version(
+    connection: &mut PgConnection,
+    key: &str,
+    version: i32,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    if key.contains('\0') {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM process_definition
+         WHERE key = $1 AND version = $2 AND coalesce(tenant_id, '') = ''",
+    )
+    .bind(key)
+    .bind(version)
+    .fetch_optional(connection)
+    .await
+}
+
 /// A stored definition.
 #[derive(FromRow)]
 pub struct Stored {

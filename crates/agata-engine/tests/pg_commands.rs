@@ -1180,6 +1180,90 @@ async fn one_command_at_a_time_tries_a_locked_instance_and_a_cancel_is_first() {
     .await;
 }
 
+/// While commands wait for an instance, others look for theirs before they lock it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn commands_for_other_instances_go_on_while_some_wait() {
+    let (log, _guard) = Log::new();
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test.deploy(TWO_KINDS).await;
+        let locked = node.started(definition, none()).await;
+        let other = node.started(definition, none()).await;
+        let task = test.tasks(locked).await["X"];
+        let holder = test.hold(locked).await;
+        let first = node.complete_external(task, none());
+        // With its turn, it is in the queue until it is done.
+        log.until("turn=true").await;
+
+        let unknown = node.complete(Uuid::nil(), none()).await;
+        let unknown = unknown.expect("no panic");
+        assert!(
+            matches!(unknown, Err(CommandError::NoSuchTask(_))),
+            "{unknown:?}"
+        );
+        let task = test.tasks(other).await["X"];
+        let done = node.complete_external(task, none()).await;
+        let done = done.expect("no panic").expect("completed");
+        assert_eq!(done.instance, other);
+        node.commands.cancel(other).await.expect("canceled");
+        assert!(!first.is_finished());
+
+        holder.close().await.expect("free");
+        first.await.expect("no panic").expect("completed");
+        node.check_free(definition).await;
+    })
+    .await;
+}
+
+/// The guard stands for the memory of the variables, so it lives as long as they do.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_command_keeps_its_guard_until_it_is_done() {
+    let (log, _guard) = Log::new();
+    with_test(async |test| {
+        let node = test.node(patient()).await;
+        let definition = test.deploy(TWO_KINDS).await;
+        let instance = node.started(definition, none()).await;
+        let task = test.tasks(instance).await["X"];
+        let run = |variables: Variables| {
+            let guard = Arc::new(());
+            let held = Arc::downgrade(&guard);
+            let commands = node.commands.with_guard(guard);
+            let run = tokio::spawn(async move {
+                let done = commands.complete_external_task(task, variables, none());
+                done.await
+            });
+            (run, held)
+        };
+
+        // It waits, so it stops with its caller.
+        let holder = test.hold(instance).await;
+        let (waiting, held) = run(number("a", 1));
+        log.until("turn=true").await;
+        assert!(held.strong_count() > 0);
+        waiting.abort();
+        let _ = waiting.await;
+        until("nobody needs it", async || held.strong_count() == 0).await;
+        holder.close().await.expect("free");
+        test.until_free(instance).await;
+
+        // It computes, so it goes on.
+        node.gate.set(true);
+        let (computing, held) = run(number("a", 2));
+        node.gate.until_inside(1).await;
+        computing.abort();
+        let _ = computing.await;
+        assert!(held.strong_count() > 0);
+        node.gate.set(false);
+        until("nobody needs it", async || held.strong_count() == 0).await;
+        let stored = test.variable(instance, "a").await;
+        assert_eq!(stored.as_deref(), Some("2"));
+        node.check_free(definition).await;
+    })
+    .await;
+}
+
 /// Each command has brought variables with it, so not any number of them can wait.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]

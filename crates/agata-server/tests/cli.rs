@@ -402,6 +402,47 @@ fn the_server_still_reads_its_configuration() {
     fails(&output, 1, "loading configuration");
 }
 
+/// The URL of the database is wrong, so no server ever listens.
+#[test]
+fn others_reach_the_server_only_with_a_permission() {
+    for address in ["0.0.0.0:0", "[::]:0"] {
+        let start = |permission: &str| {
+            let mut command = agata();
+            command
+                .current_dir(dir("open"))
+                .env("AGATA_DATABASE_URL", "none")
+                .env("AGATA_BIND", address)
+                .env("AGATA_ALLOW_UNAUTHENTICATED", permission);
+            command.output().unwrap()
+        };
+        let refused = start("false");
+        let (code, stdout, stderr) = parts(&refused);
+        assert_eq!(code, 1);
+        assert!(stderr.contains("allow_unauthenticated"), "{stderr}");
+        assert!(!stdout.contains("there is no sign-in yet"), "{stdout}");
+
+        // It warns, and goes on until it needs the database.
+        let allowed = start("true");
+        let (code, stdout, stderr) = parts(&allowed);
+        assert_eq!(code, 1);
+        assert!(stdout.contains("there is no sign-in yet"), "{stdout}");
+        assert!(stderr.contains("starting engine"), "{stderr}");
+    }
+}
+
+#[test]
+fn settings_can_be_lists_in_the_environment() {
+    let mut command = agata();
+    command.current_dir(dir("lists")).env(
+        "AGATA_ALLOWED_HOSTS",
+        r#"["agata.internal", "http://wrong"]"#,
+    );
+    let output = command.output().unwrap();
+    let (code, _, stderr) = parts(&output);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("http://wrong"), "{stderr}");
+}
+
 #[test]
 fn wrong_usage_keeps_the_code_of_clap() {
     fails(&feel(&[]), 2, "Usage");

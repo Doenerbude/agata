@@ -14,9 +14,13 @@ From M4 on, the API can deploy, start and cancel processes. Sign-in comes with M
 2. On any other address, the server only starts with `allow_unauthenticated = true` (`AGATA_ALLOW_UNAUTHENTICATED`). Otherwise it ends with an error that explains the choice. With it, every start logs a warning.
 3. The `Host` header must be an IP address, `localhost`, or a name in `allowed_hosts`. This stops websites that let their own name point to this computer. Health checks are exempt.
 4. A request with an `Origin` header must come from the server's own address or one in `allowed_origins`. There are no CORS headers for others.
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** an origin is the server's own if it is `http://` and equals the `Host` header, because the server speaks no TLS. Behind a proxy with TLS, the website has to be in `allowed_origins`. Only those origins get CORS headers.
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** browsers leave out `Origin` in some requests, for example for images, but say `Sec-Fetch-Site: cross-site`. Such a request is refused, too, unless somebody follows a link to the server (`GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`). All answers have `X-Content-Type-Options: nosniff`.
 5. In Docker, the server has to listen on all addresses of the container. The Compose file therefore sets the permission, and publishes the ports of Agata and PostgreSQL only on `127.0.0.1`. The image itself does not set it.
 6. For the UI in development on `:5173`, the Vite proxy keeps the `Host` header of the browser (`changeOrigin: false`). `Host` and `Origin` then fit each other, and no exception is needed.
 7. With M7, sign-in replaces the permission; points 3 and 4 stay.
+
+**Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** as nobody signs in, a client is its address: an IPv4 address or an IPv6 `/64` network. One client gets only a part of the connections and of the memory for requests and answers, and one that sends or receives too slowly loses its connection. The limits are in `docs/api.md`. `axum::serve` has no such settings, so the server uses `hyper` directly, which `axum` is built on.
 
 ## Consequences
 

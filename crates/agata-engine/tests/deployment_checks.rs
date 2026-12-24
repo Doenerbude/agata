@@ -322,6 +322,24 @@ async fn strict_expressions_apply_at_the_deployment() {
 }
 
 #[tokio::test]
+async fn the_number_of_processes_is_limited() {
+    let options = DeploymentOptions {
+        max_processes: 3,
+        ..DeploymentOptions::default()
+    };
+    let deploy = |files| deploy_with(options.clone(), deployment(files));
+    let model = |keys: [&str; 2]| {
+        let [a, b] = keys.map(|key| (key, body(key, "x")));
+        document(&[(a.0, &a.1), (b.0, &b.1)])
+    };
+    let two = || file("a", model(["A", "B"]));
+    assert_accepted(&deploy(vec![two(), file("b", simple("C"))]).await);
+    let result = deploy(vec![two(), file("b", model(["C", "D"]))]).await;
+    let expected = matches!(result, Err(DeployError::TooManyProcesses { max: 3 }));
+    assert!(expected, "{result:?}");
+}
+
+#[tokio::test]
 async fn the_number_and_size_of_files_are_limited() {
     let options = DeploymentOptions {
         max_files: 2,

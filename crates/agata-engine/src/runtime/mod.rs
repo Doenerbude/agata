@@ -10,6 +10,7 @@ mod budget;
 mod cache;
 mod definitions;
 mod deployment;
+mod guard;
 mod history;
 mod instance;
 mod logged;
@@ -24,6 +25,7 @@ pub use deployment::{
     DeployError, Deployed, DeployedDefinition, DeploymentOptions, Deployments, FileDiagnostics,
     ModelFile, NewDeployment,
 };
+pub use guard::Guard;
 #[doc(hidden)]
 pub use history::keep_stored;
 #[doc(hidden)]
@@ -31,6 +33,7 @@ pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
+pub(crate) use logged::Logged;
 #[doc(hidden)]
 pub use shell::Waited;
 pub use shell::{CommandError, CommandOptions, CommandOptionsError, Commands, Completed};
