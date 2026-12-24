@@ -25,13 +25,14 @@ pub use agata_model as model;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agata_store_pg::{Pool, StoreConfig, StoreError};
 
 pub use clock::{Clock, SystemClock};
 use runtime::{
-    CommandOptions, CommandOptionsError, Commands, ComputingSlots, Definitions, DeploymentOptions,
-    Deployments, MAX_CACHED_MEMORY,
+    Background, CommandOptions, CommandOptionsError, Commands, ComputingSlots, Definitions,
+    DeploymentOptions, Deployments, MAX_CACHED_MEMORY,
 };
 use services::Services;
 
@@ -70,6 +71,9 @@ pub struct EngineConfig {
     /// [`Definition::memory`](core::Definition::memory) estimates it; 64 MiB by
     /// default and at least [`MAX_DEFINITION_MEMORY`](runtime::MAX_DEFINITION_MEMORY).
     pub max_cached_memory: usize,
+    /// How often a node looks for external tasks that nobody has announced, such as those
+    /// whose lock has expired, if requests wait for them; 5 s by default.
+    pub poll_interval: Duration,
     /// Limits for commands. More database slots than connections, or too little
     /// memory, is an error at the start.
     pub commands: CommandOptions,
@@ -88,6 +92,7 @@ impl fmt::Debug for EngineConfig {
             node_id,
             computing_slots,
             max_cached_memory,
+            poll_interval,
             commands,
             deployments: _,
         } = self;
@@ -98,6 +103,7 @@ impl fmt::Debug for EngineConfig {
             .field("node_id", node_id)
             .field("computing_slots", computing_slots)
             .field("max_cached_memory", max_cached_memory)
+            .field("poll_interval", poll_interval)
             .field("commands", commands)
             .finish_non_exhaustive()
     }
@@ -113,6 +119,7 @@ impl Default for EngineConfig {
             node_id: None,
             computing_slots: None,
             max_cached_memory: MAX_CACHED_MEMORY,
+            poll_interval: Duration::from_secs(5),
             commands: CommandOptions::default(),
             deployments: DeploymentOptions::default(),
         }
@@ -176,6 +183,7 @@ impl Engine {
             deployments.clone(),
             definitions.clone(),
             commands.clone(),
+            Background::start(commands.wakes(), &pool, store, cfg.poll_interval),
         );
         Ok(Self {
             pool,
@@ -205,7 +213,8 @@ impl Engine {
         &self.services
     }
 
-    /// Finishes the commands that run, and refuses all others. Reads still work.
+    /// Finishes the commands that run, and refuses all others. Requests that wait for
+    /// external tasks end at once. Reads still work.
     pub async fn shutdown(&self) {
         self.commands.shutdown().await;
     }

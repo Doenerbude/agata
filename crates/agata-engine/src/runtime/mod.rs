@@ -6,6 +6,7 @@
 //! [`store`] map the rows of one instance to the state of the core, and what a
 //! command changes back to rows.
 
+mod background;
 mod budget;
 mod cache;
 mod definitions;
@@ -19,6 +20,7 @@ mod slots;
 mod turns;
 mod wakes;
 
+pub(crate) use background::Background;
 pub use definitions::{
     DefinitionVersion, Definitions, LoadError, MAX_CACHED_MEMORY, MAX_DEFINITION_MEMORY,
 };
@@ -39,3 +41,4 @@ pub(crate) use logged::Logged;
 pub use shell::Waited;
 pub use shell::{CommandError, CommandOptions, CommandOptionsError, Commands, Completed};
 pub use slots::ComputingSlots;
+pub(crate) use wakes::Topic;

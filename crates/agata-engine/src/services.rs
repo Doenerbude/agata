@@ -36,13 +36,18 @@ use uuid::Uuid;
 
 use crate::core::{Definition, Start};
 use crate::runtime::{
-    CommandError, Commands, Completed, Definitions, DeployError, Deployed, DeploymentOptions,
-    Deployments, LoadError, Logged, NewDeployment,
+    Background, CommandError, Commands, Completed, Definitions, DeployError, Deployed,
+    DeploymentOptions, Deployments, LoadError, Logged, NewDeployment,
 };
 use crate::variable::Variable;
 
+mod external_tasks;
 mod variables;
 
+pub use external_tasks::{
+    ChangedLock, Completion, FetchQuery, LockChange, LockedTask, MAX_ERROR_DETAILS,
+    MAX_ERROR_MESSAGE, TopicQuery,
+};
 pub use variables::{VariablePage, VariableQuery};
 
 /// How long a read waits for a connection and the database together.
@@ -86,6 +91,15 @@ pub enum ServiceError {
     /// It never existed, or it is done.
     #[error("there is no task {0}")]
     NoSuchTask(Uuid),
+    /// The external task waits, but this worker does not hold its lock.
+    #[error("the task {0} is not locked by this worker")]
+    NotLocked(Uuid),
+    /// Only a lock that has not expired can be extended.
+    #[error("the lock of the task {0} has expired")]
+    LockExpired(Uuid),
+    /// Nothing was locked. Others have to end their waiting first.
+    #[error("too many requests wait for tasks")]
+    TooManyWaiting,
     /// Trying again later can help. Nothing was changed.
     #[error("the engine is busy")]
     Busy,
@@ -106,6 +120,7 @@ impl From<CommandError> for ServiceError {
         match error {
             CommandError::NoSuchInstance(id) => Self::NoSuchInstance(id),
             CommandError::NoSuchTask(id) => Self::NoSuchTask(id),
+            CommandError::NotLocked(id) => Self::NotLocked(id),
             CommandError::Definition(LoadError::NotFound(_)) => Self::NoSuchDefinition,
             CommandError::Busy | CommandError::Definition(LoadError::Busy | LoadError::Timeout) => {
                 Self::Busy
@@ -217,6 +232,13 @@ pub struct Services {
     commands: Commands,
     /// Of reads that use the database. They must leave connections for commands.
     reads: Arc<Semaphore>,
+    /// Of fetches of external tasks, which can take as long as a read.
+    fetches: Arc<Semaphore>,
+    /// Of changes of a lock. They are short, and a fetch must not hold up a worker that
+    /// wants to keep its task.
+    lock_changes: Arc<Semaphore>,
+    /// Tells other nodes about tasks and looks for them, as long as anybody has this.
+    _background: Background,
     logged: Arc<Logged<String>>,
 }
 
@@ -229,6 +251,7 @@ impl Services {
         deployments: Deployments,
         definitions: Definitions,
         commands: Commands,
+        background: Background,
     ) -> Self {
         let connections = pool.options().get_max_connections();
         let free = connections.saturating_sub(commands.database_slots());
@@ -237,8 +260,11 @@ impl Services {
             deployments,
             definitions,
             commands,
-            // The other half is for `Cancel`, deployments and definitions.
+            // The rest is for `Cancel`, deployments and definitions.
             reads: Arc::new(Semaphore::new((free / 2).max(1) as usize)),
+            fetches: Arc::new(Semaphore::new((free / 4).max(1) as usize)),
+            lock_changes: Arc::new(Semaphore::new(1)),
+            _background: background,
             logged: Arc::new(Logged::again_after(LOG_AGAIN)),
         }
     }
