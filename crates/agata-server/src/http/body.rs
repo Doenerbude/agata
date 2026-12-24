@@ -50,10 +50,16 @@ impl Bodies {
         }
     }
 
+    /// The most memory of one request.
+    pub fn max_memory(&self) -> usize {
+        self.shares.max_each()
+    }
+
     /// Reads the body and calls `parse` with its text on a blocking thread. `parse`
     /// makes the share large enough for what it builds, before it does so.
     ///
-    /// Without a body, `parse` gets an empty text and no content type is needed.
+    /// Without a body, `parse` gets an empty text at once and no content type is
+    /// needed.
     pub async fn read<T: Send + 'static>(
         &self,
         client: Client,
@@ -68,6 +74,10 @@ impl Bodies {
             check_type(&parts.headers)?;
             self.receive(&parts.headers, body, share).await?
         };
+        if bytes.is_empty() {
+            let value = parse("", &mut share)?;
+            return Ok(Parsed { value, share });
+        }
         let is_large = bytes.len() > LARGE;
         // Nobody closes these.
         let large = match is_large {
@@ -175,13 +185,6 @@ pub fn reserve(share: &mut Share, memory: usize, max: usize) -> Result<(), Probl
     Err(Problem::busy())
 }
 
-impl Bodies {
-    /// The most memory of one request.
-    pub fn max_memory(&self) -> usize {
-        self.shares.max_each()
-    }
-}
-
 fn check_type(headers: &HeaderMap) -> Result<(), Problem> {
     let text = |name| {
         let value = headers.get(name)?;
@@ -228,9 +231,34 @@ pub fn from_json<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, Problem> {
 
 #[cfg(test)]
 mod tests {
-    use serde::Deserialize;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
 
-    use super::from_json;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use serde::Deserialize;
+    use tokio::time::{Duration, timeout};
+
+    use super::{Bodies, Limits, PARSING, from_json};
+
+    /// So `Cancel` does not wait for the requests of others.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_body_does_not_wait_for_those_that_are_parsed() {
+        let bodies = Bodies::new(Arc::new(Limits::default()));
+        let all = u32::try_from(PARSING).expect("a few");
+        let _busy = bodies.parsing.acquire_many(all).await.expect("all of them");
+        let client = SocketAddr::from(([127, 0, 0, 1], 1)).into();
+        let read = async |body: Body| {
+            let request = Request::builder().header("content-type", "application/json");
+            let request = request.body(body).expect("a request");
+            let read = bodies.read(client, request, |text, _| Ok(text.len()));
+            // The time is not real.
+            let read = timeout(Duration::from_secs(60), read).await.ok()?;
+            Some(read.expect("no error").value)
+        };
+        assert_eq!(read(Body::empty()).await, Some(0));
+        assert_eq!(read(Body::from("{}")).await, None, "this one has to wait");
+    }
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Answer, Api};
+use super::{Answer, Api, changed};
 use crate::http::body::{Parsed, from_json};
 use crate::http::limits::Client;
 use crate::http::problem::{Details, ModelDiagnostic, diagnostics};
@@ -23,14 +23,14 @@ const MAX_FILES: usize = 1_000;
 pub struct DeploymentRequest {
     /// A name for people.
     name: String,
-    /// At most 100.
+    /// At most 100, with at most 1,000 executable processes together.
     #[serde(deserialize_with = "files")]
-    files: Vec<File>,
+    files: Vec<DeploymentFile>,
 }
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct File {
+struct DeploymentFile {
     /// Only once in a deployment, such as `order.bpmn`.
     name: String,
     /// The XML of the model as text.
@@ -38,17 +38,20 @@ struct File {
 }
 
 /// Many empty files are a short text, but take a lot of memory.
-fn files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<File>, D::Error> {
+fn files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<DeploymentFile>, D::Error> {
     struct Files;
 
     impl<'de> Visitor<'de> for Files {
-        type Value = Vec<File>;
+        type Value = Vec<DeploymentFile>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a list of files")
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<File>, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut list: A,
+        ) -> Result<Vec<DeploymentFile>, A::Error> {
             let mut files = Vec::new();
             while files.len() < MAX_FILES {
                 match list.next_element()? {
@@ -130,9 +133,9 @@ pub async fn deploy(
         name: value.name,
         files: files.collect(),
     };
-    let deployed = api.services().deploy(api.caller(), deployment).await?;
-    // The files were in memory until now.
-    drop(share);
-    let answer = Deployment::from(deployed);
-    api.answer(client, StatusCode::CREATED, &answer).await
+    let deployed = api
+        .services()
+        .deploy(api.caller(), deployment, share)
+        .await?;
+    changed(StatusCode::CREATED, &Deployment::from(deployed))
 }

@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use agata_engine::Engine;
 use agata_engine::services::{Caller, Services};
+use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
-use axum::http::{HeaderName, Method, StatusCode, request};
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
-use axum::{Extension, Router};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
@@ -26,10 +27,10 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::http::body::Bodies;
-use crate::http::limits::{Client, Limits, Shares};
+use crate::http::limits::{Client, Limits, Share, Shares};
 use crate::http::origin::{Allowed, guard};
 use crate::http::problem::{Details, Problem};
-use crate::http::{held_answer, room};
+use crate::http::{held_answer, small_answer};
 use types::Reader;
 
 /// How long the database can take for the readiness probe, and how many probes ask it
@@ -79,34 +80,23 @@ pub fn openapi() -> String {
 }
 
 /// Every route of the API with its methods.
-fn routes() -> Vec<(&'static str, &'static [&'static str], MethodRouter<Api>)> {
+fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
     vec![
-        ("/api/v1/info", &["get"], get(info)),
-        ("/api/v1/deployments", &["post"], post(deployments::deploy)),
-        (
-            "/api/v1/process-instances",
-            &["post"],
-            post(instances::start),
-        ),
-        (
-            "/api/v1/process-instances/{id}",
-            &["get"],
-            get(instances::read),
-        ),
+        ("/api/v1/info", get(info)),
+        ("/api/v1/deployments", post(deployments::deploy)),
+        ("/api/v1/process-instances", post(instances::start)),
+        ("/api/v1/process-instances/{id}", get(instances::read)),
         (
             "/api/v1/process-instances/{id}/cancel",
-            &["post"],
             post(instances::cancel),
         ),
         (
             "/api/v1/process-instances/{id}/variables",
-            &["get"],
             get(instances::variables),
         ),
-        ("/api/v1/user-tasks/{id}", &["get"], get(user_tasks::read)),
+        ("/api/v1/user-tasks/{id}", get(user_tasks::read)),
         (
             "/api/v1/user-tasks/{id}/complete",
-            &["post"],
             post(user_tasks::complete),
         ),
     ]
@@ -123,7 +113,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         probes: Arc::new(Semaphore::new(PROBES)),
     };
     let mut guarded = Router::new();
-    for (path, _, methods) in routes() {
+    for (path, methods) in routes() {
         guarded = guarded.route(path, methods);
     }
     let mut guarded = guarded
@@ -143,7 +133,9 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(origins))
                 .allow_methods([Method::GET, Method::POST])
-                .allow_headers([axum::http::header::CONTENT_TYPE]),
+                .allow_headers([CONTENT_TYPE])
+                // The only one that a script cannot read otherwise.
+                .expose_headers([RETRY_AFTER]),
         );
     }
     let guarded = guarded.layer(middleware::from_fn_with_state(Arc::new(allowed), guard));
@@ -151,7 +143,15 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         .route("/health/live", get(async || StatusCode::OK))
         .route("/health/ready", get(ready))
         .merge(guarded)
+        .layer(middleware::map_response(never_guess))
         .with_state(api)
+}
+
+/// A browser must not take an answer for something else than it says.
+async fn never_guess(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 /// Nothing stores the keys yet, so a client that relies on one has to know (ADR-0068
@@ -199,13 +199,13 @@ struct Info {
     get, path = "/api/v1/info", operation_id = "getServerInfo", tag = "server",
     responses((status = 200, description = "The server", body = Info), (status = "default", description = "An error", body = Details, content_type = "application/problem+json"))
 )]
-async fn info(State(api): State<Api>, Extension(client): Extension<Client>) -> Answer {
+async fn info(State(api): State<Api>) -> Answer {
     let info = Info {
         name: "agata",
         version: env!("CARGO_PKG_VERSION"),
         node: api.engine.node_id().into(),
     };
-    api.answer(client, StatusCode::OK, &info).await
+    changed(StatusCode::OK, &info)
 }
 
 type Answer = Result<Response, Problem>;
@@ -228,15 +228,33 @@ impl Api {
         Caller::ANONYMOUS
     }
 
-    /// An answer as JSON, which counts until it is sent.
-    async fn answer(&self, client: Client, status: StatusCode, value: &impl Serialize) -> Answer {
-        let bytes = serde_json::to_vec(value).map_err(|error| {
-            tracing::error!(%error, "an answer cannot be written");
-            Problem::internal()
-        })?;
-        let share = room(&self.answers, client, bytes.len(), &self.limits).await?;
-        Ok(held_answer(status, bytes, share))
+    /// Room for reading and writing an answer that needs at most so many bytes, or an
+    /// error after some time.
+    async fn room(&self, client: Client, bytes: usize) -> Result<Share, Problem> {
+        let share = self.answers.take(client, bytes, self.limits.wait).await;
+        share.ok_or_else(Problem::busy)
     }
+
+    /// The answer of a read, which counts until it is sent.
+    fn answer(&self, status: StatusCode, value: &impl Serialize, mut room: Share) -> Answer {
+        let mut bytes = json(value)?;
+        bytes.shrink_to_fit();
+        room.try_resize(bytes.len());
+        Ok(held_answer(status, bytes, room))
+    }
+}
+
+/// The answer of a change, or another small one. It needs no room: what has happened
+/// must not be reported as `busy`.
+fn changed(status: StatusCode, value: &impl Serialize) -> Answer {
+    Ok(small_answer(status, json(value)?))
+}
+
+fn json(value: &impl Serialize) -> Result<Vec<u8>, Problem> {
+    serde_json::to_vec(value).map_err(|error| {
+        tracing::error!(%error, "an answer cannot be written");
+        Problem::internal()
+    })
 }
 
 /// The ID in a path.
@@ -291,30 +309,23 @@ mod tests {
         );
     }
 
+    /// `every_other_method_is_refused` in `tests/pg_http.rs` compares the methods.
     #[test]
     fn every_route_is_in_the_openapi_file() {
         let document: Value = serde_json::from_str(&openapi()).expect("JSON");
         assert_eq!(document["openapi"], "3.1.0");
         let paths = document["paths"].as_object().expect("paths");
-        let described: BTreeSet<_> = paths
-            .iter()
-            .flat_map(|(path, item)| {
-                let methods = item.as_object().expect("methods").keys();
-                methods.map(move |method| (path.as_str(), method.as_str()))
-            })
-            .collect();
-        let routes = routes();
-        let served: BTreeSet<_> = routes
-            .iter()
-            .flat_map(|(path, methods, _)| methods.iter().map(move |method| (*path, *method)))
-            .collect();
+        let described: BTreeSet<_> = paths.keys().map(String::as_str).collect();
+        let served: BTreeSet<_> = routes().into_iter().map(|(path, _)| path).collect();
         assert_eq!(described, served);
 
         // Generators of clients name their functions by these.
-        let operations = paths.values().flat_map(|item| {
-            let methods = item.as_object().expect("methods").values();
-            methods.map(|operation| operation["operationId"].as_str().expect("an ID"))
-        });
-        assert_eq!(operations.collect::<BTreeSet<_>>().len(), served.len());
+        let operations: Vec<_> = paths
+            .values()
+            .flat_map(|item| item.as_object().expect("methods").values())
+            .map(|operation| operation["operationId"].as_str().expect("an ID"))
+            .collect();
+        let different: BTreeSet<_> = operations.iter().collect();
+        assert_eq!(different.len(), operations.len());
     }
 }

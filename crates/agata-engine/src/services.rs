@@ -3,32 +3,47 @@
 //!
 //! Every service gets the [`Caller`] from the start, although nobody can sign in
 //! before M7.
+//!
+//! # Who owns what, and until when
+//!
+//! A caller counts the memory of its requests and can leave at any time. So
+//! **waiting belongs to the caller, and work owns everything that it uses**:
+//!
+//! - Who waits, for a place, for room or for its turn, holds nothing that others need
+//!   and stops as soon as its caller leaves.
+//! - Work that has begun is finished in a task or thread of its own. It owns its place,
+//!   its connection and the `guard` of the caller, which stands for the memory, and
+//!   gives them back when it is done, also if nobody wants the result any more.
+//! - A read returns the guard with its result, because the result still needs the
+//!   memory. A command and a deployment drop it with their data.
+//! - So room is taken before the work, for the most that it can need. After a change,
+//!   there is nothing left to wait for that could fail.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Write};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use agata_model::diagnostics::quote;
 use agata_store_pg::definition as definition_rows;
 use agata_store_pg::read as rows;
 use agata_store_pg::{Pool, sqlstate, tested};
 use jiff::Timestamp;
-use serde::Serialize;
-use serde::ser::SerializeMap;
-use sqlx::Postgres;
-use sqlx::pool::PoolConnection;
-use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::error::Elapsed;
+use sqlx::PgConnection;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use crate::core::Start;
+use crate::core::{Definition, Start};
 use crate::runtime::{
     CommandError, Commands, Completed, Definitions, DeployError, Deployed, DeploymentOptions,
     Deployments, LoadError, Logged, NewDeployment,
 };
-use crate::variable::{Numbers, Variable};
+use crate::variable::Variable;
+
+mod variables;
+
+pub use variables::{VariablePage, VariableQuery};
 
 /// How long a read waits for a connection and the database together.
 const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -39,12 +54,13 @@ pub const MAX_WAITING_SHOWN: usize = 100;
 /// How many missing flows a join shows.
 pub const MAX_FLOWS_SHOWN: usize = 20;
 
-/// The most text of flows that have arrived at joins that is read to find those
-/// that are missing.
-const MAX_ARRIVALS: i64 = 1024 * 1024;
+/// The most memory that [`Services::instance`] and [`Services::user_task`] take with
+/// the result and its JSON, if the texts have the usual limits.
+pub const READ_MEMORY: usize = 4 * 1024 * 1024;
 
-/// How often the variables are read again, if they have changed meanwhile.
-const READS_AGAIN: usize = 3;
+/// The most memory for the flows that have arrived at joins. The others are not known
+/// then.
+const MAX_ARRIVALS: i64 = 512 * 1024;
 
 /// How often the log repeats that the database has the same problem.
 const LOG_AGAIN: Duration = Duration::from_secs(60);
@@ -166,8 +182,8 @@ pub enum WaitsFor {
     User,
     /// An async boundary.
     Job,
-    /// Other paths. `None` if the missing ones are not known: the join has gone on
-    /// meanwhile, too many have arrived, or this node cannot load the definition.
+    /// Other paths. `None` if the missing ones are not known: too many have arrived,
+    /// or this node cannot use the definition.
     Paths { missing: Option<MissingFlows> },
     /// Something that this version does not know.
     Unknown,
@@ -186,43 +202,10 @@ pub struct MissingFlows {
 /// No `Debug`: users and groups can be personal data.
 pub struct UserTaskView {
     pub id: Uuid,
-    /// `None` also if this node cannot load the definition.
+    /// `None` also if this node cannot use the definition.
     pub name: Option<String>,
     pub definition: DefinitionRef,
     pub row: rows::UserTask,
-}
-
-/// Which variables somebody wants, and how.
-#[derive(Debug, Clone)]
-pub struct VariableQuery {
-    pub with_values: bool,
-    pub numbers: Numbers,
-    /// Only those after this name.
-    pub after: Option<String>,
-    pub limit: usize,
-    /// The most bytes of the JSON.
-    pub max_len: usize,
-}
-
-/// Variables that are known, but not read yet.
-#[derive(Debug)]
-pub struct VariablePlan {
-    instance: Uuid,
-    query: VariableQuery,
-    place: rows::Place,
-    /// Those that come into the answer, unless their JSON is too long.
-    wanted: Vec<rows::VariableInfo>,
-    more: bool,
-}
-
-/// The variables of the instance scope as JSON.
-///
-/// No `Debug`: it can have values.
-pub struct VariablePage {
-    /// An object as in ADR-0065, sorted by name.
-    pub json: Vec<u8>,
-    /// The last name in it, if there are more.
-    pub next: Option<String>,
 }
 
 /// The services of a node. Cheap to clone.
@@ -237,25 +220,8 @@ pub struct Services {
     logged: Arc<Logged<String>>,
 }
 
-/// A connection for one read.
-struct Reading {
-    connection: PoolConnection<Postgres>,
-    deadline: Instant,
-    _place: OwnedSemaphorePermit,
-}
-
-impl Reading {
-    /// Gives the connection back, or closes it if nobody knows its state.
-    fn end<T>(self, result: Result<Result<T, sqlx::Error>, Elapsed>) -> Result<T, ServiceError> {
-        match result {
-            Ok(result) => Ok(result?),
-            Err(_) => {
-                drop(self.connection.detach());
-                Err(ServiceError::Busy)
-            }
-        }
-    }
-}
+/// A statement or several ones with a connection.
+type Statement<'c, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'c>>;
 
 impl Services {
     pub(crate) fn new(
@@ -291,35 +257,42 @@ impl Services {
         &self,
         _caller: Caller,
         deployment: NewDeployment,
+        guard: impl Any + Send + Sync,
     ) -> Result<Deployed, ServiceError> {
-        self.logged(self.deployments.deploy(deployment).await)
+        let deployments = self.deployments.with_guard(Arc::new(guard));
+        self.logged(deployments.deploy(deployment).await)
     }
 
-    /// Starts an instance. The caller counts the memory of the variables until this
-    /// has ended.
+    /// Starts an instance.
     ///
     /// # Errors
     ///
     /// A [`ServiceError`].
-    pub async fn start(&self, _caller: Caller, new: NewInstance) -> Result<Started, ServiceError> {
+    pub async fn start(
+        &self,
+        _caller: Caller,
+        new: NewInstance,
+        guard: impl Any + Send + Sync,
+    ) -> Result<Started, ServiceError> {
         let definition = match new.definition {
             Which::Id(id) => id,
             Which::Latest(key) => {
-                let mut read = self.read().await?;
-                let latest = definition_rows::latest(&mut read.connection, &key);
-                let result = timeout_at(read.deadline, latest).await;
-                let latest = self.logged(read.end(result))?;
-                latest.ok_or(ServiceError::NoSuchDefinition)?.0
+                let latest = self.read((), move |connection| {
+                    Box::pin(async move { definition_rows::latest(connection, &key).await })
+                });
+                latest.await?.0.ok_or(ServiceError::NoSuchDefinition)?.0
             }
             Which::Version(key, version) => {
-                let mut read = self.read().await?;
-                let found = definition_rows::version(&mut read.connection, &key, version);
-                let result = timeout_at(read.deadline, found).await;
-                let found = self.logged(read.end(result))?;
-                found.ok_or(ServiceError::NoSuchDefinition)?
+                let found = self.read((), move |connection| {
+                    let found =
+                        async move { definition_rows::version(connection, &key, version).await };
+                    Box::pin(found)
+                });
+                found.await?.0.ok_or(ServiceError::NoSuchDefinition)?
             }
         };
-        let completed = self.logged(self.commands.start(definition, new.start).await)?;
+        let commands = self.commands.with_guard(Arc::new(guard));
+        let completed = self.logged(commands.start(definition, new.start).await)?;
         Ok(Started {
             definition,
             completed,
@@ -335,8 +308,7 @@ impl Services {
         self.logged(self.commands.cancel(instance).await)
     }
 
-    /// Completes a user task. The caller counts the memory of the variables until
-    /// this has ended.
+    /// Completes a user task.
     ///
     /// # Errors
     ///
@@ -346,23 +318,30 @@ impl Services {
         _caller: Caller,
         task: Uuid,
         variables: BTreeMap<String, Variable>,
+        guard: impl Any + Send + Sync,
     ) -> Result<Completed, ServiceError> {
-        self.logged(self.commands.complete_user_task(task, variables).await)
+        let commands = self.commands.with_guard(Arc::new(guard));
+        self.logged(commands.complete_user_task(task, variables).await)
     }
 
-    /// An instance with what it waits for. Damaged rows are no error: they are shown
-    /// as they are.
+    /// An instance with what it waits for, all of the same moment. Damaged rows are no
+    /// error: they are shown as they are. `guard` stands for [`READ_MEMORY`].
     ///
     /// # Errors
     ///
     /// A [`ServiceError`].
-    pub async fn instance(&self, _caller: Caller, id: Uuid) -> Result<InstanceView, ServiceError> {
+    pub async fn instance<G: Send + 'static>(
+        &self,
+        _caller: Caller,
+        id: Uuid,
+        guard: G,
+    ) -> Result<(InstanceView, G), ServiceError> {
         // One more tells whether there are more.
         let limit = i64::try_from(MAX_WAITING_SHOWN + 1).unwrap_or(i64::MAX);
-        let mut read = self.read().await?;
-        let result = rows::instance(&mut read.connection, id, limit);
-        let result = timeout_at(read.deadline, result).await;
-        let row = self.logged(read.end(result))?;
+        let row = self.read(guard, move |connection| {
+            Box::pin(rows::instance(connection, id, limit, MAX_ARRIVALS))
+        });
+        let (row, guard) = row.await?;
         let mut row = row.ok_or(ServiceError::NoSuchInstance(id))?;
         let more_waiting = row.waiting.len() > MAX_WAITING_SHOWN;
         row.waiting.truncate(MAX_WAITING_SHOWN);
@@ -387,7 +366,7 @@ impl Services {
                 element_type: waiting.element_type,
             })
             .collect();
-        Ok(InstanceView {
+        let view = InstanceView {
             id,
             definition: DefinitionRef {
                 id: row.definition,
@@ -401,7 +380,8 @@ impl Services {
             stuck: row.stuck,
             waiting,
             more_waiting,
-        })
+        };
+        Ok((view, guard))
     }
 
     /// The flows that the joins still need. A join that is not in it is one where
@@ -410,31 +390,21 @@ impl Services {
         &self,
         row: &rows::Instance,
     ) -> Result<HashMap<Uuid, MissingFlows>, ServiceError> {
-        let mut left = MAX_ARRIVALS;
-        let joins: HashMap<Uuid, &str> = row
+        let joins: Vec<_> = row
             .waiting
             .iter()
             .filter(|waiting| waiting.kind == "join")
-            .filter(|join| {
-                left = left.saturating_sub(join.arrivals_size);
-                left >= 0
-            })
-            .map(|join| (join.id, join.element_id.as_str()))
+            .filter_map(|join| Some((join, join.arrivals.as_ref()?)))
             .collect();
         if joins.is_empty() {
             return Ok(HashMap::new());
         }
-        // No connection is held here: loading takes one of its own.
-        let Ok(definition) = self.definitions.get(row.definition).await else {
+        let Some(definition) = self.usable_definition(row.definition).await? else {
             return Ok(HashMap::new());
         };
-        let ids: Vec<_> = joins.keys().copied().collect();
-        let mut read = self.read().await?;
-        let result = timeout_at(read.deadline, rows::arrivals(&mut read.connection, &ids)).await;
-        let arrivals = self.logged(read.end(result))?;
         let process = definition.process();
-        let missing_at = |id: Uuid, arrived: &[String]| {
-            let element = *process.by_id.get(*joins.get(&id)?)?;
+        let missing_at = |element: &str, arrived: &[String]| {
+            let element = *process.by_id.get(element)?;
             let arrived: HashSet<&str> = arrived.iter().map(String::as_str).collect();
             let incoming = process.get_element(element)?.incoming.iter();
             let mut missing = incoming
@@ -446,32 +416,50 @@ impl Services {
                 more: missing.next().is_some(),
             })
         };
-        Ok(arrivals
+        Ok(joins
             .into_iter()
-            .filter_map(|(id, arrived)| Some((id, missing_at(id, &arrived)?)))
+            .filter_map(|(join, arrived)| Some((join.id, missing_at(&join.element_id, arrived)?)))
             .collect())
     }
 
-    /// A user task that waits.
+    /// `None` if this node cannot use the definition, so trying again does not help.
+    /// It needs a connection of its own, so call it before you hold one.
+    async fn usable_definition(&self, id: Uuid) -> Result<Option<Arc<Definition>>, ServiceError> {
+        match self.definitions.get(id).await {
+            Ok(definition) => Ok(Some(definition)),
+            Err(LoadError::NotFound(_) | LoadError::Tenant(_) | LoadError::Unusable { .. }) => {
+                Ok(None)
+            }
+            Err(error) => self.logged(Err(CommandError::from(error))),
+        }
+    }
+
+    /// A user task that waits. `guard` stands for [`READ_MEMORY`].
     ///
     /// # Errors
     ///
     /// A [`ServiceError`].
-    pub async fn user_task(&self, _caller: Caller, id: Uuid) -> Result<UserTaskView, ServiceError> {
-        let mut read = self.read().await?;
-        let result = timeout_at(read.deadline, rows::user_task(&mut read.connection, id)).await;
-        let row = self.logged(read.end(result))?;
+    pub async fn user_task<G: Send + 'static>(
+        &self,
+        _caller: Caller,
+        id: Uuid,
+        guard: G,
+    ) -> Result<(UserTaskView, G), ServiceError> {
+        let row = self.read(guard, move |connection| {
+            Box::pin(rows::user_task(connection, id))
+        });
+        let (row, guard) = row.await?;
         let row = row.ok_or(ServiceError::NoSuchTask(id))?;
-        let name = match self.definitions.get(row.definition).await {
-            Ok(definition) => {
+        let name = match self.usable_definition(row.definition).await? {
+            Some(definition) => {
                 let process = definition.process();
                 let element = process.by_id.get(&row.element);
                 let element = element.and_then(|idx| process.get_element(*idx));
                 element.and_then(|element| element.name.clone())
             }
-            Err(_) => None,
+            None => None,
         };
-        Ok(UserTaskView {
+        let view = UserTaskView {
             id,
             name,
             definition: DefinitionRef {
@@ -480,124 +468,43 @@ impl Services {
                 version: row.definition_version,
             },
             row,
-        })
+        };
+        Ok((view, guard))
     }
 
-    /// Finds the variables of an instance, those of the instance scope: running, as
-    /// they are now, and after its end, the final ones. Then
-    /// [`variable_page`](Self::variable_page) reads them, after the caller has made
-    /// room for [`VariablePlan::memory`].
-    ///
-    /// # Errors
-    ///
-    /// A [`ServiceError`].
-    pub async fn variables(
+    /// Runs a read with a connection that is meant for reads. A caller that gives up
+    /// stops only the waiting for it: a read that has begun keeps its place, the
+    /// connection and `guard` until it has ended.
+    async fn read<T: Send + 'static, G: Send + 'static>(
         &self,
-        _caller: Caller,
-        instance: Uuid,
-        query: VariableQuery,
-    ) -> Result<VariablePlan, ServiceError> {
-        self.plan(instance, query).await
-    }
-
-    async fn plan(
-        &self,
-        instance: Uuid,
-        query: VariableQuery,
-    ) -> Result<VariablePlan, ServiceError> {
-        let limit = i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX);
-        let mut read = self.read().await?;
-        let after = query.after.as_deref();
-        let result = rows::variables(&mut read.connection, instance, after, limit);
-        let result = timeout_at(read.deadline, result).await;
-        let found = self.logged(read.end(result))?;
-        let (place, mut wanted) = found.ok_or(ServiceError::NoSuchInstance(instance))?;
-        let all = wanted.len();
-        wanted.truncate(query.limit);
-        if query.with_values {
-            // The first one always comes, so that the next page is another one.
-            let mut left = query.max_len;
-            let fits = wanted.iter().take_while(|variable| {
-                let len = len(variable.json_size);
-                let fits = len > query.max_len || len <= left;
-                left = left.saturating_sub(if len > query.max_len { 0 } else { len });
-                fits
-            });
-            let count = fits.count();
-            wanted.truncate(count);
-        }
-        let more = all > wanted.len();
-        Ok(VariablePlan {
-            instance,
-            query,
-            place,
-            wanted,
-            more,
-        })
-    }
-
-    /// Reads the values and writes the JSON. A value that alone is too long for the
-    /// answer, or that cannot be read, is left out, and `omitted` says why.
-    ///
-    /// # Errors
-    ///
-    /// A [`ServiceError`]. [`ServiceError::Busy`] if the variables change all the
-    /// time.
-    pub async fn variable_page(
-        &self,
-        caller: Caller,
-        mut plan: VariablePlan,
-    ) -> Result<VariablePage, ServiceError> {
-        if !plan.query.with_values {
-            return write(plan, HashMap::new()).await;
-        }
-        let memory = plan.memory();
-        for again in 0..=READS_AGAIN {
-            if again > 0 {
-                plan = self
-                    .variables(caller, plan.instance, plan.query.clone())
-                    .await?;
-                if plan.memory() > memory {
-                    break;
-                }
-            }
-            let wanted: Vec<_> = plan
-                .wanted
-                .iter()
-                .filter(|variable| len(variable.json_size) <= plan.query.max_len)
-                .cloned()
-                .collect();
-            let mut read = self.read().await?;
-            let result = rows::values(&mut read.connection, plan.instance, plan.place, &wanted);
-            let result = timeout_at(read.deadline, result).await;
-            let values = self.logged(read.end(result))?;
-            // In the history, nothing changes: a value that is not there is damaged.
-            let is_old = values.len() < wanted.len() || values.iter().any(|v| v.value.is_none());
-            if is_old && plan.place == rows::Place::Running && again < READS_AGAIN {
-                continue;
-            }
-            let values = values.into_iter().map(|v| (v.name.clone(), v)).collect();
-            return write(plan, values).await;
-        }
-        Err(ServiceError::Busy)
-    }
-
-    /// Waits for a connection that is meant for reads.
-    async fn read(&self) -> Result<Reading, ServiceError> {
+        guard: G,
+        statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, T> + Send + 'static,
+    ) -> Result<(T, G), ServiceError> {
         let deadline = Instant::now() + READ_LIMIT;
         let place = timeout_at(deadline, self.reads.clone().acquire_owned()).await;
         let Ok(Ok(place)) = place else {
             return Err(ServiceError::Busy);
         };
-        let connection = match timeout_at(deadline, tested(&self.pool)).await {
+        let mut connection = match timeout_at(deadline, tested(&self.pool)).await {
             Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(ServiceError::Busy),
             Ok(connection) => self.logged(connection)?,
         };
-        Ok(Reading {
-            connection,
-            deadline,
-            _place: place,
-        })
+        let read = tokio::spawn(async move {
+            let result = timeout_at(deadline, statement(&mut connection)).await;
+            if result.is_err() {
+                // Nobody knows its state, so it is closed.
+                drop(connection.detach());
+            } else {
+                drop(connection);
+            }
+            drop(place);
+            (result, guard)
+        });
+        match read.await {
+            Ok((Ok(result), guard)) => Ok((self.logged(result)?, guard)),
+            Ok((Err(_), _)) => Err(ServiceError::Busy),
+            Err(_) => self.logged(Err(ServiceError::Lost)),
+        }
     }
 
     /// Logs what a caller must not see, but not for every request. The shell of the
@@ -632,144 +539,5 @@ impl Services {
             }
             error
         })
-    }
-}
-
-fn len(size: i64) -> usize {
-    usize::try_from(size).unwrap_or(usize::MAX)
-}
-
-impl VariablePlan {
-    /// About the most memory that [`Services::variable_page`] takes, the page
-    /// included: the text of all values, the page, and one variable while it is
-    /// read or received (`loading_memory` in `runtime/instance.rs`).
-    pub fn memory(&self) -> usize {
-        /// For the fields of a variable without its value, with its name twice.
-        const ENTRY: usize = 512;
-
-        let names = self.wanted.iter().map(|v| 2 * v.name.len() + ENTRY).sum();
-        if !self.query.with_values {
-            return names;
-        }
-        let fits = |v: &&rows::VariableInfo| len(v.json_size) <= self.query.max_len;
-        let all = self.wanted.iter().filter(fits);
-        let all = all.fold(0, |sum: usize, v| sum.saturating_add(len(v.json_size)));
-        let one = self.wanted.iter().filter(fits).map(|v| {
-            let json = len(v.json_size).saturating_mul(4);
-            len(v.size).saturating_mul(6).saturating_add(json)
-        });
-        all.saturating_mul(3)
-            .saturating_add(one.max().unwrap_or(0))
-            .saturating_add(names)
-    }
-}
-
-/// A text that ends with an error before it is longer than `left`.
-struct Limited<'a> {
-    text: &'a mut Vec<u8>,
-    max: usize,
-}
-
-impl Write for Limited<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.text.len() + bytes.len() > self.max {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
-        self.text.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A variable without its value.
-struct Bare<'a> {
-    info: &'a rows::VariableInfo,
-    omitted: Option<&'static str>,
-}
-
-impl Serialize for Bare<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("type", &self.info.kind)?;
-        map.serialize_entry("size", &self.info.size)?;
-        if let Some(reason) = self.omitted {
-            map.serialize_entry("omitted", reason)?;
-        }
-        map.end()
-    }
-}
-
-/// Reads the values and writes the JSON on a thread of its own, because large ones
-/// take a while.
-async fn write(
-    plan: VariablePlan,
-    values: HashMap<String, rows::VariableText>,
-) -> Result<VariablePage, ServiceError> {
-    let written = tokio::task::spawn_blocking(move || write_now(&plan, values)).await;
-    written.map_err(|_| ServiceError::Lost)
-}
-
-fn write_now(plan: &VariablePlan, mut values: HashMap<String, rows::VariableText>) -> VariablePage {
-    let max_len = plan.query.max_len;
-    let mut json = vec![b'{'];
-    let mut last = None;
-    let mut more = plan.more;
-    for info in &plan.wanted {
-        let before = json.len();
-        let value = values.remove(&info.name);
-        let variable = value.and_then(|text| {
-            let read = Variable::from_stored(&text.kind, text.value.as_deref()?);
-            if read.is_err() {
-                let (instance, name) = (plan.instance, quote(&info.name));
-                tracing::warn!(%instance, name, "a stored variable cannot be read");
-            }
-            read.ok()
-        });
-        let mut entry = |value: &dyn Fn(&mut Limited<'_>) -> serde_json::Result<()>| {
-            json.truncate(before);
-            // The end of the object needs a byte, too.
-            let mut text = Limited {
-                text: &mut json,
-                max: max_len.saturating_sub(1),
-            };
-            let written = (|| {
-                if before > 1 {
-                    text.write_all(b",").map_err(serde_json::Error::io)?;
-                }
-                serde_json::to_writer(&mut text, &info.name)?;
-                text.write_all(b":").map_err(serde_json::Error::io)?;
-                value(&mut text)
-            })();
-            written.is_ok()
-        };
-        let bare = |omitted| {
-            move |text: &mut Limited<'_>| serde_json::to_writer(text, &Bare { info, omitted })
-        };
-        let fits = if !plan.query.with_values {
-            entry(&bare(None))
-        } else if let Some(variable) = variable {
-            let numbers = plan.query.numbers;
-            entry(&|text| serde_json::to_writer(text, &variable.to_client(numbers)))
-                // Alone it is too long, so it never fits.
-                || (before == 1 && entry(&bare(Some("too-large"))))
-        } else if len(info.json_size) > max_len {
-            entry(&bare(Some("too-large")))
-        } else {
-            entry(&bare(Some("unreadable")))
-        };
-        if !fits {
-            json.truncate(before);
-            more = true;
-            break;
-        }
-        last = Some(info.name.clone());
-    }
-    json.push(b'}');
-    VariablePage {
-        json,
-        next: last.filter(|_| more),
     }
 }

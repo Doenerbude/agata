@@ -32,7 +32,9 @@ pub struct Limits {
     /// Bytes of requests, for all clients and for one: their text while it is
     /// received, and then what was read from it, until the request is done.
     pub requests: (usize, usize),
-    /// Bytes of answers, for all clients and for one, until they are sent.
+    /// Bytes of answers, for all clients and for one: what reading and writing one
+    /// can need at most, and then the answer itself until it is sent. Answers of
+    /// changes are small and do not count.
     pub answers: (usize, usize),
     /// How long an answer waits for room.
     pub wait: Duration,
@@ -126,17 +128,21 @@ impl Shares {
         share.try_resize(amount).then_some(share)
     }
 
-    /// Waits for room. More than one client can have counts as all of that. `None`
-    /// if there was no room in time.
+    /// Waits for room. More than one client can have needs as much room as all of
+    /// that, but then counts fully, so nobody else gets any meanwhile. `None` if there
+    /// was no room in time.
     pub async fn take(&self, client: Client, amount: usize, wait: Duration) -> Option<Share> {
         let deadline = Instant::now() + wait;
-        let amount = amount.min(self.0.max_each);
+        // Sums of it cannot overflow.
+        let amount = amount.min(usize::MAX / 4);
+        let needed = amount.min(self.0.max_each);
         loop {
             let freed = self.0.freed.notified();
             let mut freed = std::pin::pin!(freed);
             // From here on, nothing that is freed is missed.
             freed.as_mut().enable();
-            if let Some(share) = self.try_take(client, amount) {
+            if let Some(mut share) = self.try_take(client, needed) {
+                share.set(amount);
                 return Some(share);
             }
             timeout_at(deadline, freed).await.ok()?;
@@ -149,17 +155,23 @@ impl Shares {
     }
 
     #[cfg(test)]
-    fn is_unused(&self) -> bool {
+    pub fn is_unused(&self) -> bool {
         let used = self.used();
         used.all == 0 && used.by_client.is_empty()
     }
 }
 
 impl Share {
+    #[cfg(test)]
+    pub fn amount(&self) -> usize {
+        self.amount
+    }
+
     /// Whether there is room for this amount. Otherwise it stays as it is. Less is
     /// always possible.
     pub fn try_resize(&mut self, amount: usize) -> bool {
-        let mut used = self.shares.used();
+        let shares = self.shares.clone();
+        let used = shares.used();
         let others = used.all - self.amount;
         let others_of_client = used.by_client.get(&self.client).copied().unwrap_or(0) - self.amount;
         let fits = |others: usize, max| others.checked_add(amount).is_some_and(|sum| sum <= max);
@@ -168,12 +180,25 @@ impl Share {
         {
             return false;
         }
-        used.all = others + amount;
-        if others_of_client + amount == 0 {
+        self.change(used, amount);
+        true
+    }
+
+    /// Counts this amount, also if there is no room for it.
+    fn set(&mut self, amount: usize) {
+        let shares = self.shares.clone();
+        self.change(shares.used(), amount);
+    }
+
+    fn change(&mut self, mut used: MutexGuard<'_, Used>, amount: usize) {
+        let others = used.all - self.amount;
+        let others_of_client = used.by_client.get(&self.client).copied().unwrap_or(0) - self.amount;
+        used.all = others.saturating_add(amount);
+        if others_of_client == 0 && amount == 0 {
             used.by_client.remove(&self.client);
         } else {
-            used.by_client
-                .insert(self.client, others_of_client + amount);
+            let all = others_of_client.saturating_add(amount);
+            used.by_client.insert(self.client, all);
         }
         let is_less = amount < self.amount;
         self.amount = amount;
@@ -181,7 +206,6 @@ impl Share {
         if is_less {
             self.shares.0.freed.notify_waiters();
         }
-        true
     }
 }
 
@@ -235,7 +259,7 @@ mod tests {
         const PATIENT: Duration = Duration::from_secs(60);
         let shares = Shares::new((10, 6));
         let a = client("10.0.0.1:1");
-        let first = shares.take(a, 100, PATIENT).await.expect("all of its part");
+        let first = shares.take(a, 6, PATIENT).await.expect("all of its part");
         assert!(shares.take(a, 1, Duration::ZERO).await.is_none());
         let waiting = tokio::spawn({
             let shares = shares.clone();
@@ -244,6 +268,33 @@ mod tests {
         tokio::task::yield_now().await;
         drop(first);
         assert!(waiting.await.expect("no panic"));
+        assert!(shares.is_unused());
+    }
+
+    /// It is not counted as less than it is.
+    #[tokio::test]
+    async fn an_answer_above_the_part_of_one_client_counts_fully() {
+        let shares = Shares::new((10, 6));
+        let (a, b) = (client("10.0.0.1:1"), client("10.0.0.2:1"));
+        let other = shares.try_take(b, 5).expect("room");
+        assert!(shares.take(a, 100, Duration::ZERO).await.is_none());
+        drop(other);
+        let other = shares.try_take(b, 4).expect("room");
+        let take = shares.take(a, 100, Duration::ZERO);
+        let mut large = take.await.expect("as much room as for 6");
+        drop(other);
+        assert!(shares.try_take(b, 1).is_none(), "nobody else gets any");
+        assert!(large.try_resize(2), "less is always possible");
+        assert!(shares.try_take(b, 6).is_some());
+        drop(large);
+        assert!(shares.is_unused());
+
+        // The size of a damaged row. The amounts of the others stay right.
+        let other = shares.try_take(b, 4).expect("room");
+        let take = shares.take(a, usize::MAX, Duration::ZERO);
+        let large = take.await.expect("room");
+        drop(other);
+        drop(large);
         assert!(shares.is_unused());
     }
 }

@@ -1,10 +1,12 @@
 //! Errors as problem details (RFC 9457, ADR-0068 point 2).
 //!
 //! No text here comes from an error of the database or of the runtime: these are
-//! only in the log, which the services and the shell of the commands write. The codes are public API and never renamed.
+//! only in the log, which the services and the shell of the commands write. The codes
+//! and causes are public API and never renamed.
 
 use agata_engine::core::{Cause, ExecutionError};
 use agata_engine::model::diagnostics::quote;
+use agata_engine::model::identifier::IdentifierError;
 use agata_engine::runtime::{CommandError, DeployError, FileDiagnostics, LoadError};
 use agata_engine::services::ServiceError;
 use agata_engine::variable::ClientError;
@@ -17,6 +19,8 @@ use utoipa::ToSchema;
 
 /// The longest `detail` in bytes.
 const MAX_DETAIL: usize = 1024;
+
+const UNKNOWN_RESULT: &str = "unknown-result";
 
 /// An error as `application/problem+json` (RFC 9457).
 #[derive(Debug, Serialize, ToSchema)]
@@ -118,6 +122,11 @@ impl Problem {
         Self::new(StatusCode::BAD_REQUEST, "malformed-request", detail)
     }
 
+    pub fn business_key(error: &IdentifierError) -> Self {
+        let detail = format!("The business key cannot be used: {error}.");
+        Self::new(StatusCode::BAD_REQUEST, "invalid-business-key", detail)
+    }
+
     pub fn busy() -> Self {
         let detail = "The server is busy. Nothing has changed; try again later.";
         Self::unavailable("busy", detail)
@@ -135,7 +144,7 @@ impl Problem {
 
     fn unknown_result() -> Self {
         let detail = "The connection to the database was lost. The change may have happened: look before you repeat it.";
-        Self::unavailable("unknown-result", detail)
+        Self::unavailable(UNKNOWN_RESULT, detail)
     }
 
     fn no_database() -> Self {
@@ -169,7 +178,8 @@ impl IntoResponse for Problem {
             CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if status == StatusCode::SERVICE_UNAVAILABLE {
+        // Whoever repeats a change without looking could do it twice.
+        if status == StatusCode::SERVICE_UNAVAILABLE && self.0.code != UNKNOWN_RESULT {
             headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
@@ -272,10 +282,7 @@ impl From<LoadError> for Problem {
 impl From<ExecutionError> for Problem {
     fn from(error: ExecutionError) -> Self {
         let cause = match &error.cause {
-            Cause::BusinessKey(_) => {
-                let detail = error.cause.to_string();
-                return Self::new(StatusCode::BAD_REQUEST, "invalid-business-key", detail);
-            }
+            Cause::BusinessKey(error) => return Self::business_key(error),
             Cause::VariableName(_) => {
                 let detail = error.cause.to_string();
                 return Self::new(StatusCode::BAD_REQUEST, "invalid-variable", detail);
@@ -312,6 +319,7 @@ impl From<DeployError> for Problem {
             DeployError::Name(_)
             | DeployError::NoFiles
             | DeployError::TooManyFiles { .. }
+            | DeployError::TooManyProcesses { .. }
             | DeployError::FileName { .. }
             | DeployError::SameFileName(_) => Self::new(
                 StatusCode::BAD_REQUEST,
@@ -337,6 +345,136 @@ impl From<DeployError> for Problem {
             DeployError::UnknownResult => Self::unknown_result(),
             DeployError::Db(error) => Self::of_database(is_away(&error)),
             _ => Self::internal(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use agata_engine::core::{Cause, Direction, ExecutionError, Field, MappingError};
+    use agata_engine::expr::ExprError;
+    use agata_engine::model::identifier::IdentifierError;
+    use agata_engine::variable::VariableError;
+    use uuid::Uuid;
+
+    use super::Problem;
+
+    /// The names are public and never change. Clients find them in `docs/api.md`.
+    #[test]
+    fn every_cause_has_its_name() {
+        let max = 5;
+        let name = || "a".to_owned();
+        let error = || ExprError::NotCompiled;
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api.md");
+        let docs = std::fs::read_to_string(docs).expect("docs/api.md");
+        for (cause, code, expected) in [
+            (
+                Cause::NotSupported("a"),
+                "execution-failed",
+                Some("not-supported"),
+            ),
+            (
+                Cause::TooManyElements { max },
+                "execution-failed",
+                Some("too-many-elements"),
+            ),
+            (
+                Cause::TooMuchWritten { max },
+                "execution-failed",
+                Some("too-much-written"),
+            ),
+            (
+                Cause::TooManyWaiting { max },
+                "execution-failed",
+                Some("too-many-waiting"),
+            ),
+            (
+                Cause::TooManyVariables {
+                    variable: name(),
+                    max,
+                },
+                "execution-failed",
+                Some("too-many-variables"),
+            ),
+            (
+                Cause::Condition {
+                    flow: name(),
+                    error: error(),
+                },
+                "execution-failed",
+                Some("condition"),
+            ),
+            (
+                Cause::Mapping {
+                    direction: Direction::Input,
+                    parameter: name(),
+                    error: MappingError::Expression(error()),
+                },
+                "execution-failed",
+                Some("mapping"),
+            ),
+            (
+                Cause::Field {
+                    field: Field::Assignee,
+                    error: error(),
+                },
+                "execution-failed",
+                Some("task-field"),
+            ),
+            (
+                Cause::NoMatchingFlow,
+                "execution-failed",
+                Some("no-matching-flow"),
+            ),
+            (
+                Cause::Variable {
+                    name: name(),
+                    error: VariableError::DuplicateKey,
+                },
+                "execution-failed",
+                Some("variable"),
+            ),
+            (
+                Cause::BusinessKey(IdentifierError::Empty),
+                "invalid-business-key",
+                None,
+            ),
+            (
+                Cause::VariableName(IdentifierError::Empty),
+                "invalid-variable",
+                None,
+            ),
+            // No request can cause these.
+            (
+                Cause::StartUser(IdentifierError::Empty),
+                "internal-error",
+                None,
+            ),
+            (Cause::AlreadyStarted, "internal-error", None),
+            (Cause::NotRunning, "internal-error", None),
+            (
+                Cause::NoSuchElementInstance(Uuid::nil()),
+                "internal-error",
+                None,
+            ),
+            (Cause::WrongKind { expected: "a" }, "internal-error", None),
+            (Cause::DamagedJoin, "internal-error", None),
+        ] {
+            let text = cause.to_string();
+            let problem = Problem::from(ExecutionError {
+                element: None,
+                cause,
+            });
+            assert_eq!(
+                (problem.code(), problem.0.cause),
+                (code, expected),
+                "{text}"
+            );
+            for documented in [Some(code), expected].into_iter().flatten() {
+                assert!(docs.contains(&format!("`{documented}`")), "{documented}");
+            }
         }
     }
 }

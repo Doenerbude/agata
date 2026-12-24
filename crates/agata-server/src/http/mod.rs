@@ -2,6 +2,16 @@
 //!
 //! `axum::serve` has no settings for the time that a client can take and for the
 //! memory of a connection, so this uses `hyper` directly, as `axum` does.
+//!
+//! Memory counts for the client that has caused it, as a [`Share`]. A handler ends when
+//! its client leaves, but not the work that it has begun, so the share always moves to
+//! whoever has the data (`agata_engine::services`):
+//!
+//! - of a request: from reading its body until its command or deployment is done,
+//! - of an answer: from before the database is read until the last byte is sent.
+//!
+//! The answer of a change is small and has no share. So whatever has happened is
+//! reported, also if there is no room.
 
 pub mod body;
 pub mod limits;
@@ -30,7 +40,6 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
 use body::time_for;
 use limits::{Client, Limits, Share, Shares};
-use problem::Problem;
 
 /// Serves until `stop`, and then until all requests have ended. Requests know their
 /// [`Client`] by an extension.
@@ -225,22 +234,20 @@ pub fn held_answer(status: StatusCode, bytes: Vec<u8>, share: Share) -> Response
         bytes,
         _share: share,
     };
-    let mut response = Response::new(Body::from(Bytes::from_owner(held)));
+    answer(status, Bytes::from_owner(held))
+}
+
+/// An answer that is so small that it does not count.
+pub fn small_answer(status: StatusCode, bytes: Vec<u8>) -> Response {
+    answer(status, bytes.into())
+}
+
+fn answer(status: StatusCode, bytes: Bytes) -> Response {
+    let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
     let json = HeaderValue::from_static("application/json");
     response.headers_mut().insert(CONTENT_TYPE, json);
     response
-}
-
-/// Room for an answer of this size, or an error after some time.
-pub async fn room(
-    answers: &Shares,
-    client: Client,
-    bytes: usize,
-    limits: &Limits,
-) -> Result<Share, Problem> {
-    let share = answers.take(client, bytes, limits.wait).await;
-    share.ok_or_else(Problem::busy)
 }
 
 #[cfg(test)]

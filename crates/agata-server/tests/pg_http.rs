@@ -28,6 +28,9 @@ const PATIENT: Duration = Duration::from_secs(60);
 /// In every variable that must not come back in an error.
 const SECRET: &str = "s3cr3t";
 
+/// In every answer: a browser must not guess another type.
+const NOSNIFF: &str = "x-content-type-options: nosniff";
+
 struct Test {
     address: SocketAddr,
     engine: Engine,
@@ -61,11 +64,13 @@ impl Answer {
         assert_eq!(problem["status"], status);
         assert!(problem["title"].is_string() && problem["detail"].is_string());
         assert!(!self.body.contains(SECRET), "{self:?}");
+        // Trying again without looking could do the same thing twice.
         assert_eq!(
             self.head.contains("retry-after: "),
-            status == 503,
+            status == 503 && code != "unknown-result",
             "{self:?}"
         );
+        assert!(self.head.contains(NOSNIFF), "{self:?}");
         problem
     }
 
@@ -76,25 +81,41 @@ impl Answer {
             self.head.contains("content-type: application/json"),
             "{self:?}"
         );
+        assert!(self.head.contains(NOSNIFF), "{self:?}");
         self.json()
     }
 }
 
-/// Sends these bytes and reads until the server closes the connection.
-async fn raw(address: SocketAddr, bytes: &[u8]) -> Answer {
+/// Sends these bytes and returns all that the server sends until it closes the
+/// connection.
+async fn exchange(address: SocketAddr, bytes: &[u8]) -> String {
     let mut stream = TcpStream::connect(address).await.expect("a connection");
     // The server may answer before it has everything.
     let _ = stream.write_all(bytes).await;
-    read_answer(&mut stream).await
-}
-
-async fn read_answer(stream: &mut TcpStream) -> Answer {
     let mut answer = Vec::new();
     let read = stream.read_to_end(&mut answer);
     let _ = tokio::time::timeout(PATIENT, read)
         .await
         .expect("an answer in time");
-    let answer = String::from_utf8(answer).expect("UTF-8");
+    String::from_utf8(answer).expect("UTF-8")
+}
+
+async fn raw(address: SocketAddr, bytes: &[u8]) -> Answer {
+    parse(&exchange(address, bytes).await)
+}
+
+/// As [`raw`], but tries again while the client has too many connections.
+async fn raw_when_free(address: SocketAddr, bytes: &[u8]) -> Answer {
+    loop {
+        let answer = exchange(address, bytes).await;
+        if !answer.is_empty() {
+            return parse(&answer);
+        }
+    }
+}
+
+#[track_caller]
+fn parse(answer: &str) -> Answer {
     let (head, body) = answer
         .split_once("\r\n\r\n")
         .unwrap_or_else(|| panic!("no answer: {answer:?}"));
@@ -358,7 +379,7 @@ async fn an_instance_that_is_canceled_keeps_its_variables() {
             .await
             .problem(400, "malformed-request");
         let canceled = test.post(&cancel, &json!({})).await.ok(200);
-        assert_eq!(canceled["state"], "terminated");
+        assert_eq!(canceled, json!({"id": id, "state": "terminated"}));
         assert_eq!(test.instance(&id).await["state"], "terminated");
         let variables = format!("/process-instances/{id}/variables?values=true");
         let variables = test.get(&variables).await.ok(200);
@@ -473,6 +494,22 @@ async fn a_malformed_request_is_the_error_of_the_client() {
             test.post(start, &variable(wrong))
                 .await
                 .problem(400, "invalid-variable");
+        }
+        // Too long for any process, so nobody has to look for one.
+        let long = |length: usize| "k".repeat(length);
+        for (length, status, code) in [
+            (255, 404, "no-such-definition"),
+            (256, 400, "malformed-request"),
+        ] {
+            let key = json!({"definitionKey": long(length)});
+            test.post(start, &key).await.problem(status, code);
+        }
+        for (length, status, code) in [
+            (1024, 404, "no-such-definition"),
+            (1025, 400, "invalid-business-key"),
+        ] {
+            let key = json!({"definitionKey": "Q", "businessKey": long(length)});
+            test.post(start, &key).await.problem(status, code);
         }
         let key = json!({"definitionKey": "P", "businessKey": format!("{SECRET}\n")});
         test.post(start, &key)
@@ -715,7 +752,9 @@ async fn other_websites_and_names_are_refused() {
             .await
             .problem(403, "host-not-allowed");
         for path in ["/health/live", "/health/ready"] {
-            assert_eq!(ask(path, "Host: evil.example").await.status, 200);
+            let answer = ask(path, "Host: evil.example").await;
+            assert_eq!(answer.status, 200);
+            assert!(answer.head.contains(NOSNIFF), "{answer:?}");
         }
         // The proxy of Vite passes both headers on as they are.
         ask(info, "Host: localhost:5173\r\nOrigin: http://localhost:5173")
@@ -731,6 +770,21 @@ async fn other_websites_and_names_are_refused() {
         allowed.ok(200);
         let header = "access-control-allow-origin: https://app.example.com";
         assert!(allowed.head.contains(header), "{allowed:?}");
+        let exposed = "access-control-expose-headers: retry-after";
+        assert!(allowed.head.contains(exposed), "{allowed:?}");
+
+        // A browser says where a request without an origin comes from.
+        let cross = "Host: localhost\r\nSec-Fetch-Site: cross-site";
+        ask(info, &format!("{cross}\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image"))
+            .await
+            .problem(403, "origin-not-allowed");
+        ask(info, &format!("{cross}\r\nOrigin: https://app.example.com\r\nSec-Fetch-Mode: cors"))
+            .await
+            .ok(200);
+        // Somebody follows a link.
+        ask(info, &format!("{cross}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document"))
+            .await
+            .ok(200);
         let preflight = |origin: &str| {
             format!(
                 "OPTIONS /api/v1/deployments HTTP/1.1\r\nConnection: close\r\nHost: localhost\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n"
@@ -1020,46 +1074,511 @@ async fn variables_come_in_pages_that_end_at_the_bytes_that_are_written() {
     .await;
 }
 
-/// An answer counts until its client has received it.
+/// Written as six bytes each, so an answer has 9 MB. That is more than the buffers of
+/// a connection take.
+const CONTROLS: usize = 1_500_000;
+
+/// The length of the answer with a variable `v` of so many control characters.
+fn answer_len() -> usize {
+    r#"{"variables":{"v":{"type":"string","value":""}}}"#.len() + 6 * CONTROLS
+}
+
+impl Test {
+    /// Starts an instance with the variable `v`, and returns the path of its values.
+    async fn values(&self, value: &str) -> String {
+        let id = self.start(json!({"v": {"value": value}})).await;
+        format!("/process-instances/{id}/variables?values=true")
+    }
+
+    /// Asks for something large and does not read the answer.
+    async fn ask_only(&self, path: &str) -> TcpStream {
+        let socket = TcpSocket::new_v4().expect("a socket");
+        socket
+            .set_recv_buffer_size(64 * 1024)
+            .expect("a small buffer");
+        let mut stream = socket.connect(self.address).await.expect("a connection");
+        let request = request("GET", &format!("/api/v1{path}"), "", "");
+        stream.write_all(request.as_bytes()).await.expect("sent");
+        // The answer has begun, so its room is known.
+        let mut first = [0; 12];
+        stream.read_exact(&mut first).await.expect("an answer");
+        assert_eq!(&first, b"HTTP/1.1 200");
+        stream
+    }
+
+    /// A connection that the server has accepted, also if others were closed only now.
+    async fn connection(&self) -> TcpStream {
+        loop {
+            let mut stream = TcpStream::connect(self.address)
+                .await
+                .expect("a connection");
+            let info = b"GET /api/v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            let _ = stream.write_all(info).await;
+            let mut answer = Vec::new();
+            while let Ok(1..) = stream.read_buf(&mut answer).await {
+                // The end of the answer.
+                if answer.ends_with(b"}") {
+                    return stream;
+                }
+            }
+        }
+    }
+
+    /// How many statements of the server wait for the test.
+    async fn waiting(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks
+             WHERE NOT granted
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                 AND (classid = $1 AND objid = $2 OR relation IN (
+                     SELECT oid FROM pg_class WHERE relnamespace = current_schema()::regnamespace))",
+        )
+        .bind(sqlx::postgres::types::Oid(LOCKS))
+        .bind(sqlx::postgres::types::Oid(self.address.port().into()))
+        .fetch_one(&self.pool)
+        .await
+        .expect("a number")
+    }
+
+    /// Stops every read of a running variable that begins with `slow`, until the
+    /// transaction ends.
+    async fn stop_slow_values(&self) -> sqlx::PgConnection {
+        let key = self.address.port();
+        self.sql(&format!(
+            "ALTER TABLE variable RENAME TO real_variable;
+             CREATE FUNCTION slowly(value jsonb) RETURNS jsonb STABLE LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF left(value::text, 5) = '\"slow' THEN
+                     PERFORM pg_advisory_xact_lock_shared({LOCKS}, {key});
+                 END IF;
+                 RETURN value;
+             END $$;
+             CREATE VIEW variable AS
+             SELECT id, process_instance_id, scope_id, name, type, slowly(value) AS value,
+                 encrypted, revision, updated_at, size, json_size
+             FROM real_variable"
+        ))
+        .await;
+        let mut holder = database::plain_connection().await;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SELECT pg_advisory_lock({LOCKS}, {key})"
+        )))
+        .execute(&mut holder)
+        .await
+        .expect("the lock");
+        holder
+    }
+}
+
+/// First key of the locks of [`Test::stop_slow_values`].
+const LOCKS: u32 = 114;
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn an_answer_that_nobody_reads_gives_its_room_back() {
-    /// Written as six bytes each, so the answer has 9 MB. That is more than the
-    /// buffers of a connection take.
-    const CONTROLS: usize = 1_500_000;
-    /// One answer needs 72 MB while it is made, and 9 MB while it is sent.
-    const ANSWERS: usize = 85_000_000;
+async fn an_answer_counts_until_its_client_has_it_or_is_gone() {
     let limits = Limits {
-        answers: (ANSWERS, ANSWERS),
-        patience: Duration::from_secs(3),
-        wait: PATIENT,
+        // One answer needs 72 MB while it is made, and 9 MB while it is sent.
+        answers: (85_000_000, 85_000_000),
+        patience: PATIENT,
+        wait: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        test.deploy(TASK).await;
+        let path = test.values(&"\u{1}".repeat(CONTROLS)).await;
+        // Two of them leave too little room for another one.
+        let slow = [test.ask_only(&path).await, test.ask_only(&path).await];
+        test.get(&path).await.problem(503, "busy");
+        drop(slow);
+        until("there is room again", async || {
+            test.get(&path).await.status == 200
+        })
+        .await;
+        assert_eq!(test.get(&path).await.body.len(), answer_len());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_client_that_reads_nothing_loses_its_answer() {
+    let limits = Limits {
+        answers: (75_000_000, 75_000_000),
+        patience: Duration::from_secs(1),
+        wait: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        test.deploy(TASK).await;
+        let path = test.values(&"\u{1}".repeat(CONTROLS)).await;
+        let _slow = test.ask_only(&path).await;
+        until("the server has given up", async || {
+            test.get(&path).await.status == 200
+        })
+        .await;
+    })
+    .await;
+}
+
+/// What has happened is never reported as `busy`.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_change_is_reported_also_if_there_is_no_room_for_answers() {
+    let limits = Limits {
+        answers: (answer_len(), answer_len()),
+        patience: PATIENT,
+        wait: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        test.deploy(TASK).await;
+        let path = test.values(&"\u{1}".repeat(CONTROLS)).await;
+        let id = test.start(json!({})).await;
+        let task = text(&test.instance(&id).await["waiting"][0]["id"]);
+        let slow = test.ask_only(&path).await;
+        test.get(&format!("/process-instances/{id}"))
+            .await
+            .problem(503, "busy");
+
+        test.deploy(TASK).await;
+        let started = test.start(json!({})).await;
+        test.post(&format!("/user-tasks/{task}/complete"), &json!({}))
+            .await
+            .ok(200);
+        test.post_text(&format!("/process-instances/{started}/cancel"), "")
+            .await
+            .ok(200);
+        test.get("/info").await.ok(200);
+        drop(slow);
+    })
+    .await;
+}
+
+/// The client is gone, but its command or deployment goes on, and has its data in
+/// memory.
+async fn check_work_without_its_client(table: &str, path: &str, large: &Value, other: &Value) {
+    let limits = Limits {
+        requests: (400_000, 300_000),
+        connections: (100, 2),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        let send = |body: &Value| request("POST", &format!("/api/v1{path}"), "", &body.to_string());
+        let other = send(other);
+        let try_other = async || raw_when_free(test.address, other.as_bytes()).await;
+        test.deploy(TASK).await;
+
+        // Nobody can insert, so the work stops in the middle.
+        let mut holder = test.pool.acquire().await.expect("a connection");
+        let mut lock = holder.begin().await.expect("a transaction");
+        let statement = format!("LOCK TABLE {table} IN SHARE MODE");
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *lock)
+            .await
+            .expect("the lock");
+        let mut client = test.connection().await;
+        client
+            .write_all(send(large).as_bytes())
+            .await
+            .expect("sent");
+        until("it writes", async || test.waiting().await == 1).await;
+        // This one stays open, so there is a free one only when the server has noticed
+        // that the client is gone.
+        let _idle = test.connection().await;
+        drop(client);
+        until("the server has noticed it", async || {
+            is_served(test.address).await
+        })
+        .await;
+        for _ in 0..5 {
+            try_other().await.problem(503, "busy");
+        }
+        assert_eq!(test.waiting().await, 1);
+        lock.rollback().await.expect("free");
+        drop(holder);
+        until("the room is free", async || try_other().await.status == 201).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_command_counts_until_it_is_done_also_without_its_client() {
+    let start =
+        |count: usize| json!({"definitionKey": "P", "variables": {"v": {"value": vec![1; count]}}});
+    let path = "/process-instances";
+    check_work_without_its_client("process_instance", path, &start(1_500), &start(1_000)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_deployment_counts_until_it_is_done_also_without_its_client() {
+    // A single text in a model can have only 64 KiB.
+    let comment = format!("<!--{}-->", "x".repeat(50_000));
+    let file = |n: usize| {
+        let model = document(&format!("P{n}"), &format!("{TASK}{comment}"));
+        json!({"name": format!("{n}.bpmn"), "content": model})
+    };
+    let deploy = json!({"name": "test", "files": [file(1), file(2), file(3), file(4)]});
+    check_work_without_its_client("deployment", "/deployments", &deploy, &deploy).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn reads_without_their_clients_leave_connections_for_others() {
+    with_server(async |test| {
+        test.deploy(TASK).await;
+        let slow = test.values("slow").await;
+        let other = test.start(json!({})).await;
+        let holder = test.stop_slow_values().await;
+        let request = request("GET", &format!("/api/v1{slow}"), "", "");
+        let ready = b"GET /health/ready HTTP/1.1\r\nConnection: close\r\n\r\n";
+        // More than there are connections to the database.
+        for count in 1..=12 {
+            let mut client = TcpStream::connect(test.address)
+                .await
+                .expect("a connection");
+            client.write_all(request.as_bytes()).await.expect("sent");
+            until("reads wait", async || test.waiting().await >= count.min(2)).await;
+            // This also gives the others time to begin.
+            for _ in 0..3 {
+                assert_eq!(raw(test.address, ready).await.status, 200, "{count}");
+            }
+            drop(client);
+        }
+        assert_eq!(test.waiting().await, 2, "as many as can read at once");
+        assert_eq!(raw(test.address, ready).await.status, 200);
+        test.post_text(&format!("/process-instances/{other}/cancel"), "")
+            .await
+            .ok(200);
+        assert_eq!(test.waiting().await, 2, "they still read");
+        holder.close().await.expect("free");
+        test.get(&slow).await.ok(200);
+        until("nobody reads", async || test.waiting().await == 0).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_answer_counts_while_it_is_read_also_without_its_client() {
+    let limits = Limits {
+        // A value of 1 MB needs 13 MB.
+        answers: (20_000_000, 20_000_000),
+        connections: (100, 2),
+        wait: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        test.deploy(TASK).await;
+        let slow = test.values(&format!("slow{}", "x".repeat(1_000_000))).await;
+        let fast = test.values(&"x".repeat(1_000_000)).await;
+        let get = |path: &str| request("GET", &format!("/api/v1{path}"), "", "");
+        let fast = get(&fast);
+        let holder = test.stop_slow_values().await;
+        let _idle = test.connection().await;
+        let mut client = test.connection().await;
+        client.write_all(get(&slow).as_bytes()).await.expect("sent");
+        until("it reads", async || test.waiting().await == 1).await;
+        drop(client);
+        until("the server has noticed it", async || {
+            is_served(test.address).await
+        })
+        .await;
+        raw_when_free(test.address, fast.as_bytes())
+            .await
+            .problem(503, "busy");
+        assert_eq!(test.waiting().await, 1, "it still reads");
+        holder.close().await.expect("free");
+        until("the room is free", async || {
+            raw_when_free(test.address, fast.as_bytes()).await.status == 200
+        })
+        .await;
+    })
+    .await;
+}
+
+/// Somebody changes the variable all the time. It is never reported as damaged.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_variable_that_changes_is_not_damaged() {
+    with_server(async |test| {
+        test.deploy(TASK).await;
+        let path = test.values("x").await;
+        let pool = test.pool.clone();
+        let changing = tokio::spawn(async move {
+            for length in (1..200).cycle() {
+                let value = json!("x".repeat(length));
+                sqlx::query("UPDATE variable SET value = $1, size = $2, json_size = $2 + 2")
+                    .bind(&value)
+                    .bind(i64::from(length as u32))
+                    .execute(&pool)
+                    .await
+                    .expect("changed");
+            }
+        });
+        for _ in 0..200 {
+            let answer = test.get(&path).await;
+            if answer.status != 503 {
+                let page = answer.ok(200);
+                assert_eq!(page["variables"]["v"].get("omitted"), None, "{page}");
+            }
+        }
+        assert!(!changing.is_finished());
+        changing.abort();
+        let _ = changing.await;
+    })
+    .await;
+}
+
+/// A value that needs more than the part of one client, but fits into an answer.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_page_gets_smaller_before_it_needs_too_much_room() {
+    let limits = Limits {
+        answers: (100_000, 60_000),
         ..Limits::default()
     };
     with_limits(limits, CommandOptions::default(), async |test| {
         test.deploy(TASK).await;
         let id = test
-            .start(json!({"v": {"value": "\u{1}".repeat(CONTROLS)}}))
+            .start(json!({
+                "a": {"value": "x".repeat(2_000)}, "b": {"value": "x".repeat(2_000)},
+                "c": {"value": "x".repeat(2_000)}, "d": {"value": "x".repeat(2_000)},
+                "e": {"value": "x".repeat(2_000)}, "f": {"value": "x".repeat(2_000)},
+                "g": {"value": "x".repeat(20_000)}, "h": {"value": 1},
+            }))
             .await;
         let path = format!("/process-instances/{id}/variables?values=true");
-        let request = request("GET", &format!("/api/v1{path}"), "", "");
-        // Two of them leave too little room for another one. They never read.
-        let mut lazy = Vec::new();
-        for _ in 0..2 {
-            let socket = TcpSocket::new_v4().expect("a socket");
-            socket
-                .set_recv_buffer_size(64 * 1024)
-                .expect("a small buffer");
-            let mut stream = socket.connect(test.address).await.expect("a connection");
-            stream.write_all(request.as_bytes()).await.expect("sent");
-            // The answer has begun, so its room is known.
-            let mut first = [0; 12];
-            stream.read_exact(&mut first).await.expect("an answer");
-            lazy.push(stream);
+        let mut pages = Vec::new();
+        let mut next = String::new();
+        loop {
+            let page = test.get(&format!("{path}{next}")).await.ok(200);
+            let variables = page["variables"].as_object().expect("an object");
+            assert!(variables.values().all(|v| v.get("omitted").is_none()));
+            pages.push(variables.keys().cloned().collect::<Vec<_>>().join(""));
+            match page.get("next") {
+                Some(cursor) => next = format!("&after={}", text(cursor)),
+                None => break,
+            }
         }
-        let begin = Instant::now();
-        let answer = test.get(&path).await;
-        assert!(answer.body.len() > 6 * CONTROLS);
-        assert!(begin.elapsed() > Duration::from_secs(1), "it had to wait");
+        assert_eq!(pages.concat(), "abcdefgh");
+        assert!(pages.ends_with(&["g".into(), "h".into()]), "{pages:?}");
+        assert!(pages[0].len() > 1, "{pages:?}");
+    })
+    .await;
+}
+
+/// The router has exactly the methods of the OpenAPI file.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn every_other_method_is_refused() {
+    with_server(async |test| {
+        let document: Value = serde_json::from_str(&agata_server::api::openapi()).expect("JSON");
+        let paths = document["paths"].as_object().expect("paths");
+        assert!(!paths.is_empty());
+        for (path, described) in paths {
+            let path = path.replace("{id}", NOBODY);
+            for method in [
+                "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "TRACE", "BREW",
+            ] {
+                let request = request(method, &path, "", "");
+                let answer = raw(test.address, request.as_bytes()).await;
+                let name = method.to_lowercase();
+                let is_described = described.get(&name).is_some()
+                    || method == "HEAD" && described.get("get").is_some();
+                assert_eq!(
+                    answer.status != 405,
+                    is_described,
+                    "{method} {path}: {answer:?}"
+                );
+                assert!(!answer.body.contains("no-such-route"), "{answer:?}");
+                assert!(answer.head.contains(NOSNIFF), "{answer:?}");
+            }
+        }
+    })
+    .await;
+}
+
+/// What HTTP itself offers.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn head_continue_and_several_requests_at_once() {
+    with_server(async |test| {
+        test.deploy(TASK).await;
+        let id = test.start(json!({})).await;
+        let path = format!("/api/v1/process-instances/{id}");
+        let whole = test.instance(&id).await.to_string();
+        let head = raw(test.address, request("HEAD", &path, "", "").as_bytes()).await;
+        assert_eq!((head.status, head.body.as_str()), (200, ""));
+        assert!(head.head.contains(&format!("content-length: {}", whole.len())));
+
+        let options = raw(test.address, request("OPTIONS", &path, "", "").as_bytes()).await;
+        assert_eq!((options.status, options.body.as_str()), (200, ""));
+        assert!(options.head.contains("allow: get,head"), "{options:?}");
+
+        // The client sends the body only after the server wants it.
+        let body = json!({"definitionKey": "P"}).to_string();
+        let ask = format!(
+            "POST /api/v1/process-instances HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(test.address).await.expect("a connection");
+        stream.write_all(ask.as_bytes()).await.expect("sent");
+        let wanted = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut first = vec![0; wanted.len()];
+        stream.read_exact(&mut first).await.expect("an answer");
+        assert_eq!(first, wanted);
+        stream.write_all(body.as_bytes()).await.expect("sent");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.expect("an answer");
+        parse(&answer).ok(201);
+
+        // Two requests, and the answers in the same order.
+        let info = "GET /api/v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let both = format!("{info}{}", request("GET", &path, "", ""));
+        let answers = exchange(test.address, both.as_bytes()).await;
+        let second = answers.rfind("HTTP/1.1 ").expect("an answer");
+        assert!(answers[..second].contains(r#""name":"agata""#), "{answers}");
+        assert_eq!(parse(&answers[second..]).ok(200)["id"], id.as_str());
+    })
+    .await;
+}
+
+/// A task can be shown without its name if this node will never find it out, but not
+/// if it only has to try again.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_task_without_a_usable_definition_has_no_name() {
+    with_schema(async |config| {
+        let engine = || EngineConfig {
+            database_url: config.database_url.clone(),
+            schema: config.schema.clone(),
+            ..EngineConfig::default()
+        };
+        let mut path = String::new();
+        run(config.clone(), engine(), Limits::default(), async |test| {
+            test.deploy(TASK).await;
+            let id = test.start(json!({})).await;
+            let task = text(&test.instance(&id).await["waiting"][0]["id"]);
+            path = format!("/user-tasks/{task}");
+            assert_eq!(test.get(&path).await.ok(200)["name"], "Check");
+            test.sql("ALTER TABLE process_definition RENAME COLUMN compiled TO away")
+                .await;
+        })
+        .await;
+        // Another node, which has to load the definition.
+        run(config.clone(), engine(), Limits::default(), async |test| {
+            test.get(&path).await.problem(500, "internal-error");
+            test.sql("ALTER TABLE process_definition RENAME COLUMN away TO compiled")
+                .await;
+            test.sql("UPDATE process_definition SET compiled_format = 30000")
+                .await;
+            let task = test.get(&path).await.ok(200);
+            assert_eq!(task["name"], Value::Null);
+            assert_eq!(task["elementId"], "T");
+        })
+        .await;
     })
     .await;
 }
