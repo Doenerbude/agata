@@ -81,8 +81,22 @@ fn config_file(after: ConfigArgs, before: ConfigArgs) -> PathBuf {
 }
 
 /// Serves, or only migrates the database.
-#[tokio::main]
-async fn run_server(config: &Path, serving: bool) -> anyhow::Result<ExitCode> {
+fn run_server(config: &Path, serving: bool) -> anyhow::Result<ExitCode> {
+    run(serve_or_migrate(config, serving))?
+}
+
+/// Runs a future in a runtime that does not wait for threads that still compute when
+/// it has ended.
+fn run<T>(future: impl Future<Output = T>) -> std::io::Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(future);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    Ok(result)
+}
+
+async fn serve_or_migrate(config: &Path, serving: bool) -> anyhow::Result<ExitCode> {
     let cfg = Config::load(config).context("loading configuration")?;
     init_tracing(&cfg.log_format);
     if serving {
@@ -194,7 +208,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use axum::Router;
     use axum::routing::get;
@@ -249,6 +263,21 @@ mod tests {
     async fn commands_are_stopped_while_requests_still_wait_for_them() {
         let answer = stop_during_a_request(true, PATIENT * 2).await;
         assert!(answer.ends_with("done"), "{answer}");
+    }
+
+    #[test]
+    fn a_thread_that_computes_does_not_stop_the_end() {
+        let begin = Instant::now();
+        let (started, wait) = std::sync::mpsc::channel();
+        super::run(async move {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).expect("somebody waits");
+                std::thread::sleep(PATIENT);
+            });
+            wait.recv().expect("it computes");
+        })
+        .expect("a runtime");
+        assert!(begin.elapsed() < PATIENT);
     }
 
     #[tokio::test]
