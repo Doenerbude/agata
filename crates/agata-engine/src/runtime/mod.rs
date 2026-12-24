@@ -15,6 +15,7 @@ mod guard;
 mod history;
 mod instance;
 mod logged;
+mod places;
 mod shell;
 mod slots;
 mod turns;
@@ -37,8 +38,9 @@ pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
 pub(crate) use logged::Logged;
+pub(crate) use places::Places;
 #[doc(hidden)]
 pub use shell::Waited;
 pub use shell::{CommandError, CommandOptions, CommandOptionsError, Commands, Completed};
 pub use slots::ComputingSlots;
-pub(crate) use wakes::Topic;
+pub(crate) use wakes::Woken;

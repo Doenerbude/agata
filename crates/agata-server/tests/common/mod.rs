@@ -209,7 +209,6 @@ pub async fn with_limits(limits: Limits, commands: CommandOptions, test: impl As
         let engine = EngineConfig {
             database_url: config.database_url.clone(),
             schema: config.schema.clone(),
-            max_connections: 8,
             commands,
             ..EngineConfig::default()
         };

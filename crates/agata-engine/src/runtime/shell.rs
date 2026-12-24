@@ -29,7 +29,7 @@
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting. The attempt keeps the [`Guard`] of its command until it has ended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem::{Discriminant, discriminant};
@@ -57,9 +57,10 @@ use super::instance::{
     lock_target, memory_for, store_rows, store_warnings,
 };
 use super::logged::Logged;
+use super::places::Places;
 use super::slots::ComputingSlots;
 use super::turns::{Turn, Turns};
-use super::wakes::{Topic, Wakes};
+use super::wakes::Wakes;
 use crate::Clock;
 use crate::core::{
     Cause, Command, CommandLimits, Ctx, Definition, ExecutionError, InstanceState, MappingError,
@@ -83,9 +84,6 @@ const LOADING: usize = 4;
 /// How many `Cancel`s can run and wait, besides the other commands.
 const MAX_CANCELS: usize = 100;
 
-/// How many of them use the database at once.
-const CANCELS_AT_ONCE: u32 = 2;
-
 /// How often the log repeats a problem of the same instance or definition.
 const LOG_AGAIN: Duration = Duration::from_secs(60 * 60);
 
@@ -93,8 +91,8 @@ const LOG_AGAIN: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug, Clone)]
 pub struct CommandOptions {
     /// Commands that use the database at once. By default 60 % of the connections,
-    /// so 12 of 20: the others are left for reads. Two more are only for
-    /// [`Commands::cancel`].
+    /// so 12 of 20: the others are left for reads and for fetching external tasks. If
+    /// there are enough, two of those are only for [`Commands::cancel`].
     pub database_slots: Option<u32>,
     /// Commands that run or wait; 1,000 by default. One more is
     /// [`CommandError::Busy`] at once. The caller limits the size of the variables.
@@ -136,6 +134,23 @@ impl Default for CommandOptions {
             max_store: Duration::from_secs(40),
             limits: CommandLimits::default(),
         }
+    }
+}
+
+impl CommandOptions {
+    /// The database slots for so many connections.
+    fn slots(&self, connections: u32) -> Result<u32, CommandOptionsError> {
+        let default = u32::try_from(u64::from(connections) * 3 / 5).unwrap_or(connections);
+        match self.database_slots.unwrap_or(default.max(1)) {
+            0 => Err(CommandOptionsError::NoSlots),
+            slots if slots > connections => Err(CommandOptionsError::Slots { slots, connections }),
+            slots => Ok(slots),
+        }
+    }
+
+    /// The connections that commands leave to all others.
+    pub(crate) fn connections_left(&self, connections: u32) -> Result<u32, CommandOptionsError> {
+        Ok(connections - self.slots(connections)?)
     }
 }
 
@@ -328,6 +343,7 @@ struct Node {
     all_places: u32,
     /// Those that are only for a `Cancel`.
     cancel_places: Arc<Semaphore>,
+    all_cancel_places: u32,
     /// Of commands that run or wait, and of `Cancel`s.
     commands: Semaphore,
     cancels: Semaphore,
@@ -531,15 +547,28 @@ impl Commands {
         computing: ComputingSlots,
         options: CommandOptions,
     ) -> Result<Self, CommandOptionsError> {
+        let left = options.connections_left(pool.options().get_max_connections())?;
+        Self::with_places(
+            pool,
+            definitions,
+            clock,
+            computing,
+            options,
+            &Places::new(left),
+        )
+    }
+
+    /// As [`new`](Self::new), with places that the rest of the node uses, too.
+    pub(crate) fn with_places(
+        pool: Pool,
+        definitions: Definitions,
+        clock: Arc<dyn Clock>,
+        computing: ComputingSlots,
+        options: CommandOptions,
+        places: &Places,
+    ) -> Result<Self, CommandOptionsError> {
         let connections = pool.options().get_max_connections();
-        let default = u32::try_from(u64::from(connections) * 3 / 5).unwrap_or(connections);
-        let slots = options.database_slots.unwrap_or(default.max(1));
-        if slots == 0 {
-            return Err(CommandOptionsError::NoSlots);
-        }
-        if slots > connections {
-            return Err(CommandOptionsError::Slots { slots, connections });
-        }
+        let slots = options.slots(connections)?;
         if options.memory < SMALL {
             return Err(CommandOptionsError::Memory { least: SMALL });
         }
@@ -549,7 +578,8 @@ impl Commands {
             clock,
             places: Arc::new(Semaphore::new(slots as usize)),
             all_places: slots,
-            cancel_places: Arc::new(Semaphore::new(CANCELS_AT_ONCE as usize)),
+            cancel_places: places.cancels.clone(),
+            all_cancel_places: places.all_cancels,
             commands: Semaphore::new(options.max_commands.clamp(1, Semaphore::MAX_PERMITS)),
             cancels: Semaphore::new(MAX_CANCELS),
             definition_places: Arc::new(Semaphore::new(LOADING)),
@@ -651,18 +681,14 @@ impl Commands {
         // Whoever waits for a place gives up now, so this gets all of them as soon
         // as the running commands have ended.
         let all = self.node.places.acquire_many(self.node.all_places).await;
-        let cancels = self.node.cancel_places.acquire_many(CANCELS_AT_ONCE).await;
+        let cancels = &self.node.cancel_places;
+        let cancels = cancels.acquire_many(self.node.all_cancel_places).await;
         drop((all, cancels));
     }
 
     /// Who waits for the external tasks that commands create.
     pub(crate) fn wakes(&self) -> &Wakes {
         &self.node.wakes
-    }
-
-    /// How many connections commands use at most, besides a `Cancel`.
-    pub fn database_slots(&self) -> u32 {
-        self.node.all_places
     }
 
     #[doc(hidden)]
@@ -869,6 +895,8 @@ impl Node {
         let loaded = self.wait(deadline, async {
             if work.is_cancel() {
                 let place = self.cancel_definition_place.clone().acquire_owned().await;
+                // It loads with the connection of a `Cancel`.
+                let _connection = self.cancel_places.acquire().await;
                 (place.ok(), self.definitions.get_to_cancel(id).await)
             } else {
                 let place = self.definition_places.clone().acquire_owned().await;
@@ -1078,9 +1106,9 @@ impl Node {
     }
 
     /// Wakes who waits for the new external tasks, if they are or may be stored.
-    fn announce(&self, stored: &Result<(), CommandError>, topics: Vec<Topic>) {
+    fn announce(&self, stored: &Result<(), CommandError>, topics: HashSet<String>) {
         if matches!(stored, Ok(()) | Err(CommandError::UnknownResult)) {
-            self.wakes.created(topics);
+            self.wakes.created(topics.iter().map(String::as_str));
         }
     }
 
@@ -1092,7 +1120,7 @@ impl Node {
         work: &Arc<Guarded>,
         ready: Ready,
         held: &mut Held,
-    ) -> Result<Result<(Completed, Vec<Topic>), usize>, CommandError> {
+    ) -> Result<Result<(Completed, HashSet<String>), usize>, CommandError> {
         let Ready { instance, work: go } = ready;
         let Some((definition, loaded)) = go else {
             let limit = self.options.max_store;
@@ -1103,7 +1131,7 @@ impl Node {
                 ended: true,
                 stuck: false,
             };
-            return Ok(Ok((completed, Vec::new())));
+            return Ok(Ok((completed, HashSet::new())));
         };
         let before = match loaded {
             Loaded::Go(_) => instance.loading_memory()?,
@@ -1273,10 +1301,11 @@ fn completed(outcome: &Outcome) -> Completed {
 }
 
 /// The topics of the external tasks that a command has created.
-fn new_topics(outcome: &Outcome) -> Vec<Topic> {
+/// Each topic once, however many tasks it has.
+fn new_topics(outcome: &Outcome) -> HashSet<String> {
     let tasks = outcome.changes.external_tasks.values();
     let new = tasks.filter_map(|change| match change {
-        RowChange::Insert(task) => Some(Topic::new(&task.topic)),
+        RowChange::Insert(task) => Some(task.topic.clone()),
         RowChange::Update(_) | RowChange::Delete => None,
     });
     new.collect()

@@ -15,8 +15,9 @@ use axum::Extension;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
+use tokio::time::Instant;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ use super::types::{
     ChangedInstance, Definition, NewVariableSchema, NumbersAs, VariableSchema, camel_case,
 };
 use super::{Answer, Api, Id, changed};
-use crate::http::body::{Parsed, from_json};
+use crate::http::body::{Bodies, Parsed, at_most, from_json, reserve};
 use crate::http::held_answer;
 use crate::http::limits::{Client, Share};
 use crate::http::problem::{Details, Problem};
@@ -44,6 +45,13 @@ const MAX_TEXTS: usize = 32 * 1024;
 
 /// What a name takes besides its text.
 const NAME: usize = 32;
+
+/// The longest body of a request that has only names and numbers. All names together can
+/// have [`MAX_TEXTS`], and JSON can write each of their bytes as six.
+const MAX_SMALL_BODY: usize = 256 * 1024;
+
+/// What a text takes in memory besides its bytes, while the list with it grows.
+const TEXT_MEMORY: usize = 3 * size_of::<String>();
 
 const MAX_WAIT: u64 = 60_000;
 
@@ -72,6 +80,7 @@ pub struct FetchRequest {
     #[serde(default)]
     numbers: NumbersAs,
     /// From 1 to 100 topics, each one once.
+    #[serde(deserialize_with = "at_most::<_, _, { MAX_TOPICS + 1 }>")]
     topics: Vec<WantedTopic>,
 }
 
@@ -89,7 +98,16 @@ pub struct WantedTopic {
     /// The names of the variables that the worker needs, at most 100. Without it, all that
     /// the task sees.
     #[schema(nullable = false)]
+    #[serde(default, deserialize_with = "names")]
     variables: Option<Vec<String>>,
+}
+
+fn names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Names(#[serde(deserialize_with = "at_most::<_, _, { MAX_NAMES + 1 }>")] Vec<String>);
+
+    let names = Option::<Names>::deserialize(deserializer)?;
+    Ok(names.map(|names| names.0))
 }
 
 /// The tasks that a worker has now.
@@ -200,7 +218,22 @@ fn time(field: &str, millis: u64, least: u64, most: u64) -> Result<Duration, Pro
     }
 }
 
-fn parse_fetch(text: &str, api: &Api, max_name: usize) -> Result<FetchQuery, Problem> {
+/// The most memory for reading a request: its texts, once more while one is read, and the
+/// lists with them, which end after [`MAX_TOPICS`] and [`MAX_NAMES`].
+fn fetch_memory(text: &str) -> usize {
+    // With the names of the fields.
+    let kept = (MAX_TOPICS + 1) * (MAX_NAMES + 6);
+    let texts = text.bytes().filter(|byte| *byte == b'"').count() / 2;
+    2 * text.len() + TEXT_MEMORY * texts.min(kept)
+}
+
+fn parse_fetch(
+    text: &str,
+    share: &mut Share,
+    api: &Api,
+    max_name: usize,
+) -> Result<FetchQuery, Problem> {
+    reserve(share, fetch_memory(text), api.bodies.max_memory())?;
     let request: FetchRequest = from_json(text)?;
     name("workerId", &request.worker_id, MAX_WORKER)?;
     if !(1..=MAX_TASKS).contains(&request.max_tasks) {
@@ -257,9 +290,10 @@ fn parse_fetch(text: &str, api: &Api, max_name: usize) -> Result<FetchQuery, Pro
 
 /// Locks tasks for a worker.
 ///
-/// Without a task, the request waits for one as long as `waitTimeout` says. The answer has
-/// at most 16 MiB. What does not fit into it is not locked, but there is always one task.
-/// A value that does not fit even then is left out, with `omitted`.
+/// Without a task, the request waits for one as long as `waitTimeout` says. The answer can
+/// come some seconds later, so the time limit of the HTTP client should be at least 20 s
+/// longer. It has at most 16 MiB. What does not fit into it is not locked, but there is
+/// always one task. A value that does not fit even then is left out, with `omitted`.
 #[utoipa::path(
     post, path = "/api/v1/external-tasks/fetch-and-lock", operation_id = "fetchAndLockExternalTasks", tag = "external tasks",
     request_body = FetchRequest,
@@ -280,12 +314,17 @@ pub async fn fetch_and_lock(
         .expressions
         .max_identifier_len;
     let own = api.clone();
-    let parse = move |text: &str, _: &mut _| parse_fetch(text, &own, max_name);
+    let parse = move |text: &str, share: &mut _| parse_fetch(text, share, &own, max_name);
     // The share ends here: whoever waits holds no memory that others need.
-    let Parsed { value: query, .. } = api.bodies.read(client, request, parse).await?;
-    let room = async |memory| {
-        let turn = api.fetches.take(client, 1, api.limits.wait).await?;
-        let room = api.answers.take(client, memory, api.limits.wait).await?;
+    let bodies = api.bodies.up_to(MAX_SMALL_BODY);
+    let Parsed { value: query, .. } = bodies.read(client, request, parse).await?;
+    let room = async |memory, end: Instant| {
+        let left = || {
+            let left = end.saturating_duration_since(Instant::now());
+            left.min(api.limits.wait)
+        };
+        let turn = api.fetches.take(client, 1, left()).await?;
+        let room = api.answers.take(client, memory, left()).await?;
         Some((turn, room))
     };
     let place = || api.long_polls.try_take(client, 1);
@@ -463,7 +502,7 @@ pub async fn fail(
             details: failure.error_details,
         })
     };
-    change(&api, client, id, request, parse).await
+    change(&api, &api.bodies, client, id, request, parse).await
 }
 
 /// More time for a worker.
@@ -503,13 +542,15 @@ pub async fn extend_lock(
             worker: extension.worker_id,
         })
     };
-    change(&api, client, id, request, parse).await
+    let bodies = api.bodies.up_to(MAX_SMALL_BODY);
+    change(&api, &bodies, client, id, request, parse).await
 }
 
 /// Takes a task away from its worker, so that everybody can get it at once.
 ///
 /// This needs no worker, because it helps with one that is gone. The number of retries
-/// stays as it is.
+/// stays as it is, so a task with 0 retries still waits. If nobody has the lock, nothing
+/// changes.
 #[utoipa::path(
     post, path = "/api/v1/external-tasks/{id}/unlock", operation_id = "unlockExternalTask", tag = "external tasks",
     params(("id" = Uuid, Path)),
@@ -519,20 +560,37 @@ pub async fn extend_lock(
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]
-pub async fn unlock(State(api): State<Api>, Id(id): Id) -> Answer {
-    let services = api.services();
-    let changed_lock = services.change_lock(api.caller(), id, LockChange::Unlock, ());
-    changed(StatusCode::OK, &ChangedTask::from(changed_lock.await?))
+pub async fn unlock(
+    State(api): State<Api>,
+    Extension(client): Extension<Client>,
+    Id(id): Id,
+) -> Answer {
+    change_lock(&api, client, id, LockChange::Unlock, ()).await
 }
 
 async fn change(
     api: &Api,
+    bodies: &Bodies,
     client: Client,
     id: Uuid,
     request: Request,
     parse: impl FnOnce(&str, &mut Share) -> Result<LockChange, Problem> + Send + 'static,
 ) -> Answer {
-    let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
-    let changed_lock = api.services().change_lock(api.caller(), id, value, share);
+    let Parsed { value, share } = bodies.read(client, request, parse).await?;
+    change_lock(api, client, id, value, share).await
+}
+
+/// Waits for the turn of the client first, so that nobody waits behind many changes of
+/// another client.
+async fn change_lock(
+    api: &Api,
+    client: Client,
+    id: Uuid,
+    change: LockChange,
+    guard: impl Send + 'static,
+) -> Answer {
+    let turn = api.lock_changes.take(client, 1, api.limits.wait).await;
+    let guard = (turn.ok_or_else(Problem::busy)?, guard);
+    let changed_lock = api.services().change_lock(api.caller(), id, change, guard);
     changed(StatusCode::OK, &ChangedTask::from(changed_lock.await?))
 }

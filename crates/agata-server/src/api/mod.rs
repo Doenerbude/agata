@@ -49,6 +49,7 @@ pub struct Api {
     answers: Shares,
     long_polls: Shares,
     fetches: Shares,
+    lock_changes: Shares,
     limits: Arc<Limits>,
     probes: Arc<Semaphore>,
 }
@@ -139,6 +140,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         answers: Shares::new(limits.answers),
         long_polls: Shares::new(limits.long_polls),
         fetches: Shares::new(limits.fetches),
+        lock_changes: Shares::new(limits.lock_changes),
         limits,
         probes: Arc::new(Semaphore::new(PROBES)),
     };

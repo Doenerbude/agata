@@ -4,10 +4,10 @@
 //! longest. **Whoever is woken owes a look**: if it ends without one, because its client
 //! is gone, its time is over or its fetch fails, the next one is woken instead.
 //! A fetch that leaves tasks asks for a check ([`Wakes::check`]), which wakes the next
-//! one, too.
+//! one, too. So a command that creates many tasks of a topic wakes only one.
 //!
-//! Between nodes and in here, a topic is only a number. Two topics with the same one
-//! cost a look for nothing.
+//! Between nodes, a topic is only a number. It wakes one request for each name with this
+//! number, so two topics with the same one cost at most a look for nothing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, sleep_until};
 
 /// How many topics are kept for other nodes. With more, they look for all of theirs.
 const MAX_NEWS: usize = 1_000;
@@ -52,16 +53,27 @@ struct State {
     next: u64,
     /// By a number that grows, so the first one waits longest.
     waiting: HashMap<u64, Waiting>,
-    by_topic: HashMap<Topic, BTreeSet<u64>>,
+    /// By the name of the topic, as long as somebody waits for it.
+    topics: HashMap<String, Waiters>,
+    /// The names of `topics`.
+    by_number: HashMap<Topic, HashSet<String>>,
     news: News,
     to_check: ToCheck,
+}
+
+/// Who waits for a topic.
+#[derive(Default)]
+struct Waiters {
+    count: usize,
+    /// Those that can be woken: they owe nothing that they have not noticed.
+    free: BTreeSet<u64>,
 }
 
 struct Waiting {
     names: Arc<Vec<String>>,
     wake: Arc<Notify>,
-    /// What it was woken for and has not noticed yet.
-    owed: Vec<Topic>,
+    /// The topic that it was woken for and has not noticed yet.
+    owed: Option<String>,
     /// It has found nothing and waits for a task.
     is_idle: bool,
 }
@@ -82,18 +94,26 @@ pub(crate) struct ToCheck {
     pub all: bool,
 }
 
-/// The node is shutting down.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Closing;
-
 /// One request that waits, until this is dropped.
 pub(crate) struct Ticket {
     wakes: Wakes,
     number: u64,
     wake: Arc<Notify>,
     /// What it has noticed and not looked for yet.
-    taken: Vec<Topic>,
+    taken: Vec<String>,
 }
+
+/// How [`Ticket::woken`] ends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Woken {
+    /// There can be a task.
+    Look,
+    /// Nobody may look any more.
+    TimeOver,
+    /// The node is shutting down.
+    Closing,
+}
+
 impl Wakes {
     pub fn new() -> Self {
         Self(Arc::new(Inner {
@@ -119,13 +139,18 @@ impl Wakes {
         let number = state.next;
         state.next += 1;
         for name in &*names {
-            let waiting = state.by_topic.entry(Topic::new(name)).or_default();
-            waiting.insert(number);
+            if !state.topics.contains_key(name) {
+                let same = state.by_number.entry(Topic::new(name)).or_default();
+                same.insert(name.clone());
+            }
+            let waiters = state.topics.entry(name.clone()).or_default();
+            waiters.count += 1;
+            waiters.free.insert(number);
         }
         let waiting = Waiting {
             names,
             wake: wake.clone(),
-            owed: Vec::new(),
+            owed: None,
             is_idle: false,
         };
         state.waiting.insert(number, waiting);
@@ -137,13 +162,19 @@ impl Wakes {
         }
     }
 
-    /// There can be new tasks of these topics. Other nodes hear it, too.
-    pub fn created(&self, topics: impl IntoIterator<Item = Topic>) {
+    /// There can be new tasks of these topics, each of which wakes one request, whatever
+    /// the number of its tasks. Other nodes hear it, too.
+    pub fn created<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let topics: HashMap<&str, Topic> = names
+            .into_iter()
+            .map(|name| (name, Topic::new(name)))
+            .collect();
+        if topics.is_empty() {
+            return;
+        }
         let mut state = self.state();
-        let mut is_new = false;
-        for topic in topics {
-            state.wake(topic);
-            is_new = true;
+        for (name, topic) in topics {
+            state.wake(name);
             if !state.news.all {
                 state.news.topics.insert(topic);
                 if state.news.topics.len() > MAX_NEWS {
@@ -154,16 +185,26 @@ impl Wakes {
                 }
             }
         }
-        if is_new {
-            self.0.has_news.notify_one();
+        self.0.has_news.notify_one();
+    }
+
+    /// Another node has created tasks of these topics.
+    pub fn heard(&self, topics: impl IntoIterator<Item = Topic>) {
+        let topics: HashSet<_> = topics.into_iter().collect();
+        let mut state = self.state();
+        for topic in topics {
+            let names = state.by_number.get(&topic).cloned();
+            for name in names.into_iter().flatten() {
+                state.wake(&name);
+            }
         }
     }
 
-    /// Another node, or a look at the database, has found tasks of these topics.
-    pub fn heard(&self, topics: impl IntoIterator<Item = Topic>) {
+    /// A look at the database has found tasks of these topics.
+    pub fn found(&self, names: &[String]) {
         let mut state = self.state();
-        for topic in topics {
-            state.wake(topic);
+        for name in names {
+            state.wake(name);
         }
     }
 
@@ -171,11 +212,9 @@ impl Wakes {
     pub fn check(&self, names: &[String]) {
         let mut state = self.state();
         let State {
-            by_topic, to_check, ..
+            topics, to_check, ..
         } = &mut *state;
-        let wanted = names
-            .iter()
-            .filter(|name| by_topic.contains_key(&Topic::new(name)));
+        let wanted = names.iter().filter(|name| topics.contains_key(*name));
         to_check.names.extend(wanted.cloned());
         if !to_check.names.is_empty() {
             self.0.has_checks.notify_one();
@@ -190,9 +229,7 @@ impl Wakes {
 
     /// The topics of all requests that wait.
     pub fn names(&self) -> HashSet<String> {
-        let state = self.state();
-        let names = state.waiting.values().flat_map(|waiting| &*waiting.names);
-        names.cloned().collect()
+        self.state().topics.keys().cloned().collect()
     }
 
     /// Waits until there is something for other nodes.
@@ -239,51 +276,92 @@ impl Wakes {
     fn is_empty_after(&self, last: Ticket) -> bool {
         drop(last);
         let state = self.state();
-        state.waiting.is_empty() && state.by_topic.is_empty()
+        state.waiting.is_empty() && state.topics.is_empty() && state.by_number.is_empty()
     }
 }
 
 impl State {
     /// Wakes the first one that has nothing to look for yet. If all have, they look
     /// later than now, and nothing is missed.
-    fn wake(&mut self, topic: Topic) {
-        let Some(numbers) = self.by_topic.get(&topic) else {
+    fn wake(&mut self, name: &str) {
+        let first = self.topics.get(name).and_then(|w| w.free.first().copied());
+        let Some(number) = first else {
             return;
         };
-        for number in numbers {
-            if let Some(waiting) = self.waiting.get_mut(number)
-                && waiting.owed.is_empty()
-            {
-                waiting.owed.push(topic);
-                waiting.wake.notify_one();
-                return;
+        let Some(waiting) = self.waiting.get_mut(&number) else {
+            return;
+        };
+        waiting.owed = Some(name.to_owned());
+        waiting.wake.notify_one();
+        for name in &*waiting.names {
+            if let Some(waiters) = self.topics.get_mut(name) {
+                waiters.free.remove(&number);
             }
         }
+    }
+
+    /// What a request was woken for. From now on, it can be woken again.
+    fn notice(&mut self, number: u64) -> Option<String> {
+        let waiting = self.waiting.get_mut(&number)?;
+        waiting.is_idle = false;
+        let owed = waiting.owed.take()?;
+        for name in &*waiting.names {
+            if let Some(waiters) = self.topics.get_mut(name) {
+                waiters.free.insert(number);
+            }
+        }
+        Some(owed)
+    }
+
+    /// Nobody waits with this number any more. Returns what it has not noticed.
+    fn remove(&mut self, number: u64) -> Option<String> {
+        let waiting = self.waiting.remove(&number)?;
+        for name in &*waiting.names {
+            let Some(waiters) = self.topics.get_mut(name) else {
+                continue;
+            };
+            waiters.free.remove(&number);
+            waiters.count -= 1;
+            if waiters.count > 0 {
+                continue;
+            }
+            self.topics.remove(name);
+            let topic = Topic::new(name);
+            if let Some(same) = self.by_number.get_mut(&topic) {
+                same.remove(name);
+                if same.is_empty() {
+                    self.by_number.remove(&topic);
+                }
+            }
+        }
+        waiting.owed
     }
 }
 
 impl Ticket {
     /// Waits until there can be a task. Then look for it, and say so with
-    /// [`has_looked`](Self::has_looked).
-    pub async fn woken(&mut self) -> Result<(), Closing> {
+    /// [`has_looked`](Self::has_looked). After `deadline`, the time is over, also for a
+    /// request that was woken: when this is dropped, it wakes the next one instead.
+    pub async fn woken(&mut self, deadline: Instant) -> Woken {
         let mut closing = self.wakes.0.closing.subscribe();
-        self.set_idle(true);
+        if let Some(waiting) = self.wakes.state().waiting.get_mut(&self.number) {
+            waiting.is_idle = true;
+        }
+        if *closing.borrow() {
+            return Woken::Closing;
+        }
+        // The timer is not exact.
+        if Instant::now() >= deadline {
+            return Woken::TimeOver;
+        }
         tokio::select! {
             biased;
-            _ = closing.wait_for(|closing| *closing) => return Err(Closing),
+            _ = closing.wait_for(|closing| *closing) => return Woken::Closing,
+            () = sleep_until(deadline) => return Woken::TimeOver,
             () = self.wake.notified() => {}
         }
-        if let Some(waiting) = self.wakes.state().waiting.get_mut(&self.number) {
-            self.taken.append(&mut waiting.owed);
-        }
-        self.set_idle(false);
-        Ok(())
-    }
-
-    fn set_idle(&self, is_idle: bool) {
-        if let Some(waiting) = self.wakes.state().waiting.get_mut(&self.number) {
-            waiting.is_idle = is_idle;
-        }
+        self.taken.extend(self.wakes.state().notice(self.number));
+        Woken::Look
     }
 
     /// A look that began after the last [`woken`](Self::woken) has succeeded.
@@ -295,20 +373,9 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.wakes.state();
-        let Some(waiting) = state.waiting.remove(&self.number) else {
-            return;
-        };
-        for name in &*waiting.names {
-            let topic = Topic::new(name);
-            if let Some(numbers) = state.by_topic.get_mut(&topic) {
-                numbers.remove(&self.number);
-                if numbers.is_empty() {
-                    state.by_topic.remove(&topic);
-                }
-            }
-        }
-        for topic in self.taken.drain(..).chain(waiting.owed) {
-            state.wake(topic);
+        let owed = state.remove(self.number);
+        for name in self.taken.drain(..).chain(owed) {
+            state.wake(&name);
         }
     }
 }
@@ -316,8 +383,14 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::{Closing, MAX_NEWS, News, Ticket, Topic, Wakes};
+    use tokio::time::Instant;
+
+    use super::{MAX_NEWS, News, Ticket, Topic, Wakes, Woken};
+
+    /// Two names with the same number.
+    const SAME: [&str; 2] = ["8yn0iYCKYHlIj4-BwPqk", "GReLUrM4wMqfg9yzV3KQ"];
 
     fn names(names: &[&str]) -> Arc<Vec<String>> {
         Arc::new(names.iter().map(|&name| name.to_owned()).collect())
@@ -327,11 +400,15 @@ mod tests {
         Topic::new(name)
     }
 
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     /// Whether it is woken without waiting.
     async fn is_woken(ticket: &mut Ticket) -> bool {
         tokio::select! {
             biased;
-            woken = ticket.woken() => woken == Ok(()),
+            woken = ticket.woken(later()) => woken == Woken::Look,
             () = tokio::task::yield_now() => false,
         }
     }
@@ -350,15 +427,15 @@ mod tests {
         let mut other = wakes.wait_for(names(&["b"]));
         let mut first = wakes.wait_for(names(&["a", "b"]));
         let mut second = wakes.wait_for(names(&["a"]));
-        wakes.created([topic("a")]);
+        wakes.created(["a"]);
         assert!(!is_woken(&mut other).await);
         assert!(!is_woken(&mut second).await);
         assert!(is_woken(&mut first).await);
         assert!(!is_woken(&mut first).await, "only once");
 
         // Whoever has not looked yet will find this one, too.
-        wakes.created([topic("a")]);
-        wakes.created([topic("a")]);
+        wakes.created(["a"]);
+        wakes.created(["a"]);
         assert!(is_woken(&mut first).await);
         assert!(is_woken(&mut second).await, "the first one was busy");
     }
@@ -370,8 +447,8 @@ mod tests {
             let mut first = wakes.wait_for(names(&["a", "b"]));
             let mut second = wakes.wait_for(names(&["a"]));
             let mut third = wakes.wait_for(names(&["b"]));
-            wakes.created([topic("a")]);
-            wakes.created([topic("b")]);
+            wakes.created(["a"]);
+            wakes.created(["b"]);
             if notices {
                 assert!(is_woken(&mut first).await);
             }
@@ -385,12 +462,60 @@ mod tests {
         // Whoever has looked owes nothing.
         let mut first = wakes.wait_for(names(&["a"]));
         let mut second = wakes.wait_for(names(&["a"]));
-        wakes.created([topic("a")]);
+        wakes.created(["a"]);
         assert!(is_woken(&mut first).await);
         first.has_looked();
         drop(first);
         assert!(!is_woken(&mut second).await);
         assert!(wakes.is_empty_after(second));
+    }
+
+    /// Whoever has got one of them says that there are more.
+    #[tokio::test]
+    async fn many_new_tasks_of_a_topic_wake_only_one() {
+        let wakes = Wakes::new();
+        let mut first = wakes.wait_for(names(&["a", "b"]));
+        let mut second = wakes.wait_for(names(&["a"]));
+        wakes.created(["a"; 3]);
+        assert!(is_woken(&mut first).await);
+        assert!(!is_woken(&mut second).await);
+        wakes.found(&["a".to_owned()]);
+        wakes.found(&["a".to_owned()]);
+        assert!(is_woken(&mut first).await);
+        assert!(is_woken(&mut second).await, "the first one was busy");
+    }
+
+    #[tokio::test]
+    async fn a_topic_with_the_same_number_takes_no_wake_up() {
+        let wakes = Wakes::new();
+        let [one, other] = SAME;
+        assert_eq!(topic(one), topic(other));
+        let mut first = wakes.wait_for(names(&[one]));
+        let mut second = wakes.wait_for(names(&[other]));
+        wakes.created([other]);
+        assert!(is_woken(&mut second).await);
+        assert!(!is_woken(&mut first).await);
+        // Another node has only told the number.
+        wakes.heard([topic(other)]);
+        assert!(is_woken(&mut second).await);
+        assert!(is_woken(&mut first).await);
+        drop(first);
+        wakes.heard([topic(other)]);
+        assert!(is_woken(&mut second).await);
+        assert!(wakes.is_empty_after(second));
+    }
+
+    /// Also if it is woken again and again.
+    #[tokio::test]
+    async fn nobody_looks_after_its_time() {
+        let wakes = Wakes::new();
+        let mut first = wakes.wait_for(names(&["a"]));
+        let mut second = wakes.wait_for(names(&["a"]));
+        wakes.created(["a"]);
+        assert_eq!(first.woken(Instant::now()).await, Woken::TimeOver);
+        assert!(!is_woken(&mut second).await);
+        drop(first);
+        assert!(is_woken(&mut second).await);
     }
 
     #[tokio::test]
@@ -413,14 +538,15 @@ mod tests {
     #[tokio::test]
     async fn news_for_other_nodes_are_bundled_and_limited() {
         let wakes = Wakes::new();
-        wakes.created([topic("a"), topic("a")]);
-        wakes.created([topic("b")]);
+        wakes.created(["a", "a"]);
+        wakes.created(["b"]);
         let news = wakes.next_news().await;
         assert_eq!(news.topics, [topic("a"), topic("b")].into());
         assert!(!news.all);
         // Those of other nodes are not sent again.
         wakes.heard([topic("c")]);
-        wakes.created((0..=MAX_NEWS as u64).map(Topic));
+        let many: Vec<_> = (0..=MAX_NEWS).map(|n| n.to_string()).collect();
+        wakes.created(many.iter().map(String::as_str));
         let news = wakes.next_news().await;
         assert!(news.all && news.topics.is_empty());
         assert_eq!(wakes.take_news(), News::default());
@@ -431,9 +557,9 @@ mod tests {
         let wakes = Wakes::new();
         let mut before = wakes.wait_for(names(&["a"]));
         wakes.close();
-        assert_eq!(before.woken().await, Err(Closing));
+        assert_eq!(before.woken(later()).await, Woken::Closing);
         let mut after = wakes.wait_for(names(&["a"]));
-        assert_eq!(after.woken().await, Err(Closing));
+        assert_eq!(after.woken(later()).await, Woken::Closing);
         assert!(wakes.is_closing());
     }
 }

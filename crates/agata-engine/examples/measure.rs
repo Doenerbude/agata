@@ -134,7 +134,7 @@ impl Node {
         while left > 0 {
             let query = query(worker, left.min(batch));
             let begin = Instant::now();
-            let room = async |_| Some(());
+            let room = async |_, _| Some(());
             let fetched = services.fetch_and_lock(Caller::ANONYMOUS, query, room, || Some(()));
             let (tasks, _) = fetched.await?;
             times.fetch.push(begin.elapsed());

@@ -10,12 +10,12 @@ use agata_engine::runtime::CommandOptions;
 use agata_engine::services::READ_MEMORY;
 use agata_server::http::limits::Limits;
 use agata_store_pg::StoreConfig;
-use common::database::with_schema;
+use common::database::{forward, with_schema};
 use common::*;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
 const FETCH: &str = "/external-tasks/fetch-and-lock";
@@ -567,6 +567,66 @@ async fn an_answer_ends_before_its_size_limit() {
     .await;
 }
 
+/// The example of `docs/api.md`.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_example_of_the_documentation_runs() {
+    const SHIPPING: &str = include_str!("../../../docs/examples/shipping.bpmn");
+    with_server(async |test| {
+        let deployed = test.post("/deployments", &deployment(SHIPPING)).await;
+        assert_eq!(deployed.ok(201)["warnings"], json!([]));
+        let body = json!({"definitionKey": "shipping", "variables": {"goods": {"value": "books"}}});
+        test.post("/process-instances", &body).await.ok(201);
+        for topic in ["reserve", "pack", "send"] {
+            let all = ["reserve", "pack", "send"];
+            let task = test.fetch("w", 1, &all).await.remove(0);
+            assert_eq!(task["topic"], topic);
+            assert_eq!(task["variables"]["goods"]["value"], "books");
+            let path = format!("/external-tasks/{}/complete", text(&task["id"]));
+            let done = test.post(&path, &json!({"workerId": "w"})).await.ok(200);
+            assert_eq!(done["state"] == "completed", topic == "send");
+        }
+    })
+    .await;
+}
+
+/// Somebody is working on the row, so the change is tried until it is free.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_change_of_a_lock_waits_for_the_row() {
+    with_server(async |test| {
+        test.deploy(ANY).await;
+        test.add("a", 0).await;
+        let task = test.fetch_one("w", "a").await;
+        let mut holder = test.hold("SELECT id FROM external_task FOR UPDATE").await;
+        let scans = async || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT idx_scan FROM pg_stat_user_tables
+                 WHERE schemaname = current_schema() AND relname = 'external_task'",
+            )
+            .fetch_one(&test.pool)
+            .await
+            .expect("the statistics")
+        };
+        let before = scans().await;
+        let path = format!("/api/v1/external-tasks/{}/extend-lock", text(&task["id"]));
+        let body = json!({"workerId": "w", "lockDuration": 3_600_000}).to_string();
+        let extend = request("POST", &path, "", &body);
+        let address = test.address;
+        let extending = tokio::spawn(async move { raw(address, extend.as_bytes()).await });
+        // Each try looks for the row twice, and other statements are done.
+        until("it tries again", async || scans().await > before + 20).await;
+        assert!(!extending.is_finished());
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .expect("free");
+        let extended = extending.await.expect("an answer").ok(200);
+        assert!(text(&extended["lockExpiresAt"]) > text(&task["lockExpiresAt"]));
+    })
+    .await;
+}
+
 /// Room is taken before anything is locked.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -685,6 +745,103 @@ async fn a_new_task_wakes_the_requests_one_after_another_on_every_node() {
     .await;
 }
 
+/// One command has created them, so they are only one piece of news for each node.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn three_tasks_of_one_command_reach_three_requests_on_another_node() {
+    const PARALLEL: &str = r#"<bpmn:startEvent id="S"/><bpmn:parallelGateway id="G"/>
+        <bpmn:serviceTask id="A" camunda:type="external" camunda:topic="a"/>
+        <bpmn:serviceTask id="B" camunda:type="external" camunda:topic="a"/>
+        <bpmn:serviceTask id="C" camunda:type="external" camunda:topic="a"/>
+        <bpmn:sequenceFlow id="f0" sourceRef="S" targetRef="G"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="G" targetRef="A"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="G" targetRef="B"/>
+        <bpmn:sequenceFlow id="f3" sourceRef="G" targetRef="C"/>"#;
+    with_schema(async |config| {
+        let other = (config.clone(), node(&config));
+        let engine = node(&config);
+        run(config, engine, Limits::default(), async |a| {
+            run(other.0, other.1, Limits::default(), async |b| {
+                a.deploy(PARALLEL).await;
+                b.until_listening().await;
+                let waiting: Vec<_> = (0..3)
+                    .map(|_| b.long_poll(&fetch("w", 1, &["a"], 60_000)))
+                    .collect();
+                b.until_waiting(3).await;
+                a.start(json!({})).await;
+                let mut elements = BTreeSet::new();
+                for waiting in waiting {
+                    let waiting = tokio::time::timeout(PATIENT / 2, waiting).await;
+                    let found = tasks(&waiting.expect("at once").expect("an answer"));
+                    elements.insert(text(&found[0]["elementId"]));
+                }
+                assert_eq!(elements.len(), 3);
+            })
+            .await;
+        })
+        .await;
+    })
+    .await;
+}
+
+/// What happened meanwhile is found as soon as the node hears of others again.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_that_has_lost_its_connection_for_messages_listens_again() {
+    // Only the connections of this node have this name, which is as long as the usual one.
+    const NAME: &str = "application_name\0heard";
+    with_schema(async |config| {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let proxy = tokio::spawn(forward(listener, "application_name\0agata", NAME));
+        let through = EngineConfig {
+            database_url: database::with_options(
+                &config.database_url,
+                &format!("host=127.0.0.1&port={port}"),
+            ),
+            ..node(&config)
+        };
+        let other = (config.clone(), node(&config));
+        run(config, through, Limits::default(), async |a| {
+            a.deploy(ANY).await;
+            a.until_listening().await;
+            a.add("a", 0).await;
+            a.fetch_one("w1", "a").await;
+            let waiting = a.long_poll(&fetch("w2", 1, &["a"], 60_000));
+            a.until_waiting(1).await;
+            // Nobody tells this.
+            a.sql("UPDATE external_task SET lock_expires_at = NULL")
+                .await;
+            let ended: Vec<bool> = sqlx::query_scalar(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = 'heard'
+                     AND query LIKE 'LISTEN %'",
+            )
+            .fetch_all(&a.pool)
+            .await
+            .expect("an answer");
+            assert_eq!(ended, [true], "only this one");
+            let waiting = tokio::time::timeout(PATIENT / 2, waiting).await;
+            let found = tasks(&waiting.expect("it listens again").expect("an answer"));
+            assert_eq!(found[0]["workerId"], "w2");
+
+            let waiting = a.long_poll(&fetch("w2", 1, &["b"], 60_000));
+            a.until_waiting(1).await;
+            a.until_listening().await;
+            run(other.0, other.1, Limits::default(), async |b| {
+                b.add("b", 0).await;
+                let waiting = tokio::time::timeout(PATIENT / 2, waiting).await;
+                let found = waiting.expect("it hears others").expect("an answer");
+                assert_eq!(tasks(&found).len(), 1);
+            })
+            .await;
+        })
+        .await;
+        proxy.abort();
+    })
+    .await;
+}
+
 /// A lock that expires tells nobody.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -761,6 +918,81 @@ async fn a_request_that_waits_ends_with_its_time_its_client_or_the_server() {
         let ended = tokio::time::timeout(PATIENT / 2, waiting).await;
         let ended = ended.expect("at once").expect("an answer");
         ended.problem(503, "shutting-down");
+    })
+    .await;
+}
+
+/// Another request has skipped the task meanwhile, and gets it now.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_task_of_a_client_that_is_gone_goes_to_the_next_one_at_once() {
+    with_schema(async |config| {
+        // Few of the connections are for commands, so two can fetch at once.
+        let engine = EngineConfig {
+            max_connections: 20,
+            commands: CommandOptions {
+                database_slots: Some(4),
+                ..CommandOptions::default()
+            },
+            ..node(&config)
+        };
+        run(config, engine, Limits::default(), async |test| {
+            test.deploy(ANY).await;
+            test.until_listening().await;
+            test.add("a", 0).await;
+            let mut holder = test.hold("LOCK TABLE variable").await;
+            // It could take more, so it does not know of any other task.
+            let body = fetch("w1", 5, &["a"], 60_000).to_string();
+            let first = request("POST", &format!("/api/v1{FETCH}"), "", &body);
+            let mut gone = TcpStream::connect(test.address)
+                .await
+                .expect("a connection");
+            gone.write_all(first.as_bytes()).await.expect("sent");
+            until("it reads variables", async || test.blocked().await == 1).await;
+            let second = test.long_poll(&fetch("w2", 1, &["a"], 60_000));
+            test.until_waiting(1).await;
+            drop(gone);
+            until("the handler is gone", async || {
+                test.engine.services().requests_for_tasks() == 1
+            })
+            .await;
+            sqlx::raw_sql("ROLLBACK")
+                .execute(&mut holder)
+                .await
+                .expect("free");
+            // This node looks for tasks only every hour.
+            let second = tokio::time::timeout(PATIENT / 2, second).await;
+            let found = tasks(&second.expect("at once").expect("an answer"));
+            assert_eq!(found[0]["workerId"], "w2");
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A statement that nobody waits for any more does not keep its locks.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_server_ends_a_fetch_that_takes_too_long() {
+    with_server(async |test| {
+        test.deploy(ANY).await;
+        test.add("a", 0).await;
+        let mut holder = test.hold("LOCK TABLE variable").await;
+        let begin = std::time::Instant::now();
+        let busy = test.post(FETCH, &fetch("w", 1, &["a"], 0)).await;
+        busy.problem(503, "busy");
+        until("nothing waits in the server", async || {
+            test.blocked().await == 0
+        })
+        .await;
+        // Its own limit for a statement is 30 s.
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        assert_eq!(test.count("worker_id IS NULL").await, 1);
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .expect("free");
+        assert_eq!(test.fetch("w", 1, &["a"]).await.len(), 1);
     })
     .await;
 }
@@ -973,6 +1205,53 @@ async fn one_client_leaves_places_for_the_fetches_of_others() {
             .await
             .expect("free");
         assert_eq!(tasks(&first.await.expect("an answer")).len(), 1);
+    })
+    .await;
+}
+
+/// Many changes of one client do not delay those of another one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn one_client_leaves_places_for_the_changes_of_locks_of_others() {
+    let limits = Limits {
+        lock_changes: (4, 1),
+        wait: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    with_node(limits, async |test| {
+        test.deploy(ANY).await;
+        test.add("a", 0).await;
+        let task = test.fetch_one("w", "a").await;
+        let path = |what: &str| format!("/api/v1/external-tasks/{}/{what}", text(&task["id"]));
+        let mut holder = test.hold("LOCK TABLE external_task").await;
+        let address = test.address;
+        let unlock = request("POST", &path("unlock"), "", "");
+        let first = tokio::spawn({
+            let unlock = unlock.clone();
+            async move { raw(address, unlock.as_bytes()).await }
+        });
+        until("it waits for the table", async || test.blocked().await == 1).await;
+        let second = raw(address, unlock.as_bytes()).await;
+        second.problem(503, "busy");
+
+        // Another address of this computer is another client.
+        let socket = TcpSocket::new_v4().expect("a socket");
+        let own = "127.0.0.2:0".parse().expect("an address");
+        socket.bind(own).expect("an own address");
+        let mut other = socket.connect(address).await.expect("a connection");
+        let body = json!({"workerId": "x", "lockDuration": 1}).to_string();
+        let extend = request("POST", &path("extend-lock"), "", &body);
+        other.write_all(extend.as_bytes()).await.expect("sent");
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .expect("free");
+        first.await.expect("an answer").ok(200);
+        let mut answer = String::new();
+        let read = other.read_to_string(&mut answer);
+        read.await.expect("an answer");
+        // It had its turn.
+        parse(&answer).problem(409, "task-not-locked");
     })
     .await;
 }
