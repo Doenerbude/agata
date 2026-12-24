@@ -125,6 +125,10 @@ async fn a_new_connection_after_a_lost_one_has_the_settings() {
                 .await
                 .expect("a process");
             drop(connection);
+            // The pool tests it once more in the background, and would notice.
+            while pool.num_idle() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             sqlx::query("SELECT pg_terminate_backend($1, 10000)")
                 .bind(lost)
                 .execute(&mut other)
