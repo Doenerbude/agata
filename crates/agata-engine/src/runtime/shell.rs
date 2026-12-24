@@ -12,11 +12,11 @@
 //! 5. a database slot, then a computing slot,
 //! 6. a connection, and with it the lock of the instance.
 //!
-//! **Whoever has a computing slot or 6 waits only for the database.** If the instance is locked, if
-//! the definition is not there, or if there is too little room to load the instance
-//! or to write what the core has made, the attempt gives back everything from 3 on,
-//! and what it has computed is dropped. The next one starts with what was missing. So
-//! large or locked instances never keep slots from others.
+//! **Whoever has a computing slot or 6 waits only for the database.** If the instance
+//! is locked, if the definition is not there, or if there is too little room to load
+//! the instance or to write what the core has made, the attempt gives back everything
+//! from 3 on, and what it has computed is dropped. The next one starts with what was
+//! missing. So large or locked instances never keep slots from others.
 //!
 //! A pool has at least as many connections as there are database slots, and nobody
 //! waits for anything but the database while it has one. So each command with a slot
@@ -604,8 +604,8 @@ impl Commands {
     }
 }
 
-/// The most memory for writing one instance. Writing variables can take almost one and a half times
-/// what loading them takes.
+/// The most memory for writing one instance. Writing variables can take almost one
+/// and a half times what loading them takes.
 fn most_to_write(memory: usize) -> usize {
     memory.saturating_add(memory / 2)
 }
