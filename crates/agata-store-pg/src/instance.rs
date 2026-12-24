@@ -285,8 +285,9 @@ macro_rules! only_if_not {
 /// rows to change or delete.
 ///
 /// Every shape has the same parameters with the same numbers. `sqlx` sends their
-/// types, so PostgreSQL accepts those that a shape does not use. Only literals are
-/// joined here (ADR-0003).
+/// types, so PostgreSQL accepts those that a shape does not use. No shape reads `$2`
+/// (`is_new`) any more; it keeps the numbers of the others. Only literals are joined
+/// here (ADR-0003).
 ///
 /// Every part sees the rows as they were before the statement, and the parts have
 /// no fixed order. So no row may be in two of them. Foreign keys are checked when
