@@ -1,12 +1,14 @@
-//! The differences that are there on purpose. `docs/migration-from-camunda-7.md`
-//! explains each one, in the section that the entry names.
-//!
-//! No run with Camunda 7 has confirmed the values of Camunda 7 yet: they come from
-//! its source, see the ADRs of each section.
+//! The differences that are there on purpose, or that are not decided yet.
+//! `docs/migration-from-camunda-7.md` explains each one, in the section that the
+//! entry names. A run with Camunda 7.24.0 has confirmed all of them (#125).
 
 use super::result::{Expected, NOTHING};
 
 const JOIN: &str = "A parallel join waits for every path";
+const HISTORY: &str = "A parallel join is one entry in the history";
+const OUTPUTS: &str = "A canceled task does not set its output parameters";
+const FIELDS: &str = "A task field must not be blank or missing";
+const TOPIC: &str = "An external task needs a topic";
 const TEXT: &str = "Text is not converted in conditions";
 const ZERO: &str = "Dividing by zero is an error";
 const METHODS: &str = "Java methods in expressions";
@@ -16,6 +18,57 @@ const NAMES: &str = "Names of user tasks are plain text";
 const PRIORITY: &str = "An external task can have no priority";
 
 pub const EXPECTED: &[Expected] = &[
+    entry(
+        "parallel",
+        "element Join",
+        "completed, completed",
+        "completed",
+        HISTORY,
+    ),
+    entry(
+        "parallel-waiting",
+        "element Join",
+        "completed, completed",
+        "completed",
+        HISTORY,
+    ),
+    entry(
+        "terminate-outputs",
+        "variable late",
+        "text yes",
+        NOTHING,
+        OUTPUTS,
+    ),
+    entry(
+        "cancel-outputs",
+        "variable late",
+        "text yes",
+        NOTHING,
+        OUTPUTS,
+    ),
+    entry("user-assignee-blank", "start", "ok", "refused", FIELDS),
+    entry(
+        "user-assignee-missing-key",
+        "start",
+        "ok",
+        "refused",
+        FIELDS,
+    ),
+    entry(
+        "user-assignee-missing-position",
+        "start",
+        "ok",
+        "refused",
+        FIELDS,
+    ),
+    entry("external-topic-null", "start", "ok", "refused", TOPIC),
+    entry(
+        "external-priority-of-process-null",
+        "start",
+        "refused",
+        "ok",
+        PRIORITY,
+    ),
     entry(
         "parallel-same-flow-twice",
         "element E",

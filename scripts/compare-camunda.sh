@@ -3,14 +3,18 @@
 # (docs/migration-from-camunda-7.md). Not part of the normal tests or of CI.
 #
 #   AGATA_TEST_DATABASE_URL  a PostgreSQL database that is only for tests
-#   AGATA_COMPARE_IMAGE      an image with Camunda 7.24.0 that serves /engine-rest on
-#                            port 8080. There is no default: Camunda no longer
-#                            publishes one.
+#   AGATA_COMPARE_IMAGE      optional: another image with Camunda 7.24.0 that serves
+#                            /engine-rest on port 8080
+#
+# Without it, the first run builds the image agata-compare-camunda:7.24.0 from
+# scripts/compare-camunda/Dockerfile, which downloads about 230 MB. It stays for the
+# next run. To remove it: docker image rm agata-compare-camunda:7.24.0
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 : "${AGATA_TEST_DATABASE_URL:?set it to a PostgreSQL database that is only for tests (CONTRIBUTING.md)}"
-: "${AGATA_COMPARE_IMAGE:?set it to an image with Camunda 7.24.0 (docs/migration-from-camunda-7.md)}"
+own_image=agata-compare-camunda:7.24.0
+image=${AGATA_COMPARE_IMAGE:-$own_image}
 
 dir=$(mktemp -d)
 pulled=
@@ -21,7 +25,7 @@ clean_up() {
         docker rm --force "$(cat "$dir/container")" >/dev/null 2>&1 || true
     fi
     if [ -n "$pulled" ]; then
-        docker image rm "$AGATA_COMPARE_IMAGE" >/dev/null 2>&1 || true
+        docker image rm "$image" >/dev/null 2>&1 || true
     fi
     rm -rf "$dir"
 }
@@ -32,13 +36,16 @@ trap 'exit 143' TERM
 # Before Camunda starts, so that both do not need memory at the same time.
 cargo test --locked -p agata-server --test compare_camunda --no-run
 
-if ! docker image inspect "$AGATA_COMPARE_IMAGE" >/dev/null 2>&1; then
+if [ "$image" = "$own_image" ]; then
+    # Quick if nothing has changed.
+    docker build --tag "$own_image" scripts/compare-camunda
+elif ! docker image inspect "$image" >/dev/null 2>&1; then
     pulled=1
-    docker pull --quiet "$AGATA_COMPARE_IMAGE"
+    docker pull --quiet "$image"
 fi
 docker run --detach --rm --cidfile "$dir/container" --name "agata-compare-camunda-$$" \
     --memory 1g --publish 127.0.0.1::8080 --env JAVA_OPTS=-Xmx512m \
-    "$AGATA_COMPARE_IMAGE" >/dev/null
+    "$image" >/dev/null
 container=$(cat "$dir/container")
 address=$(docker port "$container" 8080/tcp) || {
     echo "error: the container has ended at once" >&2
