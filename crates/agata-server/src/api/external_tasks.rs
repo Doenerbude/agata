@@ -113,7 +113,7 @@ struct ExternalTaskSchema {
     variables: BTreeMap<String, VariableSchema>,
 }
 
-/// Everything but the variables.
+/// The task itself.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct ExternalTask<'a> {

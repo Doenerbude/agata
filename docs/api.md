@@ -1,6 +1,6 @@
 # REST API
 
-The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, and read and complete a user task. Lists, external tasks and jobs come next.
+The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, and write workers for external tasks. Lists and jobs come next.
 
 ## Who can use it
 
@@ -46,6 +46,52 @@ curl -s "$api/process-instances/$id/variables?values=true" | jq
 
 `--json` needs curl 7.82; with an older one, use `-H 'Content-Type: application/json' -d …`.
 
+## A worker
+
+A worker is a program that does the external tasks of a process, in any language. It fetches tasks of its topics, does the work and reports the result. This one does the three tasks of [examples/shipping.bpmn](examples/shipping.bpmn):
+
+```sh
+api=http://localhost:8080/api/v1
+
+jq -n --rawfile xml docs/examples/shipping.bpmn \
+  '{name: "shipping", files: [{name: "shipping.bpmn", content: $xml}]}' |
+  curl -s "$api/deployments" --json @- > /dev/null
+curl -s "$api/process-instances" --json \
+  '{"definitionKey": "shipping", "variables": {"goods": {"value": "books"}}}'
+
+# Every running worker needs an ID of its own
+worker="$(hostname)-$$"
+while true; do
+  # Waits up to 30 seconds for a task, and has one minute for it
+  answer=$(curl -s "$api/external-tasks/fetch-and-lock" --json '{
+    "workerId": "'"$worker"'", "waitTimeout": 30000, "topics": [
+      {"topic": "reserve", "lockDuration": 60000, "variables": ["goods"]},
+      {"topic": "pack", "lockDuration": 60000, "variables": ["goods"]},
+      {"topic": "send", "lockDuration": 60000, "variables": ["goods"]}]}') || { sleep 5; continue; }
+  task=$(jq -r '.tasks[0].id // empty' <<< "$answer")
+  if [ -z "$task" ]; then
+    # No task in time, or an error such as `busy`: then take a break
+    jq -e .tasks <<< "$answer" > /dev/null || sleep 5
+    continue
+  fi
+
+  jq -r '.tasks[0] | "\(.topic): \(.variables.goods.value)"' <<< "$answer"
+
+  curl -s "$api/external-tasks/$task/complete" --json \
+    '{"workerId": "'"$worker"'", "variables": {"lastWorker": {"value": "'"$worker"'"}}}'
+done
+```
+
+- **Fetch:** the highest priority comes first, then the oldest task. `maxTasks` is 1 by default and at most 100. Ask only for as many tasks as you can do within `lockDuration`, and only for the `variables` you need.
+- **Long polling:** with `waitTimeout`, a request without a task waits up to 60 seconds and answers as soon as there is one. This is faster and cheaper than asking again and again. An empty list means that the time is over: ask again.
+- **Variables:** a task sees the variables of its process. Its own ones, such as its input parameters, hide those of the same name.
+- **Complete:** `variables` go to the process. `localVariables` are only for the conditions and output parameters of the task. If the process cannot go on, the answer is `422 execution-failed`, and the task is still yours.
+- **Failure:** `POST …/failure` with `retries` says how often the task can be tried again, and `retryTimeout` in how many milliseconds. `errorMessage` and `errorDetails` are kept with the task and cut after 1 KiB and 64 KiB. **With `retries: 0`, no worker gets the task any more.** For now, only the same worker can bring it back, by sending `/failure` again with more retries.
+- **More time:** `POST …/extend-lock` sets a new `lockDuration` from now. It has to come before the lock expires.
+- **Give back:** `POST …/unlock` frees a task at once. It needs no `workerId`, so it also helps with a worker that is gone.
+
+**A task can be done twice.** If a worker takes longer than its lock, another one gets the task. So a repeated task must do no harm, for example by using the `id` of the task as a key in the other system. The first worker can still complete the task as long as nobody else has fetched it; after that, it gets `409 task-not-locked`. A lock also stays until it expires if the connection breaks while the answer is on its way.
+
 ## Variables
 
 A variable is `{"type": …, "value": …}`. The type can be left out in requests: a number stays exact, and a text stays a text. Dates need their type: `{"type": "date", "value": "2026-12-24"}`.
@@ -85,11 +131,12 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 | 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-route` |
 | 405 | `method-not-allowed` |
 | 408 | `request-timeout`: the body came too slowly |
+| 409 | `task-not-locked`: another worker has the task, or nobody. `lock-expired`: too late to extend the lock, but the task can still be completed |
 | 413 | `request-too-large` |
 | 415 | `not-json`: the `Content-Type` is not `application/json`, or the body is compressed |
 | 422 | `invalid-model` with `diagnostics`, `execution-failed`, `instance-too-large`. Nothing has changed |
 | 500 | `internal-error`: the details are in the log of the server |
-| 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: nothing has changed, try again after the seconds in `Retry-After`. `unknown-result`: the change may have happened, so look before you repeat it; there is no `Retry-After` |
+| 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: nothing has changed, try again after the seconds in `Retry-After`. `too-many-long-polls`: there is no task now, and no place to wait for one. `unknown-result`: the change may have happened, so look before you repeat it; there is no `Retry-After` |
 
 With `execution-failed`, `cause` says what went wrong, and `elementId` where:
 
@@ -115,10 +162,14 @@ They are fixed for now. A client is one IPv4 address or one IPv6 network (`/64`)
 | Limit | All clients | One client |
 |---|---|---|
 | Connections | 512 | 256 |
+| Requests that wait for an external task | 256 | 128 |
+| Requests that look for external tasks at the same moment; others wait | 32 | 8 |
 | Memory for requests and their variables, until their work is done | 32 MiB | 24 MiB |
 | Memory for reading and for answers, until they are received | 64 MiB | 48 MiB |
 
 If there is no room for an answer within 10 seconds, reading is `503 busy`. The answer of a change needs no room, so whatever has happened is reported. A page of variables ends before it needs more than the part of one client. A single variable that needs more is read alone, once your other answers are received.
+
+A waiting request needs a connection, but nothing else that other requests need. At most half of the connections can wait, so completing tasks and all other requests always have some. Fetching has at most 100 topics with 100 names of variables each, 32 KiB for all these names, and 16 MiB for the answer. Tasks that do not fit are not locked, but there is always one; a value that is too large for it is left out, with `"omitted": "too-large"`. A lock and a pause last at most 365 days.
 
 A request has at most 16 MiB, and a deployment at most 100 files with 1,000 executable processes. Its headers have to arrive within 30 seconds, and its body, and an answer on its way to the client, may take 30 seconds and one more for every 64 KiB.
 
@@ -136,6 +187,7 @@ The limits are for the whole server, so they add up to about the most memory tha
 | Computing | 64 for each core, at least 128 |
 | Process definitions that are kept | 64 |
 | A deployment, one at a time | 64 |
+| Requests that wait for external tasks | 16 |
 | Connections | 32, and up to 1 for each answer of a deployment until it is received |
 
-With two cores, that is about 630 MiB. Plan 1 GiB, and 64 MiB more for each further core. In normal use, the server needs far less.
+With two cores, that is about 650 MiB. Plan 1 GiB, and 64 MiB more for each further core. In normal use, the server needs far less.
