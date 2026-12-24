@@ -45,11 +45,15 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
    - A command that needs at most 256 KiB takes nothing from the budget and never waits for it, because the number of database slots limits how many there are. So large instances do not stop small ones.
    - An instance that needs more than twice the setting to load is not loaded: the error says that this node does not allow it. `Cancel` works.
    - The elements of an instance are not counted. There are at most 10,000 that wait.
+
+   **Note (2026-12-24, #113; decided during the implementation, reported to the owner on 2026-12-24):** the elements and warnings of the history count in the memory for writing, and so do the variables that an ending command has set. An instance that ends no longer needs nothing: if its result is too large to write, the command fails. `Cancel` still needs no room, and its history now also has elements that the definition does not know, and the end of an instance without a definition (ADR-0070).
 7. **Few round trips:** all changes, the history, tasks and jobs are written by one statement.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** the transaction of a command sets `plan_cache_mode = force_generic_plan` and `enable_seqscan = off` together with its `BEGIN`. Planning took about half of the time of the write statement. The second setting makes PostgreSQL avoid reading whole tables, because a connection keeps the plans that it has made for almost empty ones.
 
    **Note (2026-12-24, #135; decided during the implementation, reported to the owner on 2026-12-24):** the statement has 16 fixed shapes, because PostgreSQL also sets up parts without rows: for a new or an existing instance, with or without external tasks, user tasks and variables. All are joined from literals (ADR-0003) and have the same parameters. The rows of a command choose the shape, and the same flags choose its SQL. A new instance has no part for rows to change or delete; such rows are reported as missing. Each connection prepares a shape once, when it first needs it.
+
+   **Note (2026-12-24, #113; decided during the implementation, reported to the owner on 2026-12-24):** the starts and ends of elements are part of every shape, so there are still 16. The end of an instance has a statement of its own, with one form for an instance that has rows and one for an instance that starts and ends in the same command. Warnings are rare and are written by one more statement, so a command with warnings has one more round trip.
 8. One deadline covers all waiting. A command that has started to compute is finished, also if the client is gone. Time limits of the database end the transaction of a node that has disappeared.
 
    **Note (2026-12-24, #112; decided during the implementation, reported to the owner on 2026-12-24):** a command without room for its result has changed nothing. It waits again within the same deadline, and stops if its client or the node does. A command with less than a tenth of its waiting time left, at most 1 s, does not begin an attempt and is `Busy`.

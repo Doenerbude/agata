@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use agata_engine::core::{
-    Changes, Command, Ctx, Definition, ElementInstance, Field, Form, FormBinding, HistoryEvent,
-    InstanceState, Kind, Outcome, RowChange, Start,
+    Changes, Command, Ctx, Definition, Direction, ElementInstance, Field, Form, FormBinding,
+    HistoryEvent, InstanceState, Kind, Outcome, RowChange, Start,
 };
 use agata_engine::runtime::{
     LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
@@ -19,7 +19,7 @@ use agata_engine::runtime::{
 use agata_engine::variable::{MAX_STORED_DEPTH, Variable, VariableValue};
 use agata_store_pg::{
     Pool, StoreConfig, StoreError, begin, connect,
-    instance::{self, DELETE, Shape, Write, write, write_all_parts},
+    instance::{self, END, Shape, Step, Steps, Write, write, write_all_parts},
     migrate,
 };
 use common::{INSTANCE, OnceClock, definition, flows, run, run_with};
@@ -43,6 +43,14 @@ const RUNTIME: [&str; 8] = [
     "user_task",
     "event_subscription",
     "incident",
+];
+
+/// Every table of the history that a command writes.
+const HISTORY: [&str; 4] = [
+    "hist_process_instance",
+    "hist_element_instance",
+    "hist_variable",
+    "hist_warning",
 ];
 
 /// Runs a test with all tables and the row of one definition.
@@ -224,15 +232,188 @@ fn variable(value: VariableValue) -> Variable {
 
 // ---- Random processes ----
 
+/// The history as the outcomes tell it, to compare with the rows.
+#[derive(Clone, Default)]
+struct Told {
+    /// The element, whether a later command has ended it, and how.
+    elements: BTreeMap<Uuid, (String, bool, &'static str)>,
+    /// The element instance, its element, the source, the name and the message.
+    warnings: Vec<(Uuid, String, String, String, Option<String>)>,
+}
+
+impl Told {
+    fn add(&mut self, definition: &Definition, outcome: &Outcome) {
+        let process = definition.process();
+        let field = |field: &Field| match field {
+            Field::Priority => "priority".to_owned(),
+            Field::Assignee => "assignee".to_owned(),
+            other => panic!("no model has a warning for {other}"),
+        };
+        let mut started = Vec::new();
+        for event in &outcome.history {
+            let (id, source, name, warnings) = match event {
+                HistoryEvent::ElementStarted { id, element, .. } => {
+                    let element = process.element(*element).id.clone();
+                    self.elements.insert(*id, (element, false, "active"));
+                    started.push(*id);
+                    continue;
+                }
+                HistoryEvent::ElementEnded { id } | HistoryEvent::ElementCanceled { id } => {
+                    let element = self.elements.get_mut(id).expect("it has started");
+                    assert_eq!(element.2, "active", "it ends twice");
+                    let is_canceled = matches!(event, HistoryEvent::ElementCanceled { .. });
+                    element.1 = !started.contains(id);
+                    element.2 = if is_canceled { "canceled" } else { "completed" };
+                    continue;
+                }
+                HistoryEvent::ConditionWarnings { id, flow, warnings } => {
+                    (id, "condition", process.flow(*flow).id.clone(), warnings)
+                }
+                HistoryEvent::MappingWarnings {
+                    id,
+                    direction,
+                    parameter,
+                    warnings,
+                    ..
+                } => {
+                    let source = match direction {
+                        Direction::Input => "input",
+                        Direction::Output => "output",
+                    };
+                    (id, source, parameter.clone(), warnings)
+                }
+                HistoryEvent::FieldWarnings {
+                    id,
+                    field: of,
+                    warnings,
+                } => (id, "field", field(of), warnings),
+                HistoryEvent::FieldNotSet { id, field: of } => {
+                    let element = self.elements[id].0.clone();
+                    let source = "field_not_set".to_owned();
+                    self.warnings.push((*id, element, source, field(of), None));
+                    continue;
+                }
+                _ => continue,
+            };
+            for warning in warnings {
+                self.warnings.push((
+                    *id,
+                    self.elements[id].0.clone(),
+                    source.to_owned(),
+                    name.clone(),
+                    Some(warning.message.clone()),
+                ));
+            }
+        }
+    }
+
+    /// Compares the rows of the history with what was told. `outcome` is the last
+    /// one, with all final variables.
+    async fn check(
+        &self,
+        connection: &mut PgConnection,
+        definition: &Definition,
+        outcome: &Outcome,
+        reached: &mut Reached,
+    ) {
+        let end = outcome.end.as_ref();
+        let instance: (String, Option<String>, bool, i32) = sqlx::query_as(
+            "SELECT state, end_element_id, ended_at IS NOT DISTINCT FROM $2, definition_version
+             FROM hist_process_instance WHERE id = $1",
+        )
+        .bind(INSTANCE)
+        .bind(end.map(|_| agata_store_pg::timestamptz(outcome.at)))
+        .fetch_one(&mut *connection)
+        .await
+        .expect("the instance");
+        let state = match end {
+            None => "active",
+            Some(end) if end.canceled => "terminated",
+            Some(_) => "completed",
+        };
+        let element = end.and_then(|end| end.element);
+        let element = element.map(|idx| definition.process().element(idx).id.clone());
+        assert_eq!(instance, (state.to_owned(), element, true, 1));
+
+        let rows: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
+            "SELECT id, element_id, state, (ended_at IS NULL) = (state = 'active')
+             FROM hist_element_instance WHERE process_instance_id = $1 ORDER BY id",
+        )
+        .bind(INSTANCE)
+        .fetch_all(&mut *connection)
+        .await
+        .expect("the elements");
+        let told = self.elements.iter();
+        let told: Vec<_> = told
+            .map(|(id, (element, _, state))| (*id, element.clone(), (*state).to_owned(), true))
+            .collect();
+        assert_eq!(rows, told);
+
+        let rows: Vec<(Uuid, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT element_instance_id, element_id, source, name, message
+             FROM hist_warning WHERE process_instance_id = $1",
+        )
+        .bind(INSTANCE)
+        .fetch_all(&mut *connection)
+        .await
+        .expect("the warnings");
+        let sorted = |mut rows: Vec<_>| {
+            rows.sort();
+            rows
+        };
+        assert_eq!(sorted(rows), sorted(self.warnings.clone()));
+
+        // The spaces and the order of keys are up to PostgreSQL.
+        let rows: Vec<(String, String, Row, i64)> = sqlx::query_as(
+            "SELECT name, type, value, size FROM hist_variable
+             WHERE process_instance_id = $1 ORDER BY name COLLATE \"C\"",
+        )
+        .bind(INSTANCE)
+        .fetch_all(&mut *connection)
+        .await
+        .expect("the variables");
+        let last = end.map(|end| &end.variables).into_iter().flatten();
+        let last: Vec<_> = last
+            .map(|(name, variable)| {
+                let size = i64::try_from(variable.written(name)).expect("small");
+                let kind = variable.stored().type_tag().to_owned();
+                let value: Row = serde_json::from_str(&variable.to_stored()).expect("JSON");
+                (name.clone(), kind, value, size)
+            })
+            .collect();
+        assert_eq!(rows, last);
+
+        if let Some(end) = end {
+            for (_, later, state) in self.elements.values() {
+                let when = if *later { "later" } else { "at once" };
+                reached.add(format!("history: {state} {when}"));
+            }
+            for (_, _, source, ..) in &self.warnings {
+                reached.add(format!("history: {source}"));
+            }
+            if end.started.is_some() {
+                reached.add("history: one command");
+            }
+            if !end.variables.is_empty() {
+                reached.add("history: final variables");
+            }
+        }
+    }
+}
+
 /// Stores each outcome in one transaction, and compares what is loaded then.
 /// `cancel` also tries a `Cancel` after each of them, and rolls it back.
 async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reached) {
     let definition = &checker.definition;
+    let mut told = Told::default();
     let mut transaction = pool.begin().await.expect("a transaction");
     for outcome in &checker.outcomes {
         store(&mut transaction, DEFINITION, definition, outcome)
             .await
             .expect("stored");
+        told.add(definition, outcome);
+        told.check(&mut transaction, definition, outcome, reached)
+            .await;
         if !outcome.state.is_running() {
             continue;
         }
@@ -261,11 +442,17 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
             .expect("loaded");
         let ended = canceled(definition, to_cancel);
         let expected = run_with(definition, state, Command::Cancel, &NOTHING);
-        assert_eq!(ended.history, expected.expect("it ends").history);
+        let expected = expected.expect("it ends");
+        assert_eq!(ended.history, expected.history);
         store(&mut savepoint, DEFINITION, definition, &ended)
             .await
             .expect("stored");
         assert_eq!(rows(&mut savepoint).await, [0; 8], "rows are left");
+        // Its variables were not loaded, but the history has them.
+        let mut told = told.clone();
+        told.add(definition, &expected);
+        told.check(&mut savepoint, definition, &expected, reached)
+            .await;
         savepoint.rollback().await.expect("a rollback");
         reached.add("canceled");
     }
@@ -358,6 +545,13 @@ async fn random_instances_are_loaded_as_they_were_stored() {
         ("boundary at a join", 150),
         ("stuck", 70),
         ("terminate", 120),
+        ("history: completed at once", 7_500),
+        ("history: completed later", 4_500),
+        ("history: canceled at once", 100),
+        ("history: canceled later", 5_000),
+        ("history: final variables", 2_200),
+        ("history: one command", 25),
+        ("history: output", 50),
     ];
     assert_reached(&replay_all(case(), run_case, true).await, &least);
 }
@@ -1013,6 +1207,13 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         size: 64,
         json_size: 1,
     };
+    let step = |id, state| Step {
+        id,
+        parent: None,
+        element: "A",
+        element_type: "task",
+        state,
+    };
     let names = if is_new { ["a", "b"] } else { ["c", "d"] };
     let mut write = Write {
         instance: INSTANCE,
@@ -1041,6 +1242,15 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         ],
         changed_variables: vec![variable("a", "3")],
         deleted_variables: vec![(INSTANCE, "b")],
+        history: Steps {
+            started: vec![
+                step(id(5, 1), instance::ACTIVE),
+                step(id(5, 2), instance::ACTIVE),
+                step(id(5, 3), instance::CANCELED),
+            ],
+            completed: vec![old(5, 1)],
+            canceled: vec![old(5, 2)],
+        },
     };
     let left_out = |list: u32| lists & (1 << list) == 0;
     if left_out(0) {
@@ -1073,6 +1283,16 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
     if left_out(9) {
         write.deleted_variables.clear();
     }
+    // The others are written by every shape, too.
+    if left_out(0) {
+        write.history.started.clear();
+    }
+    if left_out(1) {
+        write.history.completed.clear();
+    }
+    if left_out(2) {
+        write.history.canceled.clear();
+    }
     write
 }
 
@@ -1083,7 +1303,7 @@ const NEW_ROWS: u32 = 0b00_1010_1001;
 /// Every row of every table that a command writes, with all columns.
 async fn all_rows(connection: &mut PgConnection) -> Vec<Vec<Row>> {
     let mut tables = Vec::new();
-    for table in RUNTIME {
+    for table in RUNTIME.into_iter().chain(HISTORY) {
         let rows = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT to_jsonb(t) FROM {table} t ORDER BY id"
         )));
@@ -1132,7 +1352,8 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                 let mut transaction = begin(&mut connection).await.expect("a transaction");
                 // The numbers also have those of earlier transactions.
                 let scans = whole_reads(&mut transaction).await;
-                write(&mut transaction, &changes).await.expect("written");
+                let missing = write(&mut transaction, &changes).await.expect("written");
+                assert_eq!(missing, 0, "{shape:?}");
                 let scans = whole_reads(&mut transaction).await - scans;
                 assert_eq!(scans, 0, "{shape:?} reads a whole table");
                 let written = all_rows(&mut transaction).await;
@@ -1158,6 +1379,29 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                     0,
                     0,
                 ];
+                let history = &written[RUNTIME.len()..];
+                assert_eq!(history[0].len(), 1);
+                let in_state = |state: &str| {
+                    history[1]
+                        .iter()
+                        .filter(|row| row["state"] == state)
+                        .count()
+                };
+                let one = |number: u32| usize::from(lists >> number & 1 == 1);
+                let earlier = if is_new { 0 } else { 1 };
+                assert_eq!(
+                    [
+                        in_state("active"),
+                        in_state("completed"),
+                        in_state("canceled")
+                    ],
+                    [
+                        2 * earlier + 2 * one(0) - one(1) - one(2),
+                        one(1),
+                        earlier + one(0) + one(2)
+                    ],
+                    "{shape:?}, lists {lists:b}"
+                );
                 for (table, count) in counts.into_iter().enumerate() {
                     let rows = i64::try_from(written[table].len()).expect("a few rows");
                     assert_eq!(rows, before[table] + count, "{shape:?}, {}", RUNTIME[table]);
@@ -1334,8 +1578,31 @@ const MANY: &str = "
     INSERT INTO incident (id, process_instance_id, root_instance_id, type, definition_id)
     SELECT id, process_instance_id, process_instance_id, 'failed_job', process_instance_id
     FROM element_instance;
+    INSERT INTO hist_process_instance
+        (id, definition_id, definition_key, definition_version, root_instance_id, state, started_at)
+    SELECT id, definition_id, 'P', 1, id, 'active', now() FROM process_instance;
+    INSERT INTO hist_element_instance
+        (id, process_instance_id, root_instance_id, element_id, element_type, state, started_at)
+    SELECT id, process_instance_id, process_instance_id, 'A', 'userTask', 'active', now()
+    FROM element_instance;
     ANALYZE process_instance, element_instance, variable, job, external_task, user_task,
-        event_subscription, incident;";
+        event_subscription, incident, hist_process_instance, hist_element_instance;";
+
+/// 20,000 elements that have ended long ago, for the instance of `MANY`.
+const LONG_HISTORY: &str = "
+    INSERT INTO hist_element_instance
+        (id, process_instance_id, root_instance_id, element_id, element_type, state, started_at,
+         ended_at)
+    SELECT gen_random_uuid(), '00000000-0000-0001-0000-000000000000',
+        '00000000-0000-0001-0000-000000000000', 'A', 'userTask', 'completed', now(), now()
+    FROM generate_series(1, 20000);";
+
+/// A partition for ended instances, as M6 will have them.
+const LATER_PARTITIONS: &str = "
+    CREATE TABLE hist_process_instance_later PARTITION OF hist_process_instance
+        FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+    CREATE TABLE hist_element_instance_later PARTITION OF hist_element_instance
+        FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');";
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -1354,17 +1621,30 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
             .await
             .expect("many rows");
 
+        for sql in [
+            LONG_HISTORY.to_owned(),
+            LATER_PARTITIONS.to_owned(),
+            format!("SET plan_cache_mode = force_generic_plan; PREPARE ending AS {END}"),
+        ] {
+            sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&mut *connection)
+                .await
+                .expect("prepared");
+        }
         // The deletes of the foreign keys are no part of this plan.
-        let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN {DELETE}")))
-            .bind(INSTANCE)
-            .fetch_all(&mut *connection)
-            .await
-            .expect("a plan");
+        let nulls = ["NULL"; 16].join(", ");
+        let plan: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN EXECUTE ending ({nulls})")))
+                .fetch_all(&mut *connection)
+                .await
+                .expect("a plan");
         let plan = plan.join("\n");
         assert!(
             plan.contains("Index") && !plan.contains("Seq Scan"),
             "{plan}"
         );
+        assert!(plan.contains("hist_element_instance_open"), "{plan}");
+        assert!(!plan.contains("_later"), "a closed partition:\n{plan}");
 
         let mut transaction = pool.begin().await.expect("a transaction");
         let instance = locked(&mut transaction).await;
@@ -1398,6 +1678,121 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
                 10_000
             };
             assert_eq!(deleted, expected, "{table}");
+        }
+        let states: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT state, count(*) FROM hist_element_instance WHERE process_instance_id = $1
+             GROUP BY state ORDER BY state",
+        )
+        .bind(INSTANCE)
+        .fetch_all(&mut *transaction)
+        .await
+        .expect("the history");
+        let count = |state: &str, count| (state.to_owned(), count);
+        assert_eq!(
+            states,
+            [count("canceled", 10_000), count("completed", 20_000)]
+        );
+        let (variables, terminated): (i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM hist_variable), state = 'terminated'
+             FROM hist_process_instance WHERE id = $1",
+        )
+        .bind(INSTANCE)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("the history");
+        // The variables of `MANY` belong to elements.
+        assert_eq!((variables, terminated), (0, true));
+    })
+    .await;
+}
+
+/// A loop can go on for years. A command reads only the rows of the history that it
+/// changes, however many the instance has.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_long_history_does_not_slow_a_command_down() {
+    with_store(async |pool| {
+        let definition = process(&external_task("A", ""), "S>A A>A");
+        // The plan is made for the first command, when the tables are empty.
+        let mut connection = pool.acquire().await.expect("a connection");
+        let start = Command::Start(Start::default());
+        let mut outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
+        for round in 0..10 {
+            let is_long = round == 9;
+            if is_long {
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "{LONG_HISTORY} {LATER_PARTITIONS}
+                     ANALYZE hist_process_instance, hist_element_instance;"
+                )))
+                .execute(&mut *connection)
+                .await
+                .expect("a long history");
+            }
+            let mut transaction = begin(&mut connection).await.expect("a transaction");
+            let read = async |transaction: &mut PgTransaction<'_>| -> i64 {
+                sqlx::query_scalar(
+                    "SELECT sum(coalesce(idx_tup_fetch, 0) + seq_tup_read)::bigint
+                     FROM pg_stat_xact_user_tables
+                     WHERE schemaname = current_schema() AND relname LIKE 'hist\\_%'",
+                )
+                .fetch_one(&mut **transaction)
+                .await
+                .expect("the statistics")
+            };
+            let before = read(&mut transaction).await;
+            store(&mut transaction, DEFINITION, &definition, &outcome)
+                .await
+                .expect("stored");
+            let read = read(&mut transaction).await - before;
+            assert!(read <= 1, "{read} rows are read in round {round}");
+            transaction.commit().await.expect("a commit");
+            let command = Command::CompleteExternalTask {
+                element_instance: *outcome.state.elements.keys().next().expect("a task"),
+                variables: BTreeMap::new(),
+                local_variables: BTreeMap::new(),
+            };
+            outcome = run(&definition, outcome.state, command).expect("it goes on");
+        }
+    })
+    .await;
+}
+
+/// An earlier version has written the instance, or somebody has deleted rows. The
+/// history then has gaps, but the instance goes on and can be canceled.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn missing_rows_of_the_history_stop_no_instance() {
+    with_store(async |pool| {
+        for table in ["hist_process_instance", "hist_element_instance"] {
+            for cancel in [false, true] {
+                let definition = process(&external_task("A", ""), "S>A A>E");
+                let start = Start {
+                    variables: [("v".into(), variable(VariableValue::Null))].into(),
+                    ..Start::default()
+                };
+                let mut instance = Stored::start(&pool, definition, start).await;
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
+                    .execute(&pool)
+                    .await
+                    .expect("deleted");
+                if cancel {
+                    instance.run(Command::Cancel).await;
+                } else {
+                    instance.go_on("A").await;
+                }
+                let variables: i64 = sqlx::query_scalar("SELECT count(*) FROM hist_variable")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("a count");
+                assert_eq!(variables, 1);
+                sqlx::raw_sql(
+                    "DELETE FROM hist_process_instance; DELETE FROM hist_element_instance;
+                     DELETE FROM hist_variable;",
+                )
+                .execute(&pool)
+                .await
+                .expect("deleted");
+            }
         }
     })
     .await;
@@ -1455,7 +1850,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 58];
+            let mut values = vec!["NULL".to_owned(); 65];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

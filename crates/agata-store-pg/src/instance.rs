@@ -206,7 +206,37 @@ pub struct Write<'a> {
     pub changed_variables: Vec<Variable<'a>>,
     /// By scope and name.
     pub deleted_variables: Vec<(Uuid, &'a str)>,
+    pub history: Steps<'a>,
 }
+
+/// What the elements of an instance have done in a command (ADR-0070).
+#[derive(Default)]
+pub struct Steps<'a> {
+    /// Those that have started, also if they have ended since.
+    pub started: Vec<Step<'a>>,
+    /// Those that have started in an earlier command, and have ended now.
+    pub completed: Vec<Uuid>,
+    /// As `completed`, for those that were canceled. [`end`] does not need them:
+    /// whatever waits then and is not completed is canceled.
+    pub canceled: Vec<Uuid>,
+}
+
+pub struct Step<'a> {
+    pub id: Uuid,
+    pub parent: Option<Uuid>,
+    pub element: &'a str,
+    pub element_type: &'static str,
+    /// `active`, or how it has ended.
+    pub state: &'static str,
+}
+
+/// The state of an element or an instance in the history that has not ended.
+pub const ACTIVE: &str = "active";
+pub const COMPLETED: &str = "completed";
+/// Only of an element.
+pub const CANCELED: &str = "canceled";
+/// Only of an instance: it was canceled from outside.
+pub const TERMINATED: &str = "terminated";
 
 pub struct Element<'a> {
     pub id: Uuid,
@@ -266,6 +296,36 @@ macro_rules! texts {
     };
 }
 
+/// Adds the elements that have started to the history.
+macro_rules! history_of_started {
+    ($first:literal, $second:literal, $third:literal, $fourth:literal, $fifth:literal, $at:literal) => {
+        concat!(
+            ", hist_started AS (
+        INSERT INTO hist_element_instance
+            (id, process_instance_id, root_instance_id, parent_id, element_id, element_type, state,
+             started_at, ended_at)
+        SELECT n.id, $1, $1, n.parent_id, n.element_id, n.element_type, n.state, ",
+            $at,
+            ", CASE WHEN n.state <> 'active' THEN ",
+            $at,
+            " END
+        FROM UNNEST(",
+            $first,
+            "::uuid[], ",
+            $second,
+            "::uuid[], ",
+            $third,
+            "::text[], ",
+            $fourth,
+            "::text[], ",
+            $fifth,
+            "::text[])
+            AS n (id, parent_id, element_id, element_type, state)
+    )"
+        )
+    };
+}
+
 /// `$sql` if the flag of its part is `true`, otherwise nothing.
 macro_rules! only_if {
     (true, $($sql:expr),+) => { concat!($($sql),+) };
@@ -292,6 +352,9 @@ macro_rules! only_if_not {
 /// Every part sees the rows as they were before the statement, and the parts have
 /// no fixed order. So no row may be in two of them. Foreign keys are checked when
 /// all parts are done.
+///
+/// The history is no reason to fail: a row of it that is missing is only counted.
+/// `removal_time IS NULL` keeps its updates in the open partition (ADR-0070).
 ///
 /// Rows are found by their own key, and the instance is only a check. In
 /// `coalesce`, no index can serve it, and PostgreSQL does not estimate that one
@@ -403,7 +466,21 @@ macro_rules! write_statement {
             AND coalesce(v.process_instance_id = $1, false)
         RETURNING 1
     )")),
-            // The history (#113) will be one more part here.
+            only_if!($new, ", hist_instance AS (
+        INSERT INTO hist_process_instance
+            (id, definition_id, definition_key, definition_version, business_key,
+             root_instance_id, state, start_user, started_at)
+        VALUES ($1, $3, $4, (SELECT version FROM process_definition WHERE id = $3), $5,
+                $1, 'active', $6, $10)
+    )"),
+            history_of_started!("$59", "$60", "$61", "$62", "$63", "$10"),
+            only_if_not!($new, ", hist_ended AS (
+        UPDATE hist_element_instance
+        SET state = CASE WHEN id = ANY($65) THEN 'canceled' ELSE 'completed' END, ended_at = $10
+        WHERE id = ANY($64) AND coalesce(process_instance_id = $1, false)
+            AND removal_time IS NULL
+        RETURNING 1
+    )"),
             "
     SELECT (SELECT count(*) FROM instance)",
             only_if_not!($new, "
@@ -414,6 +491,8 @@ macro_rules! write_statement {
          + (SELECT count(*) FROM deleted_user_tasks)")),
             only_if!($variables, only_if_not!($new, "
          + (SELECT count(*) FROM changed_variables) + (SELECT count(*) FROM deleted_variables)")),
+            only_if!($new, ", 0::bigint"),
+            only_if_not!($new, ", (SELECT count(*) FROM hist_ended)"),
         )
     };
 }
@@ -445,7 +524,7 @@ impl Shape {
             variables_size: _,
             variables_json_size: _,
             at: _,
-            // Every shape has the elements.
+            // Every shape has the elements and their history.
             new_elements: _,
             changed_elements: _,
             deleted_elements: _,
@@ -456,6 +535,7 @@ impl Shape {
             new_variables,
             changed_variables,
             deleted_variables,
+            history: _,
         } = write;
         Self {
             is_new: *is_new,
@@ -502,13 +582,14 @@ impl Shape {
 }
 
 /// Writes all changes of a command with one statement, in the [`Shape`] that has
-/// the parts it needs.
+/// the parts it needs. Returns how many rows of the history are missing that it
+/// should have changed.
 ///
 /// # Errors
 ///
 /// Besides those of the database, [`StoreError::RowsMissing`] if a row to change
 /// or delete does not exist. The caller must roll back then.
-pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<(), StoreError> {
+pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<usize, StoreError> {
     write_as(connection, write, Shape::of(write)).await
 }
 
@@ -521,7 +602,7 @@ pub async fn write(connection: &mut PgConnection, write: &Write<'_>) -> Result<(
 pub async fn write_all_parts(
     connection: &mut PgConnection,
     write: &Write<'_>,
-) -> Result<(), StoreError> {
+) -> Result<usize, StoreError> {
     let shape = Shape {
         is_new: write.is_new,
         external_tasks: true,
@@ -531,16 +612,17 @@ pub async fn write_all_parts(
     write_as(connection, write, shape).await
 }
 
+/// One column of all rows.
+fn column<'r, R, T>(rows: &'r [R], value: impl Fn(&'r R) -> T) -> Vec<T> {
+    rows.iter().map(value).collect()
+}
+
 /// `shape` must have every part for which `write` has rows.
 async fn write_as(
     connection: &mut PgConnection,
     write: &Write<'_>,
     shape: Shape,
-) -> Result<(), StoreError> {
-    /// One column of all rows.
-    fn column<'r, R, T>(rows: &'r [R], value: impl Fn(&'r R) -> T) -> Vec<T> {
-        rows.iter().map(value).collect()
-    }
+) -> Result<usize, StoreError> {
     let time = |at: Option<Timestamp>| at.map(timestamptz);
     let expected = 1
         + write.changed_elements.len()
@@ -549,7 +631,9 @@ async fn write_as(
         + write.deleted_user_tasks.len()
         + write.changed_variables.len()
         + write.deleted_variables.len();
-    let changed: i64 = sqlx::query_scalar(shape.statement())
+    let history = &write.history;
+    let ended = [history.completed.as_slice(), history.canceled.as_slice()].concat();
+    let (changed, found): (i64, i64) = sqlx::query_as(shape.statement())
         .bind(write.instance)
         .bind(write.is_new)
         .bind(write.definition)
@@ -619,33 +703,219 @@ async fn write_as(
         // $57
         .bind(column(&write.deleted_variables, |(scope, _)| *scope))
         .bind(column(&write.deleted_variables, |(_, name)| *name))
+        // $59
+        .bind(column(&history.started, |s| s.id))
+        .bind(column(&history.started, |s| s.parent))
+        .bind(column(&history.started, |s| s.element))
+        .bind(column(&history.started, |s| s.element_type))
+        .bind(column(&history.started, |s| s.state))
+        // $64
+        .bind(&ended)
+        .bind(&history.canceled)
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {
-        Ok(())
+        Ok(missing(ended.len(), found))
     } else {
         Err(StoreError::RowsMissing(write.instance))
     }
 }
 
-/// The statement of [`delete`]; public only for tests.
-#[doc(hidden)]
-pub const DELETE: &str = "WITH jobs AS (DELETE FROM job WHERE process_instance_id = $1)
-     DELETE FROM process_instance WHERE id = $1";
+/// How many of the `expected` rows were not found.
+fn missing(expected: usize, found: i64) -> usize {
+    expected.saturating_sub(usize::try_from(found).unwrap_or(0))
+}
 
-/// Deletes an instance that has ended, with everything that belongs to it. Only
-/// its jobs have no foreign key.
+/// An instance that has ended. Nothing of it runs any more; the history keeps its
+/// elements, and the variables of the instance scope as they are at the end.
+pub struct End<'a> {
+    pub instance: Uuid,
+    /// Set if it has no rows, because it has started in the same command.
+    pub start: Option<Started<'a>>,
+    /// [`COMPLETED`] or [`TERMINATED`].
+    pub state: &'static str,
+    /// The last element that it has reached.
+    pub element: Option<&'a str>,
+    /// The time of the command.
+    pub at: Timestamp,
+    pub steps: Steps<'a>,
+    /// Those that the command has set, each with the ID of its row. All others are
+    /// copied from the rows of the instance, without loading them.
+    pub variables: Vec<(Uuid, Variable<'a>)>,
+}
+
+/// What the history says about the start of an instance.
+pub struct Started<'a> {
+    pub definition: Uuid,
+    pub definition_key: &'a str,
+    pub business_key: Option<&'a str>,
+    pub start_user: Option<&'a str>,
+}
+
+/// The statement of [`end`], for an instance without or with rows. Its own rows go
+/// by their foreign keys, except for its jobs. The history is written as in
+/// [`write_statement`], and every part still sees the rows that go.
+macro_rules! end_statement {
+    ($new:tt) => {
+        concat!(
+            "WITH ",
+            only_if!(
+                $new,
+                "instance AS (
+        INSERT INTO hist_process_instance
+            (id, definition_id, definition_key, definition_version, business_key,
+             root_instance_id, state, start_user, started_at, ended_at, end_element_id)
+        VALUES ($1, $17, $18, (SELECT version FROM process_definition WHERE id = $17), $19,
+                $1, $2, $20, $4, $4, $3)
+        RETURNING 1
+    )"
+            ),
+            only_if_not!(
+                $new,
+                "jobs AS (
+        DELETE FROM job WHERE process_instance_id = $1
+    ), instance AS (
+        DELETE FROM process_instance WHERE id = $1
+        RETURNING 1
+    ), hist_instance AS (
+        UPDATE hist_process_instance SET state = $2, end_element_id = $3, ended_at = $4
+        WHERE id = $1 AND removal_time IS NULL
+        RETURNING 1
+    ), hist_ended AS (
+        UPDATE hist_element_instance
+        SET state = CASE WHEN id = ANY($5) THEN 'completed' ELSE 'canceled' END, ended_at = $4
+        WHERE id = ANY(ARRAY(SELECT id FROM element_instance WHERE process_instance_id = $1))
+            AND coalesce(process_instance_id = $1, false) AND removal_time IS NULL
+    ), kept_variables AS (
+        INSERT INTO hist_variable
+            (id, process_instance_id, root_instance_id, name, type, value, size, json_size,
+             created_at)
+        SELECT id, $1, $1, name, type, value, size, json_size, $4
+        FROM variable
+        WHERE scope_id = $1 AND name <> ALL($12)
+            AND coalesce(process_instance_id = $1, false)
+    )"
+            ),
+            history_of_started!("$6", "$7", "$8", "$9", "$10", "$4"),
+            ", set_variables AS (
+        INSERT INTO hist_variable
+            (id, process_instance_id, root_instance_id, name, type, value, size, json_size,
+             created_at)
+        SELECT n.id, $1, $1, n.name, n.type, n.value::jsonb, n.size, n.json_size, $4
+        FROM UNNEST($11::uuid[], $12::text[], $13::text[], $14::text[], $15::bigint[],
+                    $16::bigint[])
+            AS n (id, name, type, value, size, json_size)
+    )
+    SELECT (SELECT count(*) FROM instance)",
+            only_if!($new, ", 1::bigint"),
+            only_if_not!($new, ", (SELECT count(*) FROM hist_instance)"),
+        )
+    };
+}
+
+/// The statement of [`end`] for an instance with rows; public only for tests.
+#[doc(hidden)]
+pub const END: &str = end_statement!(false);
+
+/// Ends an instance: deletes its rows, if it has any, and completes its history.
+/// Returns whether the history knows the instance.
+///
+/// This never fails because of the rows of its elements and variables, whatever is
+/// wrong with them, and needs no memory for those that it does not get.
 ///
 /// # Errors
 ///
 /// As for [`write`].
-pub async fn delete(connection: &mut PgConnection, instance: Uuid) -> Result<(), StoreError> {
-    let deleted = sqlx::query(DELETE)
-        .bind(instance)
-        .execute(connection)
+pub async fn end(connection: &mut PgConnection, end: &End<'_>) -> Result<bool, StoreError> {
+    let steps = &end.steps;
+    let start = end.start.as_ref();
+    let statement = if start.is_some() {
+        end_statement!(true)
+    } else {
+        END
+    };
+    let (ended, known): (i64, i64) = sqlx::query_as(statement)
+        .bind(end.instance)
+        .bind(end.state)
+        .bind(end.element)
+        .bind(timestamptz(end.at))
+        // $5
+        .bind(&steps.completed)
+        .bind(column(&steps.started, |s| s.id))
+        .bind(column(&steps.started, |s| s.parent))
+        .bind(column(&steps.started, |s| s.element))
+        .bind(column(&steps.started, |s| s.element_type))
+        .bind(column(&steps.started, |s| s.state))
+        // $11
+        .bind(column(&end.variables, |(id, _)| *id))
+        .bind(column(&end.variables, |(_, v)| v.name))
+        .bind(column(&end.variables, |(_, v)| v.kind))
+        .bind(column(&end.variables, |(_, v)| v.value.as_str()))
+        .bind(column(&end.variables, |(_, v)| v.size))
+        .bind(column(&end.variables, |(_, v)| v.json_size))
+        // $17
+        .bind(start.map(|s| s.definition))
+        .bind(start.map(|s| s.definition_key))
+        .bind(start.and_then(|s| s.business_key))
+        .bind(start.and_then(|s| s.start_user))
+        .fetch_one(connection)
         .await?;
-    match deleted.rows_affected() {
-        1 => Ok(()),
-        _ => Err(StoreError::RowsMissing(instance)),
+    if ended == 1 {
+        Ok(known > 0)
+    } else {
+        Err(StoreError::RowsMissing(end.instance))
     }
+}
+
+/// A warning of an expression, or a field of a task without a value.
+pub struct Warning<'a> {
+    pub id: Uuid,
+    pub element_instance: Uuid,
+    pub element: &'a str,
+    /// `condition`, `input`, `output`, `field` or `field_not_set`.
+    pub source: &'static str,
+    /// Of the flow, the parameter or the field.
+    pub name: &'a str,
+    pub expression: Option<&'a str>,
+    /// `None` for a field without a value.
+    pub message: Option<&'a str>,
+}
+
+/// Adds warnings to the history. They are rare, so they are no part of [`write`]
+/// and [`end`]: every connection would keep more plans for them.
+///
+/// # Errors
+///
+/// Only those of the database.
+pub async fn write_warnings(
+    connection: &mut PgConnection,
+    instance: Uuid,
+    at: Timestamp,
+    warnings: &[Warning<'_>],
+) -> Result<(), StoreError> {
+    if warnings.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO hist_warning
+            (id, process_instance_id, root_instance_id, element_instance_id, element_id, source,
+             name, expression, message, created_at)
+         SELECT n.id, $1, $1, n.element_instance_id, n.element_id, n.source, n.name, n.expression,
+                n.message, $2
+         FROM UNNEST($3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[],
+                     $9::text[])
+             AS n (id, element_instance_id, element_id, source, name, expression, message)",
+    )
+    .bind(instance)
+    .bind(timestamptz(at))
+    .bind(column(warnings, |w| w.id))
+    .bind(column(warnings, |w| w.element_instance))
+    .bind(column(warnings, |w| w.element))
+    .bind(column(warnings, |w| w.source))
+    .bind(column(warnings, |w| w.name))
+    .bind(column(warnings, |w| w.expression))
+    .bind(column(warnings, |w| w.message))
+    .execute(connection)
+    .await?;
+    Ok(())
 }

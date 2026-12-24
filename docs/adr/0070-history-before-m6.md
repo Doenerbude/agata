@@ -18,6 +18,15 @@ The runtime tables only have what waits. Without any history, an ended instance 
 2. An instance that is canceled through the API has the state `terminated`; every other one, also after a terminate end event, `completed`.
 3. The core returns the final variables with the end of an instance (`Outcome`), because an instance that starts and ends in one command has no row to copy them from. They do not count towards the limits, so `Cancel` always works.
 4. Not stored before M6: older values of variables, finished tasks with their fields, attempts of jobs and workers, who did what.
+   **Note (2026-12-24, #113; decided during the implementation, reported to the owner on 2026-12-24):**
+   - The core returns all final variables and says which of them the command has set. Only those are sent. PostgreSQL copies the others from their rows, in the statement that deletes the instance. So `Cancel` neither loads nor sends a variable, and its history does not depend on the definition or on what is wrong with the instance.
+   - Final variables do not count towards the limit for one instance. The variables that a command sets still count as written, and sending them needs memory like all writing. A command above that limit fails, and `Cancel` works.
+   - The history also has the last element that an instance has reached (`end_element_id`). It is empty after a `Cancel`.
+   **Note on point 1 (2026-12-24, #113; decided during the implementation, reported to the owner on 2026-12-24):**
+   - An async boundary is not an element and has no entry, also when it is canceled. Its element has ended before it, or has not started.
+   - A row of the history that is missing is a warning in the log and not an error. Otherwise, an instance whose history has a gap could neither go on nor be canceled.
+   - If the row of a waiting element is gone, nothing knows that it was waiting. Its entry stays `active` after the end of the instance.
+   - A warning keeps the first 1,024 bytes of its expression, and none if a field has several.
 5. `removal_time` stays `NULL`, and updates name `removal_time IS NULL`, so that they touch only the open partition. M6 computes it from the end of the instance, also for instances that ended before.
 
 ## Consequences

@@ -169,7 +169,7 @@ RETURNING *;
 ## 7. History and retention [HIS-*]
 
 - History is written synchronously in the same transaction as the runtime change. Each history level filters which effects are recorded [HIS-1]. *(ADR-0070: M4 writes instances, their final variables, elements and warnings, M6 the rest.)*
-- Tables: `hist_process_instance`, `hist_element_instance`, `hist_variable_update`, `hist_user_task`, `hist_incident`, `hist_job_log`, `hist_external_task_log`, `hist_decision`, `user_operation_log`.
+- Tables: `hist_process_instance`, `hist_element_instance`, `hist_variable`, `hist_warning`, `hist_variable_update`, `hist_user_task`, `hist_incident`, `hist_job_log`, `hist_external_task_log`, `hist_decision`, `user_operation_log`.
 - **Partitioning by `removal_time`** (monthly range partitions) [HIS-4]:
   - While the root instance runs, `removal_time` is `NULL`, so the rows sit in the **DEFAULT partition**. A `CHECK (removal_time IS NULL)` constraint on it means creating new partitions needs no scan.
   - When the root ends, `removal_time = end + TTL(definition)` is set, and a cleanup job updates every row of the tree. This moves the rows into the monthly partition.

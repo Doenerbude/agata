@@ -132,7 +132,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ID | Req | Prio |
 |---|---|---|
 | HIS-1 | Configurable history levels: none, activity, audit, full | M |
-| HIS-2 | Historic process instances, activity instances, tasks, variable updates, incidents, job logs, decisions | M |
+| HIS-2 | Historic process instances, activity instances, tasks, variable updates, incidents, job logs, decisions *(M4: instances with their final variables, elements and warnings are stored; reading them and the rest are open)* | M |
 | HIS-3 | User operation log (who did what, when) for all mutating API calls | M |
 | HIS-4 | Retention via time-to-live per definition, implemented with **time-partitioned tables** so partitions can be dropped | M |
 | HIS-5 | Async history export / outbox (Kafka, webhook, OpenTelemetry events) to an external data warehouse | S |
