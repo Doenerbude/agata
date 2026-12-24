@@ -117,6 +117,7 @@ async fn a_new_connection_after_a_lost_one_has_the_settings() {
         // Nobody tests a connection that was just in use, so `begin` tells that it
         // is lost, and `tested` finds another one.
         let mut lost = 0;
+        let mut other = plain_connection().await;
         for begins in [true, false] {
             let mut connection = tested(&pool).await.expect("a connection");
             lost = sqlx::query_scalar(process)
@@ -126,7 +127,7 @@ async fn a_new_connection_after_a_lost_one_has_the_settings() {
             drop(connection);
             sqlx::query("SELECT pg_terminate_backend($1, 10000)")
                 .bind(lost)
-                .execute(&mut plain_connection().await)
+                .execute(&mut other)
                 .await
                 .expect("the end of the connection");
             if begins {

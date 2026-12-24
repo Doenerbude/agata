@@ -45,6 +45,8 @@ const MAX_LOADING: usize = 32;
 pub struct Definitions {
     cache: Arc<Cache<Definition, LoadError>>,
     source: Source,
+    /// With a turn and a computing slot of its own, only for a `Cancel`.
+    to_cancel: Source,
 }
 
 /// Why a definition cannot be used. Nothing of this is kept: the next call tries
@@ -95,18 +97,23 @@ impl Definitions {
     /// limits what is kept, not the definitions that are in use. The usual value
     /// is [`MAX_CACHED_MEMORY`], and the smallest one [`MAX_DEFINITION_MEMORY`].
     pub fn new(pool: Pool, options: ExprOptions, max_memory: usize) -> Self {
+        let source = Source {
+            pool,
+            options: Arc::new(options),
+            loads: Arc::new(Semaphore::new(LOADS)),
+            slots: ComputingSlots::default(),
+            logged: Arc::default(),
+        };
+        let to_cancel = Source {
+            loads: Arc::new(Semaphore::new(1)),
+            slots: ComputingSlots::new(1),
+            ..source.clone()
+        };
+        let max_memory = max_memory.max(MAX_DEFINITION_MEMORY);
         Self {
-            cache: Arc::new(Cache::new(
-                max_memory.max(MAX_DEFINITION_MEMORY),
-                MAX_LOADING,
-            )),
-            source: Source {
-                pool,
-                options: Arc::new(options),
-                loads: Arc::new(Semaphore::new(LOADS)),
-                slots: ComputingSlots::default(),
-                logged: Arc::default(),
-            },
+            cache: Arc::new(Cache::new(max_memory, MAX_LOADING)),
+            source,
+            to_cancel,
         }
     }
 
@@ -142,6 +149,16 @@ impl Definitions {
                 Failure::Full => LoadError::Busy,
                 Failure::Lost => LoadError::Lost,
             })
+    }
+
+    /// As [`get`](Self::get), but it waits neither for the definitions of others nor
+    /// for their computing slots. Whoever gives up also stops the loading.
+    pub(super) async fn get_to_cancel(&self, id: Uuid) -> Result<Arc<Definition>, LoadError> {
+        if let Some(definition) = self.cached(id) {
+            return Ok(definition);
+        }
+        let (definition, memory) = self.to_cancel.clone().load(id).await?;
+        Ok(self.cache.put(id, definition, memory))
     }
 
     /// The latest version of the process `key`, as the database has it now.

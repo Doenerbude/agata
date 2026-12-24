@@ -499,10 +499,21 @@ pub fn writing_memory(outcome: &Outcome) -> usize {
     Sizes::new(outcome).writing_memory()
 }
 
+/// More than the columns and lists of a row without its texts and JSON.
+const ROW: usize = 512;
+
+/// The least that [`Sizes::writing_memory`] will be if the instance gets these
+/// variables.
+pub(super) fn memory_for(variables: &BTreeMap<String, Variable>) -> usize {
+    let sizes = variables.iter().map(|(name, variable)| {
+        let row = variable.json_len().saturating_add(name.len() + ROW);
+        variable.written(name).saturating_add(row).saturating_mul(6)
+    });
+    sizes.fold(0, usize::saturating_add)
+}
+
 /// The bytes of all rows that [`store`] sends, with [`ROW`] for each.
 fn written(changes: &Changes) -> usize {
-    /// More than the columns and lists of a row without its texts and JSON.
-    const ROW: usize = 512;
     /// A candidate with its place in a list.
     const TEXT: usize = 32;
 

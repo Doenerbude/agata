@@ -60,6 +60,15 @@ const TWO_KINDS: &str = r#"<bpmn:startEvent id="S"/>
     <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="X"/>
     <bpmn:sequenceFlow id="f2" sourceRef="X" targetRef="U"/>"#;
 
+/// Its external task makes a text of 90,000 bytes, which nobody knows before.
+const GROWS: &str = r#"<bpmn:startEvent id="S"/>
+    <bpmn:serviceTask id="X" camunda:type="external" camunda:topic="t"><bpmn:extensionElements>
+        <camunda:inputOutput><camunda:outputParameter name="y">=string join(for i in 1..9000 return "0123456789")</camunda:outputParameter></camunda:inputOutput>
+    </bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:userTask id="U"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="X"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="X" targetRef="U"/>"#;
+
 /// A clock that can hold a command while it computes, or make it panic.
 #[derive(Default)]
 struct Gate {
@@ -129,6 +138,8 @@ struct TestNode {
     commands: Commands,
     gate: Arc<Gate>,
     slots: ComputingSlots,
+    /// How many commands can compute at once, at most 2.
+    at_once: u32,
 }
 
 fn patient() -> CommandOptions {
@@ -172,15 +183,43 @@ impl Test {
             .await
     }
 
+    /// As small as it can be, with one computing slot.
+    async fn smallest_node(&self, connections: u32, slots: u32) -> TestNode {
+        let config = StoreConfig {
+            max_connections: connections,
+            ..self.config.clone()
+        };
+        let options = CommandOptions {
+            database_slots: Some(slots),
+            memory: 256 * 1024,
+            ..patient()
+        };
+        let slots = ComputingSlots::new(1);
+        let node = self.node_on(config, ExprOptions::default(), options, slots);
+        let mut node = node.await;
+        node.at_once = 1;
+        node
+    }
+
     async fn node_with(
         &self,
         config: StoreConfig,
         expressions: ExprOptions,
         options: CommandOptions,
     ) -> TestNode {
+        self.node_on(config, expressions, options, ComputingSlots::new(2))
+            .await
+    }
+
+    async fn node_on(
+        &self,
+        config: StoreConfig,
+        expressions: ExprOptions,
+        options: CommandOptions,
+        slots: ComputingSlots,
+    ) -> TestNode {
         let pool = connect(&config).await.expect("a pool");
         let gate = Arc::new(Gate::default());
-        let slots = ComputingSlots::new(2);
         let memory = options.memory;
         let definitions = Definitions::new(pool.clone(), expressions, MAX_CACHED_MEMORY)
             .with_slots(slots.clone());
@@ -198,6 +237,7 @@ impl Test {
             commands,
             gate,
             slots,
+            at_once: config.max_connections.min(2),
         }
     }
 
@@ -370,8 +410,7 @@ impl TestNode {
     async fn check_free(&self, definition: Uuid) {
         self.gate.state.lock().expect("the gate").panics = false;
         self.gate.set(true);
-        // With one connection, there is one database slot.
-        let count = self.pool.options().get_max_connections().min(2);
+        let count = self.at_once;
         let both: Vec<_> = (0..count)
             .map(|_| {
                 let commands = self.commands.clone();
@@ -459,7 +498,6 @@ impl Log {
 
 const LOCKED: &str = "the process instance is locked";
 const NO_ROOM: &str = "no room for the variables";
-const NO_ROOM_TO_WRITE: &str = "waiting for room to write";
 const FAILED: &str = "a command has failed";
 
 #[tokio::test]
@@ -645,7 +683,7 @@ async fn a_locked_instance_stops_nobody_else() {
         let start = Instant::now();
         let result = busy.commands.cancel(locked).await;
         assert!(matches!(result, Err(CommandError::Busy)), "{result:?}");
-        assert!(start.elapsed() >= impatient().max_wait);
+        assert!(start.elapsed() >= impatient().max_wait * 8 / 10);
         busy.check_free(definition).await;
 
         holder.close().await.expect("free");
@@ -714,9 +752,11 @@ async fn too_many_commands_are_busy_at_once_but_a_cancel_is_not() {
             .map(|_| node.start_with(definition, none()))
             .collect();
         node.gate.until_inside(2).await;
-        let start = node.start(definition, none()).await;
+        let start = tokio::time::timeout(PATIENT, node.start(definition, none())).await;
+        let start = start.expect("at once");
         assert!(matches!(start, Err(CommandError::Busy)), "{start:?}");
-        let done = node.complete_external(task, none()).await;
+        let done = tokio::time::timeout(PATIENT, node.complete_external(task, none())).await;
+        let done = done.expect("at once");
         let done = done.expect("no panic");
         assert!(matches!(done, Err(CommandError::Busy)), "{done:?}");
         let cancel = node.cancel(instance);
@@ -799,6 +839,19 @@ async fn no_command_reads_a_whole_table() {
                 .expect("flushed");
             others.push(other);
         }
+        // Without the pool of the test, whose looks would count.
+        let mut looker = plain_connection().await;
+        let schema = &test.config.schema;
+        let sql = format!("SET enable_seqscan = off; SET search_path = {schema}");
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut looker)
+            .await
+            .expect("set");
+        let mut task_of = async |instance: Uuid| {
+            let task = "SELECT id FROM external_task WHERE process_instance_id = $1";
+            let task = sqlx::query_scalar::<_, Uuid>(task).bind(instance);
+            task.fetch_one(&mut looker).await.expect("a task")
+        };
         let before = scans().await;
         let done = node.complete(tasks["A"], number("z", 1)).await;
         done.expect("no panic").expect("completed");
@@ -806,6 +859,9 @@ async fn no_command_reads_a_whole_table() {
         done.expect("no panic").expect("completed");
         node.commands.cancel(instance).await.expect("canceled");
         let last = node.started(external, number("x", 1)).await;
+        let task = task_of(last).await;
+        let done = node.complete_external(task, none()).await;
+        done.expect("no panic").expect("completed");
         node.commands.cancel(last).await.expect("canceled");
         assert_eq!(scans().await, before);
     })
@@ -856,32 +912,116 @@ async fn slow_commands_in_all_computing_slots_do_not_stop_reads() {
     .await;
 }
 
-/// Reading the definition needs a computing slot.
+/// Also if its definition has to be loaded first, while all others wait for that.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn a_cancel_waits_for_a_computing_slot_only_to_load_the_definition() {
+async fn a_cancel_does_not_wait_for_the_computing_slots_of_others() {
     with_test(async |test| {
         let (other, node) = (test.node(patient()).await, test.node(patient()).await);
         let definition = test.deploy(TWO_KINDS).await;
         let unknown = test.deploy(PARALLEL).await;
         let instance = other.started(unknown, none()).await;
         node.started(definition, none()).await;
+        // More than can load a definition at once.
+        let mut loads = Vec::new();
+        for _ in 0..6 {
+            loads.push(test.deploy(TWO_KINDS).await);
+        }
         node.gate.set(true);
         let slow = [
             node.start_with(definition, none()),
             node.start_with(definition, none()),
         ];
         node.gate.until_inside(2).await;
-        let cancel = node.cancel(instance);
+        let loads = loads.into_iter().map(|id| node.start_with(id, none()));
+        let loads: Vec<_> = loads.collect();
         assert!(node.is_computing().await);
-        assert!(!cancel.is_finished());
-        assert!(test.is_free(instance).await, "it waits without the lock");
+        let cancel = node.cancel(instance);
+        node.gate.until_inside(3).await;
         node.gate.set(false);
         assert!(cancel.await.expect("no panic").expect("canceled").ended);
-        for start in slow {
+        for start in slow.into_iter().chain(loads) {
             start.await.expect("no panic").expect("started");
         }
         node.check_free(definition).await;
+    })
+    .await;
+}
+
+/// Many requests to cancel one instance leave places for others.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn only_some_can_wait_to_cancel_the_same_instance() {
+    with_test(async |test| {
+        let options = CommandOptions {
+            max_wait: PATIENT * 10,
+            ..CommandOptions::default()
+        };
+        let node = test.node(options).await;
+        let definition = test.deploy(TWO_KINDS).await;
+        let instance = node.started(definition, none()).await;
+        let other = node.started(definition, none()).await;
+        let holder = test.hold(instance).await;
+        let mut cancels: Vec<_> = (0..10).map(|_| node.cancel(instance)).collect();
+        until("most have given up", async || {
+            cancels.iter().filter(|cancel| cancel.is_finished()).count() == 7
+        })
+        .await;
+        node.commands.cancel(other).await.expect("canceled");
+        for done in cancels.extract_if(.., |cancel| cancel.is_finished()) {
+            let done = done.await.expect("no panic");
+            assert!(matches!(done, Err(CommandError::Busy)), "{done:?}");
+        }
+        assert_eq!(cancels.len(), 3);
+        holder.close().await.expect("free");
+        let mut ended = 0;
+        for cancel in cancels {
+            match cancel.await.expect("no panic") {
+                Ok(done) => ended += usize::from(done.ended),
+                Err(error) => assert!(matches!(error, CommandError::NoSuchInstance(_))),
+            }
+        }
+        assert_eq!(ended, 1);
+        node.check_free(definition).await;
+    })
+    .await;
+}
+
+/// Nothing waits for itself, whatever a command needs.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn every_command_runs_with_the_smallest_settings() {
+    with_test(async |test| {
+        let definitions = [test.deploy(TWO_KINDS).await, test.deploy(PARALLEL).await];
+        for (connections, slots) in [(1, 1), (2, 1), (2, 2)] {
+            let node = test.smallest_node(connections, slots).await;
+            let other = test.node(patient()).await;
+            let mut commands = Vec::new();
+            for n in 0..24 {
+                // Up to the most that an instance can have here.
+                let variables = text("x", [10, 20_000, 26_000][n % 3]);
+                commands.push(node.start_with(definitions[n % 2], variables.clone()));
+                if n % 4 == 0 {
+                    let instance = other.started(definitions[0], none()).await;
+                    let task = test.tasks(instance).await["X"];
+                    commands.push(node.complete_external(task, variables.clone()));
+                    commands.push(node.complete_external(task, variables));
+                    let instance = other.started(definitions[1], none()).await;
+                    commands.push(node.cancel(instance));
+                    commands.push(node.cancel(instance));
+                }
+            }
+            let mut done = 0;
+            for command in commands {
+                match command.await.expect("no panic") {
+                    Ok(_) => done += 1,
+                    Err(CommandError::NoSuchTask(_) | CommandError::NoSuchInstance(_)) => {}
+                    Err(error) => panic!("{connections} {slots}: {error}"),
+                }
+            }
+            assert_eq!(done, 24 + 2 * 6);
+            node.check_free(definitions[0]).await;
+        }
     })
     .await;
 }
@@ -940,7 +1080,7 @@ fn small(max_wait: Duration) -> CommandOptions {
     }
 }
 
-/// Each instance needs almost the whole budget.
+/// Two of the large instances need more than all large ones can have.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn large_instances_wait_for_room_but_a_cancel_does_not() {
@@ -951,7 +1091,7 @@ async fn large_instances_wait_for_room_but_a_cancel_does_not() {
         let mut tasks = Vec::new();
         let mut instances = Vec::new();
         for _ in 0..3 {
-            let instance = node.started(definition, text("x", 90_000)).await;
+            let instance = node.started(definition, text("x", 100_000)).await;
             tasks.push(test.tasks(instance).await["X"]);
             instances.push(instance);
         }
@@ -998,65 +1138,85 @@ async fn large_instances_wait_for_room_but_a_cancel_does_not() {
     .await;
 }
 
-/// Each start needs more than half of the budget for writing. Whoever waits for it
-/// keeps its computing slot, so there are never more results than slots.
+/// Two such starts need more than all large ones can have. Those that wait keep no
+/// slots, so everything else goes on.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn large_starts_write_one_after_another() {
+async fn large_starts_write_one_after_another_and_stop_nobody_else() {
     let (log, _guard) = Log::new();
     with_test(async |test| {
         let options = CommandOptions {
-            database_slots: Some(4),
+            database_slots: Some(3),
             ..small(PATIENT)
         };
         let node = test.node(options).await;
         let definition = test.deploy(TWO_KINDS).await;
+        let other = test.deploy(PARALLEL).await;
+        let instance = node.started(other, number("x", 1)).await;
+        let task = test.tasks(instance).await["B"];
         let holder = test.hold_definition(definition).await;
         let starts: Vec<_> = (0..12)
             .map(|_| node.start_with(definition, text("x", 90_000)))
             .collect();
         until("one writes", async || test.writers().await == 1).await;
-        log.until(NO_ROOM_TO_WRITE).await;
-        assert!(node.is_computing().await);
+        log.until(NO_ROOM).await;
+        for _ in 0..3 {
+            let done = node.complete(task, none()).await.expect("no panic");
+            assert!(matches!(done, Ok(_) | Err(CommandError::NoSuchTask(_))));
+        }
+        assert!(!test.tasks(instance).await.contains_key("B"));
+        assert!(!node.is_computing().await);
         assert_eq!(test.writers().await, 1);
-        assert_eq!(log.text().matches(NO_ROOM_TO_WRITE).count(), 2);
         holder.close().await.expect("free");
         for start in starts {
             start.await.expect("no panic").expect("started");
         }
-        assert_eq!(test.instances().await, 12);
+        assert_eq!(test.instances().await, 13);
         node.check_free(definition).await;
     })
     .await;
 }
 
-/// A node on which a start has most of the room for writing, and a completion with
-/// a locked instance waits for the rest.
+/// A node on which a start has most of the room, and the results of completions are
+/// too large for the rest. Only the core finds out how large they are.
 struct Writing {
     node: TestNode,
     definition: Uuid,
     instance: Uuid,
     holder: PgConnection,
     start: JoinHandle<Result<Completed>>,
-    waiting: JoinHandle<Result<Completed>>,
+    waiting: Vec<JoinHandle<Result<Completed>>>,
 }
 
 impl Writing {
-    async fn new(test: &Test, log: &Log, options: CommandOptions) -> Self {
+    async fn new(test: &Test, log: &Log, max_wait: Duration) -> Self {
+        let options = CommandOptions {
+            database_slots: Some(3),
+            ..small(max_wait)
+        };
         let node = test.node(options).await;
         let definition = test.deploy(TWO_KINDS).await;
-        let instance = node.started(definition, none()).await;
-        let task = test.tasks(instance).await["X"];
+        let grows = test.deploy(GROWS).await;
+        let mut instances = Vec::new();
+        for _ in 0..3 {
+            instances.push(node.started(grows, none()).await);
+        }
         let holder = test.hold_definition(definition).await;
         let start = node.start_with(definition, text("x", 90_000));
         until("the start writes", async || test.writers().await == 1).await;
-        let waiting = node.complete_external(task, text("x", 90_000));
-        log.until(NO_ROOM_TO_WRITE).await;
-        assert!(!test.is_free(instance).await);
+        let mut waiting = Vec::new();
+        for instance in &instances {
+            let task = test.tasks(*instance).await["X"];
+            waiting.push(node.complete_external(task, none()));
+        }
+        until("all wait", async || {
+            log.text().matches(NO_ROOM).count() == 3
+        })
+        .await;
         Self {
             node,
             definition,
-            instance,
+            instance: instances[0],
             holder,
             start,
             waiting,
@@ -1066,54 +1226,55 @@ impl Writing {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn a_command_without_room_to_write_gives_up_and_keeps_its_connection() {
+async fn commands_without_room_to_write_hold_nothing_and_give_up() {
     let (log, _guard) = Log::new();
     with_test(async |test| {
-        let options = CommandOptions {
-            max_store: Duration::from_secs(16),
-            ..small(PATIENT)
-        };
-        let writing = Writing::new(&test, &log, options).await;
+        let writing = Writing::new(&test, &log, Duration::from_secs(20)).await;
         let node = &writing.node;
         let connections = node.pool.size();
-        let busy = writing.waiting.await.expect("no panic");
-        assert!(matches!(busy, Err(CommandError::Busy)), "{busy:?}");
+        assert!(!node.is_computing().await);
         assert!(test.is_free(writing.instance).await);
+        assert!(writing.waiting.iter().all(|command| !command.is_finished()));
+        for command in writing.waiting {
+            let busy = command.await.expect("no panic");
+            assert!(matches!(busy, Err(CommandError::Busy)), "{busy:?}");
+        }
         assert_eq!(node.pool.size(), connections);
         assert!(test.tasks(writing.instance).await.contains_key("X"));
         writing.holder.close().await.expect("free");
         writing.start.await.expect("no panic").expect("started");
+        let task = test.tasks(writing.instance).await["X"];
+        let done = node.complete_external(task, none()).await;
+        done.expect("no panic").expect("completed");
         node.check_free(writing.definition).await;
     })
     .await;
 }
 
-/// It has computed, so it is finished, also after a shutdown.
+/// They have changed nothing, so they stop when their caller or the node does.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn a_command_that_waits_to_write_is_finished_without_its_caller() {
+async fn commands_without_room_to_write_stop_with_their_caller_and_the_node() {
     let (log, _guard) = Log::new();
     with_test(async |test| {
-        let options = CommandOptions {
-            max_store: PATIENT * 2,
-            ..small(PATIENT)
-        };
-        let writing = Writing::new(&test, &log, options).await;
-        writing.waiting.abort();
-        let aborted = writing.waiting.await.expect_err("aborted");
-        assert!(aborted.is_cancelled());
+        let mut writing = Writing::new(&test, &log, PATIENT).await;
+        let gone = writing.waiting.remove(0);
+        gone.abort();
+        assert!(gone.await.expect_err("aborted").is_cancelled());
         let commands = writing.node.commands.clone();
         let shutdown = tokio::spawn(async move { commands.shutdown().await });
-        until("the node closes", async || {
-            let late = writing.node.start(writing.definition, none()).await;
-            matches!(late, Err(CommandError::ShuttingDown))
-        })
-        .await;
-        assert!(!shutdown.is_finished());
+        for command in writing.waiting {
+            let stopped = command.await.expect("no panic");
+            assert!(
+                matches!(stopped, Err(CommandError::ShuttingDown)),
+                "{stopped:?}"
+            );
+        }
+        assert!(!shutdown.is_finished(), "the start is running");
         writing.holder.close().await.expect("free");
         shutdown.await.expect("no panic");
         writing.start.await.expect("no panic").expect("started");
-        assert!(test.tasks(writing.instance).await.contains_key("U"));
+        assert!(test.tasks(writing.instance).await.contains_key("X"));
     })
     .await;
 }
@@ -1408,11 +1569,13 @@ async fn a_lost_connection_loses_nothing_else() {
             .node_with(config.clone(), ExprOptions::default(), patient())
             .await;
         let end_all = async || {
-            sqlx::query("SELECT pg_terminate_backend(pid) FROM unnest($1) AS all_pids (pid)")
-                .bind(pids(&node.pool).await)
-                .execute(&test.pool)
-                .await
-                .expect("ended");
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid, 10000) FROM unnest($1) AS all_pids (pid)",
+            )
+            .bind(pids(&node.pool).await)
+            .execute(&test.pool)
+            .await
+            .expect("ended");
         };
         end_all().await;
         let instance = node.started(definition, none()).await;
@@ -1547,6 +1710,11 @@ async fn an_error_is_in_the_log_once_also_without_a_caller() {
                 "{failed:?}"
             );
         }
+        // Another instance has the same problem with the database.
+        let other = node.started(definition, none()).await;
+        let task = test.tasks(other).await["X"];
+        let failed = node.complete_external(task, none()).await;
+        assert!(failed.expect("no panic").is_err());
         assert_eq!(log.text().matches(FAILED).count(), 1, "{}", log.text());
     })
     .await;

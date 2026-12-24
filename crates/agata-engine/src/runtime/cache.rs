@@ -97,16 +97,21 @@ where
                 let loaded = load.await;
                 let (loaded, evicted) = entry.finish(loaded);
                 let _ = sender.send(Some(loaded));
-                if !evicted.is_empty() {
-                    // Large values take a while.
-                    tokio::task::spawn_blocking(move || drop(evicted));
-                }
+                drop_later(evicted);
             });
         }
         match result.wait_for(Option::is_some).await {
             Ok(loaded) => loaded.clone().unwrap_or(Err(Failure::Lost)),
             Err(_) => Err(Failure::Lost),
         }
+    }
+
+    /// Keeps a value that was loaded in another way. If somebody has been faster, it
+    /// returns that one.
+    pub(super) fn put(&self, id: Uuid, value: T, size: usize) -> Arc<T> {
+        let (value, evicted) = lock(&self.state).keep(id, value, size);
+        drop_later(evicted);
+        value
     }
 
     /// The value of `id` if it is there, without waiting.
@@ -117,6 +122,13 @@ where
     #[cfg(test)]
     fn size(&self) -> usize {
         lock(&self.state).size
+    }
+}
+
+/// Large values take a while.
+fn drop_later<T: Send + Sync + 'static>(evicted: Vec<Value<T>>) {
+    if !evicted.is_empty() {
+        tokio::task::spawn_blocking(move || drop(evicted));
     }
 }
 
@@ -136,7 +148,17 @@ impl<T, E> State<T, E> {
         Some(value.value.clone())
     }
 
-    /// Returns what has to go, so that nobody waits while it is dropped.
+    /// The value that is kept, and what has to go for it.
+    fn keep(&mut self, id: Uuid, value: T, size: usize) -> (Arc<T>, Vec<Value<T>>) {
+        if let Some(value) = self.touch(id) {
+            return (value, Vec::new());
+        }
+        let value = Arc::new(value);
+        let evicted = self.insert(id, value.clone(), size);
+        (value, evicted)
+    }
+
+    /// `id` must be new. Returns what has to go, so that nobody waits while it is dropped.
     fn insert(&mut self, id: Uuid, value: Arc<T>, size: usize) -> Vec<Value<T>> {
         let mut evicted = Vec::new();
         if size > self.max_size {
@@ -178,8 +200,7 @@ impl<T, E> Loading<T, E> {
         state.loading.remove(&self.id);
         match loaded {
             Ok((value, size)) => {
-                let value = Arc::new(value);
-                let evicted = state.insert(self.id, value.clone(), size);
+                let (value, evicted) = state.keep(self.id, value, size);
                 (Ok(value), evicted)
             }
             Err(error) => (Err(Failure::Load(error)), Vec::new()),
@@ -345,6 +366,29 @@ mod tests {
         assert!(!get(&cache, 2, 1).await, "it was being loaded");
         assert!(!get(&cache, 3, 1).await);
         assert!(get(&cache, 4, 1).await);
+    }
+
+    /// Its size counts once, whoever is faster.
+    #[tokio::test]
+    async fn a_value_from_elsewhere_is_kept_once() {
+        let cache = Arc::new(Numbers::new(10, 10));
+        let cache_other = |cache: &Numbers, number| {
+            assert_eq!(cache.put(id(number), number, 4), Arc::new(number));
+        };
+        let other = cache.clone();
+        let load = async move {
+            other.put(id(1), 1, 4);
+            Ok((1, 4))
+        };
+        assert_eq!(cache.get(id(1), load).await, Ok(Arc::new(1)));
+        cache_other(&cache, 1);
+        assert_eq!(cache.size(), 4);
+        cache_other(&cache, 2);
+        assert_eq!(cache.size(), 8);
+        cache_other(&cache, 3);
+        assert_eq!(cache.size(), 8, "1 had to go");
+        assert!(!get(&cache, 2, 4).await);
+        assert!(get(&cache, 1, 4).await);
     }
 
     /// While one value is loading, others can be loaded and used.
