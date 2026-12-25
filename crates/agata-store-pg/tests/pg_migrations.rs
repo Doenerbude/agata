@@ -545,7 +545,7 @@ async fn a_migration_that_is_ended_by_a_deadlock_tries_again() {
         let observe = async {
             // It has the table of all partitions already. It has waited for longer, so it
             // is the first to look for a deadlock, and ends.
-            until_migration_waits(&pool, "hist_process_instance_open", 0.0).await;
+            until_migration_waits(&pool, "hist_process_instance_open", 0.5).await;
             sqlx::raw_sql(AssertSqlSafe(lock("hist_process_instance")))
                 .execute(&mut *other)
                 .await

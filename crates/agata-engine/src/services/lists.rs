@@ -130,7 +130,8 @@ impl Services {
         let (mut names, mut loads) = (HashMap::new(), 0);
         for id in definitions {
             let mut definition = self.definitions.cached(id);
-            if definition.is_none() && loads < MAX_LOADS {
+            // A load goes on when nobody waits for it any more, so none begins too late.
+            if definition.is_none() && loads < MAX_LOADS && Instant::now() < deadline {
                 loads += 1;
                 // An error is in the log. The page is there without these names.
                 let loaded = timeout_at(deadline, self.usable_definition(id)).await;
