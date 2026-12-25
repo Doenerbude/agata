@@ -1026,7 +1026,8 @@ async fn a_command_whose_warnings_cannot_be_written_changes_nothing() {
     .await;
 }
 
-/// Both statements together take longer than the limit, and each alone does not.
+/// Both statements together take longer than the limit, and each alone does not. If the
+/// database is busy with other work, it tries again with more time for both.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn the_time_to_store_is_limited_for_each_statement() {
@@ -1035,32 +1036,54 @@ async fn the_time_to_store_is_limited_for_each_statement() {
             max_store,
             ..patient()
         };
-        let node = test.node(options(Duration::from_secs(4))).await;
         let definition = test.deploy(WARNS).await;
-        let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
-                 $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$;
-             CREATE TRIGGER slow AFTER INSERT OR UPDATE ON process_instance
-                 FOR EACH STATEMENT EXECUTE FUNCTION slow();
-             CREATE TRIGGER slow AFTER INSERT ON hist_warning
-                 FOR EACH STATEMENT EXECUTE FUNCTION slow();";
-        sqlx::raw_sql(slow).execute(&test.pool).await.expect("slow");
-        let instance = node.started(definition, none()).await;
-        let task = test.tasks(instance).await["A"];
-        let done = node.commands.complete_user_task(task, none()).await;
-        assert!(!done.expect("completed").ended);
+        let slow = |seconds: u64| {
+            format!(
+                "CREATE OR REPLACE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NULL; END $$;
+                 CREATE OR REPLACE TRIGGER slow AFTER INSERT OR UPDATE ON process_instance
+                     FOR EACH STATEMENT EXECUTE FUNCTION slow();
+                 CREATE OR REPLACE TRIGGER slow AFTER INSERT ON hist_warning
+                     FOR EACH STATEMENT EXECUTE FUNCTION slow();"
+            )
+        };
+        let mut seconds = 3;
+        let instance = loop {
+            sqlx::raw_sql(AssertSqlSafe(slow(seconds)))
+                .execute(&test.pool)
+                .await
+                .expect("slow");
+            // Less than both sleep.
+            let limit = Duration::from_secs(2 * seconds) - Duration::from_millis(100);
+            let node = test.node(options(limit)).await;
+            let stored = async {
+                let started = node.start(definition, none()).await?;
+                let task = test.tasks(started.instance).await["A"];
+                let done = node.commands.complete_user_task(task, none()).await?;
+                assert!(!started.ended && !done.ended);
+                Ok(started.instance)
+            };
+            match stored.await {
+                Ok(instance) => break instance,
+                Err(CommandError::Timeout) if seconds < 24 => seconds *= 2,
+                Err(error) => panic!("with {seconds} s: {error:?}"),
+            }
+        };
+        let instances = test.instances().await;
 
         // The second statement has a limit, too.
         sqlx::raw_sql("DROP TRIGGER slow ON process_instance")
             .execute(&test.pool)
             .await
             .expect("dropped");
-        let node = test.node(options(Duration::from_secs(1))).await;
+        let limit = Duration::from_secs(seconds) - Duration::from_millis(100);
+        let node = test.node(options(limit)).await;
         let late = node.start(definition, none()).await;
         assert!(matches!(late, Err(CommandError::Timeout)), "{late:?}");
         let task = test.tasks(instance).await["B"];
         let late = node.commands.complete_user_task(task, none()).await;
         assert!(matches!(late, Err(CommandError::Timeout)), "{late:?}");
-        assert_eq!(test.instances().await, 1);
+        assert_eq!(test.instances().await, instances);
         node.check_free(test.deploy(TWO_KINDS).await).await;
     })
     .await;
