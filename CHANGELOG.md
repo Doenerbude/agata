@@ -59,7 +59,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 - **The server listens on `127.0.0.1:8080` instead of all addresses, and refuses any address that other computers can reach unless `allow_unauthenticated` is set**, because there is no sign-in yet. `docker run` needs this setting and `AGATA_BIND=0.0.0.0:8080`; the Compose file has both and publishes the port only on `127.0.0.1`. Requests with a foreign `Host` or `Origin`, and those that a browser marks as `cross-site`, are refused, except for links and health checks; `allowed_hosts` and `allowed_origins` allow more. A reverse proxy or a tunnel on the same computer still opens the server to others: see `docs/api.md` (NFR-7, ADR-0069, #114).
 - The log shows only the names of unknown parameters in the database URL, not their values (#114).
 - Starting instances and completing tasks is faster: the statement that writes a command contains only the parts that this command needs (instance, external tasks, user tasks, variables). On a small machine, 33 % more starts per second and 16 % more commands per second in a process with three external tasks (NFR-1, ADR-0064, #135).
-- `CLAUDE.md` says that external tasks work over HTTP, and that lists and jobs are missing (#141).
+- `CLAUDE.md` says that external tasks, lists and jobs work, and what is missing in M4 (#141, #151).
 - `CLAUDE.md` names the current status: M4 is in progress (#132).
 - The README says that Agata is an independent project and not connected to Camunda or Operaton (#128).
 - Each path that waits at a parallel join counts the length of the ID of its sequence flow, and at least 64 bytes, towards the 64 MiB that a command may write (ADR-0059, #110).
