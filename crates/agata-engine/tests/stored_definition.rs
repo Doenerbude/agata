@@ -1,7 +1,9 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` are what older nodes have written. They must
-//! never change: what is stored has to stay readable.
+//! The files in `fixtures/format-1` and `format-2` are what older nodes have written.
+//! They must never change: what is stored has to stay readable. `complete` and `order`
+//! are older than format 2 and have async boundaries, which no node could deploy then.
+//! Such a definition has format 2 now, with the same bytes.
 
 mod common;
 
@@ -30,6 +32,7 @@ use uuid::Uuid;
 const COMPLETE: &[u8] = include_bytes!("fixtures/format-1/complete.json");
 const ORDER: &[u8] = include_bytes!("fixtures/format-1/order.json");
 const SMALL: &[u8] = include_bytes!("fixtures/format-1/small.json");
+const BOUNDARIES: &[u8] = include_bytes!("fixtures/format-2/boundaries.json");
 
 fn options(zone: &str) -> ExprOptions {
     ExprOptions {
@@ -40,12 +43,19 @@ fn options(zone: &str) -> ExprOptions {
 
 fn encode(definition: &Definition) -> Vec<u8> {
     let stored = definition.encode().expect("it can be stored");
-    assert_eq!(stored.format, 1, "a higher format shuts out older nodes");
+    let mut elements = definition.process().elements.iter();
+    let creates_jobs = elements.any(|e| e.asynchrony.before || e.asynchrony.after);
+    assert_eq!(
+        stored.format,
+        if creates_jobs { 2 } else { 1 },
+        "a higher format shuts out older nodes"
+    );
     stored.json
 }
 
 fn decode(json: &[u8]) -> Result<Definition, DecodeError> {
-    Definition::decode(1, json, &ExprOptions::default()).map(|(definition, _)| definition)
+    Definition::decode(STORED_FORMAT, json, &ExprOptions::default())
+        .map(|(definition, _)| definition)
 }
 
 /// What the stored form keeps of an expression.
@@ -61,7 +71,7 @@ fn translations(definition: &Definition) -> Vec<Option<String>> {
 fn check_round_trip(definition: &Definition) {
     let json = encode(definition);
     let (loaded, diagnostics) =
-        Definition::decode(1, &json, &ExprOptions::default()).expect("it can be read");
+        Definition::decode(STORED_FORMAT, &json, &ExprOptions::default()).expect("it can be read");
     assert_eq!(loaded.process(), definition.process());
     assert_eq!(translations(&loaded), translations(definition));
     assert_eq!(
@@ -401,6 +411,16 @@ fn order() -> CompiledProcess {
     fixture("camunda7/order-m1a.bpmn").remove(0)
 }
 
+fn boundaries() -> CompiledProcess {
+    parse(&format!(
+        r#"<bpmn:startEvent id="S" camunda:asyncBefore="true"/>
+        <bpmn:task id="T" camunda:asyncBefore="true" camunda:asyncAfter="true" camunda:exclusive="false">
+        <bpmn:extensionElements><camunda:failedJobRetryTimeCycle>R5/PT1M</camunda:failedJobRetryTimeCycle></bpmn:extensionElements>
+        </bpmn:task><bpmn:endEvent id="E" camunda:asyncAfter="true"/>{}"#,
+        flows("S>T T>E")
+    ))
+}
+
 fn small() -> CompiledProcess {
     parse(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" camunda:assignee="${{user}}"/><bpmn:endEvent id="E"/>{}"#,
@@ -446,6 +466,7 @@ fn the_samples_do_not_change() {
         ("complete", COMPLETE, complete(), "Europe/Berlin"),
         ("order", ORDER, order(), "Z"),
         ("small", SMALL, small(), "Z"),
+        ("boundaries", BOUNDARIES, boundaries(), "Z"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -497,7 +518,7 @@ fn every_fixture_stays_the_same() {
         ("zeebe-service-task.bpmn", 0),
     ];
     assert_eq!(found, expected);
-    for process in [order(), small(), complete()] {
+    for process in [order(), small(), complete(), boundaries()] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
 }
@@ -550,8 +571,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 1);
-    for format in [i16::MIN, -1, 0, 2, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 2);
+    for format in [i16::MIN, -1, 0, 3, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -559,6 +580,16 @@ fn only_known_formats_are_read() {
             "{error:?}"
         );
     }
+}
+
+/// A row says the format that its document needs, so older nodes can trust it.
+#[test]
+fn a_format_that_is_too_low_is_an_error() {
+    let read = |format, json| Definition::decode(format, json, &ExprOptions::default());
+    let error = read(1, BOUNDARIES).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(2, BOUNDARIES).is_ok());
+    assert!(read(1, SMALL).is_ok());
 }
 
 #[test]
@@ -817,7 +848,8 @@ fn the_stored_translation_is_used() {
         strict_expressions: true,
         ..ExprOptions::default()
     };
-    let (loaded, diagnostics) = Definition::decode(1, &json, &strict).expect("it can be read");
+    let (loaded, diagnostics) =
+        Definition::decode(STORED_FORMAT, &json, &strict).expect("it can be read");
     assert_eq!(diagnostics, []);
     let result = evaluate(&loaded, ExprId(0));
     assert!(matches!(result, Err(ExprError::NotTranslated)));
@@ -837,7 +869,8 @@ fn the_time_zone_of_the_deployment_is_used() {
         let (definition, _) = Definition::new(process.clone(), &options(zone)).expect("valid");
         let json = encode(&definition);
         for node in ["Z", "-10:00", "Asia/Tokyo"] {
-            let (loaded, _) = Definition::decode(1, &json, &options(node)).expect("readable");
+            let (loaded, _) =
+                Definition::decode(STORED_FORMAT, &json, &options(node)).expect("readable");
             let value = evaluate(&loaded, ExprId(0)).expect("a result");
             assert_eq!(value, Feel::from(day), "{zone} on {node}");
             assert_eq!(loaded.options().default_zone, options(zone).default_zone);
@@ -860,7 +893,8 @@ fn an_expression_that_no_longer_compiles_fails_when_it_is_evaluated() {
     };
 
     // Nothing evaluates the assignee of `A`.
-    let load = |json: &[u8]| Definition::decode(1, json, &ExprOptions::default()).unwrap();
+    let load =
+        |json: &[u8]| Definition::decode(STORED_FORMAT, json, &ExprOptions::default()).unwrap();
     let (loaded, diagnostics) = load(&broken(0, "translation"));
     let found: Vec<_> = diagnostics
         .iter()
@@ -901,7 +935,8 @@ fn only_the_limits_of_one_expression_count_when_it_is_loaded() {
         max_total_source: 1,
         ..ExprOptions::default()
     };
-    let (loaded, diagnostics) = Definition::decode(1, COMPLETE, &small_total).expect("readable");
+    let (loaded, diagnostics) =
+        Definition::decode(STORED_FORMAT, COMPLETE, &small_total).expect("readable");
     assert_eq!(diagnostics, []);
     assert_eq!(encode(&loaded), COMPLETE);
     let error = Definition::new(complete(), &small_total).unwrap_err();
@@ -909,7 +944,7 @@ fn only_the_limits_of_one_expression_count_when_it_is_loaded() {
 
     let mut short = ExprOptions::default();
     short.limits.max_source_len = 3;
-    let (loaded, diagnostics) = Definition::decode(1, SMALL, &short).expect("readable");
+    let (loaded, diagnostics) = Definition::decode(STORED_FORMAT, SMALL, &short).expect("readable");
     let found: Vec<_> = diagnostics
         .iter()
         .map(|d| (d.code, d.element_id.as_deref()))
@@ -947,12 +982,16 @@ fn the_text_of_all_expressions_has_a_fixed_limit() {
         max_total_source: 1,
         ..ExprOptions::default()
     };
-    assert!(Definition::decode(1, &json, &small).is_ok());
+    assert!(Definition::decode(STORED_FORMAT, &json, &small).is_ok());
     let last = format!("\"{}\"", "a".repeat(rest));
     let longer = format!("\"{}\"", "a".repeat(rest + 1));
     let text = String::from_utf8(json).expect("text");
     assert_eq!(text.matches(&last).count(), 1);
-    let error = Definition::decode(1, text.replace(&last, &longer).as_bytes(), &options);
+    let error = Definition::decode(
+        STORED_FORMAT,
+        text.replace(&last, &longer).as_bytes(),
+        &options,
+    );
     assert!(matches!(error, Err(DecodeError::TooMuchSource)));
 
     let options = ExprOptions {

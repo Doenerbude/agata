@@ -1,5 +1,5 @@
 //! What a node does for the requests that wait for external tasks: it tells the other
-//! nodes about new tasks, hears of theirs, and looks for those that nobody has announced
+//! nodes about new tasks and jobs, hears of theirs, and looks for those that nobody has announced
 //! (ADR-0066 point 8, ADR-0067 point 6).
 //!
 //! A message can get lost. Then the next look finds the task.
@@ -16,6 +16,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
+use super::jobs::Executor;
 use super::wakes::{News, Topic, Wakes};
 use crate::id::new_id;
 
@@ -53,19 +54,25 @@ struct Message {
     /// The same for all topics.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     all_topics: bool,
+    /// There can be new jobs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    jobs: bool,
 }
 
 /// The tasks of a node that run until this is dropped. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Background {
-    _tasks: Arc<Running>,
+    tasks: Arc<Running>,
 }
 
-struct Running(Vec<AbortHandle>);
+struct Running {
+    tasks: Vec<AbortHandle>,
+    jobs: Executor,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        for task in &self.0 {
+        for task in &self.tasks {
             task.abort();
         }
     }
@@ -79,6 +86,7 @@ impl Background {
         places: Arc<Semaphore>,
         store: StoreConfig,
         poll: Duration,
+        jobs: Executor,
     ) -> Self {
         let node = new_id().simple().to_string();
         let connections = Connections {
@@ -97,8 +105,17 @@ impl Background {
             tokio::spawn(look(wakes.clone(), connections, poll)).abort_handle(),
         ];
         Self {
-            _tasks: Arc::new(Running(tasks.into())),
+            tasks: Arc::new(Running {
+                tasks: tasks.into(),
+                jobs,
+            }),
         }
+    }
+
+    /// Waits until all jobs of this node have ended or are given back, after the
+    /// commands were closed.
+    pub async fn jobs_stopped(&self) {
+        self.tasks.jobs.stopped().await;
     }
 }
 
@@ -150,7 +167,7 @@ fn messages(news: &News, schema: &str, node: &str) -> Vec<String> {
         .chunks(TOPICS_IN_MESSAGE)
         .map(<[_]>::to_vec)
         .collect();
-    if parts.is_empty() && news.all {
+    if parts.is_empty() && (news.all || news.jobs) {
         parts.push(Vec::new());
     }
     let message = |topics| Message {
@@ -158,6 +175,7 @@ fn messages(news: &News, schema: &str, node: &str) -> Vec<String> {
         node: node.to_owned(),
         topics,
         all_topics: news.all,
+        jobs: news.jobs,
     };
     // Never fails: all of it are texts.
     let text = |message| serde_json::to_string(&message).unwrap_or_default();
@@ -177,6 +195,9 @@ fn receive(wakes: &Wakes, text: &str, schema: &str, node: &str) {
     wakes.heard(topics.filter_map(|topic| u64::from_str_radix(topic, 16).ok().map(Topic)));
     if message.all_topics {
         wakes.check_all();
+    }
+    if message.jobs {
+        wakes.heard_of_jobs();
     }
 }
 
@@ -212,7 +233,11 @@ async fn listen_once(
                 Ok(Ok(Some(message))) => receive(wakes, message.payload(), &store.schema, node),
                 Ok(Ok(None)) => break,
                 Ok(Err(error)) => return Err(error.into()),
-                Err(_) => external_task::check_listener(&mut listener, quiet.min(LIMIT)).await?,
+                Err(_) => {
+                    external_task::check_listener(&mut listener, quiet.min(LIMIT)).await?;
+                    // The listener can have connected again without saying so.
+                    wakes.check_all();
+                }
             }
         }
     }
@@ -296,7 +321,11 @@ mod tests {
 
     fn news(count: u64, all: bool) -> News {
         let topics: HashSet<_> = (0..count).map(|n| Topic(u64::MAX - n)).collect();
-        News { topics, all }
+        News {
+            topics,
+            all,
+            jobs: false,
+        }
     }
 
     #[test]
@@ -322,7 +351,7 @@ mod tests {
         let mut ticket = wakes.wait_for(Arc::new(vec!["a".to_owned()]));
         let news = News {
             topics: [Topic::new("a")].into(),
-            all: false,
+            ..News::default()
         };
         let message = messages(&news, "one", "x").remove(0);
         for (text, schema, node) in [
@@ -339,7 +368,7 @@ mod tests {
             () = tokio::task::yield_now() => {}
         }
         // A later version can say more.
-        let newer = message.replacen('{', r#"{"jobs": true, "#, 1);
+        let newer = message.replacen('{', r#"{"timers": true, "#, 1);
         receive(&wakes, &newer, "one", "y");
         assert_eq!(ticket.woken(Instant::now() + LIMIT).await, Woken::Look);
         receive(
@@ -349,6 +378,42 @@ mod tests {
             "y",
         );
         assert!(wakes.next_checks().await.all);
+    }
+
+    /// Whether the executor was woken since the last call.
+    async fn is_woken(wakes: &Wakes) -> bool {
+        tokio::select! {
+            biased;
+            () = wakes.next_jobs() => true,
+            () = std::future::ready(()) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn other_nodes_hear_of_jobs_that_this_one_leaves() {
+        let (wakes, other) = (Wakes::new(), Wakes::new());
+        wakes.jobs_created();
+        assert!(is_woken(&wakes).await);
+        assert!(wakes.take_own_jobs());
+        // These come while it looks, and it does not see them.
+        wakes.jobs_created();
+        assert!(is_woken(&wakes).await, "it looks again");
+        assert!(wakes.take_own_jobs(), "the others may have to hear of them");
+        assert!(!wakes.take_own_jobs());
+        wakes.owe_own_jobs();
+        assert!(wakes.take_own_jobs(), "the look has failed");
+        wakes.tell_of_jobs();
+        let news = wakes.next_news().await;
+        assert!(news.jobs && !news.all);
+        let message = messages(&news, "one", "x").remove(0);
+        receive(&other, &message, "two", "y");
+        assert!(!is_woken(&other).await, "another schema");
+        receive(&other, &message, "one", "y");
+        assert!(is_woken(&other).await);
+        assert!(
+            !other.take_own_jobs(),
+            "it was heard, and is not told again"
+        );
     }
 
     #[tokio::test]

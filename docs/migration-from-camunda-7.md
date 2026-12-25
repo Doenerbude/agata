@@ -180,6 +180,44 @@ If the priority of an external task is an expression that gives `null`, **Camund
 
 *What to do:* nothing. ([ADR-0061](adr/0061-null-in-task-fields.md), [ADR-0062](adr/0062-process-task-priority-and-names.md))
 
+### A failed job pauses before the next attempt
+
+Behind an async boundary, both engines try a job three times if the model does not say anything else. **Camunda 7** does so without a pause between the attempts. **Agata** waits 10 seconds and then a minute. The same applies if the expression of a retry cycle gives `null`.
+
+*Why:* a short problem, such as a restart of another system, must not use up all attempts at once.
+
+*What to do:* nothing, or set `camunda:failedJobRetryTimeCycle`. Cycles such as `R5/PT1H`, lists such as `PT1H,PT2H` and expressions mean the same in both engines. So far, only the model can say something else than the default: the server has no setting for it yet, only the library (`CommandLimits::default_retry_cycle`). ([ADR-0066](adr/0066-job-execution.md), [REST API](api.md#jobs))
+
+Also good to know about jobs:
+
+- **When an expression counts.** Agata evaluates the cycle once, when the job is created. Camunda 7 does so for the number of attempts, but evaluates the pause again after each failure, and after the first one also the number of attempts (*not compared*). If a variable changes in between, Agata keeps the first cycle.
+- **After the last attempt,** the job waits until somebody sets its retries, as in Camunda 7. Agata does not create an incident yet; that comes with milestone M6. Until then, a process instance shows its failed jobs under `waiting`, with `retries: 0` and the error, and the log of the server names the first one of each process and kind of error. A failed job has no due date in Agata.
+- **Setting the retries** makes the job due at once in Agata. In Camunda 7, a failed job has a due date that is one pause ahead, also after its last attempt, and keeps it: with `R1/PT1H`, new retries start the job only after the rest of the hour, unless the request has a `dueDate` (*not compared*).
+- **`camunda:exclusive="false"`** has no effect: Agata runs the jobs of one process instance one after another.
+
+### A mistake in a retry cycle is an error
+
+If `camunda:failedJobRetryTimeCycle` cannot be read, such as `R3/often`, **Camunda 7** ignores it and tries the job three times without a pause. In a list, it notices a mistake only when it gets there: with `PT1M,often`, it pauses for a minute first, and falls back to its default at the second failure (*not compared*). **Agata** refuses to deploy the model if the element has an async boundary. Without one, the cycle has no effect, and the mistake is only a warning. If the cycle is an expression, the process does not go on to the async boundary, and the error names the element.
+
+An expression that reads a variable that does not exist, or any bean, is a mistake, too: Agata has no beans. So is one that gives an empty text (*not compared*). Only `null` stands for the default.
+
+Agata reads two forms: `R<attempts>/<duration>`, and a list of durations with commas. It refuses these, also if Camunda 7 reads them (*not compared*):
+
+| Refused | Write instead |
+|---|---|
+| `R/PT5M`, without a number | the number of attempts, such as `R10/PT5M` |
+| `R0/PT5M` | `R1/PT5M` for a single attempt |
+| a pause under a second, such as `PT0S`, or over 365 days | a pause from 1 second to 365 days; Agata does not change it by itself |
+| more than 10,000 attempts | at most `R10000/…` |
+| more than 1,024 bytes | a shorter cycle |
+| a comma at the end, such as `PT5M,` | `PT5M` |
+| a repetition in a list, such as `PT1M,R3/PT5M` | the pauses alone: `PT1M,PT5M`, which means 3 attempts. Camunda 7 ignores the number of such a repetition when it counts the attempts |
+| a start or end date, such as `R3/2026-01-01T00:00:00Z/PT5M` | `R3/PT5M` |
+
+*Why:* otherwise nobody notices the mistake until a job fails and is not tried again as planned.
+
+*What to do:* correct the cycle; `agata check` finds it if it is no expression. `failedJobRetryTimeCycle` in the older namespace `fox:` (`http://www.camunda.com/fox`) is not read, and is only a warning: write it with `camunda:`. ([ADR-0066](adr/0066-job-execution.md))
+
 ## How the list is checked
 
 `scripts/compare-camunda.sh` runs the same small processes in Camunda 7.24.0 and in Agata, with the same variables and the same work, over their REST APIs. It compares which elements ran and how they ended, the variables, the state of the instance, what users and workers get, and which requests are refused. It fails if there is a difference that this page does not explain, and also if an explained one no longer occurs.

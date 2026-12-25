@@ -96,6 +96,7 @@ impl Run<'_> {
 
     fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<(), Cause> {
         let id = (self.ctx.new_id)();
-        self.wait(idx, id, kind)
+        self.wait(idx, id, kind)?;
+        self.create_job(idx, id)
     }
 }

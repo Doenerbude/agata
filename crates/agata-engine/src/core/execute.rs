@@ -22,6 +22,7 @@ use super::tasks::Field;
 use super::variables::{Direction, MappingError, VariablesSize};
 use crate::Clock;
 use crate::expr::{Condition, Evaluation, ExprError};
+use crate::retry::RetryCycle;
 use crate::variable::{MIN_WRITTEN, Variable, VariableError, VariableValue};
 
 /// What to do with a process instance.
@@ -113,6 +114,9 @@ pub struct CommandLimits {
     /// counted as [`Variable::written`]; 32 MiB by default (ADR-0065). An
     /// instance that is already above it must only not grow.
     pub max_instance_variables: usize,
+    /// For the jobs of elements without a `failedJobRetryTimeCycle`; `PT10S,PT1M` by
+    /// default, which is 3 attempts (ADR-0066).
+    pub default_retry_cycle: RetryCycle,
 }
 
 impl Default for CommandLimits {
@@ -122,6 +126,7 @@ impl Default for CommandLimits {
             max_written: 64 * 1024 * 1024,
             max_waiting: 10_000,
             max_instance_variables: 32 * 1024 * 1024,
+            default_retry_cycle: RetryCycle::default(),
         }
     }
 }

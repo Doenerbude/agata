@@ -37,7 +37,12 @@ use super::{Definition, DefinitionError};
 use crate::expr::{CompiledExpression, ExprOptions};
 
 /// The highest format that this version reads.
-pub const STORED_FORMAT: i16 = 1;
+///
+/// | Format | New |
+/// |---|---|
+/// | 1 | the first one |
+/// | 2 | async boundaries, whose jobs an older node would not create |
+pub const STORED_FORMAT: i16 = 2;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -153,7 +158,7 @@ impl Definition {
         json: &[u8],
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DecodeError> {
-        if !(1..=STORED_FORMAT).contains(&format) {
+        if !is_known(format, STORED_FORMAT) {
             return Err(DecodeError::Format { format });
         }
         let stored = read(json)?;
@@ -167,6 +172,11 @@ impl Definition {
         };
         Ok(Self::load(stored.process, &stored.translations, options)?)
     }
+}
+
+/// Whether a node whose highest format is `highest` reads this one.
+fn is_known(format: i16, highest: i16) -> bool {
+    (1..=highest).contains(&format)
 }
 
 /// What a document holds.
@@ -547,8 +557,8 @@ impl Uses {
             default_flow: _,
             asynchrony:
                 Async {
-                    before: _,
-                    after: _,
+                    before,
+                    after,
                     exclusive: _,
                 },
             retry_time_cycle,
@@ -560,6 +570,8 @@ impl Uses {
         if parent.is_some() {
             return Err("an element in another one");
         }
+        // The document looks the same, but older nodes do not create the jobs.
+        self.format(if *before || *after { 2 } else { 1 });
         self.expressions.extend(retry_time_cycle);
         for IoParam { name: _, value } in inputs.iter().chain(outputs) {
             self.mapping(value);
@@ -666,6 +678,43 @@ impl Uses {
                     self.mapping(value);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agata_model::{ParseOptions, parse_bpmn};
+
+    use super::{Definition, STORED_FORMAT, is_known};
+    use crate::expr::ExprOptions;
+
+    /// The format of a process with a task that has these attributes.
+    fn format(attributes: &str) -> i16 {
+        let xml = format!(
+            r#"<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
+            <process id="P" isExecutable="true"><startEvent id="S"/><task id="A" {attributes}/>
+            <sequenceFlow id="f" sourceRef="S" targetRef="A"/></process></definitions>"#
+        );
+        let parsed = parse_bpmn(xml.as_bytes(), &ParseOptions::default()).expect("valid");
+        let process = parsed.processes.into_iter().next().expect("a process");
+        let (definition, _) = Definition::new(process, &ExprOptions::default()).expect("valid");
+        definition.encode().expect("it can be stored").format
+    }
+
+    /// The nodes before #116 know only format 1.
+    #[test]
+    fn a_node_that_creates_no_jobs_refuses_only_async_boundaries() {
+        for boundary in ["asyncBefore", "asyncAfter", "async"] {
+            let format = format(&format!(r#"camunda:{boundary}="true""#));
+            assert!(!is_known(format, 1), "{boundary}");
+            assert!(is_known(format, STORED_FORMAT));
+        }
+        for other in [
+            "",
+            r#"camunda:exclusive="false" camunda:asyncBefore="false""#,
+        ] {
+            assert!(is_known(format(other), 1), "{other}");
         }
     }
 }

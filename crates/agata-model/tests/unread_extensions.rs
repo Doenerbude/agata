@@ -125,6 +125,26 @@ fn extensions_of_activiti_are_reported() {
     assert!(parsed.warnings[0].message.contains("activiti"));
 }
 
+/// The one element of this older namespace that Camunda 7 reads.
+#[test]
+fn the_retry_cycle_of_fox_is_reported() {
+    let xml = definitions(&format!(
+        r#"<bpmn:process id="P" isExecutable="true" xmlns:fox="http://www.camunda.com/fox">{START}
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>
+<bpmn:userTask id="T" camunda:asyncBefore="true"><bpmn:extensionElements>
+<fox:failedJobRetryTimeCycle>R3/PT5M</fox:failedJobRetryTimeCycle>
+<fox:other/></bpmn:extensionElements></bpmn:userTask></bpmn:process>"#
+    ));
+    assert_eq!(
+        warnings(&xml),
+        [warning(Code::IgnoredExtension, "T", 6)],
+        "Camunda 7 does not read other elements either"
+    );
+    let parsed = parse(&xml).expect("valid");
+    let message = &parsed.warnings[0].message;
+    assert!(message.contains("fox:") && message.contains("camunda:"));
+}
+
 #[test]
 fn a_process_outside_of_the_namespace_of_bpmn_is_reported() {
     let valid = format!(r#"<bpmn:process id="P" isExecutable="true">{START}</bpmn:process>"#);

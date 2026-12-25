@@ -12,7 +12,7 @@ use agata_engine::core::MAX_STORED_SOURCE;
 use agata_engine::runtime::{
     DeployError, Deployed, DeploymentOptions, Deployments, FileDiagnostics, NewDeployment,
 };
-use agata_model::{Code, Diagnostic, Severity};
+use agata_model::{Code, Severity};
 use models::{body, deployment, document, file, large, simple};
 use sqlx::postgres::PgPoolOptions;
 
@@ -146,36 +146,54 @@ async fn one_key_in_two_files_is_an_error() {
     assert!(message.contains("'a.bpmn' at line 2"), "{message}");
 }
 
-/// The core knows async boundaries, but nothing runs their jobs yet.
 #[tokio::test]
 async fn what_cannot_run_yet_is_refused() {
     let nodes = r#"<bpmn:startEvent id="S"/>
 <bpmn:businessRuleTask id="D" camunda:decisionRef="d"/>
-<bpmn:task id="B" camunda:asyncBefore="true"/>
-<bpmn:task id="A" camunda:asyncAfter="true"/>
-<bpmn:task id="Old" camunda:async="true"/>
 <bpmn:inclusiveGateway id="G"/>"#;
     let runs = nodes.replace("<bpmn:inclusiveGateway id=\"G\"/>", "");
     let refused = |body: &str| deployment(vec![file("f", document(&[("P", body)]))]);
-    let files = rejected(deploy(refused(&runs)).await);
     let code = Code::UnsupportedElement;
-    assert_eq!(
-        errors(&files),
-        [
-            ("f", code, Some("D"), Some(3)),
-            ("f", code, Some("B"), Some(4)),
-            ("f", code, Some("A"), Some(5)),
-            ("f", code, Some("Old"), Some(6)),
-        ]
-    );
-    let files = rejected(deploy(refused(nodes)).await);
-    assert_eq!(errors(&files), [("f", code, Some("G"), Some(7))]);
     let files = rejected(deploy(refused(&runs)).await);
-    let is_old =
-        |d: &&Diagnostic| d.element_id.as_deref() == Some("Old") && d.severity == Severity::Error;
-    let old = files[0].diagnostics.iter().find(is_old);
-    let old = &old.expect("an error").message;
-    assert!(old.contains("'async'") && old.contains("jobs"), "{old}");
+    assert_eq!(errors(&files), [("f", code, Some("D"), Some(3))]);
+    let files = rejected(deploy(refused(nodes)).await);
+    assert_eq!(errors(&files), [("f", code, Some("G"), Some(4))]);
+}
+
+/// Also at the start event, and by the older name (ENG-10).
+#[tokio::test]
+async fn async_boundaries_can_be_deployed() {
+    let body = r#"<bpmn:startEvent id="S" camunda:asyncBefore="true"/>
+<bpmn:task id="B" camunda:asyncBefore="true"/>
+<bpmn:task id="A" camunda:asyncAfter="true"/>
+<bpmn:task id="Old" camunda:async="true"/>"#;
+    let files = vec![file("f", document(&[("P", body)]))];
+    assert_accepted(&deploy(deployment(files)).await);
+}
+
+/// JOB-5. Without an async boundary, there is no job that needs the cycle.
+#[tokio::test]
+async fn a_literal_retry_cycle_with_a_mistake_is_found_at_the_deployment() {
+    let with = |attributes: &str, cycle: &str| {
+        let body = format!(
+            r#"<bpmn:startEvent id="S"/>
+<bpmn:task id="T" {attributes}><bpmn:extensionElements><camunda:failedJobRetryTimeCycle>{cycle}</camunda:failedJobRetryTimeCycle></bpmn:extensionElements></bpmn:task>"#
+        );
+        deployment(vec![file("f", document(&[("P", &body)]))])
+    };
+    let before = r#"camunda:asyncBefore="true""#;
+    let after = r#"camunda:asyncAfter="true""#;
+    for cycle in ["R3/PT5M", " PT1M, PT10M ", "${cycle}", "= cycle"] {
+        assert_accepted(&deploy(with(before, cycle)).await);
+    }
+    for cycle in ["R/PT5M", "R0/PT5M", "PT0S", "5 minutes", "R3"] {
+        for attributes in [before, after] {
+            let files = rejected(deploy(with(attributes, cycle)).await);
+            let expected = ("f", Code::InvalidAttribute, Some("T"), Some(3));
+            assert_eq!(errors(&files), [expected], "{cycle}");
+        }
+        assert_accepted(&deploy(with("", cycle)).await);
+    }
 }
 
 #[tokio::test]
@@ -249,7 +267,7 @@ async fn no_executable_process_is_an_error_behind_many_warnings() {
 #[tokio::test]
 async fn the_diagnostics_of_a_deployment_are_capped() {
     let tasks: String = (0..150)
-        .map(|n| format!(r#"<bpmn:task id="A{n}" camunda:asyncBefore="true"/>"#))
+        .map(|n| format!(r#"<bpmn:businessRuleTask id="A{n}" camunda:decisionRef="d"/>"#))
         .collect();
     let bad = |key: &str| {
         let body = format!(r#"<bpmn:startEvent id="S"/>{tasks}"#);

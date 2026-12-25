@@ -51,7 +51,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
-| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(M1a: model; M3: wait states in the engine core, in memory)* | M |
+| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(done in M4 for all elements that the engine executes)* | M |
 | ENG-11 | Compensation and cancel semantics | C |
 | ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2: FEEL and the translation of JUEL)* | M (FEEL), S (JS), C (WASM) |
 | ENG-21 | Camunda JUEL compatibility: translate the common JUEL patterns (`${var}`, comparisons, boolean logic, method-free expressions) to FEEL at deploy time, warn on the rest | S |
@@ -85,13 +85,13 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.5 Jobs, timers & scheduler
 | ID | Req | Prio |
 |---|---|---|
-| JOB-1 | Persistent job table: timers, async continuations, event handling | M |
-| JOB-2 | Acquire jobs with `FOR UPDATE SKIP LOCKED`. Wake up with `LISTEN/NOTIFY` instead of pure polling | M |
-| JOB-3 | Lock jobs with a lease (owner and expiry) and recover them automatically when a node fails | M |
-| JOB-4 | Run jobs exclusively per process instance, so no concurrent mutation of one instance happens | M |
-| JOB-5 | Retries with configurable backoff (per element and global). Create an incident when retries run out | M |
+| JOB-1 | Persistent job table: timers, async continuations, event handling *(M4: async continuations)* | M |
+| JOB-2 | Acquire jobs with `FOR UPDATE SKIP LOCKED`. Wake up with `LISTEN/NOTIFY` instead of pure polling *(done in M4)* | M |
+| JOB-3 | Lock jobs with a lease (owner and expiry) and recover them automatically when a node fails *(done in M4)* | M |
+| JOB-4 | Run jobs exclusively per process instance, so no concurrent mutation of one instance happens *(done in M4)* | M |
+| JOB-5 | Retries with configurable backoff (per element and global). Create an incident when retries run out *(M4: retries; incidents: M6)* | M |
 | JOB-6 | Job priorities and due-date ordering | S |
-| JOB-7 | Configurable concurrency (Tokio-based worker pool), backpressure and rate limits | M |
+| JOB-7 | Configurable concurrency (Tokio-based worker pool), backpressure and rate limits *(M4: concurrency and backpressure)* | M |
 
 ### 3.6 External tasks (primary integration model)
 | ID | Req | Prio |

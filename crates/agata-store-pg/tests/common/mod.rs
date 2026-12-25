@@ -10,10 +10,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
 use std::str::FromStr;
 use std::task::Poll;
+use std::time::Duration;
 
-use agata_store_pg::StoreConfig;
+use agata_store_pg::external_task::limit_statements;
+use agata_store_pg::{Pool, StoreConfig, begin};
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -228,4 +230,134 @@ pub async fn schema_exists(connection: &mut PgConnection, schema: &str) -> bool 
         .fetch_one(connection)
         .await
         .expect("a look at the schemas")
+}
+
+/// A statement with the types of its parameters, and with values for them.
+pub struct Prepared<'a> {
+    pub types: &'a str,
+    pub statement: &'a str,
+    pub values: String,
+}
+
+/// What a statement has done.
+pub struct Done {
+    pub plan: String,
+    pub buffers: f64,
+    /// Rows that it has got from an index, in all loops, and rows that it has thrown away.
+    pub rows: f64,
+}
+
+impl Done {
+    fn of(plan: &[String]) -> Self {
+        let after = |line: &str, label: &str| -> Option<f64> {
+            let (_, rest) = line.rsplit_once(label)?;
+            let end = rest.find([' ', ',', ')']).unwrap_or(rest.len());
+            Some(rest[..end].parse().expect("a number"))
+        };
+        // The first line is about the whole statement.
+        let all = plan.iter().find(|line| line.contains("Buffers: shared"));
+        let all = all.expect("a number of buffers");
+        let buffers = ["hit=", "read="].iter().filter_map(|label| {
+            let shared = all.split(", ").next()?;
+            after(shared, label)
+        });
+        let buffers = buffers.sum();
+        let mut rows = 0.0;
+        let mut loops = 1.0;
+        for line in plan {
+            if let Some(count) = after(line, "loops=") {
+                loops = count;
+                if line.contains("Index") && line.contains("Scan") {
+                    rows += loops * after(line, "rows=").expect("rows");
+                }
+            } else if line.contains("Rows Removed by") {
+                rows += loops * after(line, ": ").expect("a number");
+            }
+        }
+        Self {
+            plan: plan.join("\n"),
+            buffers,
+            rows,
+        }
+    }
+}
+
+/// What each statement does on a connection that has made its plans when the `tables` had
+/// only what `small` adds, and before `large` has filled them. Nothing in the tables tells
+/// the server to make new plans.
+///
+/// But each schema that another test creates or drops makes all sessions of the database
+/// forget their plans. A new plan has other costs. Then it starts again.
+pub async fn with_old_plans(
+    pool: &Pool,
+    statements: &[Prepared<'_>],
+    tables: &[&str],
+    small: &str,
+    large: &str,
+) -> Vec<Done> {
+    for _ in 0..50 {
+        for table in tables {
+            let empty = format!("ALTER TABLE {table} SET (autovacuum_enabled = off)");
+            sql(pool, &empty).await;
+            sql(pool, &format!("TRUNCATE {table} CASCADE")).await;
+        }
+        sql(pool, small).await;
+        for table in tables {
+            sql(pool, &format!("VACUUM ANALYZE {table}")).await;
+        }
+        // It has no plans yet.
+        let mut connection = pool.acquire().await.expect("a connection");
+        let mut old = Vec::new();
+        for (n, prepared) in statements.iter().enumerate() {
+            let Prepared {
+                types,
+                statement,
+                values,
+            } = prepared;
+            let explain =
+                format!("PREPARE s{n} ({types}) AS {statement}; EXPLAIN EXECUTE s{n} ({values})");
+            old.push(explained(&mut connection, &explain).await);
+        }
+        sql(pool, large).await;
+        let mut found = Vec::new();
+        for (n, prepared) in statements.iter().enumerate() {
+            let values = &prepared.values;
+            let explain = format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) EXECUTE s{n} ({values})");
+            let plan = explained(&mut connection, &explain).await;
+            let cost = |plan: &[String]| {
+                let (_, cost) = plan[0].split_once("(cost=").expect("costs");
+                cost.split_once(')').expect("an end").0.to_owned()
+            };
+            if cost(&plan) == cost(&old[n]) {
+                found.push(Done::of(&plan));
+            }
+        }
+        connection.close().await.expect("closed");
+        if found.len() == statements.len() {
+            return found;
+        }
+    }
+    panic!("the server has made new plans again and again");
+}
+
+async fn sql(pool: &Pool, statement: &str) {
+    pool.execute(AssertSqlSafe(statement.to_owned()))
+        .await
+        .expect("SQL");
+}
+
+/// The lines of a plan, in a transaction as those of the engine, which is rolled back.
+async fn explained(connection: &mut PgConnection, explain: &str) -> Vec<String> {
+    let mut transaction = begin(connection).await.expect("a transaction");
+    limit_statements(&mut transaction, Duration::from_secs(60))
+        .await
+        .expect("limited");
+    let explain = format!("SET LOCAL plan_cache_mode = force_generic_plan; {explain}");
+    let rows = sqlx::raw_sql(AssertSqlSafe(explain))
+        .fetch_all(&mut *transaction)
+        .await
+        .expect("a plan");
+    transaction.rollback().await.expect("rolled back");
+    let lines = rows.iter().filter_map(|row| row.try_get(0).ok());
+    lines.collect()
 }
