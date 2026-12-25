@@ -51,8 +51,12 @@ pub const LEASE_LOST: &str = "lease-lost";
 /// It reads two windows of due jobs, the oldest ones and those behind the cursor, takes
 /// the oldest one of each instance, and goes through the definitions in turns. The jobs
 /// that the node runs already count as turns of their definitions. What others are
-/// acquiring is skipped. The second check of each job is in `coalesce`, so that no index
-/// of due jobs can serve it: otherwise a plan can compare all of them with the list.
+/// acquiring is skipped.
+///
+/// A connection can keep a plan from when the table was empty. So the statement leaves
+/// only one way to read: it looks up each job of the list by its ID (`LATERAL`, `ANY`),
+/// and never compares the list with a table. A condition in `coalesce` keeps out indexes
+/// that would fit to it, but not to the rest.
 #[doc(hidden)]
 pub const ACQUIRE: &str = concat!(
     "WITH oldest AS MATERIALIZED (
@@ -87,15 +91,17 @@ pub const ACQUIRE: &str = concat!(
          LEFT JOIN unnest($9::uuid[], $10::bigint[]) AS n (definition_id, jobs)
              ON n.definition_id = r.definition_id
      ), free AS MATERIALIZED (
-         SELECT j.id FROM ordered o JOIN job j ON j.id = o.id
-         WHERE coalesce(j.due_at <= now() AND j.lost_leases = 0 AND j.lock_expires_at IS NULL
-             AND NOT j.suspended AND j.retries > 0, false)
-         ORDER BY o.turn, o.due_at, o.id LIMIT $3
-         FOR UPDATE OF j SKIP LOCKED
+         SELECT j.id FROM (SELECT id FROM ordered ORDER BY turn, due_at, id) o
+         CROSS JOIN LATERAL (
+             SELECT id FROM job
+             WHERE id = o.id AND coalesce(due_at <= now() AND lost_leases = 0
+                 AND lock_expires_at IS NULL AND NOT suspended AND retries > 0, false)
+             LIMIT 1 FOR UPDATE SKIP LOCKED
+         ) j LIMIT $3
      ), acquired AS (
          UPDATE job j SET lock_owner = $1,
              lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-         FROM free WHERE j.id = free.id
+         WHERE j.id = ANY(ARRAY(SELECT id FROM free))
          RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy
      ), last AS (
          SELECT due_at, id FROM further ORDER BY due_at DESC, id DESC LIMIT 1
@@ -105,7 +111,7 @@ pub const ACQUIRE: &str = concat!(
             (SELECT count(*) FROM ordered) AS runnable,
             EXISTS (SELECT FROM job WHERE due_at <= now() AND lost_leases > 0
                 AND kind = ANY($4) AND compiled_format <= $5
-                AND process_instance_id IS NOT NULL AND ",
+                AND coalesce(process_instance_id IS NOT NULL, false) AND ",
     waiting!(),
     "    ) AS suspects,
             (SELECT (extract(epoch FROM least(
@@ -260,13 +266,13 @@ pub const ACQUIRE_SUSPECT: &str = concat!(
     "WITH suspect AS MATERIALIZED (
          SELECT id FROM job
          WHERE due_at <= now() AND lost_leases > 0 AND kind = ANY($3) AND compiled_format <= $4
-             AND process_instance_id IS NOT NULL AND ",
+             AND coalesce(process_instance_id IS NOT NULL, false) AND ",
     waiting!(),
     "    ORDER BY due_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
      )
      UPDATE job j SET lock_owner = $1,
          lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-     FROM suspect s WHERE j.id = s.id
+     WHERE j.id = (SELECT id FROM suspect)
      RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy"
 );
 
@@ -314,7 +320,7 @@ pub const RECLAIM: &str = concat!(
          last_error = CASE WHEN j.lost_leases + 1 >= ",
     most_lost!(),
     " THEN $4 ELSE j.last_error END
-     FROM expired e WHERE j.id = e.id
+     WHERE j.id = ANY(ARRAY(SELECT id FROM expired))
      RETURNING j.id, j.definition_id, j.retries = 0 AS stopped"
 );
 
@@ -351,8 +357,8 @@ pub const RELEASE: &str = "WITH unused AS MATERIALIZED (
          SELECT id FROM job WHERE lock_expires_at IS NOT NULL AND lock_owner = ANY($1)
          FOR UPDATE SKIP LOCKED
      )
-     UPDATE job j SET lock_owner = NULL, lock_expires_at = NULL
-     FROM unused u WHERE j.id = u.id";
+     UPDATE job SET lock_owner = NULL, lock_expires_at = NULL
+     WHERE id = ANY(ARRAY(SELECT id FROM unused))";
 
 /// Ends the leases with these tokens, whose jobs have never started: the node has not
 /// heard that it got them. They count as if they had never been. Returns how many there
@@ -526,6 +532,18 @@ pub enum SetRetries {
     Busy,
 }
 
+/// The statement of [`set_retries`]; public only for tests of its plan.
+#[doc(hidden)]
+pub const SET_RETRIES: &str = "WITH free AS MATERIALIZED (
+         SELECT id FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED
+     ), changed AS (
+         UPDATE job SET retries = $2, due_at = least(due_at, now()), lost_leases = 0,
+             unusable_since = NULL, put_backs = 0
+         WHERE id = (SELECT id FROM free) RETURNING process_instance_id
+     )
+     SELECT EXISTS (SELECT FROM job WHERE id = $1), EXISTS (SELECT FROM changed),
+            (SELECT process_instance_id FROM changed)";
+
 /// Gives a job so many attempts, and makes it due now. It is like a new job then, but
 /// keeps its last error. A lease goes on.
 pub async fn set_retries(
@@ -533,21 +551,11 @@ pub async fn set_retries(
     job: Uuid,
     retries: i32,
 ) -> Result<SetRetries, sqlx::Error> {
-    let (exists, is_done, instance): (bool, bool, Option<Uuid>) = sqlx::query_as(
-        "WITH free AS MATERIALIZED (
-             SELECT id FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED
-         ), changed AS (
-             UPDATE job j SET retries = $2, due_at = least(due_at, now()), lost_leases = 0,
-                 unusable_since = NULL, put_backs = 0
-             FROM free WHERE j.id = free.id RETURNING j.process_instance_id
-         )
-         SELECT EXISTS (SELECT FROM job WHERE id = $1), EXISTS (SELECT FROM changed),
-                (SELECT process_instance_id FROM changed)",
-    )
-    .bind(job)
-    .bind(retries)
-    .fetch_one(connection)
-    .await?;
+    let (exists, is_done, instance): (bool, bool, Option<Uuid>) = sqlx::query_as(SET_RETRIES)
+        .bind(job)
+        .bind(retries)
+        .fetch_one(connection)
+        .await?;
     Ok(match (is_done, exists) {
         (true, _) => SetRetries::Done(instance),
         (false, true) => SetRetries::Busy,

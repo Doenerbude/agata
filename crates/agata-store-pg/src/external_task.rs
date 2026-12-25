@@ -330,8 +330,9 @@ pub async fn values(
 
 /// The statement of [`lock`]; public only for tests of its plan.
 #[doc(hidden)]
-pub const LOCK: &str = "UPDATE external_task t SET worker_id = $1, lock_expires_at = n.expires_at
-     FROM unnest($2::uuid[], $3::timestamptz[]) AS n (id, expires_at) WHERE t.id = n.id";
+pub const LOCK: &str = "UPDATE external_task SET worker_id = $1,
+         lock_expires_at = ($3::timestamptz[])[array_position($2::uuid[], id)]
+     WHERE id = ANY($2)";
 
 /// Gives tasks that [`choose`] has returned in this transaction to a worker, each until
 /// its time. Returns how many there were.
@@ -413,7 +414,8 @@ pub struct ChangedTask {
 
 /// Changes the row of one task if it is `$needed` and the worker `$holds` the lock, in
 /// one statement that does not wait for the row. A lock that has ended is `$valid` for a
-/// failure, but not if it should end later.
+/// failure, but not if it should end later. A plan from when the table was empty also
+/// finds the row by its ID: there is nothing that it could compare all rows with.
 macro_rules! change_statement {
     ($needed:literal, $holds:literal, $valid:literal, $set:literal) => {
         concat!(
@@ -432,7 +434,7 @@ macro_rules! change_statement {
              ), changed AS (
                  UPDATE external_task t SET ",
             $set,
-            " FROM task WHERE t.id = task.id AND task.holds AND task.valid
+            " WHERE t.id = (SELECT id FROM task WHERE holds AND valid)
                  RETURNING t.process_instance_id, t.topic, t.lock_expires_at, t.retries
              ), result AS (
                  SELECT * FROM changed UNION ALL
