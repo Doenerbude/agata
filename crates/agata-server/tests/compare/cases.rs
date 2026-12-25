@@ -35,6 +35,9 @@ pub enum Step {
     Done(&'static str, &'static str, Vars, Vars),
     /// A worker reports a failure and leaves so many retries.
     Failed(&'static str, &'static str, u32),
+    /// The failed job of this element gets as many attempts as it has left, and is due
+    /// now. So it fails once more.
+    Again(&'static str),
     Cancel,
     /// The same, but the output parameters of the tasks that wait do not count.
     CancelWithoutOutputs,
@@ -223,6 +226,7 @@ pub fn all() -> Vec<Case> {
     cases.extend(variables());
     cases.extend(java());
     cases.extend(async_boundaries());
+    cases.extend(failing_boundaries());
     cases.extend(failing_jobs());
     cases
 }
@@ -1166,6 +1170,60 @@ fn async_boundaries() -> Vec<Case> {
     ]
 }
 
+/// Where the boundary is: what fails behind it does not undo what is in front of it. The
+/// gateway `X` fails in both engines. A condition directly behind `asyncAfter` would
+/// not do: both engines evaluate it in front of the boundary.
+fn failing_boundaries() -> Vec<Case> {
+    const HOUR: &str = "<camunda:failedJobRetryTimeCycle>PT1H</camunda:failedJobRetryTimeCycle>";
+    const BEFORE: &str = r#"camunda:asyncBefore="true""#;
+    const AFTER: &str = r#"camunda:asyncAfter="true""#;
+    let hour = extension(HOUR);
+    let fails = |attributes: &str| {
+        [
+            format!(r#"<bpmn:exclusiveGateway id="X" {attributes}>{hour}</bpmn:exclusiveGateway>"#),
+            ends("E F"),
+            when("X>E", "${missing > 1}"),
+            when("X>F", "${missing < 1}"),
+        ]
+        .concat()
+    };
+    let paths = |join: String, fails: String, flows| {
+        let nodes = [parallel("Fork"), task("A"), task("B"), join, fails];
+        model(&nodes, flows)
+    };
+    let join = |attributes: &str| {
+        let join = format!(
+            r#"<bpmn:parallelGateway id="Join" {attributes}>{hour}</bpmn:parallelGateway>"#
+        );
+        let flows = "S>Fork Fork>A Fork>B A>Join B>Join Join>X";
+        paths(join, fails(""), flows)
+    };
+    let start = model(&[fails("")], "S>X").replacen(
+        r#"<bpmn:startEvent id="S"/>"#,
+        &format!(r#"<bpmn:startEvent id="S" {BEFORE}>{hour}</bpmn:startEvent>"#),
+        1,
+    );
+    vec![
+        case(
+            "job-after",
+            model(&[user_with("U", AFTER, &hour), fails("")], "S>U U>X"),
+            &[],
+            vec![Step::User("U", &[("x", In::Int(1))])],
+        ),
+        case("job-before-start", start, &[], vec![]),
+        // The path that comes first waits in the join, and the job of the second one fails.
+        case("job-before-join", join(BEFORE), &[], vec![]),
+        case("job-after-join", join(AFTER), &[], vec![]),
+        // Two jobs of one element.
+        case(
+            "job-twice",
+            paths(String::new(), fails(BEFORE), "S>Fork Fork>A Fork>B A>X B>X"),
+            &[],
+            vec![],
+        ),
+    ]
+}
+
 /// The job of `A` fails: the condition behind it cannot be used in either engine.
 fn failing_jobs() -> Vec<Case> {
     let failing = |name, cycle: &str, vars, steps| {
@@ -1182,6 +1240,9 @@ fn failing_jobs() -> Vec<Case> {
     vec![
         failing("job-cycle", "R5/PT1H", &[], vec![]),
         failing("job-cycle-list", "PT1H,PT2H", &[], vec![]),
+        failing("job-cycle-second", "PT1H,PT2H", &[], vec![Step::Again("A")]),
+        failing("job-cycle-one-pause", "PT1H", &[], vec![]),
+        failing("job-cycle-missing", "${cycle}", &[], vec![]),
         failing("job-cycle-once", "R1/PT1H", &[], vec![]),
         failing(
             "job-cycle-expression",
