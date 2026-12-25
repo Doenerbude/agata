@@ -15,7 +15,7 @@ mod result;
 use std::collections::{BTreeMap, BTreeSet};
 
 use engines::{Camunda, run_all};
-use expected::EXPECTED;
+use expected::{EXPECTED, MEANT, PINS};
 use result::*;
 
 const GUIDE: &str = include_str!("../../../docs/migration-from-camunda-7.md");
@@ -29,48 +29,75 @@ async fn camunda_and_agata() {
         .expect("AGATA_COMPARE_CAMUNDA has the address of Camunda 7, such as 127.0.0.1:8080");
     let camunda = Camunda::connect(address.parse().expect("an address")).await;
     let cases = cases::all();
-    let mut notes = String::new();
-    let left = run_all(&camunda, &cases, &mut notes).await;
-    println!("Errors in Camunda 7:\n{notes}");
+    let (left, refusals) = run_all(&camunda, &cases).await;
+    show("Camunda 7", &left, &refusals);
+    let mut found = unmeant(Engine::Camunda, &refusals, MEANT);
+    found.extend(loose(Engine::Camunda, &left, PINS));
     common::with_server(async |test| {
-        let mut notes = String::new();
-        let right = run_all(&test, &cases, &mut notes).await;
-        println!("Errors in Agata:\n{notes}");
-        let problems = problems(&left, &right, EXPECTED);
-        for problem in &problems {
+        let (right, refusals) = run_all(&test, &cases).await;
+        show("Agata", &right, &refusals);
+        found.extend(unmeant(Engine::Agata, &refusals, MEANT));
+        found.extend(loose(Engine::Agata, &right, PINS));
+        found.extend(problems(&left, &right, EXPECTED));
+        for problem in &found {
             println!("{problem}");
         }
         println!(
-            "{} cases, {} expected differences, {} problems",
+            "{} cases, {} expected differences, {} meant failures, {} pins, {} problems",
             cases.len(),
             EXPECTED.len(),
-            problems.len()
+            MEANT.len(),
+            PINS.len(),
+            found.len()
         );
-        assert!(problems.is_empty(), "the engines differ, see above");
+        assert!(found.is_empty(), "see above");
     })
     .await;
 }
 
-/// Agata's half of the comparison: every case runs, and Agata does what the list
-/// of expected differences says. Shows all results.
-#[tokio::test]
-#[ignore = "needs PostgreSQL: AGATA_TEST_DATABASE_URL"]
-async fn agata_alone() {
-    common::with_server(async |test| {
-        let mut notes = String::new();
-        let cases = cases::all();
-        let results = run_all(&test, &cases, &mut notes).await;
-        for (case, results) in &results {
+/// Prints the errors of an engine, and all results if `AGATA_COMPARE_SHOW` is set.
+fn show(engine: &str, all: &BTreeMap<&str, Results>, refusals: &Refusals) {
+    if std::env::var_os("AGATA_COMPARE_SHOW").is_some() {
+        println!("Results in {engine}:");
+        for (case, results) in all {
             println!("{case}");
             for (field, value) in results {
                 println!("  {field}: {value}");
             }
         }
-        println!("Errors:\n{notes}{} cases", cases.len());
+    }
+    println!("Errors in {engine}:");
+    for ((case, field), refusal) in refusals {
+        println!("  {case}: {field}: {} {}", refusal.message, refusal.cause);
+    }
+    println!();
+}
+
+/// Agata's half of the comparison: every case runs, and Agata does what the lists
+/// say. `AGATA_COMPARE_SHOW=1` shows all results.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: AGATA_TEST_DATABASE_URL"]
+async fn agata_alone() {
+    common::with_server(async |test| {
+        let cases = cases::all();
+        let (results, refusals) = run_all(&test, &cases).await;
+        show("Agata", &results, &refusals);
+        let mut found = unmeant(Engine::Agata, &refusals, MEANT);
+        found.extend(loose(Engine::Agata, &results, PINS));
         for e in EXPECTED {
             let value = results[e.case].get(e.field).map_or(NOTHING, |value| value);
-            assert_eq!(value, e.agata, "{}: {}", e.case, e.field);
+            if value != e.agata {
+                found.push(format!(
+                    "{}: {}: Agata has {value:?}, but the list says {:?}",
+                    e.case, e.field, e.agata
+                ));
+            }
         }
+        for problem in &found {
+            println!("{problem}");
+        }
+        println!("{} cases, {} problems", cases.len(), found.len());
+        assert!(found.is_empty(), "see above");
     })
     .await;
 }
@@ -207,6 +234,13 @@ fn numbers_have_one_form() {
 }
 
 #[test]
+fn a_blank_name_is_not_the_same_as_no_name() {
+    assert_eq!(sorted(vec![]), "");
+    assert_eq!(sorted(vec![String::new()]), "\"\"");
+    assert_eq!(sorted(vec!["b".into(), "a".into()]), "a, b");
+}
+
+#[test]
 fn moments_have_one_form() {
     for text in [
         "2026-12-24T10:00:00Z",
@@ -215,5 +249,136 @@ fn moments_have_one_form() {
         "2026-12-24T11:00:00+01:00",
     ] {
         assert_eq!(moment(text), "2026-12-24T10:00:00Z", "{text}");
+    }
+}
+
+#[test]
+fn a_due_date_to_come_counts_in_days() {
+    let now = "2026-12-24T10:00:00Z".parse().expect("a moment");
+    assert_eq!(due("2026-12-24T10:00:00Z", now), "2026-12-24T10:00:00Z");
+    // With a change to or from summer time, or a slow engine in between.
+    for text in ["2026-12-27T09:00:00Z", "2026-12-27T11:00:00.000+0000"] {
+        assert_eq!(due(text, now), "in 3 days", "{text}");
+    }
+}
+
+fn refusals(kind: &'static str, cause: &str) -> Refusals {
+    let refusal = Refusal {
+        kind,
+        cause: cause.to_owned(),
+        message: "why".to_owned(),
+    };
+    Refusals::from([(("c", "start".to_owned()), refusal)])
+}
+
+const fn meant(by: By) -> Meant {
+    Meant {
+        case: "c",
+        field: "start",
+        kind: "refused",
+        by,
+    }
+}
+
+#[test]
+fn a_failure_that_nobody_means_is_a_problem_also_if_both_engines_share_it() {
+    let both = case(&[("start", "refused")]);
+    assert_eq!(problems(&both, &both, &[]), [""; 0]);
+    for engine in [Engine::Camunda, Engine::Agata] {
+        assert_eq!(unmeant(engine, &refusals("refused", ""), &[]).len(), 1);
+    }
+}
+
+#[test]
+fn a_meant_failure_is_no_problem() {
+    let both = [meant(By::Both("condition G"))];
+    let agata = refusals("refused", "condition G");
+    assert_eq!(unmeant(Engine::Agata, &agata, &both), [""; 0]);
+    let camunda = refusals("refused", "");
+    assert_eq!(unmeant(Engine::Camunda, &camunda, &both), [""; 0]);
+}
+
+#[test]
+fn a_meant_failure_with_another_kind_or_cause_is_a_problem() {
+    let both = [meant(By::Both("condition G"))];
+    // The other failure is not meant, and the meant one is missing.
+    for other in [
+        refusals("refused", "task-field G"),
+        refusals("not locked", "condition G"),
+    ] {
+        assert_eq!(unmeant(Engine::Agata, &other, &both).len(), 2);
+    }
+}
+
+#[test]
+fn a_meant_failure_that_does_not_occur_is_a_problem() {
+    let none = Refusals::new();
+    let count = |engine, by| unmeant(engine, &none, &[meant(by)]).len();
+    assert_eq!(count(Engine::Camunda, By::Both("x")), 1);
+    assert_eq!(count(Engine::Agata, By::Both("x")), 1);
+    assert_eq!(count(Engine::Camunda, By::Camunda), 1);
+    assert_eq!(count(Engine::Agata, By::Camunda), 0);
+    assert_eq!(count(Engine::Camunda, By::Agata("x")), 0);
+    assert_eq!(count(Engine::Agata, By::Agata("x")), 1);
+}
+
+#[test]
+fn a_failure_that_only_the_other_engine_means_is_a_problem() {
+    let camunda = refusals("refused", "");
+    let found = unmeant(Engine::Camunda, &camunda, &[meant(By::Agata("x"))]);
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn a_pin_has_to_hold() {
+    let pin = |engine, field, value| Pin {
+        case: "c",
+        engine,
+        field,
+        value,
+    };
+    let results = case(&[("state", "active")]);
+    let found = |pin| loose(Engine::Agata, &results, &[pin]).len();
+    assert_eq!(found(pin(Engine::Agata, "state", "active")), 0);
+    assert_eq!(found(pin(Engine::Agata, "state", "completed")), 1);
+    assert_eq!(found(pin(Engine::Agata, "element E", NOTHING)), 1);
+    assert_eq!(found(pin(Engine::Camunda, "state", "completed")), 0);
+}
+
+/// Otherwise the guide could say anything about the engine that goes on.
+#[test]
+fn every_start_that_only_one_engine_refuses_has_a_pin() {
+    for e in EXPECTED {
+        if !["deploy", "start"].contains(&e.field) {
+            continue;
+        }
+        let goes_on = if e.agata == "ok" {
+            Engine::Agata
+        } else {
+            Engine::Camunda
+        };
+        assert!(
+            PINS.iter().any(|p| p.case == e.case && p.engine == goes_on),
+            "no pin for {}",
+            e.case
+        );
+    }
+}
+
+#[test]
+fn every_meant_failure_and_every_pin_belongs_to_a_case() {
+    let cases: BTreeSet<&str> = cases::all().iter().map(|case| case.name).collect();
+    let meant = MEANT.iter().map(|m| (m.case, m.field, None));
+    let pins = PINS.iter().map(|p| (p.case, p.field, Some(p.engine)));
+    let mut seen = Vec::new();
+    for entry in meant.chain(pins) {
+        assert!(cases.contains(entry.0), "no case {}", entry.0);
+        assert!(
+            !seen.contains(&entry),
+            "{}: {} is there twice",
+            entry.0,
+            entry.1
+        );
+        seen.push(entry);
     }
 }

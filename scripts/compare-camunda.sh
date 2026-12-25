@@ -7,8 +7,10 @@
 #                            /engine-rest on port 8080
 #
 # Without it, the first run builds the image agata-compare-camunda:7.24.0 from
-# scripts/compare-camunda/Dockerfile, which downloads about 230 MB. It stays for the
-# next run. To remove it: docker image rm agata-compare-camunda:7.24.0
+# scripts/compare-camunda/Dockerfile, which downloads about 230 MB. The image, its base
+# image eclipse-temurin and the build cache of Docker stay for the next run. To remove
+# the images: docker image rm agata-compare-camunda:7.24.0 and the name after FROM in
+# the Dockerfile.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -43,8 +45,10 @@ elif ! docker image inspect "$image" >/dev/null 2>&1; then
     pulled=1
     docker pull --quiet "$image"
 fi
+# A time zone that is not UTC shows where Camunda 7 uses the one of its server.
 docker run --detach --rm --cidfile "$dir/container" --name "agata-compare-camunda-$$" \
-    --memory 1g --publish 127.0.0.1::8080 --env JAVA_OPTS=-Xmx512m \
+    --memory 1g --publish 127.0.0.1::8080 \
+    --env TZ=Europe/Berlin --env JAVA_OPTS="-Xmx512m -Duser.timezone=Europe/Berlin" \
     "$image" >/dev/null
 container=$(cat "$dir/container")
 address=$(docker port "$container" 8080/tcp) || {
@@ -62,5 +66,11 @@ until curl --silent --fail --max-time 5 --output /dev/null "http://$address/engi
     sleep 1
 done
 
-AGATA_COMPARE_CAMUNDA=$address cargo test --locked -p agata-server --test compare_camunda -- \
-    --ignored --exact --nocapture camunda_and_agata
+AGATA_COMPARE_CAMUNDA=$address CARGO_TERM_COLOR=never cargo test --locked -p agata-server \
+    --test compare_camunda -- --ignored --exact --nocapture camunda_and_agata |
+    tee "$dir/output"
+# Without a test of this name, cargo succeeds, too.
+if ! grep --quiet '^test result: ok\. 1 passed;' "$dir/output"; then
+    echo "error: the comparison has not run" >&2
+    exit 1
+fi
