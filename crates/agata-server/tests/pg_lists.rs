@@ -964,13 +964,31 @@ async fn a_page_of_tasks_does_not_need_their_definitions() {
                 test.sql(
                     "ALTER TABLE process_definition RENAME COLUMN compiled TO away;
                  ALTER TABLE process_definition RENAME TO stored;
+                 CREATE SEQUENCE begun; CREATE SEQUENCE ended;
                  CREATE FUNCTION slowly(bytea) RETURNS bytea STABLE LANGUAGE plpgsql AS
-                     'BEGIN PERFORM pg_sleep(6); RETURN $1; END';
+                     'BEGIN
+                         PERFORM nextval(''begun''); PERFORM pg_sleep(6);
+                         PERFORM nextval(''ended''); RETURN $1;
+                     END';
                  CREATE VIEW process_definition AS
-                     SELECT s.*, slowly(s.away) AS compiled FROM stored s",
+                     SELECT s.*, once.compiled FROM stored s
+                         CROSS JOIN LATERAL (SELECT slowly(s.away) AS compiled OFFSET 0) once",
                 )
                 .await;
                 assert_eq!(named(&test).await, 0);
+                // The page leaves the one behind that it waited for, and starts no others.
+                until("the first one is read", async || {
+                    sqlx::query_scalar("SELECT is_called FROM ended")
+                        .fetch_one(&test.pool)
+                        .await
+                        .expect("a sequence")
+                })
+                .await;
+                let begun: i64 = sqlx::query_scalar("SELECT last_value FROM begun")
+                    .fetch_one(&test.pool)
+                    .await
+                    .expect("a sequence");
+                assert_eq!(begun, 1);
             },
         )
         .await;
