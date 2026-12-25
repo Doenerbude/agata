@@ -9,7 +9,7 @@ use agata_model::model::{ElementIdx, FlowIdx};
 use uuid::Uuid;
 
 use super::state::{ElementInstance, hidden};
-use super::tasks::{ExternalTaskRow, Field, UserTaskRow};
+use super::tasks::{ExternalTaskRow, Field, JobRow, UserTaskRow};
 use super::variables::Direction;
 use crate::variable::Variable;
 
@@ -25,6 +25,8 @@ pub struct Changes {
     pub external_tasks: BTreeMap<Uuid, RowChange<ExternalTaskRow>>,
     /// As [`external_tasks`](Self::external_tasks).
     pub user_tasks: BTreeMap<Uuid, RowChange<UserTaskRow>>,
+    /// As [`external_tasks`](Self::external_tasks), for async boundaries.
+    pub jobs: BTreeMap<Uuid, RowChange<JobRow>>,
     /// By scope and name, as in the state.
     pub variables: BTreeMap<(Uuid, String), RowChange<Variable>>,
 }
@@ -96,20 +98,24 @@ pub enum HistoryEvent {
         expression: Option<ExprId>,
         warnings: Vec<Warning>,
     },
-    /// The warnings of a field of the new task of the element `id`, which got its
+    /// The warnings of a field of the new task or async boundary `id`, which got its
     /// value all the same. The spans are in the expression of the field, or in
     /// any of its expressions if it has several candidates; for JUEL, in its
     /// translation.
     FieldWarnings {
         id: Uuid,
+        /// Of the task or boundary. No other step has the `id` of a boundary.
+        element: ElementIdx,
         field: Field,
         warnings: Vec<Warning>,
     },
-    /// The model has a `field` for the new task of the element `id`, but its
-    /// expression is `null`, or its candidates are an empty list. The row of the
+    /// The model has a `field` for the new task or async boundary `id`, but its
+    /// expression is `null`, or its candidates are an empty list. The row of a
     /// task names it too (ADR-0061).
     FieldNotSet {
         id: Uuid,
+        /// As in [`FieldWarnings`](Self::FieldWarnings).
+        element: ElementIdx,
         field: Field,
     },
     /// The element `id` waits for a worker from now on. It is completed by its

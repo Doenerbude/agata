@@ -21,6 +21,18 @@ ADR-0014 fixes how jobs are acquired. Open are the clock, the meaning of an expi
 
    **Note (2026-12-24, #115; decided during the implementation, reported to the owner on 2026-12-24):** all nodes use the channel `agata`. The payload is a JSON object with `schema`, `node` and `topics`; nodes ignore fields that they do not know, so jobs can add theirs. The hash of a topic is FNV-1a with 64 bits and must stay the same. A node compares the names of its own topics. For a hash from another node, it wakes one request for each name with this hash, so two topics with the same one cost at most a fetch without a result. A command wakes one request for each topic, however many tasks it has created; whoever has got one of them has the node look for the next. A node that has heard nothing for 60 s asks whether its connection still works, and otherwise listens again and looks for all tasks.
 
+**Notes (2026-12-25, #116; decided during the implementation, reported to the owner on 2026-12-25):**
+
+- **To 2 and 3, what takes an attempt:** an error of the process, an instance that has become too large, damaged rows, a panic, and a statement that PostgreSQL has ended because it took too long. A lost connection, a deadlock, a full queue and a commit without an answer take none: the job comes back after 1 to 3 s. If the commit has worked after all, the job is gone and nothing else happens.
+- **To 3, a job that no node can run** (its definition is too new, too large for this node, or has an expression that this version does not know): it pauses for up to 1 min, longer each time, and keeps the reason as its error. After a day without a node that can run it, it stops with `retries = 0`.
+- **To 4, who counts a lost lease:** a statement of its own at each poll and at the start of a node, not the one that acquires. So acquiring reads only jobs that are free, through an index for them, and never reads leased, failed or future jobs again and again. A second index has the suspects, a third one the leases.
+- **To 4, running alone:** between two suspects, the node takes one round of other jobs, so many suspects do not stop the rest.
+- **To 5, limits of a cycle:** a text of at most 1,024 bytes, 1 to 10,000 attempts, and pauses from 1 s to 365 days. Months and years count from a fixed date. A repetition without a number (`R/PT5M`) and dates are mistakes. The cycle is stored with the job as it was evaluated. A mistake in a cycle that is no expression is found at the deployment and by `agata check`; without an async boundary it has no effect and is only a warning.
+- **To 6:** the error has a stable code and a text of at most 1 KiB, without values of variables. Setting the retries (0 to 10,000) also makes the job due at once, and keeps the last error until the next attempt.
+- **To 7, no local queue:** a node leases a job only when it can start it at once, and at most one of each instance. So no lease gets old while a job waits, and the rule with 30 s is not needed. If a local command has the instance, the job waits for one turn there; if another node has it, it goes back.
+- **To 7, fairness:** a round takes one job of each process definition in turns. A window that moves on looks at 200 jobs at a time, so many jobs of one instance do not hide those behind them.
+- **To 8:** a node wakes itself for its own jobs. It tells the others, with `"jobs": true` in the message, only if it has left some, because it is full or runs none itself.
+
 ## Consequences
 
 - A job that kills its node is stopped after at most four losses: the first one next to others, three alone. The other jobs keep all their attempts.

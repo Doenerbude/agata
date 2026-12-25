@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::history;
 use crate::core::{
     Changes, Ctx, Definition, ElementInstance, End, ExecutionError, ExternalTaskRow, Field, Form,
-    FormBinding, InstanceState, Kind, Outcome, RowChange, UserTaskRow, cancel, check_joins,
+    FormBinding, InstanceState, JobRow, Kind, Outcome, RowChange, UserTaskRow, cancel, check_joins,
 };
 use crate::id::new_id;
 use crate::variable::{JsonError, Variable};
@@ -552,6 +552,7 @@ fn written(changes: &Changes) -> usize {
     let rows = changes.elements.len()
         + changes.external_tasks.len()
         + changes.user_tasks.len()
+        + changes.jobs.len()
         + changes.variables.len()
         + 1;
     let variables = changes.variables.iter().map(|((_, name), change)| {
@@ -580,7 +581,9 @@ fn written(changes: &Changes) -> usize {
         };
         len(&task.assignee) + texts(&task.candidate_users) + texts(&task.candidate_groups) + form
     });
+    let cycles = new(&changes.jobs).map(|job| job.retry_cycle.as_str().len());
     variables
+        .chain(cycles)
         .chain(arrivals)
         .chain(topics)
         .chain(tasks)
@@ -731,6 +734,7 @@ fn changed_rows<'a>(
         elements,
         external_tasks,
         user_tasks,
+        jobs,
         variables,
     } = changes;
     let start = match instance {
@@ -755,6 +759,8 @@ fn changed_rows<'a>(
         deleted_external_tasks: Vec::new(),
         new_user_tasks: Vec::new(),
         deleted_user_tasks: Vec::new(),
+        new_jobs: Vec::new(),
+        deleted_jobs: Vec::new(),
         new_variables: Vec::new(),
         changed_variables: Vec::new(),
         deleted_variables: Vec::new(),
@@ -767,7 +773,7 @@ fn changed_rows<'a>(
             RowChange::Delete => write.deleted_elements.push(*id),
         }
     }
-    // The core only creates and deletes tasks.
+    // The core only creates and deletes tasks and jobs.
     let element = |id: &Uuid| element_id(process, state.elements.get(id)?.element);
     for (id, change) in external_tasks {
         match change {
@@ -787,6 +793,17 @@ fn changed_rows<'a>(
             }
             RowChange::Update(_) => return None,
             RowChange::Delete => write.deleted_user_tasks.push(*id),
+        }
+    }
+    for (id, change) in jobs {
+        match change {
+            RowChange::Insert(JobRow { retry_cycle }) => write.new_jobs.push(rows::Job {
+                id: *id,
+                retries: i32::try_from(retry_cycle.attempts()).ok()?,
+                retry_policy: retry_cycle.as_str(),
+            }),
+            RowChange::Update(_) => return None,
+            RowChange::Delete => write.deleted_jobs.push(*id),
         }
     }
     for ((scope, name), change) in variables {
@@ -977,6 +994,7 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::FormKey => "form_key",
         Field::FormRef => "form_ref",
         Field::FormVersion => "form_version",
+        Field::RetryCycle => "retry_cycle",
     }
 }
 

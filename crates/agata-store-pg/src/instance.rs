@@ -40,9 +40,11 @@ pub enum Target {
     ExternalTask(Uuid),
     /// The instance that a user task belongs to.
     UserTask(Uuid),
+    /// The instance that a job belongs to.
+    Job(Uuid),
 }
 
-/// The columns of [`LockedRow`]. A task never moves to another instance, so it
+/// The columns of [`LockedRow`]. A task or job never moves to another instance, so it
 /// does not matter that the inner `SELECT` runs before the lock is there.
 macro_rules! lock_where {
     ($id:literal) => {
@@ -72,6 +74,10 @@ pub async fn lock(
             lock_where!("(SELECT process_instance_id FROM user_task WHERE id = $1)"),
             id,
         ),
+        Target::Job(id) => (
+            lock_where!("(SELECT process_instance_id FROM job WHERE id = $1)"),
+            id,
+        ),
     };
     sqlx::query_as(statement)
         .bind(id)
@@ -92,6 +98,12 @@ pub async fn find(
         ),
         Target::UserTask(id) => (
             "SELECT process_instance_id FROM user_task WHERE id = $1",
+            id,
+        ),
+        // No foreign key says that the instance of a job exists.
+        Target::Job(id) => (
+            "SELECT id FROM process_instance
+             WHERE id = (SELECT process_instance_id FROM job WHERE id = $1)",
             id,
         ),
     };
@@ -201,6 +213,8 @@ pub struct Write<'a> {
     pub deleted_external_tasks: Vec<Uuid>,
     pub new_user_tasks: Vec<UserTask<'a>>,
     pub deleted_user_tasks: Vec<Uuid>,
+    pub new_jobs: Vec<Job<'a>>,
+    pub deleted_jobs: Vec<Uuid>,
     /// Each with the ID of its row.
     pub new_variables: Vec<(Uuid, Variable<'a>)>,
     pub changed_variables: Vec<Variable<'a>>,
@@ -274,6 +288,18 @@ pub struct UserTask<'a> {
     pub not_set: Vec<&'static str>,
 }
 
+/// A job that goes on behind an async boundary. It is due at once, by the clock of the
+/// database.
+pub struct Job<'a> {
+    /// Also of the element instance that is the boundary.
+    pub id: Uuid,
+    pub retries: i32,
+    pub retry_policy: &'a str,
+}
+
+/// The kind of a [`Job`] in its row.
+pub const ASYNC_JOB: &str = "async";
+
 pub struct Variable<'a> {
     pub scope: Uuid,
     pub name: &'a str,
@@ -339,7 +365,7 @@ macro_rules! only_if_not {
 }
 
 /// The statement that writes a command, in the shape that the flags name: whether
-/// the instance is new, and whether external tasks, user tasks and variables
+/// the instance is new, and whether external tasks, user tasks, jobs and variables
 /// change. PostgreSQL sets up every part of a statement, also one without rows,
 /// so the parts that a command does not need are left out. A new instance has no
 /// rows to change or delete.
@@ -362,7 +388,7 @@ macro_rules! only_if_not {
 /// row passes. Otherwise a plan for instances of usual size compares each row of
 /// a large one with the whole list of changes.
 macro_rules! write_statement {
-    ($new:tt, $external_tasks:tt, $user_tasks:tt, $variables:tt) => {
+    ($new:tt, $external_tasks:tt, $user_tasks:tt, $jobs:tt, $variables:tt) => {
         concat!(
             "WITH ",
             only_if!($new, "instance AS (
@@ -442,6 +468,19 @@ macro_rules! write_statement {
         DELETE FROM user_task WHERE id = ANY($43) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
     )")),
+            only_if!($jobs, ", new_jobs AS (
+        INSERT INTO job
+            (id, kind, process_instance_id, element_instance_id, definition_id, compiled_format,
+             retries, retry_policy, created_at)
+        SELECT n.id, 'async', $1, n.id, $3,
+               (SELECT compiled_format FROM process_definition WHERE id = $3),
+               n.retries, n.retry_policy, $10
+        FROM UNNEST($66::uuid[], $67::integer[], $68::text[]) AS n (id, retries, retry_policy)
+    )"),
+            only_if!($jobs, only_if_not!($new, ", deleted_jobs AS (
+        DELETE FROM job WHERE id = ANY($69) AND coalesce(process_instance_id = $1, false)
+        RETURNING 1
+    )")),
             only_if!($variables, ", new_variables AS (
         INSERT INTO variable
             (id, process_instance_id, scope_id, name, type, value, size, json_size, updated_at)
@@ -491,6 +530,8 @@ macro_rules! write_statement {
          + (SELECT count(*) FROM deleted_external_tasks)")),
             only_if!($user_tasks, only_if_not!($new, "
          + (SELECT count(*) FROM deleted_user_tasks)")),
+            only_if!($jobs, only_if_not!($new, "
+         + (SELECT count(*) FROM deleted_jobs)")),
             only_if!($variables, only_if_not!($new, "
          + (SELECT count(*) FROM changed_variables) + (SELECT count(*) FROM deleted_variables)")),
             only_if!($new, "
@@ -507,6 +548,7 @@ pub struct Shape {
     pub is_new: bool,
     pub external_tasks: bool,
     pub user_tasks: bool,
+    pub jobs: bool,
     pub variables: bool,
 }
 
@@ -535,6 +577,8 @@ impl Shape {
             deleted_external_tasks,
             new_user_tasks,
             deleted_user_tasks,
+            new_jobs,
+            deleted_jobs,
             new_variables,
             changed_variables,
             deleted_variables,
@@ -544,6 +588,7 @@ impl Shape {
             is_new: *is_new,
             external_tasks: !new_external_tasks.is_empty() || !deleted_external_tasks.is_empty(),
             user_tasks: !new_user_tasks.is_empty() || !deleted_user_tasks.is_empty(),
+            jobs: !new_jobs.is_empty() || !deleted_jobs.is_empty(),
             variables: !new_variables.is_empty()
                 || !changed_variables.is_empty()
                 || !deleted_variables.is_empty(),
@@ -555,31 +600,47 @@ impl Shape {
     #[must_use]
     pub fn statement(self) -> &'static str {
         macro_rules! statements {
-            ($(($new:tt, $external_tasks:tt, $user_tasks:tt, $variables:tt))+) => {
-                match (self.is_new, self.external_tasks, self.user_tasks, self.variables) {
-                    $(($new, $external_tasks, $user_tasks, $variables) => {
-                        write_statement!($new, $external_tasks, $user_tasks, $variables)
+            ($(($new:tt, $external_tasks:tt, $user_tasks:tt, $jobs:tt, $variables:tt))+) => {
+                match (self.is_new, self.external_tasks, self.user_tasks, self.jobs, self.variables) {
+                    $(($new, $external_tasks, $user_tasks, $jobs, $variables) => {
+                        write_statement!($new, $external_tasks, $user_tasks, $jobs, $variables)
                     })+
                 }
             };
         }
         statements! {
-            (true, true, true, true)
-            (true, true, true, false)
-            (true, true, false, true)
-            (true, true, false, false)
-            (true, false, true, true)
-            (true, false, true, false)
-            (true, false, false, true)
-            (true, false, false, false)
-            (false, true, true, true)
-            (false, true, true, false)
-            (false, true, false, true)
-            (false, true, false, false)
-            (false, false, true, true)
-            (false, false, true, false)
-            (false, false, false, true)
-            (false, false, false, false)
+            (true, true, true, true, true)
+            (true, true, true, true, false)
+            (true, true, true, false, true)
+            (true, true, true, false, false)
+            (true, true, false, true, true)
+            (true, true, false, true, false)
+            (true, true, false, false, true)
+            (true, true, false, false, false)
+            (true, false, true, true, true)
+            (true, false, true, true, false)
+            (true, false, true, false, true)
+            (true, false, true, false, false)
+            (true, false, false, true, true)
+            (true, false, false, true, false)
+            (true, false, false, false, true)
+            (true, false, false, false, false)
+            (false, true, true, true, true)
+            (false, true, true, true, false)
+            (false, true, true, false, true)
+            (false, true, true, false, false)
+            (false, true, false, true, true)
+            (false, true, false, true, false)
+            (false, true, false, false, true)
+            (false, true, false, false, false)
+            (false, false, true, true, true)
+            (false, false, true, true, false)
+            (false, false, true, false, true)
+            (false, false, true, false, false)
+            (false, false, false, true, true)
+            (false, false, false, true, false)
+            (false, false, false, false, true)
+            (false, false, false, false, false)
         }
     }
 }
@@ -611,6 +672,7 @@ pub async fn write_all_parts(
         is_new: write.is_new,
         external_tasks: true,
         user_tasks: true,
+        jobs: true,
         variables: true,
     };
     write_as(connection, write, shape).await
@@ -635,6 +697,7 @@ async fn write_as(
         + write.deleted_elements.len()
         + write.deleted_external_tasks.len()
         + write.deleted_user_tasks.len()
+        + write.deleted_jobs.len()
         + write.changed_variables.len()
         + write.deleted_variables.len();
     let history = &write.history;
@@ -718,6 +781,11 @@ async fn write_as(
         // $64
         .bind(&ended)
         .bind(&history.canceled)
+        // $66
+        .bind(column(&write.new_jobs, |j| j.id))
+        .bind(column(&write.new_jobs, |j| j.retries))
+        .bind(column(&write.new_jobs, |j| j.retry_policy))
+        .bind(&write.deleted_jobs)
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {
@@ -879,7 +947,7 @@ pub async fn end(connection: &mut PgConnection, end: &End<'_>) -> Result<bool, S
     }
 }
 
-/// A warning of an expression, or a field of a task without a value.
+/// A warning of an expression, or a field of a task or job without a value.
 pub struct Warning<'a> {
     pub id: Uuid,
     pub element_instance: Uuid,

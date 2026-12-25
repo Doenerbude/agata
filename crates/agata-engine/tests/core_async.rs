@@ -413,8 +413,8 @@ fn boundaries_count_towards_the_limits() {
         assert!(matches!(error.cause, Cause::TooManyWaiting { max: 2 }));
 
         // The instance and `n`, each as a row and a step, with one byte for the
-        // name; S starts and ends; three boundaries.
-        let size = 9 * 64 + 2;
+        // name; S starts and ends; three boundaries, each with a job.
+        let size = 12 * 64 + 2;
         let written = |max_written| CommandLimits {
             max_written,
             ..CommandLimits::default()
@@ -543,4 +543,102 @@ fn a_failure_after_the_boundary_keeps_it() {
         state.variables.insert(key, number(6)).expect("n is there");
         resume(&definition, &state, id);
     }
+}
+
+/// What the job of the only boundary has: its attempts and the text of its cycle.
+fn job(outcome: &Outcome) -> (u32, &str) {
+    let jobs: Vec<_> = outcome.changes.jobs.values().collect();
+    let [RowChange::Insert(job)] = jobs[..] else {
+        panic!("not one new job: {jobs:?}");
+    };
+    (job.retry_cycle.attempts(), job.retry_cycle.as_str())
+}
+
+fn with_cycle(kind: &str, attributes: &str, cycle: &str) -> String {
+    format!(
+        r#"{S}<bpmn:{kind} id="A" {attributes}><bpmn:extensionElements><camunda:failedJobRetryTimeCycle>{cycle}</camunda:failedJobRetryTimeCycle></bpmn:extensionElements></bpmn:{kind}>{}"#,
+        flows("S>A")
+    )
+}
+
+/// ADR-0066 point 5: the cycle is evaluated when the job is created, before and
+/// after the element.
+#[test]
+fn every_boundary_has_a_job_with_its_retry_cycle() {
+    let plain = definition(&format!(
+        "{S}{}{}",
+        element("task", "A", BEFORE),
+        flows("S>A")
+    ));
+    let first = start(&plain);
+    assert_eq!(job(&first), (3, "PT10S,PT1M"), "the default");
+    let id = only(&first.state);
+    assert_eq!(first.changes.jobs.keys().copied().collect::<Vec<_>>(), [id]);
+    let last = resume(&plain, &first.state, id);
+    assert_eq!(last.changes.jobs[&id], RowChange::Delete);
+
+    let limits = CommandLimits {
+        default_retry_cycle: "R7/PT1H".parse().expect("a cycle"),
+        ..CommandLimits::default()
+    };
+    let other = try_start(&plain, &limits).expect("it starts");
+    assert_eq!(job(&other), (7, "R7/PT1H"));
+
+    for attributes in [BEFORE, AFTER] {
+        for (cycle, expected) in [
+            ("R5/PT1M", (5, "R5/PT1M")),
+            (" PT1M, PT2M ", (3, "PT1M, PT2M")),
+            (r#"= "R" + string(n) + "/PT1M""#, (5, "R5/PT1M")),
+            ("= if n = 5 then null else 1", (3, "PT10S,PT1M")),
+        ] {
+            let definition = definition(&with_cycle("task", attributes, cycle));
+            assert_eq!(job(&start(&definition)), expected, "{attributes} {cycle}");
+        }
+    }
+}
+
+#[test]
+fn a_retry_cycle_that_is_null_is_in_the_history() {
+    let definition = definition(&with_cycle("task", BEFORE, "= null"));
+    let first = start(&definition);
+    assert_eq!(steps(&definition, &first), "start n= +S -S ~retry cycle");
+    let id = only(&first.state);
+    let not_set = |event: &HistoryEvent| matches!(event, HistoryEvent::FieldNotSet { id: found, .. } if *found == id);
+    assert!(first.history.iter().any(not_set));
+}
+
+#[test]
+fn a_retry_cycle_with_a_mistake_is_an_error_of_the_command() {
+    for cycle in [
+        "= n",
+        "= missing",
+        r#"= "R/PT1M""#,
+        r#"= "often""#,
+        r#"= "PT0S""#,
+        "${missing}",
+    ] {
+        for attributes in [BEFORE, AFTER] {
+            let definition = definition(&with_cycle("task", attributes, cycle));
+            let error = try_start(&definition, &CommandLimits::default()).expect_err(cycle);
+            assert_eq!(error.element.as_deref(), Some("A"));
+            assert!(matches!(error.cause, Cause::Field { .. }), "{error}");
+        }
+    }
+}
+
+/// The local variables of the element are not there before it starts, and gone after
+/// it has ended.
+#[test]
+fn a_retry_cycle_sees_only_the_variables_of_the_instance() {
+    let body = with_cycle(
+        "task",
+        AFTER,
+        r#"= if i = null then "R2/PT1M" else "R9/PT1M""#,
+    );
+    let input = r#"<bpmn:extensionElements><camunda:inputOutput><camunda:inputParameter name="i">= 1</camunda:inputParameter></camunda:inputOutput>"#;
+    let body = body.replace("<bpmn:extensionElements>", input);
+    let definition = definition(&body);
+    let error = try_start(&definition, &CommandLimits::default());
+    // `i` is unknown, which FEEL compares as `null`.
+    assert_eq!(job(&error.expect("it starts")), (2, "R2/PT1M"));
 }
