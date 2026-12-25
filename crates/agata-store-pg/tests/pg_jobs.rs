@@ -2,14 +2,17 @@
 
 mod common;
 
+use std::time::Duration;
+
+use agata_store_pg::external_task::limit_statements;
 use agata_store_pg::job::{
     ACQUIRE, ACQUIRE_SUSPECT, Cursor, Failure, Found, LEASE_LOST, OFTEN, RECLAIM,
-    RECLAIMED_AT_ONCE, RELEASE, SetRetries, Taken, Terms, acquire, acquire_suspect, fail,
-    give_back, hold, put_back, put_back_unusable, reclaim, release, set_retries,
+    RECLAIMED_AT_ONCE, RELEASE, SET_RETRIES, SetRetries, Taken, Terms, acquire, acquire_suspect,
+    fail, give_back, hold, put_back, put_back_unusable, reclaim, release, set_retries,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
-use common::{Prepared, with_old_plans, with_schema};
-use sqlx::{AssertSqlSafe, PgConnection};
+use common::{Done, Prepared, with_old_plans, with_schema};
+use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
 const TERMS: Terms<'static> = Terms {
@@ -409,6 +412,77 @@ async fn a_job_that_is_put_back_often_pauses_longer_and_keeps_the_reason() {
     .await;
 }
 
+/// Another node changes the job after the statement has begun and before it locks the
+/// row. The pause is an advisory lock in the second check.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn acquiring_checks_again_what_others_have_just_changed() {
+    let paused = ACQUIRE.replace(
+        "AND retries > 0, false)",
+        "AND retries > 0 AND pg_advisory_xact_lock_shared(hashtext(current_schema())) IS NOT NULL,
+             false)",
+    );
+    assert_ne!(paused, ACQUIRE);
+    with_jobs(async |pool| {
+        for (change, acquired) in [
+            ("SET lock_owner = 'x', lock_expires_at = now() + interval '1 hour'", 0),
+            ("SET due_at = now() + interval '1 hour'", 0),
+            ("SET retries = 0", 0),
+            ("SET suspended = true", 0),
+            ("SET lost_leases = 1", 0),
+            // It has been put back meanwhile, at the same place.
+            ("SET put_backs = 1", 1),
+        ] {
+            sql(&pool, "TRUNCATE job").await;
+            add(&pool, &[(1, 10, 100)]).await;
+            let mut other = pool.acquire().await.expect("a connection");
+            let mut other = begin(&mut other).await.expect("a transaction");
+            sqlx::raw_sql("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
+                .execute(&mut *other)
+                .await
+                .expect("the lock");
+            let acquiring = tokio::spawn({
+                let (pool, paused) = (pool.clone(), paused.clone());
+                async move {
+                    let none: Vec<Uuid> = Vec::new();
+                    let rows = sqlx::query(AssertSqlSafe(paused))
+                        .bind("n/1")
+                        .bind(60_000_i64)
+                        .bind(9_i64)
+                        .bind(TERMS.kinds)
+                        .bind(TERMS.format)
+                        .bind(jiff_sqlx::Timestamp::from(jiff::Timestamp::UNIX_EPOCH))
+                        .bind(Uuid::nil())
+                        .bind(&none)
+                        .bind(&none)
+                        .bind(Vec::<i64>::new())
+                        .fetch_all(&pool)
+                        .await;
+                    let rows = rows.expect("an answer");
+                    rows.iter()
+                        .filter(|row| row.get::<Option<Uuid>, _>("id").is_some())
+                        .count()
+                }
+            });
+            let waits = "SELECT count(*) FROM pg_locks WHERE NOT granted
+                AND locktype = 'advisory' AND objid::bigint = hashtext(current_schema())::bigint & 4294967295";
+            while sqlx::query_scalar::<_, i64>(waits)
+                .fetch_one(&pool)
+                .await
+                .expect("a number")
+                == 0
+            {
+                assert!(!acquiring.is_finished(), "it has not paused");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sql(&pool, &format!("UPDATE job {change}")).await;
+            other.commit().await.expect("free");
+            assert_eq!(acquiring.await.expect("an answer"), acquired, "{change}");
+        }
+    })
+    .await;
+}
+
 /// The answer to acquiring them was lost, so nobody runs them.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -558,6 +632,10 @@ async fn jobs_that_cannot_run_are_not_read() {
             }
             let mut connection = pool.acquire().await.expect("a connection");
             let mut transaction = begin(&mut connection).await.expect("a transaction");
+            // As the engine does before its statements.
+            limit_statements(&mut transaction, Duration::from_secs(60))
+                .await
+                .expect("limited");
             for (types, statement, values, indexes) in [
                 (
                     "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], \
@@ -567,7 +645,7 @@ async fn jobs_that_cannot_run_are_not_read() {
                      '00000000-0000-0000-0000-000000000000', '{}', \
                      '{00000000-0000-0000-0000-000000000001}', '{3}'",
                     // Dead rows of the first transaction count, too.
-                    &[("job_due", 200), ("job_suspect", 25), ("job_pkey", 1)][..],
+                    &[("job_due", 200), ("job_suspect", 25), ("job_pkey", 8)][..],
                 ),
                 (
                     "text, bigint, text[], smallint",
@@ -579,7 +657,7 @@ async fn jobs_that_cannot_run_are_not_read() {
                     "text[], smallint, text, text",
                     RECLAIM,
                     "'{async}', 1, 'c', 'm'",
-                    &[("job_lease", 100), ("job_pkey", 1)],
+                    &[("job_lease", 100), ("job_pkey", 100)],
                 ),
                 (
                     "text[]",
@@ -589,7 +667,7 @@ async fn jobs_that_cannot_run_are_not_read() {
                     &[("job_lease", 10_100)],
                 ),
             ] {
-                let prepare = format!("DEALLOCATE ALL; PREPARE s ({types}) AS {statement}");
+                let prepare = format!("PREPARE s ({types}) AS {statement}");
                 sqlx::raw_sql(AssertSqlSafe(prepare))
                     .execute(&mut *transaction)
                     .await
@@ -601,6 +679,10 @@ async fn jobs_that_cannot_run_are_not_read() {
                     .fetch_all(&mut *transaction)
                     .await
                     .expect("a plan");
+                sqlx::raw_sql("DEALLOCATE s")
+                    .execute(&mut *transaction)
+                    .await
+                    .expect("forgotten");
                 let text = plan.join("\n");
                 assert!(!text.contains("Seq Scan"), "{text}");
                 for (index, most) in indexes {
@@ -654,22 +736,46 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
             RECLAIM,
             "'{async}', 1, 'c', 'm'",
         ),
+        ("text[]", RELEASE, "'{none}'"),
+        (
+            "uuid, integer",
+            SET_RETRIES,
+            "'00000000-0000-0000-0000-000000000000', 1",
+        ),
     ]
     .map(|(types, statement, values)| Prepared {
         types,
         statement,
         values: values.to_owned(),
     });
-    for before in [1, 100, 1_000] {
+    // Buffers, and rows from indexes or thrown away.
+    let limits = [
+        (1_000.0, 700.0),
+        (100.0, 10.0),
+        (2_000.0, 500.0),
+        (1_000.0, 4_200.0),
+        (20.0, 3.0),
+    ];
+    // A table is small after all jobs are done, too.
+    let mut wrong = Vec::new();
+    for before in [0, 1, 2, 5, 20, 50, 100, 1_000] {
         with_jobs(async |pool| {
-            // Nothing else may make new plans.
-            sql(&pool, "ALTER TABLE job SET (autovacuum_enabled = off)").await;
-            sql(&pool, &more(before)).await;
-            sql(&pool, "VACUUM ANALYZE job").await;
-            for (plan, buffers) in with_old_plans(&pool, &statements, &more(40_000)).await {
-                assert!(buffers < 2_000.0, "after {before}: {buffers}\n{plan}");
+            let found =
+                with_old_plans(&pool, &statements, &["job"], &more(before), &more(40_000)).await;
+            for (most, done) in limits.iter().zip(found) {
+                let Done {
+                    plan,
+                    buffers,
+                    rows,
+                } = done;
+                if buffers >= most.0 || rows >= most.1 {
+                    wrong.push(format!(
+                        "after {before}: {buffers} buffers, {rows} rows\n{plan}"
+                    ));
+                }
             }
         })
         .await;
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }

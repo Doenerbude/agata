@@ -7,7 +7,7 @@ use agata_store_pg::external_task::{
     VALUES, change, choose, hold, lock, sizes, topics_with_tasks, values,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
-use common::{Prepared, with_old_plans, with_schema};
+use common::{Done, Prepared, with_old_plans, with_schema};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
@@ -537,14 +537,17 @@ async fn a_fetch_reads_only_some_of_many_expired_locks() {
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn plans_for_small_tables_do_not_read_large_ones() {
-    /// Tasks with a variable each, a fifth of them with a lock that has expired.
+    /// Tasks with a variable each. A fifth of them has a lock that has expired, and
+    /// another one a lock of `w` that has not.
     fn more(first: u32, last: u32) -> String {
         format!(
             "INSERT INTO external_task (id, topic, process_instance_id, element_id,
-                 definition_id, definition_key, priority, not_set, lock_expires_at)
+                 definition_id, definition_key, priority, not_set, lock_expires_at, worker_id)
              SELECT ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid, 't' || n % 20,
                  '{INSTANCE}', 'A', '{INSTANCE}', 'P', n % 7, '{{}}',
-                 CASE WHEN n % 5 = 0 THEN now() - n * interval '1 second' END
+                 CASE n % 5 WHEN 0 THEN now() - n * interval '1 second'
+                     WHEN 4 THEN now() + interval '1 hour' END,
+                 CASE WHEN n % 5 IN (0, 4) THEN 'w' END
              FROM generate_series({first}, {last}) n;
              INSERT INTO variable (id, process_instance_id, scope_id, name, type, value, size,
                  json_size)
@@ -555,6 +558,12 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
         )
     }
     let task = "'{00000000-0000-0000-0002-000000000009}'";
+    let one = "'00000000-0000-0000-0002-000000000009'";
+    // As many as one fetch can lock.
+    let many: Vec<_> = (1..=100)
+        .map(|n| format!("00000000-0000-0000-0002-{:012}", n * 399))
+        .collect();
+    let many = many.join(",");
     let topics = "'{t1,t2,t3,none}'";
     let statements = [
         (
@@ -576,31 +585,53 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
         (
             "text, uuid[], timestamptz[]",
             LOCK,
-            format!("'w', {task}, ARRAY[now()]"),
+            format!("'w', '{{{many}}}', array_fill(now(), ARRAY[100])"),
         ),
+        ("uuid, text, bigint", EXTEND, format!("{one}, 'w', 5")),
+        (
+            "uuid, text, bigint, integer, text, text",
+            FAIL,
+            format!("{one}, 'w', 5, 1, NULL, NULL"),
+        ),
+        ("uuid", UNLOCK, one.to_owned()),
     ]
     .map(|(types, statement, values)| Prepared {
         types,
         statement,
         values,
     });
-    for before in [1, 100, 1_000] {
+    // Buffers, and rows from indexes or thrown away.
+    let small = (100.0, 10.0);
+    let limits = [
+        (2_000.0, 3_000.0),
+        small,
+        small,
+        small,
+        (2_000.0, 110.0),
+        small,
+        small,
+        small,
+    ];
+    let mut wrong = Vec::new();
+    for before in [0, 1, 2, 5, 20, 50, 100, 1_000] {
         with_instance(async |pool| {
-            // Nothing else may make new plans.
-            sql(
-                &pool,
-                "ALTER TABLE external_task SET (autovacuum_enabled = off);
-                 ALTER TABLE variable SET (autovacuum_enabled = off)",
-            )
-            .await;
-            sql(&pool, &more(1, before)).await;
-            sql(&pool, "VACUUM ANALYZE external_task").await;
-            sql(&pool, "VACUUM ANALYZE variable").await;
-            let found = with_old_plans(&pool, &statements, &more(before + 1, 40_000)).await;
-            for (plan, buffers) in found {
-                assert!(buffers < 2_000.0, "after {before}: {buffers}\n{plan}");
+            let tables = ["external_task", "variable"];
+            let (small, large) = (more(1, before), more(before + 1, 40_000));
+            let found = with_old_plans(&pool, &statements, &tables, &small, &large).await;
+            for (most, done) in limits.iter().zip(found) {
+                let Done {
+                    plan,
+                    buffers,
+                    rows,
+                } = done;
+                if buffers >= most.0 || rows >= most.1 {
+                    wrong.push(format!(
+                        "after {before}: {buffers} buffers, {rows} rows\n{plan}"
+                    ));
+                }
             }
         })
         .await;
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
