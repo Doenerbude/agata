@@ -157,11 +157,12 @@ curl -s "$api/process-instances?definitionKey=order&state=active&limit=20" | jq
 curl -s "$api/process-instances?definitionKey=order&state=active&limit=20&after=$next" | jq
 ```
 
-- **Order:** as they were created, the newest first, or the oldest first with `order=asc`. Entries of the same millisecond from different servers can come in any order, but always in the same one.
+- **Order:** as they were created, the newest first, or the oldest first with `order=asc`. With several servers, this is as exact as their clocks: of two entries that different servers have created at nearly the same time, the later one can come first. But the order is always the same.
 - **Pages:** `limit` is 50 by default and at most 100. As long as there can be more, the answer has a `next`: send it as `after`, with the same filters and the same `order`. **Only a missing `next` means the end:** a page can have fewer entries than `limit`, for example if its tasks have very many candidates.
-- **While you read,** entries come and go. None comes twice, and none is left out that was there and fitted the filter all the time. With the newest first, you do not see what is created after your first page.
+- **Names of user tasks:** a `name` of more than 1 KiB is cut in the list and ends with `…`. It is `null` if the server could not read the model in time, and usually there when you read the page again. The task itself has the whole name.
+- **While you read,** entries come and go. None comes twice, and none is left out that was there and fitted the filter all the time. With the newest first, you usually do not see what is created after your first page.
 - **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata. Begin again with the first page. A cursor does not expire.
-- **`400 filters-not-supported`:** these filters do not go together. Agata offers only what it can answer quickly, also with millions of process instances. The error names what works.
+- **`400 filters-not-supported`:** these filters do not go together. Agata offers only what it can answer quickly, also with millions of process instances. The error names what works. `definitionKey` looks at each version of the process, so it takes longer the more versions there are; `definitionId` looks at one.
 - `businessKey`, `assignee` and `topic` compare the whole text, with upper and lower case.
 - No list has variables. An instance in a list does not say what it waits for; read the instance itself.
 
@@ -230,7 +231,7 @@ New codes, causes, states and fields can come at any time, so accept what you do
 
 ## Limits
 
-They are fixed for now, except for the connections to the database: `max_connections` (`AGATA_MAX_CONNECTIONS`) is 20 by default, **and each node has one more** to hear of the tasks and jobs of other nodes. So PostgreSQL needs 21 for each node. With fewer than 16, some kinds of requests share a connection and wait for each other. A client is one IPv4 address or one IPv6 network (`/64`), so all programs behind one proxy are one client.
+They are fixed for now, except for the connections to the database: `max_connections` (`AGATA_MAX_CONNECTIONS`) is 20 by default, **and each node has one more** to hear of the tasks and jobs of other nodes. So PostgreSQL needs 21 for each node. With fewer than 16, some kinds of requests share a connection and wait for each other. A client is one IPv4 address or one IPv6 network (`/64`), so all programs behind one proxy or on one computer are one client and share its part, also its turn for lists.
 
 | Limit | All clients | One client |
 |---|---|---|
@@ -246,7 +247,7 @@ If there is no room for an answer within 10 seconds, reading is `503 busy`. The 
 
 A waiting request needs a connection, but nothing else that other requests need. At most half of the connections can wait, so completing tasks and all other requests always have some. Fetching has at most 100 topics with 100 names of variables each, and 16 MiB for the answer. All topics and names of variables together can have 32 KiB, in which each one counts with its bytes in UTF-8 and 32 more. Tasks that do not fit are not locked, but there is always one; a value that is too large for it is left out, with `"omitted": "too-large"`. A lock and a pause last at most 365 days.
 
-A request has at most 16 MiB, one for `fetch-and-lock` or `extend-lock` 256 KiB, and a deployment at most 100 files with 1,000 executable processes. Its headers have to arrive within 30 seconds, and its body, and an answer on its way to the client, may take 30 seconds and one more for every 64 KiB.
+A request has at most 16 MiB, one for `fetch-and-lock` or `extend-lock` 256 KiB, one for `retries` 1 KiB, and a deployment at most 100 files with 1,000 executable processes. Its headers have to arrive within 30 seconds, and its body, and an answer on its way to the client, may take 30 seconds and one more for every 64 KiB.
 
 A browser also has to come from the right website: a request with a foreign `Origin`, or one that the browser marks with `Sec-Fetch-Site: cross-site`, is `403 origin-not-allowed`. Links to the server still work.
 

@@ -81,12 +81,12 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
 
-- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so the `fillfactor` keeps its default until feature 12 has measured longer ones. `job` and `external_task` are vacuumed earlier (feature 10), because each lock moves a row in the indexes. `lock_expires_at` of external tasks gets no index, so changing a lock stays cheap.
+- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so the `fillfactor` keeps its default until feature 12 has measured longer ones. `job` and `external_task` are vacuumed earlier (feature 10), because each lock moves a row in the indexes, and `process_instance` and `user_task` as well (#117), because their rows live as short. `lock_expires_at` of external tasks gets no index, so changing a lock stays cheap.
 - Each list of the API has an index for the filters that it offers, and for no others.
 - The core counts the length of the ID of the flow for each token at a join, and at least 64 bytes, because the row has these IDs.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
 - **Migrations** run on a connection of their own without `statement_timeout`. Creating the schema happens under the same lock.
-- A migration waits at most a second for a table that others use, and tries again after a pause, for a few minutes (#117). So waiting for the table does not block others. Each migration locks one table only.
+- A migration waits at most `deadlock_timeout` and one more second for a table that others use, and tries again after a pause, for a few minutes (#117). So waiting for the table does not block others for long, and an automatic VACUUM ends for it. Each migration locks one table only. It never drops an index in the transaction that has created another one: a command that has locked its row would wait for the new index, and dropping the old one for the command.
 - `jiff-sqlx` maps `timestamptz`. PostgreSQL keeps microseconds; nanoseconds are cut off.
 
 ### 2.5 Jobs (ADR-0066)
@@ -143,6 +143,8 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Retry cycle; its attempts; one pause | 1,024 bytes; 10,000; 1 s to 365 days | an error at the deployment or when the job is created |
 | Retries of a job or an external task | 10,000 | `400` |
 | Candidates of all user tasks on a page | 1 MiB, but always one task | fewer entries |
+| Name of a user task in a list | 1 KiB | cut, with `…` |
+| Models that a page of user tasks loads for the names | 10, and 2 s for all of them | `name: null` |
 | Text of a filter | as the field itself, at most 1,024 bytes by default | `400` |
 
 - The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).
@@ -445,25 +447,25 @@ Instances, user tasks, external tasks and jobs, with their filters.
 
 Done in #117. The decisions are notes in ADR-0068 (order, cursor, filters) and ADR-0067 (retries). The statements and the rules for them are in `agata_store_pg::list`; `docs/api.md` lists the filters and says how to find what has failed.
 
-**Rows read** for a page of 100 (101 entries, because one more tells whether there is a next page), on 100,000 running and 100,000 ended instances, and 100,000 of each kind of task and job. This is the most of the first and a late page, both orders, and plans made while the tables had 0, 1, 5, 100 and all of them (`tests/pg_list_plans.rs`, 276 statements):
+**Rows read** for a page of 100 (101 entries, because one more tells whether there is a next page), on 100,000 running and 100,000 ended instances, and 100,000 of each kind of task and job. This is the most of the first and a late page, both orders, and plans made for small tables and for the large ones (`tests/pg_list_plans.rs`, 276 statements). The small tables had 0 to 1,000 instances, also where nothing or everything had failed, one definition had all, or tasks had only candidates, with and without a VACUUM. Each different plan of a statement was tried:
 
 | List and filter | Rows | Pages of 8 KiB |
 |---|---|---|
-| instances: all / `active` / `completed` / `terminated` | 357 / 303 / 202 / 6 | 836 / 614 / 1,018 / 36 |
-| instances of a `definitionId`, or of a `businessKey` that nearly all have | 405 | 994 |
-| instances of a `definitionKey` with 50 versions: all / one state | 10,402 / 5,352 | 9,840 / 5,340 |
-| instances: `failed` / `stuck` | 404 / 9 | 1,220 / 21 |
-| user tasks, external tasks: every filter | 202 | 230 |
+| instances: all / `active` / `completed` / `terminated` | 357 / 303 / 202 / 6 | 834 / 614 / 1,018 / 34 |
+| instances of a `definitionId`, or of a `businessKey` that nearly all have | 410 | 1,099 |
+| instances of a `definitionKey` with 50 versions: all / one state | 10,501 / 5,352 | 9,847 / 5,352 |
+| instances: `failed` / `stuck` | 404 / 9 | 1,220 / 20 |
+| user tasks, external tasks: every filter | 202 | 229 |
 | jobs: every filter | 202 | 432 |
-| filters that match nothing or a few entries | at most 14 | at most 76 |
+| filters that match nothing or a few entries | at most 14 | at most 71 |
 
 **What the indexes cost** (2 cores shared with PostgreSQL, 32 callers, four turns of 10 s for each phase, business keys on all instances; mean and range):
 
-| | Indexes before | New indexes |
+| | Before | New indexes, earlier autovacuum |
 |---|---|---|
-| starts per second | 557 (488 to 605) | 573 (527 to 609) |
-| tasks completed per second, one / ten per fetch | 112 (109 to 114) / 265 (249 to 288) | 109 (103 to 118) / 266 (231 to 284) |
-| jobs per second | 198 (194 to 200) | 200 (195 to 206) |
+| starts per second | 578 (548 to 608) | 563 (527 to 621) |
+| tasks completed per second, one / ten per fetch | 108 (103 to 112) / 273 (253 to 288) | 115 (105 to 122) / 268 (262 to 278) |
+| jobs per second | 202 (197 to 209) | 195 (191 to 200) |
 
 - So the difference is smaller than the spread. Inside PostgreSQL alone, creating a user task takes 0.10 ms instead of 0.08 ms, and ending an instance in the history 0.08 ms instead of 0.06 ms. A commit takes about 0.6 ms.
 - The migrations take 1.2 to 6.5 s for each table with a million rows. During this time, nobody can write to this table.
@@ -474,7 +476,7 @@ For later features:
 - **A new way to end an instance** needs its state in `ENDED` in `agata_store_pg::list`, or lists leave it out.
 - **M6:** the Tasks UI needs user tasks by candidate, which needs another form of storage. Incidents can start from the partial indexes for `retries <= 0`.
 - **M7:** `Services::page` is the one place where a list gets the caller. The filter for permissions must keep the number of rows bounded.
-- **A new index that begins with another column than the ID** and ends with the ID must be partial, as in the migrations of #117, or old plans can take it for the primary key (`docs/learnings.md`).
+- **A new index that begins with another column than the ID** and ends with the ID must be partial, as in the migrations of #117, or old plans can take it for the primary key (`docs/learnings.md`). A partial index of a list has its first column in the condition, too.
 
 ### Feature 12: crash tests and measurements (NFR-1, NFR-2, NFR-3)
 - nodes are killed at random moments under load: every instance ends, no step is lost, every effect is there once
