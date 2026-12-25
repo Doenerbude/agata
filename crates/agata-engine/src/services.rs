@@ -128,7 +128,7 @@ impl From<CommandError> for ServiceError {
             CommandError::NotLocked(id) => Self::NotLocked(id),
             CommandError::Definition(LoadError::NotFound(_)) => Self::NoSuchDefinition,
             CommandError::Busy
-            | CommandError::SlowInstance
+            | CommandError::SlowInstance { .. }
             | CommandError::Definition(LoadError::Busy | LoadError::Timeout) => Self::Busy,
             error => Self::Command(error),
         }

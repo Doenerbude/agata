@@ -7,8 +7,9 @@ use std::time::Duration;
 use agata_store_pg::external_task::limit_statements;
 use agata_store_pg::job::{
     ACQUIRE, ACQUIRE_SUSPECT, Cursor, Failure, Found, LEASE_LOST, OFTEN, RECLAIM,
-    RECLAIMED_AT_ONCE, RELEASE, SET_RETRIES, SetRetries, Taken, Terms, acquire, acquire_suspect,
-    fail, give_back, hold, put_back, put_back_unusable, reclaim, release, set_retries,
+    RECLAIMED_AT_ONCE, RELEASE, SET_RETRIES, SetRetries, Taken, Terms, Turns, acquire,
+    acquire_suspect, fail, give_back, hold, put_back, put_back_unusable, reclaim, release,
+    set_retries,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
 use common::{Done, Prepared, with_old_plans, with_schema};
@@ -202,6 +203,57 @@ async fn add_many(pool: &Pool, count: u32, definition: u32) {
     .await;
 }
 
+fn turns(definition: u32, running: i64, last: i64) -> Turns {
+    let definition = id(definition);
+    Turns {
+        definition,
+        running,
+        last,
+    }
+}
+
+/// Among definitions that run equally many jobs, not the oldest job comes first, but that
+/// of the definition that has waited longest for a turn.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_definition_that_has_waited_longest_comes_first() {
+    with_jobs(async |pool| {
+        let jobs = [
+            (1, 10, 100),
+            (2, 11, 100),
+            (3, 20, 200),
+            (4, 30, 300),
+            (5, 40, 400),
+        ];
+        let had = [
+            turns(100, 0, 8),
+            turns(200, 1, 5),
+            turns(300, 0, 7),
+            // It has no job.
+            turns(500, 0, 1),
+        ];
+        for (limit, expected) in [
+            // The node does not know it yet.
+            (1, &[5][..]),
+            (2, &[4, 5]),
+            (3, &[1, 4, 5]),
+            // The second turn of both.
+            (4, &[1, 3, 4, 5]),
+        ] {
+            sql(&pool, "TRUNCATE job").await;
+            add(&pool, &jobs).await;
+            let mut connection = pool.acquire().await.expect("a connection");
+            let taken = Taken {
+                turns: &had,
+                ..Taken::default()
+            };
+            let found = acquire(&mut connection, TERMS, limit, taken, Cursor::default()).await;
+            assert_eq!(numbers(&found.expect("jobs")), expected, "{limit}");
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn the_jobs_that_run_are_turns_of_their_definitions() {
@@ -212,11 +264,11 @@ async fn the_jobs_that_run_are_turns_of_their_definitions() {
             add_many(&pool, older, 100).await;
             add(&pool, &[(86_000, 20, 200)]).await;
             let mut connection = pool.acquire().await.expect("a connection");
-            let runs = [(id(100), 3)];
+            let runs = [turns(100, 3, 1)];
             let mut cursor = Cursor::default();
             for look in 1.. {
                 let taken = Taken {
-                    definitions: &runs,
+                    turns: &runs,
                     ..Taken::default()
                 };
                 let found = acquire(&mut connection, TERMS, 1, taken, cursor).await;
@@ -231,9 +283,9 @@ async fn the_jobs_that_run_are_turns_of_their_definitions() {
 
             // If the other definition runs more, it is the turn of the first one.
             add(&pool, &[(86_001, 21, 200)]).await;
-            let runs = [(id(100), 3), (id(200), 4)];
+            let runs = [turns(100, 3, 2), turns(200, 4, 1)];
             let taken = Taken {
-                definitions: &runs,
+                turns: &runs,
                 ..Taken::default()
             };
             let found = acquire(&mut connection, TERMS, 1, taken, cursor).await;
@@ -456,6 +508,7 @@ async fn acquiring_checks_again_what_others_have_just_changed() {
                         .bind(&none)
                         .bind(&none)
                         .bind(Vec::<i64>::new())
+                        .bind(Vec::<i64>::new())
                         .fetch_all(&pool)
                         .await;
                     let rows = rows.expect("an answer");
@@ -639,11 +692,11 @@ async fn jobs_that_cannot_run_are_not_read() {
             for (types, statement, values, indexes) in [
                 (
                     "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], \
-                     bigint[]",
+                     bigint[], bigint[]",
                     ACQUIRE,
                     "'t', 60000, 8, '{async}', 1, '1970-01-01', \
                      '00000000-0000-0000-0000-000000000000', '{}', \
-                     '{00000000-0000-0000-0000-000000000001}', '{3}'",
+                     '{00000000-0000-0000-0000-000000000001}', '{3}', '{7}'",
                     // Dead rows of the first transaction count, too.
                     &[("job_due", 200), ("job_suspect", 25), ("job_pkey", 8)][..],
                 ),
@@ -696,7 +749,8 @@ async fn jobs_that_cannot_run_are_not_read() {
                 if statement == RELEASE {
                     continue;
                 }
-                assert_eq!(removed.iter().sum::<f64>(), 0.0, "{text}");
+                // Only the row for the definition that the node knows.
+                assert!(removed.iter().sum::<f64>() <= 1.0, "{text}");
             }
             transaction.rollback().await.expect("free");
         }
@@ -721,10 +775,11 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
     }
     let statements = [
         (
-            "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], bigint[]",
+            "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], bigint[],
+             bigint[]",
             ACQUIRE,
             "'t', 60000, 8, '{async}', 1, '1970-01-01', '00000000-0000-0000-0000-000000000000',
-             '{}', '{}', '{}'",
+             '{}', '{}', '{}', '{}'",
         ),
         (
             "text, bigint, text[], smallint",

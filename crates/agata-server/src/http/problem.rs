@@ -259,7 +259,7 @@ impl From<CommandError> for Problem {
             CommandError::NoSuchInstance(id) => ServiceError::NoSuchInstance(id).into(),
             CommandError::NoSuchTask(id) => ServiceError::NoSuchTask(id).into(),
             CommandError::NotLocked(id) => ServiceError::NotLocked(id).into(),
-            CommandError::Busy | CommandError::SlowInstance => Self::busy(),
+            CommandError::Busy | CommandError::SlowInstance { .. } => Self::busy(),
             CommandError::ShuttingDown => Self::unavailable(
                 "shutting-down",
                 "The server is shutting down. Nothing has changed; try again later.",

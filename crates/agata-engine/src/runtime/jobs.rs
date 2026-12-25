@@ -21,10 +21,11 @@ use std::time::Duration;
 
 use agata_store_pg::external_task::limit_statements;
 use agata_store_pg::job::{
-    self as rows, Acquired, Cursor, Failure, Found, Reclaimed, Taken, Terms,
+    self as rows, Acquired, Cursor, Failure, Found, Reclaimed, Taken, Terms, Turns,
 };
 use agata_store_pg::{Pool, StoreError, begin, is_away, sqlstate, tested};
-use sqlx::PgConnection;
+use sqlx::pool::PoolConnection;
+use sqlx::{PgConnection, Postgres};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -53,7 +54,7 @@ const BUSY: (Duration, Duration) = (Duration::from_millis(50), Duration::from_mi
 const NO_DATABASE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(3));
 
 /// The pause between two looks that have found only jobs that cannot run now: the first
-/// one, and the longest. It doubles each time.
+/// one, and the longest. It doubles each time that the node has seen all jobs in vain.
 const LOOK_ON: (Duration, Duration) = (Duration::from_millis(20), Duration::from_millis(250));
 
 /// The longest lease. After that, another node would find a job that a dead one had.
@@ -61,6 +62,10 @@ const MAX_LEASE: Duration = Duration::from_secs(60 * 60);
 
 /// The longest time between two polls. It only keeps the clock from overflowing.
 const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many definitions a node remembers with their last turns: more than one look can
+/// find jobs of.
+const MAX_REMEMBERED: usize = 500;
 
 /// How many leases that it has not heard of a node remembers.
 const MAX_UNHEARD: usize = 100;
@@ -164,8 +169,8 @@ impl Executor {
             cursor: Cursor::default(),
             suspects: Suspects::None,
             owes_poll: true,
-            unheard: Vec::new(),
-            look_on: LOOK_ON.0,
+            unheard: Unheard::default(),
+            look_on: LookOn::default(),
             is_failing: false,
         };
         let task = tokio::spawn(async move {
@@ -197,6 +202,10 @@ struct Running {
     of: HashMap<Id, (Uuid, Option<Uuid>)>,
     /// Instances that were busy, and until when the node takes no jobs of them.
     busy: HashMap<Uuid, Instant>,
+    /// The number of the last turn of each definition, at most [`MAX_REMEMBERED`].
+    last_turns: HashMap<Uuid, i64>,
+    /// The number of the last turn of all.
+    turn: i64,
 }
 
 /// How long the node leaves the instance of a job alone after it.
@@ -231,13 +240,87 @@ impl Running {
         running.chain(self.busy.keys()).copied().collect()
     }
 
-    /// How many jobs of each definition run.
-    fn definitions(&self) -> Vec<(Uuid, i64)> {
-        let mut jobs = BTreeMap::new();
-        for definition in self.of.values().filter_map(|(_, definition)| *definition) {
-            *jobs.entry(definition).or_default() += 1;
+    /// The job of this task has begun, which is a turn of its definition.
+    fn began(&mut self, task: Id, job: &Acquired) {
+        self.of.insert(task, (job.instance, job.definition));
+        let Some(definition) = job.definition else {
+            return;
+        };
+        self.turn += 1;
+        self.last_turns.insert(definition, self.turn);
+        if self.last_turns.len() > MAX_REMEMBERED {
+            let oldest = self.last_turns.iter().min_by_key(|(_, turn)| **turn);
+            if let Some(oldest) = oldest.map(|(definition, _)| *definition) {
+                self.last_turns.remove(&oldest);
+            }
         }
-        jobs.into_iter().collect()
+    }
+
+    /// The turns that definitions had.
+    fn turns(&self) -> Vec<Turns> {
+        let turns = |(definition, last): (&Uuid, &i64)| Turns {
+            definition: *definition,
+            running: 0,
+            last: *last,
+        };
+        let known = self.last_turns.iter().map(turns);
+        let mut all: BTreeMap<_, _> = known.map(|turns| (turns.definition, turns)).collect();
+        for definition in self.of.values().filter_map(|(_, definition)| *definition) {
+            let turns = all.entry(definition).or_insert(Turns {
+                definition,
+                running: 0,
+                last: 0,
+            });
+            turns.running += 1;
+        }
+        all.into_values().collect()
+    }
+}
+
+/// The tokens of looks that have failed. If only the answer was lost, nobody runs their
+/// jobs, so the next looks end the leases.
+#[derive(Default)]
+struct Unheard(Vec<(String, Instant)>);
+
+impl Unheard {
+    /// The leases of this token can last until then.
+    fn add(&mut self, token: String, until: Instant) {
+        if self.0.len() >= MAX_UNHEARD {
+            self.0.remove(0);
+        }
+        self.0.push((token, until));
+    }
+
+    fn tokens(&self) -> Vec<String> {
+        self.0.iter().map(|(token, _)| token.clone()).collect()
+    }
+
+    /// A look that began then has ended the leases of all tokens. The server may still
+    /// have been busy with the failed ones, so it forgets only those that were over.
+    fn ended(&mut self, begin: Instant) {
+        self.0.retain(|(_, until)| *until > begin);
+    }
+}
+
+/// The pause after a look that has found only jobs that cannot run.
+struct LookOn(Duration);
+
+impl Default for LookOn {
+    fn default() -> Self {
+        Self(LOOK_ON.0)
+    }
+}
+
+impl LookOn {
+    /// `is_inside`: there are jobs behind those that the look has read, so it may have
+    /// missed one that can run.
+    fn pause(&mut self, is_inside: bool) -> Duration {
+        if is_inside {
+            return LOOK_ON.0;
+        }
+        let pause = self.0;
+        self.0 = (pause * 2).min(LOOK_ON.1);
+        pause
     }
 }
 
@@ -265,11 +348,8 @@ struct Looking {
     suspects: Suspects,
     /// It is time to look for leases that have expired.
     owes_poll: bool,
-    /// The tokens of looks that have failed, and until when their leases can last. If
-    /// only the answer was lost, nobody runs the jobs, so the next looks end the leases.
-    unheard: Vec<(String, Instant)>,
-    /// The pause if the next look finds only jobs that cannot run.
-    look_on: Duration,
+    unheard: Unheard,
+    look_on: LookOn,
     /// The last look has failed, and the log has said so.
     is_failing: bool,
 }
@@ -376,13 +456,8 @@ impl Looking {
         let limit = self.max_running - self.running.tasks.len();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let instances = self.running.instances();
-        let definitions = self.running.definitions();
-        self.unheard.retain(|(_, until)| *until > Instant::now());
-        let unheard: Vec<_> = self
-            .unheard
-            .iter()
-            .map(|(token, _)| token.clone())
-            .collect();
+        let turns = self.running.turns();
+        let unheard = self.unheard.tokens();
         let (cursor, owes_poll) = (self.cursor, self.owes_poll);
         let is_suspect = self.suspects == Suspects::Waiting;
         let of_lease = token.clone();
@@ -407,23 +482,22 @@ impl Looking {
                 } else {
                     let taken = Taken {
                         instances: &instances,
-                        definitions: &definitions,
+                        turns: &turns,
                     };
                     Leased::Jobs(rows::acquire(connection, terms, limit, taken, cursor).await?)
                 };
                 Ok((reclaimed, leased))
             })
         });
-        let done = transaction(self.runner.commands.pool(), work).await;
+        let begin = Instant::now();
+        let connection = connection(self.runner.commands.pool()).await?;
+        let done = transaction(connection, work).await;
         let (reclaimed, leased) = done.inspect_err(|_| {
-            // The server may have done it, or may still do it. The token stays for as
-            // long as the leases can last.
-            if self.unheard.len() >= MAX_UNHEARD {
-                self.unheard.remove(0);
-            }
-            let until = Instant::now() + self.lease;
-            self.unheard.push((token.clone(), until));
+            // The server may have done it, or may still do it.
+            self.unheard
+                .add(token.clone(), Instant::now() + LIMIT + self.lease);
         })?;
+        self.unheard.ended(begin);
         Ok(Look {
             token,
             reclaimed,
@@ -459,7 +533,7 @@ impl Looking {
                 self.suspects = Suspects::None;
                 let Some(job) = job else {
                     // Another node has it.
-                    return Some(self.look_later());
+                    return Some(self.look_on.pause(false));
                 };
                 self.suspects = Suspects::Runs;
                 self.spawn(job, look.token);
@@ -476,7 +550,7 @@ impl Looking {
             self.wakes.tell_of_jobs();
         }
         if !is_empty {
-            self.look_on = LOOK_ON.0;
+            self.look_on = LookOn::default();
         }
         if found.suspects {
             self.suspects = Suspects::Waiting;
@@ -484,7 +558,7 @@ impl Looking {
         }
         if found.is_more && self.running.tasks.len() < self.max_running {
             return Some(if is_empty {
-                self.look_later()
+                self.look_on.pause(found.cursor != Cursor::default())
             } else {
                 Duration::ZERO
             });
@@ -495,18 +569,10 @@ impl Looking {
             .filter(|next| *next < self.poll)
     }
 
-    /// The pause after a look that has found nothing to run, longer each time.
-    fn look_later(&mut self) -> Duration {
-        let pause = self.look_on;
-        self.look_on = (pause * 2).min(LOOK_ON.1);
-        pause
-    }
-
     fn spawn(&mut self, job: Acquired, token: String) {
-        let of = (job.instance, job.definition);
-        let run = self.runner.clone().run(job, token, self.lease);
-        let task = self.running.tasks.spawn(run);
-        self.running.of.insert(task.id(), of);
+        let run = self.runner.clone().run(job.clone(), token, self.lease);
+        let task = self.running.tasks.spawn(run).id();
+        self.running.began(task, &job);
     }
 
     fn failed(&mut self, error: &StoreError) {
@@ -530,12 +596,19 @@ type Work<T> = Box<
         + Send,
 >;
 
+/// A connection that works, within [`LIMIT`].
+async fn connection(pool: &Pool) -> Result<PoolConnection<Postgres>, StoreError> {
+    match timeout(LIMIT, tested(pool)).await {
+        Ok(connection) => Ok(connection?),
+        Err(_) => Err(sqlx::Error::PoolTimedOut.into()),
+    }
+}
+
 /// Runs `work` in a transaction, within [`LIMIT`].
-async fn transaction<T>(pool: &Pool, work: Work<T>) -> Result<T, StoreError> {
-    let mut connection = match timeout(LIMIT, tested(pool)).await {
-        Ok(connection) => connection?,
-        Err(_) => return Err(sqlx::Error::PoolTimedOut.into()),
-    };
+async fn transaction<T>(
+    mut connection: PoolConnection<Postgres>,
+    work: Work<T>,
+) -> Result<T, StoreError> {
     let done = timeout(LIMIT, async {
         let mut transaction = begin(&mut connection).await?;
         // After that, nobody waits for the answer.
@@ -565,9 +638,12 @@ struct Runner {
     logged: Logged<Problem>,
 }
 
-/// What the log names once: a definition with the code of the error, and whether the job
-/// was stopped.
+/// What the log names once: a definition or an instance with the code of the error, and
+/// whether the job was stopped.
 type Problem = (Option<Uuid>, &'static str, bool);
+
+/// The code of an error that only the log explains.
+const INTERNAL: &str = "internal-error";
 
 /// What happens to a job whose command has not succeeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -644,6 +720,8 @@ impl Verdict {
         }
         match error {
             CommandError::LeaseLost(_) => Self::Gone,
+            // The instance is too small to be the reason.
+            CommandError::SlowInstance { is_large: false } => no_database,
             CommandError::ShuttingDown => Self::GiveBack,
             CommandError::Busy | CommandError::Definition(LoadError::Busy) => busy,
             // If it is stored, there is no job any more.
@@ -668,7 +746,7 @@ fn failure(error: &CommandError) -> (&'static str, String) {
     let (code, mut text) = match error {
         CommandError::Execution(error) => ("execution-failed", error.to_string()),
         CommandError::TooLarge { .. } => ("instance-too-large", error.to_string()),
-        CommandError::SlowInstance => (
+        CommandError::SlowInstance { .. } => (
             "instance-too-slow",
             "Loading the process instance has taken too long.".into(),
         ),
@@ -679,7 +757,7 @@ fn failure(error: &CommandError) -> (&'static str, String) {
             "No node could run the process yet, because of its version or its limits.".into(),
         ),
         _ => (
-            "internal-error",
+            INTERNAL,
             "The process instance could not go on. The log of the server has the details.".into(),
         ),
     };
@@ -710,7 +788,7 @@ impl Runner {
         if verdict == Verdict::Gone {
             return None;
         }
-        let is_slow = matches!(error, CommandError::SlowInstance);
+        let is_slow = matches!(error, CommandError::SlowInstance { .. });
         // Without the database, it tries again as long as nobody else can have the job.
         loop {
             match self.end_lease(&job, &token, verdict, &error).await {
@@ -763,7 +841,7 @@ impl Runner {
             }
         };
         let pause = millis(pause);
-        let is_slow = matches!(error, CommandError::SlowInstance);
+        let is_slow = matches!(error, CommandError::SlowInstance { .. });
         let work: Work<Option<Ended>> = Box::new(move |connection| {
             Box::pin(async move {
                 if is_slow {
@@ -790,11 +868,12 @@ impl Runner {
             })
         });
         let _place = self.commands.place().await;
-        transaction(self.commands.pool(), work).await
+        transaction(connection(self.commands.pool()).await?, work).await
     }
 
     /// Once for each definition and kind of error, once more when the first job stops, and
-    /// once for each reason why jobs are put back often. Nothing here has values.
+    /// once for each reason why jobs are put back often. An error that only the log
+    /// explains is named once for each instance. Nothing here has values.
     fn log(&self, job: &Acquired, verdict: Verdict, error: &CommandError, ended: &Ended) {
         let code = match verdict {
             Verdict::NotNow(reason) => reason.failure().0,
@@ -805,7 +884,12 @@ impl Runner {
             Ended::PutBack(times) if *times >= rows::OFTEN => false,
             Ended::PutBack(_) | Ended::GivenBack => return,
         };
-        if !self.logged.is_new((job.definition, code, is_stopped)) {
+        let problem = if code == INTERNAL {
+            (Some(job.instance), code, false)
+        } else {
+            (job.definition, code, is_stopped)
+        };
+        if !self.logged.is_new(problem) {
             return;
         }
         let definition = job.definition.map(tracing::field::display);
@@ -831,7 +915,10 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{JobOptions, LoadError, MAX_LEASE, MAX_MESSAGE, Running, Verdict, failure};
+    use super::{
+        Acquired, JobOptions, LoadError, LookOn, MAX_LEASE, MAX_MESSAGE, MAX_REMEMBERED,
+        MAX_UNHEARD, Running, Turns, Unheard, Verdict, failure,
+    };
     use crate::core::{Cause, DecodeError, ExecutionError};
     use crate::expr::ExprError;
     use crate::runtime::{CommandError, CommandOptionsError, RuntimeError};
@@ -878,7 +965,16 @@ mod tests {
             ),
             (CommandError::Busy, "NotNow(Busy)", "internal-error"),
             (CommandError::ShuttingDown, "GiveBack", "internal-error"),
-            (CommandError::SlowInstance, "Failed", "instance-too-slow"),
+            (
+                CommandError::SlowInstance { is_large: true },
+                "Failed",
+                "instance-too-slow",
+            ),
+            (
+                CommandError::SlowInstance { is_large: false },
+                "NotNow(Database)",
+                "instance-too-slow",
+            ),
             (CommandError::Timeout, "NotNow(Database)", "internal-error"),
             (
                 CommandError::UnknownResult,
@@ -935,21 +1031,88 @@ mod tests {
         assert_eq!(running(Some(4), 3), Err(error));
     }
 
+    fn job(instance: Uuid, definition: Uuid) -> Acquired {
+        Acquired {
+            id: Uuid::nil(),
+            instance,
+            definition: Some(definition),
+            retries: 1,
+            retry_policy: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_turns_of_the_latest_definitions_are_remembered() {
+        let mut running = Running::default();
+        for definition in (0..=MAX_REMEMBERED as u128).chain([1]) {
+            let task = running.tasks.spawn(async { None }).id();
+            running.began(task, &job(Uuid::nil(), Uuid::from_u128(definition)));
+        }
+        while !running.tasks.is_empty() {
+            running.next().await;
+        }
+        let turns = running.turns();
+        assert_eq!(turns.len(), MAX_REMEMBERED);
+        let last = |definition| {
+            let of = |turns: &&Turns| turns.definition == Uuid::from_u128(definition);
+            turns.iter().find(of).map(|turns| turns.last)
+        };
+        let latest = MAX_REMEMBERED as i64 + 2;
+        assert_eq!([last(0), last(1), last(2)], [None, Some(latest), Some(3)]);
+    }
+
+    #[test]
+    fn leases_that_a_node_has_not_heard_of_are_ended_until_they_are_over() {
+        let mut unheard = Unheard::default();
+        let begin = Instant::now();
+        let second = Duration::from_secs(1);
+        unheard.add("a".into(), begin + second);
+        unheard.add("b".into(), begin + 3 * second);
+        // Time alone changes nothing, only a look that has worked.
+        assert_eq!(unheard.tokens(), ["a", "b"]);
+        unheard.ended(begin);
+        assert_eq!(unheard.tokens(), ["a", "b"]);
+        unheard.ended(begin + 2 * second);
+        assert_eq!(unheard.tokens(), ["b"]);
+        for _ in 0..MAX_UNHEARD {
+            unheard.add("c".into(), begin);
+        }
+        assert_eq!(unheard.tokens(), vec!["c"; MAX_UNHEARD]);
+    }
+
+    #[test]
+    fn looks_pause_longer_only_after_all_jobs_were_seen() {
+        let mut look_on = LookOn::default();
+        let mut pauses = |is_inside, count| -> Vec<_> {
+            let pauses = (0..count).map(|_| look_on.pause(is_inside).as_millis());
+            pauses.collect()
+        };
+        assert_eq!(pauses(true, 3), [20, 20, 20]);
+        assert_eq!(pauses(false, 2), [20, 40]);
+        assert_eq!(pauses(true, 1), [20]);
+        assert_eq!(pauses(false, 3), [80, 160, 250]);
+    }
+
     #[tokio::test]
     async fn an_instance_that_was_busy_is_left_alone_for_a_moment() {
         let ids = [1, 2, 3].map(Uuid::from_u128);
         let mut running = Running::default();
         let pause = Duration::from_millis(100);
         for (instance, after) in [(ids[0], None), (ids[1], Some(pause))] {
-            let task = running.tasks.spawn(async move { after });
-            running.of.insert(task.id(), (instance, Some(ids[2])));
+            let task = running.tasks.spawn(async move { after }).id();
+            running.began(task, &job(instance, ids[2]));
         }
-        assert_eq!(running.definitions(), [(ids[2], 2)]);
+        let turns = |running| Turns {
+            definition: ids[2],
+            running,
+            last: 2,
+        };
+        assert_eq!(running.turns(), [turns(2)]);
         let begin = Instant::now();
         while !running.tasks.is_empty() {
             running.next().await;
         }
-        assert!(running.definitions().is_empty());
+        assert_eq!(running.turns(), [turns(0)]);
         let left_alone = running.instances();
         if begin.elapsed() < pause {
             assert_eq!(left_alone, [ids[1]]);

@@ -220,9 +220,10 @@ pub enum CommandError {
     #[error("the engine or the process instance is busy")]
     Busy,
     /// Loading the process instance alone has taken most of the time that a command has.
-    /// So waiting for others was not the reason.
+    /// So waiting for others was not the reason. If its variables are not large either,
+    /// it was the database.
     #[error("loading the process instance has taken too long")]
-    SlowInstance,
+    SlowInstance { is_large: bool },
     #[error("this node is shutting down")]
     ShuttingDown,
     #[error("the definition cannot be used: {0}")]
@@ -562,8 +563,8 @@ struct Held {
     /// `Cancel` has none.
     slot: Option<Slot>,
     room: Room,
-    /// When it has begun to load the instance.
-    loads_since: Option<Instant>,
+    /// When it has begun to load the instance, and whether that is a large one.
+    loads: Option<(Instant, bool)>,
 }
 
 /// A computing slot, and for a job also one of those that jobs can have.
@@ -807,6 +808,9 @@ impl Commands {
     }
 }
 
+/// An instance is large if loading it takes this part of the memory for one, or more.
+const LARGE: usize = 4;
+
 /// The most memory for writing one instance. Writing variables can take almost one
 /// and a half times what loading them takes.
 fn most_to_write(memory: usize) -> usize {
@@ -857,7 +861,7 @@ impl Node {
                 _place: place,
                 slot,
                 room,
-                loads_since: None,
+                loads: None,
             };
             let attempt = self.clone().logged_attempt(
                 work.clone(),
@@ -1125,12 +1129,11 @@ impl Node {
             Ok(Ok(Err(step))) => return (true, Ok(step)),
             Ok(Err(error)) => return (!error.is_begin(), Err(error)),
             Err(_) => {
-                let loading = held.loads_since.map(|since| since.elapsed());
-                let is_slow = loading.is_some_and(|time| time >= self.options.max_wait / 2);
-                let error = if is_slow {
-                    CommandError::SlowInstance
-                } else {
-                    CommandError::Busy
+                let error = match held.loads {
+                    Some((since, is_large)) if since.elapsed() >= self.options.max_wait / 2 => {
+                        CommandError::SlowInstance { is_large }
+                    }
+                    _ => CommandError::Busy,
                 };
                 return (false, Err(error));
             }
@@ -1232,7 +1235,8 @@ impl Node {
             if !self.memory.try_grow(&mut held.room, bytes) {
                 return Ok(Err(Step::NoRoom(bytes)));
             }
-            held.loads_since = Some(Instant::now());
+            let is_large = bytes >= self.options.memory / LARGE;
+            held.loads = Some((Instant::now(), is_large));
             let state = load(transaction, &instance, &definition).await?;
             // What has received the variables is not needed any more.
             transaction.shrink_buffers();
