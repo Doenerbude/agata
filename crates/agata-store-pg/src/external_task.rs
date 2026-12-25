@@ -393,6 +393,8 @@ pub enum Change<'a> {
     },
     /// Everybody can have it now.
     Unlock,
+    /// It can be tried so often from now on. Its lock stays.
+    SetRetries(i32),
 }
 
 /// What [`change`] has found.
@@ -483,6 +485,9 @@ pub const UNLOCK: &str = change_statement!(
     "worker_id = NULL, lock_expires_at = NULL"
 );
 
+#[doc(hidden)]
+pub const SET_RETRIES: &str = change_statement!("true", "true", "true", "retries = $2");
+
 /// Changes the lock of a task, if its row is free and `change` is allowed.
 pub async fn change(
     connection: &mut PgConnection,
@@ -507,6 +512,7 @@ pub async fn change(
             .bind(message)
             .bind(details),
         Change::Unlock => sqlx::query(UNLOCK).bind(task),
+        Change::SetRetries(retries) => sqlx::query(SET_RETRIES).bind(task).bind(retries),
     };
     let row = query.fetch_one(connection).await?;
     let Some(is_needed) = row.try_get::<Option<bool>, _>("needed")? else {

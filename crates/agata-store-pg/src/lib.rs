@@ -7,6 +7,7 @@ pub mod definition;
 pub mod external_task;
 pub mod instance;
 pub mod job;
+pub mod list;
 pub mod read;
 
 use std::fmt;
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use jiff::{RoundMode, TimestampRound, Unit};
 use jiff_sqlx::ToSqlx;
-use sqlx::migrate::{Migrate, Migrator};
+use sqlx::migrate::{Migrate, MigrateError, Migrator};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{Connection, PgTransaction, Postgres};
@@ -257,6 +258,14 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// How long a node waits for the migrations of another one without a word.
 const QUIET_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a migration waits for a table that others use. Everybody who comes after it
+/// waits behind it, so it gives up soon, and tries again after a pause.
+const TABLE_WAIT: Duration = Duration::from_secs(1);
+const TABLE_PAUSE: Duration = Duration::from_secs(1);
+
+/// How often it tries. No transaction of Agata is open for as long as that.
+const TABLE_TRIES: u32 = 150;
+
 /// The connection for [`migrate`]; public only for tests.
 ///
 /// Statements and waiting for locks may take long. But a node that has stopped
@@ -309,8 +318,28 @@ async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), S
     migrator.set_locking(false);
     // sqlx puts the name into its SQL as it is: `options` has checked it.
     migrator.create_schema(schema.to_owned());
-    migrator.run(connection).await?;
-    Ok(())
+    sqlx::query("SELECT set_config('lock_timeout', $1, false)")
+        .bind(TABLE_WAIT.as_millis().to_string())
+        .execute(&mut *connection)
+        .await?;
+    for _ in 1..TABLE_TRIES {
+        match migrator.run(&mut *connection).await {
+            // Nothing of this migration is there, and those before it stay.
+            Err(error) if is_lock_timeout(&error) => {
+                tracing::warn!(schema, "a migration waits until nobody uses its table");
+                tokio::time::sleep(TABLE_PAUSE).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+    Ok(migrator.run(connection).await?)
+}
+
+fn is_lock_timeout(error: &MigrateError) -> bool {
+    let (MigrateError::Execute(error) | MigrateError::ExecuteMigration(error, _)) = error else {
+        return false;
+    };
+    sqlstate(error).as_deref() == Some("55P03")
 }
 
 /// The value to bind for a `timestamptz` column. PostgreSQL keeps microseconds,

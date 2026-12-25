@@ -54,7 +54,7 @@ pub struct Job {
 }
 
 /// `None` if there is none.
-fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
+pub(crate) fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
     let Some(retries) = row.try_get("retries")? else {
         return Ok(None);
     };
@@ -139,16 +139,19 @@ pub async fn instance(
         business_key: row.try_get("business_key")?,
         state: row.try_get("state")?,
         started_at: time(row.try_get("started_at")?),
-        ended_at: row
-            .try_get::<Option<jiff_sqlx::Timestamp>, _>("ended_at")?
-            .map(time),
+        ended_at: optional_time(&row, "ended_at")?,
         stuck: row.try_get("stuck")?,
         waiting,
     }))
 }
 
-fn time(at: jiff_sqlx::Timestamp) -> Timestamp {
+pub(crate) fn time(at: jiff_sqlx::Timestamp) -> Timestamp {
     at.to_jiff()
+}
+
+pub(crate) fn optional_time(row: &PgRow, column: &str) -> Result<Option<Timestamp>, sqlx::Error> {
+    let at: Option<jiff_sqlx::Timestamp> = row.try_get(column)?;
+    Ok(at.map(time))
 }
 
 /// Where the variables of an instance are.
@@ -298,30 +301,31 @@ pub async fn user_task(
     .bind(id)
     .fetch_optional(connection)
     .await?;
-    let Some(row) = row else { return Ok(None) };
-    let date = |column| {
-        let at: Option<jiff_sqlx::Timestamp> = row.try_get(column)?;
-        Ok::<_, sqlx::Error>(at.map(time))
-    };
-    Ok(Some(UserTask {
-        instance: row.try_get("process_instance_id")?,
-        element: row.try_get("element_id")?,
-        definition: row.try_get("definition_id")?,
-        definition_key: row.try_get("key")?,
-        definition_version: row.try_get("version")?,
-        deployment: row.try_get("deployment_id")?,
-        assignee: row.try_get("assignee")?,
-        candidate_users: row.try_get("candidate_users")?,
-        candidate_groups: row.try_get("candidate_groups")?,
-        priority: row.try_get("priority")?,
-        due_at: date("due_at")?,
-        follow_up_at: date("follow_up_at")?,
-        form_key: row.try_get("form_key")?,
-        form_ref: row.try_get("form_ref")?,
-        form_binding: row.try_get("form_binding")?,
-        form_version: row.try_get("form_version")?,
-        form_version_tag: row.try_get("form_version_tag")?,
-        not_set: row.try_get("not_set")?,
-        created_at: time(row.try_get("created_at")?),
-    }))
+    row.as_ref().map(UserTask::read).transpose()
+}
+
+impl UserTask {
+    pub(crate) fn read(row: &PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            instance: row.try_get("process_instance_id")?,
+            element: row.try_get("element_id")?,
+            definition: row.try_get("definition_id")?,
+            definition_key: row.try_get("key")?,
+            definition_version: row.try_get("version")?,
+            deployment: row.try_get("deployment_id")?,
+            assignee: row.try_get("assignee")?,
+            candidate_users: row.try_get("candidate_users")?,
+            candidate_groups: row.try_get("candidate_groups")?,
+            priority: row.try_get("priority")?,
+            due_at: optional_time(row, "due_at")?,
+            follow_up_at: optional_time(row, "follow_up_at")?,
+            form_key: row.try_get("form_key")?,
+            form_ref: row.try_get("form_ref")?,
+            form_binding: row.try_get("form_binding")?,
+            form_version: row.try_get("form_version")?,
+            form_version_tag: row.try_get("form_version_tag")?,
+            not_set: row.try_get("not_set")?,
+            created_at: time(row.try_get("created_at")?),
+        })
+    }
 }
