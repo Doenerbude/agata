@@ -76,12 +76,12 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
 | `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
-| `job` | new `compiled_format`, `lost_leases` |
+| `job` | new `compiled_format`, `lost_leases`, `error_code`, `unusable_since`; an index each for jobs that wait, for suspects and for leases, in place of `job_acquire` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
 
-- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so they keep the defaults until feature 12 has measured longer ones. `lock_expires_at` gets no index, so changing a lock stays cheap.
+- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so the `fillfactor` keeps its default until feature 12 has measured longer ones. `job` and `external_task` are vacuumed earlier (feature 10), because each lock moves a row in the indexes. `lock_expires_at` of external tasks gets no index, so changing a lock stays cheap.
 - Each list of the API has an index for the filters that it offers, and for no others.
 - The core counts the length of the ID of the flow for each token at a join, and at least 64 bytes, because the row has these IDs.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
@@ -113,7 +113,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 |---|---|---|
 | Database connections | 20, and one for `LISTEN` | – |
 | Database slots for commands | 12, of these 8 for jobs | wait, within the deadline |
-| The other 8 connections | 2 for `Cancel`; 2 for reads, deployments and loading definitions; one each for fetching external tasks, changing their locks, messages and looking for tasks, and the health check | wait, within the deadline |
+| The other 8 connections | 2 for `Cancel`; 2 for reads, deployments and loading definitions; one each for fetching external tasks, changing their locks and the retries of jobs, messages, looking for tasks and acquiring jobs, and the health check. Acquiring has one of its own if commands leave at least 9 | wait, within the deadline |
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
 | Commands that run or wait | 1,000, and 100 for one locked instance; `Cancel` has 100 more, and 3 for one instance | `503 busy` at once |
 | Definitions that are being loaded | 32, of these 2 at once | `503 busy` at once |
@@ -139,9 +139,11 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Worker ID | 255 bytes | `400` |
 | Waiting for a task; lock and pause after a failure | 60 s; 365 days | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
+| Retry cycle; its attempts; one pause | 1,024 bytes; 10,000; 1 s to 365 days | an error at the deployment or when the job is created |
+| Retries of a job | 10,000 | `400` |
 
 - The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).
-- **The places for connections** are in `runtime/places.rs`: together they are never more than the connections. With other settings, a quarter of what is left after the single ones is for fetching and the rest for reads. If commands leave fewer than 7, some share a place; the table is there. Acquiring jobs (feature 10) needs a place, too. The limits of commands, the computing slots and the size of the cache can be set in `EngineConfig`; more slots than connections is an error at startup.
+- **The places for connections** are in `runtime/places.rs`: together they are never more than the connections. With other settings, a quarter of what is left after the single ones is for fetching and the rest for reads. If commands leave fewer than 7, some share a place; the table is there. The limits of commands, the computing slots and the size of the cache can be set in `EngineConfig`; more slots than connections is an error at startup.
 - `statement_timeout` is 30 s and `idle_in_transaction_session_timeout` 60 s. The second one leaves room for the longest command (ADR-0059) on a slow machine that shares its core between two computing slots.
 - `statement_timeout` counts for each statement, so the command shell (feature 6) needs a total time limit of its own.
 - `LISTEN` and these settings need a direct connection or a pooler in session mode, not PgBouncer in transaction mode. After `LISTEN` has reconnected, the node polls once.
@@ -156,7 +158,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `GET /process-instances/{id}/variables` | names, types and sizes, values only on request; after the end, the final ones |
 | `GET /user-tasks`, `/{id}`, `POST /{id}/complete` | also `unassigned=true`: no assignee and no candidates |
 | `POST /external-tasks/fetch-and-lock`, `POST /{id}/complete`, `/failure`, `/extend-lock`, `/unlock` | section 2.6 |
-| `GET /external-tasks`, `/jobs`, `PUT /{id}/retries` | with `failed=true`: what needs help |
+| `GET /external-tasks`, `/jobs`, `PUT /{id}/retries` | with `failed=true`: what needs help. For jobs, setting the retries is there (feature 10) |
 | `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, one, its XML |
 
 - **What does it wait for?** Each waiting element is listed with its reason: a worker or user, a job with its last error and next attempt, or a join with the flows that are missing. `stuck` is true if only joins wait. The missing flows are computed, not stored. `failed=true` lists instances with failed jobs or tasks, and `stuck=true` stuck ones.
@@ -395,6 +397,17 @@ Async boundaries can be deployed from here on.
 - **a job that kills its node, next to seven others:** it is stopped, and the others finish with all attempts; a database outage takes none
 - a node without `NOTIFY` finds the job by polling; two schemas do not wake each other; unknown kinds and higher formats are left alone
 - shutting down finishes running jobs and gives back the others
+
+Done in #116. The decisions of the implementation are notes in ADR-0066. The executor is in `runtime/jobs.rs`, its statements in `agata_store_pg::job`, and `tests/pg_jobs.rs` of the server kills nodes in processes of their own. For later features:
+- **The format of definitions stays 1.** The stored form has had async boundaries from the beginning, and no version could deploy them.
+- **Feature 11:** the list of failed jobs needs an index for `retries = 0`. Setting retries is in `services/jobs.rs`.
+- **Feature 12:** nodes that are killed at random, and the `fillfactor` of `job` in long runs.
+- **Feature 15:** the priority has to go into `job_due` and into the order of a round.
+- **M5, timers:** a job that is due later needs no message; a node sleeps until the next one that it has seen, and at most for `poll_interval`. Kinds that a node runs are in `KINDS` in `runtime/jobs.rs`.
+- **M6:** a job with `retries = 0` becomes an incident where `job::fail`, `reclaim` and `put_back_unusable` stop it.
+- **JOB-7:** how many jobs a node runs at once is `JobOptions::max_running`. There is no limit for the jobs of one process or in a period of time.
+
+@@MEASURED@@
 
 ### Feature 11: lists (API-2)
 Instances, user tasks, external tasks and jobs, with their filters.

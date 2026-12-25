@@ -180,6 +180,22 @@ If the priority of an external task is an expression that gives `null`, **Camund
 
 *What to do:* nothing. ([ADR-0061](adr/0061-null-in-task-fields.md), [ADR-0062](adr/0062-process-task-priority-and-names.md))
 
+### A failed job pauses before the next attempt
+
+Behind an async boundary, both engines try a job three times if the model does not say anything else. **Camunda 7** does so without a pause between the attempts. **Agata** waits 10 seconds and then a minute. The same applies if the expression of a retry cycle gives `null`.
+
+*Why:* a short problem, such as a restart of another system, must not use up all attempts at once.
+
+*What to do:* nothing, or set `camunda:failedJobRetryTimeCycle`. Cycles such as `R5/PT1H`, lists such as `PT1H,PT2H` and expressions mean the same in both engines. A pause has at least one second in Agata. After the last attempt, the job waits until somebody sets its retries, as in Camunda 7. ([ADR-0066](adr/0066-job-execution.md), [REST API](api.md#jobs))
+
+### A mistake in a retry cycle is an error
+
+If `camunda:failedJobRetryTimeCycle` cannot be read, such as `R3/often`, **Camunda 7** ignores it and tries the job three times without a pause. **Agata** refuses to deploy the model. If the cycle is an expression, the process does not go on to the async boundary, and the error names the element.
+
+*Why:* otherwise nobody notices the mistake until a job fails and is not tried again as planned.
+
+*What to do:* correct the cycle; `agata check` finds it if it is no expression. ([ADR-0066](adr/0066-job-execution.md))
+
 ## How the list is checked
 
 `scripts/compare-camunda.sh` runs the same small processes in Camunda 7.24.0 and in Agata, with the same variables and the same work, over their REST APIs. It compares which elements ran and how they ended, the variables, the state of the instance, what users and workers get, and which requests are refused. It fails if there is a difference that this page does not explain, and also if an explained one no longer occurs.
