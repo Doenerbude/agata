@@ -36,12 +36,16 @@ pub enum Step {
     /// A worker reports a failure and leaves so many retries.
     Failed(&'static str, &'static str, u32),
     Cancel,
+    /// The same, but the output parameters of the tasks that wait do not count.
+    CancelWithoutOutputs,
 }
 
 pub struct Case {
     pub name: &'static str,
     /// Attributes of the process.
     pub process: &'static str,
+    /// Elements next to the process, such as errors.
+    pub root: &'static str,
     pub nodes: String,
     pub vars: Vars,
     pub steps: Vec<Step>,
@@ -52,8 +56,8 @@ impl Case {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" targetNamespace="http://example.com/compare">
-<bpmn:process id="{}" isExecutable="true" camunda:historyTimeToLive="1" {}>{}</bpmn:process></bpmn:definitions>"#,
-            self.name, self.process, self.nodes
+<bpmn:process id="{}" isExecutable="true" camunda:historyTimeToLive="1" {}>{}</bpmn:process>{}</bpmn:definitions>"#,
+            self.name, self.process, self.nodes, self.root
         )
     }
 }
@@ -92,9 +96,8 @@ fn user(id: &str, attributes: &str) -> String {
     format!(r#"<bpmn:userTask id="{id}" {attributes}/>"#)
 }
 
-/// An external task whose topic is its ID, with inputs and outputs such as
-/// `in a=${b}`.
-fn external(id: &str, attributes: &str, mappings: &[&str]) -> String {
+/// Inputs and outputs such as `in a=${b}`.
+fn mappings(mappings: &[&str]) -> String {
     let mappings: String = mappings
         .iter()
         .map(|mapping| {
@@ -108,15 +111,32 @@ fn external(id: &str, attributes: &str, mappings: &[&str]) -> String {
             format!(r#"<camunda:{tag} name="{name}"><![CDATA[{value}]]></camunda:{tag}>"#)
         })
         .collect();
-    let mappings = if mappings.is_empty() {
+    if mappings.is_empty() {
         String::new()
     } else {
-        format!(
-            "<bpmn:extensionElements><camunda:inputOutput>{mappings}</camunda:inputOutput></bpmn:extensionElements>"
-        )
-    };
+        extension(&format!(
+            "<camunda:inputOutput>{mappings}</camunda:inputOutput>"
+        ))
+    }
+}
+
+fn extension(content: &str) -> String {
+    format!("<bpmn:extensionElements>{content}</bpmn:extensionElements>")
+}
+
+/// A user task with content, such as extensions.
+fn user_with(id: &str, attributes: &str, content: &str) -> String {
+    format!(r#"<bpmn:userTask id="{id}" {attributes}>{content}</bpmn:userTask>"#)
+}
+
+/// An external task whose topic is its ID.
+fn external(id: &str, attributes: &str, inputs_and_outputs: &[&str]) -> String {
+    external_with(id, attributes, &mappings(inputs_and_outputs))
+}
+
+fn external_with(id: &str, attributes: &str, content: &str) -> String {
     format!(
-        r#"<bpmn:serviceTask id="{id}" camunda:type="external" camunda:topic="{id}" {attributes}>{mappings}</bpmn:serviceTask>"#
+        r#"<bpmn:serviceTask id="{id}" camunda:type="external" camunda:topic="{id}" {attributes}>{content}</bpmn:serviceTask>"#
     )
 }
 
@@ -136,6 +156,7 @@ fn case(name: &'static str, nodes: String, vars: Vars, steps: Vec<Step>) -> Case
     Case {
         name,
         process: "",
+        root: "",
         nodes,
         vars,
         steps,
@@ -180,6 +201,12 @@ fn one_external(
     case(name, model(&nodes, "S>X X>E"), vars, steps)
 }
 
+/// One node between start and end.
+fn one_node(name: &'static str, id: &str, node: String, vars: Vars, steps: Vec<Step>) -> Case {
+    let flows = format!("S>{id} {id}>E");
+    case(name, model(&[node, ends("E")], &flows), vars, steps)
+}
+
 /// One user task `U` between start and end.
 fn one_user(name: &'static str, attributes: &str, vars: Vars, steps: Vec<Step>) -> Case {
     let nodes = [user("U", attributes), ends("E")];
@@ -189,9 +216,12 @@ fn one_user(name: &'static str, attributes: &str, vars: Vars, steps: Vec<Step>) 
 pub fn all() -> Vec<Case> {
     let mut cases = flows();
     cases.extend(conditions());
+    cases.extend(calculations());
     cases.extend(user_tasks());
+    cases.extend(task_fields());
     cases.extend(external_tasks());
     cases.extend(variables());
+    cases.extend(java());
     cases
 }
 
@@ -256,6 +286,21 @@ fn flows() -> Vec<Case> {
                 "S>B B>E",
             ),
             &[("kept", In::Text("yes"))],
+            vec![Step::Cancel],
+        ),
+        one_external(
+            "cancel-outputs-skipped",
+            "",
+            &["out late=${kept}"],
+            &[("kept", In::Text("yes"))],
+            vec![Step::CancelWithoutOutputs],
+        ),
+        one_external(
+            // The worker would have set `answer`.
+            "cancel-outputs-unknown",
+            "",
+            &["out result=${answer}"],
+            &[],
             vec![Step::Cancel],
         ),
         case(
@@ -444,9 +489,277 @@ fn conditions() -> Vec<Case> {
     ]
 }
 
+/// Conditions with calculations, functions and FEEL.
+fn calculations() -> Vec<Case> {
+    const HUNDRED: &str = r#"camunda:taskPriority="${amount > limit ? 10 : 1}""#;
+    const THREE: &str = r#"camunda:taskPriority="${level == 3 ? 10 : 1}""#;
+    const AMOUNT: Vars = &[("amount", In::Int(500))];
+    const PARTS: Vars = &[("net", In::Int(60)), ("tax", In::Int(50))];
+    const LIST: Vars = &[("list", In::Object(r#"["x","y"]"#)), ("i", In::Int(1))];
+    const NO_COUNT: Vars = &[("amount", In::Int(5)), ("count", In::Null)];
+    let one = |name, attributes, input: &'static str, vars| {
+        let steps = vec![Step::Fetch("w1", &["X"])];
+        one_external(name, attributes, &[input], vars, steps)
+    };
+    vec![
+        one("constant-greater", HUNDRED, "in limit=100", AMOUNT),
+        one(
+            "constant-greater-number",
+            HUNDRED,
+            "in limit=${100}",
+            AMOUNT,
+        ),
+        one(
+            "text-in-calculation",
+            "",
+            "in total=${price * 2}",
+            &[("price", In::Text("21"))],
+        ),
+        one("constant-equal", THREE, "in level=3", &[]),
+        one("constant-equal-number", THREE, "in level=${3}", &[]),
+        condition(
+            "juel-divide-negative-by-zero",
+            "${a / 0 > 1}",
+            &[("a", In::Int(-5))],
+        ),
+        condition(
+            "juel-divisor-not-zero",
+            "${count != 0 && amount / count > 1}",
+            NO_COUNT,
+        ),
+        condition(
+            "juel-divisor-checked-null",
+            "${count > 0 && amount / count > 1}",
+            NO_COUNT,
+        ),
+        condition(
+            "juel-divisor-checked-zero",
+            "${count > 0 && amount / count > 1}",
+            &[("amount", In::Int(5)), ("count", In::Int(0))],
+        ),
+        condition(
+            "juel-divisor-checked",
+            "${count > 0 && amount / count > 1}",
+            &[("amount", In::Int(5)), ("count", In::Int(2))],
+        ),
+        condition("juel-sum", "${net + tax > 100}", PARTS),
+        condition("juel-sum-checked", "${0 + net + tax > 100}", PARTS),
+        condition("juel-remainder", "${a % 2 == 1}", &[("a", In::Int(5))]),
+        condition("juel-list-variable", "${list[i] == 'y'}", LIST),
+        condition(
+            "juel-execution",
+            "${execution.processBusinessKey == null}",
+            &[],
+        ),
+        condition("juel-now", "${now() != null}", &[]),
+        condition("juel-date-time", "${dateTime() != null}", &[]),
+        // Camunda 7 has no FEEL in conditions.
+        condition("feel-null-greater", "=a > 5", &[("a", In::Null)]),
+        condition(
+            "feel-null-checked",
+            "=a != null and a > 5",
+            &[("a", In::Null)],
+        ),
+        condition(
+            "feel-starts-with",
+            r#"=starts with(a, "x")"#,
+            &[("a", In::Text("xy"))],
+        ),
+        condition("feel-remainder", "=modulo(a, 2) = 1", &[("a", In::Int(5))]),
+        condition("feel-list-variable", "=list[i + 1] = \"y\"", LIST),
+        condition(
+            "json-method",
+            "${order.prop('amount').numberValue() > 100}",
+            &[("order", In::Json(r#"{"amount":500}"#))],
+        ),
+        condition(
+            "json-path",
+            "${order.amount > 100}",
+            &[("order", In::Json(r#"{"amount":500}"#))],
+        ),
+        condition(
+            "object-path",
+            "${order.amount > 100}",
+            &[("order", In::Object(r#"{"amount":500}"#))],
+        ),
+    ]
+}
+
+/// Texts, blanks and dates in the fields of user tasks.
+fn task_fields() -> Vec<Case> {
+    const BLANK: Vars = &[("a", In::Text(""))];
+    const NO_KEY: Vars = &[("a", In::Object(r#"{"b":1}"#))];
+    let one = |name, attributes, vars| one_user(name, attributes, vars, vec![]);
+    let with = |name, content: &str| {
+        let node = user_with("U", "", content);
+        one_node(name, "U", node, &[("a", In::Int(7))], vec![])
+    };
+    vec![
+        one(
+            "user-form",
+            r#"camunda:formKey="embedded:app:forms/approve.html""#,
+            &[],
+        ),
+        one(
+            "user-form-expression",
+            r#"camunda:formKey="forms/${a}.html""#,
+            &[("a", In::Text("approve"))],
+        ),
+        one("user-form-blank", r#"camunda:formKey="${a}""#, BLANK),
+        one(
+            "user-form-missing-key",
+            r#"camunda:formKey="${a.x}""#,
+            NO_KEY,
+        ),
+        one("user-priority-blank", r#"camunda:priority="${a}""#, BLANK),
+        one(
+            "user-priority-missing-key",
+            r#"camunda:priority="${a.x}""#,
+            NO_KEY,
+        ),
+        one("user-due-blank", r#"camunda:dueDate="${a}""#, BLANK),
+        one(
+            "user-due-missing-key",
+            r#"camunda:dueDate="${a.x}""#,
+            NO_KEY,
+        ),
+        one(
+            "user-follow-up-missing-key",
+            r#"camunda:followUpDate="${a.x}""#,
+            NO_KEY,
+        ),
+        one(
+            "user-users-blank",
+            r#"camunda:candidateUsers="${a}""#,
+            BLANK,
+        ),
+        one(
+            "user-groups-blank",
+            r#"camunda:candidateGroups="${a}""#,
+            BLANK,
+        ),
+        one("user-groups-empty", r#"camunda:candidateGroups="""#, &[]),
+        one(
+            "user-assignee-of-task",
+            r#"camunda:assignee="${task.taskDefinitionKey}""#,
+            &[],
+        ),
+        one(
+            "user-dates-local",
+            r#"camunda:dueDate="2026-12-24T10:00:00" camunda:followUpDate="2026-07-01T10:00:00""#,
+            &[],
+        ),
+        one("user-date-only", r#"camunda:dueDate="2026-12-24""#, &[]),
+        one(
+            "user-date-offset",
+            r#"camunda:dueDate="2026-12-24T10:00:00+01:00""#,
+            &[],
+        ),
+        one(
+            "user-date-offset-without-colon",
+            r#"camunda:dueDate="2026-12-24T10:00:00+0100""#,
+            &[],
+        ),
+        one("user-date-duration", r#"camunda:dueDate="P3D""#, &[]),
+        with(
+            "user-documentation",
+            "<bpmn:documentation>Check order ${a}</bpmn:documentation>",
+        ),
+        with(
+            "user-documentation-plain",
+            "<bpmn:documentation>Check the order</bpmn:documentation>",
+        ),
+        case(
+            // The second round has other inputs than the first.
+            "user-rework",
+            model(
+                &[
+                    choice("Again", None),
+                    user_with(
+                        "U",
+                        r#"camunda:assignee="${who}""#,
+                        &mappings(&["in who=${reviewer}", "out last=${who}"]),
+                    ),
+                    choice("G", Some("G>E")),
+                    when("G>Again", "${!ok}"),
+                    ends("E"),
+                ],
+                "S>Again Again>U U>G G>E",
+            ),
+            &[("reviewer", In::Text("ann"))],
+            vec![
+                Step::User(
+                    "U",
+                    &[("ok", In::Bool(false)), ("reviewer", In::Text("bob"))],
+                ),
+                Step::User("U", &[("ok", In::Bool(true))]),
+            ],
+        ),
+    ]
+}
+
+/// What needs Java or belongs to it: expressions as work, listeners, form data,
+/// and errors that an expression finds.
+fn java() -> Vec<Case> {
+    vec![
+        one_node(
+            "java-expression",
+            "X",
+            r#"<bpmn:serviceTask id="X" camunda:expression="${a + 1}" camunda:resultVariable="b"/>"#
+                .to_owned(),
+            &[("a", In::Int(1))],
+            vec![],
+        ),
+        one_node(
+            "java-listener",
+            "A",
+            format!(
+                r#"<bpmn:task id="A">{}</bpmn:task>"#,
+                extension(
+                    r#"<camunda:executionListener event="start" expression="${execution.setVariable('seen', true)}"/>"#
+                )
+            ),
+            &[],
+            vec![],
+        ),
+        one_node(
+            "java-form-data",
+            "U",
+            user_with(
+                "U",
+                "",
+                &extension(
+                    r#"<camunda:formData><camunda:formField id="ok" label="OK" type="boolean" defaultValue="true"/></camunda:formData>"#,
+                ),
+            ),
+            &[],
+            vec![Step::User("U", &[("a", In::Int(1))])],
+        ),
+        Case {
+            root: r#"<bpmn:error id="Rejected" errorCode="rejected"/>"#,
+            ..one_node(
+                "java-error-definition",
+                "X",
+                external_with(
+                    "X",
+                    "",
+                    &extension(
+                        r#"<camunda:errorEventDefinition id="Found" errorRef="Rejected" expression="${status == 'bad'}"/>"#,
+                    ),
+                ),
+                &[],
+                vec![
+                    Step::Fetch("w1", &["X"]),
+                    Step::Done("w1", "X", &[("status", In::Text("bad"))], &[]),
+                ],
+            )
+        },
+    ]
+}
+
 fn user_tasks() -> Vec<Case> {
-    const FIELDS: &str = r#"name="Approve" camunda:assignee="${who}" camunda:candidateUsers="ann, ${other}" camunda:candidateGroups="${groups}" camunda:priority="${p}" camunda:dueDate="${due}" camunda:followUpDate="2026-12-20T08:00:00""#;
-    const OPTIONAL: &str = r#"camunda:assignee="${who}" camunda:priority="${who}" camunda:dueDate="${who}" camunda:formKey="${who}""#;
+    const FIELDS: &str = r#"name="Approve" camunda:assignee="${who}" camunda:candidateUsers="ann, ${other}" camunda:candidateGroups="${groups}" camunda:priority="${p}" camunda:dueDate="${due}" camunda:followUpDate="2026-12-20T08:00:00Z""#;
+    const OPTIONAL: &str = r#"camunda:assignee="${who}" camunda:priority="${who}" camunda:dueDate="${who}" camunda:followUpDate="${who}" camunda:formKey="${who}""#;
     vec![
         one_user(
             "user-fields",
@@ -531,7 +844,7 @@ fn user_tasks() -> Vec<Case> {
             ),
             &[],
             vec![
-                Step::User("U", &[("approved", In::Bool(false))]),
+                Step::User("U", &[("approved", In::Bool(false)), ("lost", In::Int(1))]),
                 Step::User("U", &[("approved", In::Bool(true))]),
             ],
         ),
@@ -703,7 +1016,12 @@ fn external_tasks() -> Vec<Case> {
             NOTHING,
             vec![
                 take("w1"),
-                Step::Done("w1", "X", &[("ok", In::Text("no"))], NOTHING),
+                Step::Done(
+                    "w1",
+                    "X",
+                    &[("ok", In::Text("no")), ("lost", In::Int(1))],
+                    NOTHING,
+                ),
                 Step::Done("w1", "X", &[("ok", In::Bool(true))], NOTHING),
             ],
         ),
@@ -774,6 +1092,11 @@ fn variables() -> Vec<Case> {
             "variables-double-in-text",
             &["out order=Order ${a}"],
             &[("a", In::Double(5.0))],
+        ),
+        values(
+            "variables-date-in-text",
+            &["out order=On ${a}"],
+            &[("a", In::Moment("2026-12-24T10:00:00"))],
         ),
         values(
             "variables-overwritten",

@@ -1,24 +1,20 @@
 //! One adapter for each engine, and the program that sends a case through one.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 
 use super::cases::{Case, In, Step, Vars};
 use super::common::{self, Answer, Test, text, until};
-use super::result::{NOTHING, Results, moment, number, sorted, text_or_nothing};
+use super::result::{
+    NOTHING, Refusal, Refusals, Results, due, moment, number, sorted, text_or_nothing,
+};
 
 const LONG_LOCK: u64 = 600_000;
 const SHORT_LOCK: u64 = 1_000;
-
-/// Why an engine has not done something. Only the kind is compared.
-pub struct Refusal {
-    pub kind: &'static str,
-    pub message: String,
-}
 
 type Done<T = ()> = Result<T, Refusal>;
 
@@ -45,7 +41,10 @@ pub trait Api {
     async fn fetch(&self, wanted: &Wanted<'_>) -> Vec<Task>;
     async fn complete_external(&self, id: &str, worker: &str, vars: Vars, local: Vars) -> Done;
     async fn fail(&self, id: &str, worker: &str, retries: u32) -> Done;
-    async fn cancel(&self, instance: &str) -> Done;
+    /// The elements that wait for a worker, with their topics.
+    async fn topics(&self, instance: &str) -> Vec<(String, String)>;
+    /// Camunda 7 can skip the output parameters of the tasks that still wait.
+    async fn cancel(&self, instance: &str, skip_outputs: bool) -> Done;
     /// `active`, `completed` or `terminated`.
     async fn state(&self, instance: &str) -> String;
     /// Each element that ran, with the state of each run.
@@ -54,152 +53,190 @@ pub trait Api {
     async fn variables(&self, instance: &str) -> Vec<(String, String)>;
 }
 
-/// Runs all cases, one after another. The texts of errors go to `notes`.
+/// Runs all cases, one after another.
 pub async fn run_all(
     api: &impl Api,
     cases: &[Case],
-    notes: &mut String,
-) -> BTreeMap<&'static str, Results> {
+) -> (BTreeMap<&'static str, Results>, Refusals) {
     let mut all = BTreeMap::new();
+    let mut refusals = Refusals::new();
     for case in cases {
-        let (results, refusals) = run(api, case).await;
-        for refusal in refusals {
-            let _ = writeln!(notes, "  {}: {refusal}", case.name);
-        }
+        let mut run = Run {
+            api,
+            case,
+            results: Results::new(),
+            refusals: &mut refusals,
+            seen: Vec::new(),
+        };
+        run.all_steps().await;
+        let results = run.results;
         assert!(
             all.insert(case.name, results).is_none(),
             "{} is there twice",
             case.name
         );
     }
-    all
+    (all, refusals)
 }
 
-async fn run(api: &impl Api, case: &Case) -> (Results, Vec<String>) {
-    let mut results = Results::new();
-    let mut refusals = Vec::new();
-    let mut note = |results: &mut Results, field: String, done: Done| {
-        let kind = match done {
-            Ok(()) => "ok",
+/// One case in one engine.
+struct Run<'a, A> {
+    api: &'a A,
+    case: &'a Case,
+    results: Results,
+    refusals: &'a mut Refusals,
+    /// The user tasks so far: ID and element.
+    seen: Vec<(String, String)>,
+}
+
+impl<A: Api> Run<'_, A> {
+    /// Keeps whether something was done or refused.
+    fn note<T>(&mut self, field: String, done: Done<T>) -> Option<T> {
+        let (kind, value) = match done {
+            Ok(value) => ("ok", Some(value)),
             Err(refusal) => {
-                refusals.push(format!("{field}: {}", refusal.message));
-                refusal.kind
+                let kind = refusal.kind;
+                self.refusals
+                    .insert((self.case.name, field.clone()), refusal);
+                (kind, None)
             }
         };
-        results.insert(field, kind.to_owned());
-    };
-
-    let deployed = api.deploy(case.name, &case.xml()).await;
-    let is_deployed = deployed.is_ok();
-    note(&mut results, "deploy".into(), deployed);
-    if !is_deployed {
-        return (results, refusals);
+        self.results.insert(field, kind.to_owned());
+        value
     }
-    let instance = match api.start(case.name, case.vars).await {
-        Ok(instance) => {
-            note(&mut results, "start".into(), Ok(()));
-            instance
-        }
-        Err(refusal) => {
-            note(&mut results, "start".into(), Err(refusal));
-            return (results, refusals);
-        }
-    };
 
-    // The IDs of the tasks that workers have got, by element.
-    let mut fetched: HashMap<String, String> = HashMap::new();
-    see_user_tasks(api, &instance, &mut results).await;
-    for (at, step) in case.steps.iter().enumerate() {
-        let at = at + 1;
-        let external = |element: &str| {
-            fetched
-                .get(element)
-                .unwrap_or_else(|| panic!("{}: nobody has {element}", case.name))
+    async fn all_steps(&mut self) {
+        let (api, case) = (self.api, self.case);
+        let deployed = api.deploy(case.name, &case.xml()).await;
+        if self.note("deploy".into(), deployed).is_none() {
+            return;
+        }
+        let started = api.start(case.name, case.vars).await;
+        let Some(instance) = self.note("start".into(), started) else {
+            return;
         };
-        let (what, done) = match step {
-            Step::User(element, vars) => {
-                let tasks = api.user_tasks(&instance).await;
-                let task = tasks.iter().find(|task| task.element == *element);
-                let done = match task {
-                    Some(task) => api.complete_user(&task.id, vars).await,
-                    None => Err(Refusal {
-                        kind: "no such task",
-                        message: String::new(),
-                    }),
-                };
-                (format!("user completes {element}"), done)
-            }
-            Step::Done(worker, element, vars, local) => {
-                let done = api
-                    .complete_external(external(element), worker, vars, local)
-                    .await;
-                (format!("{worker} completes {element}"), done)
-            }
-            Step::Failed(worker, element, retries) => {
-                let done = api.fail(external(element), worker, *retries).await;
-                (format!("{worker} fails {element}"), done)
-            }
-            Step::Cancel => ("cancel".to_owned(), api.cancel(&instance).await),
-            fetch => {
-                let (worker, tasks) = take(api, fetch).await;
-                let order: Vec<&str> = tasks.iter().map(|task| &*task.element).collect();
-                let order = if order.is_empty() {
-                    NOTHING.into()
-                } else {
-                    order.join(", ")
-                };
-                results.insert(format!("{at} {worker} gets"), order);
-                for task in tasks {
-                    for (field, value) in task.fields {
-                        results.insert(
-                            format!("{at} {worker} gets {}: {field}", task.element),
-                            value,
-                        );
-                    }
-                    fetched.insert(task.element, task.id);
+
+        // The IDs of the tasks that workers have got, by element.
+        let mut fetched: HashMap<String, String> = HashMap::new();
+        self.see_tasks(0, &instance).await;
+        for (at, step) in case.steps.iter().enumerate() {
+            let at = at + 1;
+            let external = |element: &str| {
+                fetched
+                    .get(element)
+                    .unwrap_or_else(|| panic!("{}: nobody has {element}", case.name))
+            };
+            let (what, done) = match step {
+                Step::User(element, vars) => {
+                    let tasks = api.user_tasks(&instance).await;
+                    let task = tasks.iter().find(|task| task.element == *element);
+                    let done = match task {
+                        Some(task) => api.complete_user(&task.id, vars).await,
+                        None => Err(Refusal {
+                            kind: "no such task",
+                            cause: "not waiting".into(),
+                            message: String::new(),
+                        }),
+                    };
+                    (format!("user completes {element}"), done)
                 }
+                Step::Done(worker, element, vars, local) => {
+                    let done = api
+                        .complete_external(external(element), worker, vars, local)
+                        .await;
+                    (format!("{worker} completes {element}"), done)
+                }
+                Step::Failed(worker, element, retries) => {
+                    let done = api.fail(external(element), worker, *retries).await;
+                    (format!("{worker} fails {element}"), done)
+                }
+                Step::Cancel => ("cancel".to_owned(), api.cancel(&instance, false).await),
+                Step::CancelWithoutOutputs => {
+                    ("cancel".to_owned(), api.cancel(&instance, true).await)
+                }
+                fetch => {
+                    let (worker, tasks) = take(api, fetch).await;
+                    let order: Vec<&str> = tasks.iter().map(|task| &*task.element).collect();
+                    let order = if order.is_empty() {
+                        NOTHING.into()
+                    } else {
+                        order.join(", ")
+                    };
+                    self.results.insert(format!("{at} {worker} gets"), order);
+                    for task in tasks {
+                        for (field, value) in task.fields {
+                            self.results.insert(
+                                format!("{at} {worker} gets {}: {field}", task.element),
+                                value,
+                            );
+                        }
+                        fetched.insert(task.element, task.id);
+                    }
+                    continue;
+                }
+            };
+            self.note(format!("{at} {what}"), done);
+            self.see_tasks(at, &instance).await;
+        }
+        self.see_end(&instance).await;
+    }
+
+    async fn see_end(&mut self, instance: &str) {
+        let (api, results) = (self.api, &mut self.results);
+        let state = api.state(instance).await;
+        let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (element, state) in api.elements(instance).await {
+            runs.entry(element).or_default().push(state);
+        }
+        for (element, states) in runs {
+            results.insert(format!("element {element}"), sorted(states));
+        }
+        for (name, value) in api.variables(instance).await {
+            results.insert(format!("variable {name}"), value);
+        }
+        // A worker of a later case must not get the tasks of this one.
+        if state == "active" {
+            api.cancel(instance, true)
+                .await
+                .unwrap_or_else(|r| panic!("{}: {}", self.case.name, r.message));
+        }
+        results.insert("state".into(), state);
+    }
+
+    /// Keeps which user tasks wait after a step, what a person sees when one
+    /// appears, and the topics of external tasks.
+    async fn see_tasks(&mut self, at: usize, instance: &str) {
+        let tasks = self.api.user_tasks(instance).await;
+        if !tasks.is_empty() {
+            let waiting = tasks.iter().map(|task| task.element.clone()).collect();
+            self.results
+                .insert(format!("{at} waiting user tasks"), sorted(waiting));
+        }
+        for task in tasks {
+            if self.seen.iter().any(|(id, _)| *id == task.id) {
                 continue;
             }
-        };
-        note(&mut results, format!("{at} {what}"), done);
-        see_user_tasks(api, &instance, &mut results).await;
-    }
-
-    results.insert("state".into(), api.state(&instance).await);
-    let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (element, state) in api.elements(&instance).await {
-        runs.entry(element).or_default().push(state);
-    }
-    for (element, states) in runs {
-        results.insert(format!("element {element}"), sorted(states));
-    }
-    for (name, value) in api.variables(&instance).await {
-        results.insert(format!("variable {name}"), value);
-    }
-    // A worker of a later case must not get the tasks of this one.
-    if results["state"] == "active" {
-        api.cancel(&instance)
-            .await
-            .unwrap_or_else(|r| panic!("{}: {}", case.name, r.message));
-    }
-    (results, refusals)
-}
-
-/// Keeps what a person sees when a task appears.
-async fn see_user_tasks(api: &impl Api, instance: &str, results: &mut Results) {
-    for task in api.user_tasks(instance).await {
-        for (field, value) in task.fields {
-            results
-                .entry(format!("task {}: {field}", task.element))
-                .or_insert(value);
+            let earlier = self.seen.iter().filter(|(_, e)| *e == task.element).count();
+            let round = if earlier == 0 {
+                String::new()
+            } else {
+                format!(" ({})", earlier + 1)
+            };
+            for (field, value) in task.fields {
+                self.results
+                    .insert(format!("task {}{round}: {field}", task.element), value);
+            }
+            self.seen.push((task.id, task.element));
+        }
+        for (element, topic) in self.api.topics(instance).await {
+            self.results
+                .entry(format!("external {element}: topic"))
+                .or_insert(topic);
         }
     }
 }
 
-async fn take<'a>(api: &impl Api, step: &Step) -> (&'a str, Vec<Task>)
-where
-    'static: 'a,
-{
+async fn take(api: &impl Api, step: &Step) -> (&'static str, Vec<Task>) {
     let one;
     let (worker, topics, variables, lock, wait) = match step {
         Step::Fetch(worker, topics) => (*worker, *topics, None, LONG_LOCK, false),
@@ -248,8 +285,9 @@ fn fields(value: &Value) -> &Map<String, Value> {
         .unwrap_or_else(|| panic!("no object: {value}"))
 }
 
-fn moment_or_nothing(value: &Value) -> String {
-    value.as_str().map_or(NOTHING.into(), moment)
+fn due_or_nothing(value: &Value) -> String {
+    let now = Timestamp::now();
+    value.as_str().map_or(NOTHING.into(), |text| due(text, now))
 }
 
 fn object(vars: Vars, to_json: impl Fn(In) -> Value) -> Value {
@@ -327,9 +365,18 @@ fn agata_refusal(answer: &Answer) -> Refusal {
         "no-such-task" => "no such task",
         other => panic!("{other} is no result of a case: {answer:?}"),
     };
-    let part = |name: &str| problem[name].as_str().unwrap_or_default().to_owned();
-    let message = format!("{} {} {}", part("detail"), part("cause"), part("elementId"));
-    Refusal { kind, message }
+    let part = |name: &str| problem[name].as_str();
+    let cause = part("cause").or(part("code")).unwrap_or_default();
+    let cause = match part("elementId") {
+        Some(element) => format!("{cause} {element}"),
+        None => cause.to_owned(),
+    };
+    let message = part("detail").unwrap_or_default().to_owned();
+    Refusal {
+        kind,
+        cause,
+        message,
+    }
 }
 
 fn agata_done(answer: &Answer) -> Done<Value> {
@@ -364,12 +411,16 @@ impl Api for Test {
                 element: text(&task["elementId"]),
                 fields: vec![
                     ("name".into(), text_or_nothing(&task["name"])),
+                    (
+                        "documentation".into(),
+                        text_or_nothing(&task["documentation"]),
+                    ),
                     ("assignee".into(), text_or_nothing(&task["assignee"])),
                     ("candidate users".into(), names("candidateUsers")),
                     ("candidate groups".into(), names("candidateGroups")),
                     ("priority".into(), text_or_nothing(&task["priority"])),
-                    ("due".into(), moment_or_nothing(&task["dueAt"])),
-                    ("follow-up".into(), moment_or_nothing(&task["followUpAt"])),
+                    ("due".into(), due_or_nothing(&task["dueAt"])),
+                    ("follow-up".into(), due_or_nothing(&task["followUpAt"])),
                     ("form".into(), text_or_nothing(&task["formKey"])),
                 ],
             });
@@ -431,7 +482,20 @@ impl Api for Test {
         .map(drop)
     }
 
-    async fn cancel(&self, instance: &str) -> Done {
+    async fn topics(&self, instance: &str) -> Vec<(String, String)> {
+        let instance = self.instance(instance).await;
+        let waiting = list(&instance["waiting"]).iter();
+        waiting
+            .filter(|waiting| waiting["waitsFor"] == "worker")
+            .map(|waiting| {
+                let topic = text_or_nothing(&waiting["topic"]);
+                (text(&waiting["elementId"]), topic)
+            })
+            .collect()
+    }
+
+    /// Agata never sets the output parameters.
+    async fn cancel(&self, instance: &str, _: bool) -> Done {
         let path = format!("/process-instances/{instance}/cancel");
         agata_done(&self.post(&path, &json!({})).await).map(drop)
     }
@@ -509,7 +573,7 @@ fn from_camunda(variable: &Value) -> String {
 }
 
 impl Camunda {
-    /// Waits until the engine answers, and checks its version.
+    /// Checks the version. The engine has to answer already.
     pub async fn connect(address: SocketAddr) -> Self {
         let camunda = Self { address };
         let version = camunda.get("/version").await;
@@ -557,7 +621,12 @@ impl Camunda {
         } else {
             "refused"
         };
-        Err(Refusal { kind, message })
+        let cause = String::new();
+        Err(Refusal {
+            kind,
+            cause,
+            message,
+        })
     }
 }
 
@@ -604,12 +673,16 @@ impl Api for Camunda {
                 element: text(&task["taskDefinitionKey"]),
                 fields: vec![
                     ("name".into(), text_or_nothing(&task["name"])),
+                    (
+                        "documentation".into(),
+                        text_or_nothing(&task["description"]),
+                    ),
                     ("assignee".into(), text_or_nothing(&task["assignee"])),
                     ("candidate users".into(), names("userId")),
                     ("candidate groups".into(), names("groupId")),
                     ("priority".into(), text_or_nothing(&task["priority"])),
-                    ("due".into(), moment_or_nothing(&task["due"])),
-                    ("follow-up".into(), moment_or_nothing(&task["followUp"])),
+                    ("due".into(), due_or_nothing(&task["due"])),
+                    ("follow-up".into(), due_or_nothing(&task["followUp"])),
                     ("form".into(), text_or_nothing(&task["formKey"])),
                 ],
                 id,
@@ -667,8 +740,21 @@ impl Api for Camunda {
             .map(drop)
     }
 
-    async fn cancel(&self, instance: &str) -> Done {
-        let path = format!("/process-instance/{instance}");
+    async fn topics(&self, instance: &str) -> Vec<(String, String)> {
+        let tasks = self
+            .get(&format!("/external-task?processInstanceId={instance}"))
+            .await;
+        list(&tasks)
+            .iter()
+            .map(|task| {
+                let topic = text_or_nothing(&task["topicName"]);
+                (text(&task["activityId"]), topic)
+            })
+            .collect()
+    }
+
+    async fn cancel(&self, instance: &str, skip_outputs: bool) -> Done {
+        let path = format!("/process-instance/{instance}?skipIoMappings={skip_outputs}");
         Self::done(self.send("DELETE", &path, "application/json", "").await).map(drop)
     }
 
