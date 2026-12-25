@@ -61,7 +61,7 @@ const LEAST_SIZE: i64 = 64;
 
 /// How long a change of a lock waits before it tries again a row that somebody is
 /// working on.
-const PAUSE: Duration = Duration::from_millis(20);
+pub(super) const PAUSE: Duration = Duration::from_millis(20);
 
 /// What a worker wants.
 #[derive(Clone)]
@@ -154,13 +154,13 @@ pub struct ChangedLock {
 }
 
 /// How a transaction ends.
-enum End<T> {
+pub(super) enum End<T> {
     Commit(T),
     Rollback(T),
 }
 
 /// The time that a transaction has.
-struct TimeLimit {
+pub(super) struct TimeLimit {
     deadline: Instant,
     /// When the server was told.
     told: Instant,
@@ -401,7 +401,7 @@ impl Services {
     /// `guard` until it has ended, at the latest at `end` or after [`READ_LIMIT`]. `after`
     /// runs then, also without the caller, with what was stored or found, or with `None` if
     /// nothing was. If `needs_caller`, nothing is stored for a caller that is gone.
-    async fn transaction<T: Send + 'static, G: Send + 'static>(
+    pub(super) async fn transaction<T: Send + 'static, G: Send + 'static>(
         &self,
         places: &Arc<Semaphore>,
         guard: G,

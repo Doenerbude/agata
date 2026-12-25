@@ -6,6 +6,7 @@
 pub mod definition;
 pub mod external_task;
 pub mod instance;
+pub mod job;
 pub mod read;
 
 use std::fmt;

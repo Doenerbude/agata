@@ -6,7 +6,8 @@ use agata_engine::core::Start;
 use agata_engine::model::identifier::IdentifierError;
 use agata_engine::runtime::DeploymentOptions;
 use agata_engine::services::{
-    InstanceView, NewInstance, READ_MEMORY, VariableQuery, WaitingElement, WaitsFor, Which,
+    InstanceView, JobState, NewInstance, READ_MEMORY, VariableQuery, WaitingElement, WaitsFor,
+    Which,
 };
 use axum::Extension;
 use axum::extract::{Request, State};
@@ -229,11 +230,49 @@ struct Instance {
     more_waiting: bool,
 }
 
+/// The job that goes on behind an async boundary.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Job {
+    /// The attempts that are left. With 0, nobody runs the job until its retries are set.
+    retries: i32,
+    /// When it runs, or has run, at the earliest. `null` if it runs right now or has no
+    /// attempts left.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    next_attempt_at: Option<Timestamp>,
+    /// Why the last attempt has failed, or why the job could not run for some time.
+    error: Option<JobError>,
+}
+
+/// The error of a job. It has no values of variables.
+#[derive(Serialize, ToSchema)]
+struct JobError {
+    /// `execution-failed`, `instance-too-large`, `instance-too-slow`, `node-cannot-run`,
+    /// `lease-lost` or `internal-error`. With `busy` or `database`, no attempt has failed,
+    /// but the job could not run several times in a row. There can be more in later
+    /// versions.
+    code: String,
+    message: String,
+}
+
+impl From<JobState> for Job {
+    fn from(job: JobState) -> Self {
+        Self {
+            retries: job.retries,
+            next_attempt_at: job.next_attempt_at,
+            error: job.error.map(|error| JobError {
+                code: error.code,
+                message: error.message,
+            }),
+        }
+    }
+}
+
 /// An element that waits.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct Waiting {
-    /// If it waits for a `worker` or `user`, also the ID of the task.
+    /// If it waits for a `worker`, `user` or `job`, also the ID of the task or job.
     id: Uuid,
     element_id: String,
     /// As in BPMN, such as `userTask`.
@@ -245,6 +284,9 @@ struct Waiting {
     /// Of an external task.
     #[serde(skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
+    /// If it waits for a `job`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job: Option<Job>,
     /// Of a join: the sequence flows that are still missing, at most 20. Not there if
     /// they are not known, for example because this server cannot use the definition.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,12 +298,22 @@ struct Waiting {
 
 impl From<WaitingElement> for Waiting {
     fn from(waiting: WaitingElement) -> Self {
-        let (waits_for, topic, missing) = match waiting.waits_for {
-            WaitsFor::Worker { topic } => ("worker", topic, None),
-            WaitsFor::User => ("user", None, None),
-            WaitsFor::Job => ("job", None, None),
-            WaitsFor::Paths { missing } => ("paths", None, missing),
-            _ => ("unknown", None, None),
+        let (mut topic, mut job, mut missing) = (None, None, None);
+        let waits_for = match waiting.waits_for {
+            WaitsFor::Worker { topic: of_task } => {
+                topic = of_task;
+                "worker"
+            }
+            WaitsFor::User => "user",
+            WaitsFor::Job(state) => {
+                job = state.map(Job::from);
+                "job"
+            }
+            WaitsFor::Paths { missing: flows } => {
+                missing = flows;
+                "paths"
+            }
+            _ => "unknown",
         };
         Self {
             id: waiting.id,
@@ -269,6 +321,7 @@ impl From<WaitingElement> for Waiting {
             element_type: waiting.element_type,
             waits_for,
             topic,
+            job,
             more_missing_flows: missing.as_ref().map(|missing| missing.more),
             missing_flows: missing.map(|missing| missing.flows),
         }

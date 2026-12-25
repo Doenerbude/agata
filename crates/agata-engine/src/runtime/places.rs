@@ -9,16 +9,16 @@ use tokio::sync::Semaphore;
 /// they are never more than the connections that the slots leave, unless those are none.
 /// Then there is one place, and its user waits in the queue of the pool.
 ///
-/// | Connections left | `Cancel` | Reads | Fetches | Lock changes | Messages, looks | Health |
-/// |---|---|---|---|---|---|---|
-/// | 0 or 1 | one for all | | | | | |
-/// | 2 | A | B | B | A | A | A |
-/// | 3 | 1 | B | B | A | A | A |
-/// | 4 | 1 | 1 | 1 | A | A | A |
-/// | 5 | 2 | 1 | 1 | A | A | A |
-/// | 6 | 2 | 1 | 1 | 1 | A | A |
-/// | 7 | 2 | 1 | 1 | 1 | 1 | 1 |
-/// | more | 2 | the rest | a quarter of what the others leave | 1 | 1 | 1 |
+/// | Connections left | `Cancel` | Reads | Fetches | Lock changes | Messages, looks | Health | Acquiring jobs |
+/// |---|---|---|---|---|---|---|---|
+/// | 0 or 1 | one for all | | | | | | |
+/// | 2 | A | B | B | A | A | A | A |
+/// | 3 | 1 | B | B | A | A | A | A |
+/// | 4 | 1 | 1 | 1 | A | A | A | A |
+/// | 5 | 2 | 1 | 1 | A | A | A | A |
+/// | 6 | 2 | 1 | 1 | 1 | A | A | A |
+/// | 7 or 8 | 2 | the rest | 1 | 1 | A | 1 | A |
+/// | more | 2 | the rest | a quarter of what the others leave | 1 | 1 | 1 | 1 |
 ///
 /// Those with the same letter share one place.
 #[derive(Clone)]
@@ -36,6 +36,8 @@ pub(crate) struct Places {
     /// For the messages of this node to others, and for looking for tasks.
     pub background: Arc<Semaphore>,
     pub health: Arc<Semaphore>,
+    /// For acquiring jobs. Running them takes a database slot of the commands.
+    pub jobs: Arc<Semaphore>,
 }
 
 impl Places {
@@ -54,8 +56,8 @@ impl Places {
         } else {
             cancels.clone()
         };
-        // Two for `Cancel` and three that are alone.
-        let rest = left.saturating_sub(5).max(2);
+        // Two for `Cancel` and three or four that are alone.
+        let rest = left.saturating_sub(if left >= 9 { 6 } else { 5 }).max(2);
         let for_fetches = (rest / 4).max(1);
         let (reads, fetches) = if left >= 4 {
             (places(rest - for_fetches), places(for_fetches))
@@ -76,6 +78,7 @@ impl Places {
             fetches,
             lock_changes: alone(6),
             health: alone(7),
+            jobs: alone(9),
             background: short,
         }
     }
@@ -97,6 +100,7 @@ mod tests {
             &places.lock_changes,
             &places.background,
             &places.health,
+            &places.jobs,
         ];
         assert_eq!(
             places.cancels.available_permits(),

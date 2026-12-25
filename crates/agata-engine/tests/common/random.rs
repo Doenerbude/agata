@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
 
 use crate::common::{INSTANCE, definition, run_with_ids};
 use agata_engine::core::{
@@ -499,12 +500,13 @@ struct Attempt {
     limits: Option<CommandLimits>,
 }
 
-const ENOUGH: CommandLimits = CommandLimits {
+static ENOUGH: LazyLock<CommandLimits> = LazyLock::new(|| CommandLimits {
     max_elements: 200,
     max_written: 1024 * 1024,
     max_waiting: 200,
     max_instance_variables: 1024 * 1024,
-};
+    ..CommandLimits::default()
+});
 
 /// The value of a variable. Unlike [`VariableValue`], a failing case shows it.
 #[derive(Debug, Clone, Copy)]
@@ -552,6 +554,7 @@ fn limits() -> impl Strategy<Value = CommandLimits> {
         max_waiting: waiting,
         // Small when much can be written, or the other limit is always first.
         max_instance_variables: (60 - written) * 8,
+        ..CommandLimits::default()
     })
 }
 
@@ -776,7 +779,7 @@ impl Checker {
         let (result, ids) = self.execute(command, limits);
         let (again, _) = self.execute(command, limits);
         assert_same(&result, &again, "the same input gives another result");
-        if limits != &ENOUGH {
+        if *limits != *ENOUGH {
             let (enough, _) = self.execute(command, &ENOUGH);
             match (&result, &enough) {
                 (Err(cause), Ok(enough)) if is_limit(cause) => {
@@ -799,7 +802,7 @@ impl Checker {
                 let name = format!("{cause:?}");
                 let name = name.split([' ', '(']).next().unwrap_or_default();
                 self.reached.add(format!("error {name}"));
-                if is_limit(&cause) && limits == &ENOUGH {
+                if is_limit(&cause) && *limits == *ENOUGH {
                     let enough = |most| most <= ENOUGH.max_elements.min(ENOUGH.max_waiting);
                     assert!(
                         !self.most_paths.is_some_and(enough),
@@ -877,14 +880,21 @@ impl Checker {
                 }
                 HistoryEvent::BoundaryCanceled { id, .. } => {
                     steps -= 1;
-                    begin += usize::from(!self.state.elements.contains_key(id));
+                    let is_new = usize::from(!self.state.elements.contains_key(id));
+                    begin += is_new;
+                    // Its job.
+                    texts += is_new;
                 }
                 HistoryEvent::InstanceEnded | HistoryEvent::FieldNotSet { .. } => {}
             }
         }
         for (id, change) in &outcome.changes.elements {
             match change {
-                RowChange::Insert(row) if command_kind(&row.kind) == Some(2) => begin += 1,
+                RowChange::Insert(row) if command_kind(&row.kind) == Some(2) => {
+                    begin += 1;
+                    // Its job.
+                    texts += 1;
+                }
                 RowChange::Update(_) => {
                     joins.insert(*id);
                 }
@@ -1567,12 +1577,13 @@ fn assert_same(one: &Result<Outcome, Cause>, other: &Result<Outcome, Cause>, mes
 
 // ---- Cases ----
 
-pub const NOTHING: CommandLimits = CommandLimits {
+pub static NOTHING: LazyLock<CommandLimits> = LazyLock::new(|| CommandLimits {
     max_elements: 0,
     max_written: 0,
     max_waiting: 0,
     max_instance_variables: 0,
-};
+    ..CommandLimits::default()
+});
 
 #[derive(Debug, Clone)]
 pub struct Case {

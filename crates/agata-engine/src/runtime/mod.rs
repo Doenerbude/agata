@@ -14,6 +14,7 @@ mod deployment;
 mod guard;
 mod history;
 mod instance;
+mod jobs;
 mod logged;
 mod places;
 mod shell;
@@ -37,6 +38,8 @@ pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
+pub(crate) use jobs::Executor;
+pub use jobs::JobOptions;
 pub(crate) use logged::Logged;
 pub(crate) use places::Places;
 #[doc(hidden)]

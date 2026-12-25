@@ -42,12 +42,14 @@ use crate::runtime::{
 use crate::variable::Variable;
 
 mod external_tasks;
+mod jobs;
 mod variables;
 
 pub use external_tasks::{
     ChangedLock, Completion, FetchQuery, LockChange, LockedTask, MAX_ERROR_DETAILS,
     MAX_ERROR_MESSAGE, TopicQuery,
 };
+pub use jobs::{ChangedJob, MAX_JOB_RETRIES};
 pub use variables::{VariablePage, VariableQuery};
 
 /// How long a read waits for a connection and the database together.
@@ -91,6 +93,9 @@ pub enum ServiceError {
     /// It never existed, or it is done.
     #[error("there is no task {0}")]
     NoSuchTask(Uuid),
+    /// It never existed, or it is done.
+    #[error("there is no job {0}")]
+    NoSuchJob(Uuid),
     /// The external task waits, but this worker does not hold its lock.
     #[error("the task {0} is not locked by this worker")]
     NotLocked(Uuid),
@@ -122,9 +127,9 @@ impl From<CommandError> for ServiceError {
             CommandError::NoSuchTask(id) => Self::NoSuchTask(id),
             CommandError::NotLocked(id) => Self::NotLocked(id),
             CommandError::Definition(LoadError::NotFound(_)) => Self::NoSuchDefinition,
-            CommandError::Busy | CommandError::Definition(LoadError::Busy | LoadError::Timeout) => {
-                Self::Busy
-            }
+            CommandError::Busy
+            | CommandError::SlowInstance { .. }
+            | CommandError::Definition(LoadError::Busy | LoadError::Timeout) => Self::Busy,
             error => Self::Command(error),
         }
     }
@@ -195,13 +200,30 @@ pub enum WaitsFor {
     Worker { topic: Option<String> },
     /// A user task.
     User,
-    /// An async boundary.
-    Job,
+    /// An async boundary. `None` if it has no job, which is a mistake in the rows.
+    Job(Option<JobState>),
     /// Other paths. `None` if the missing ones are not known: too many have arrived,
     /// or this node cannot use the definition.
     Paths { missing: Option<MissingFlows> },
     /// Something that this version does not know.
     Unknown,
+}
+
+/// The job of an async boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobState {
+    /// With 0, it has failed, and nobody runs it until somebody sets its retries.
+    pub retries: i32,
+    /// `None` if it runs right now or has failed.
+    pub next_attempt_at: Option<Timestamp>,
+    pub error: Option<JobError>,
+}
+
+/// Why the last attempt of a job has failed, without values of variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobError {
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,7 +259,7 @@ pub struct Services {
     /// Of changes of a lock.
     lock_changes: Arc<Semaphore>,
     /// Tells other nodes about tasks and looks for them, as long as anybody has this.
-    _background: Background,
+    background: Background,
     logged: Arc<Logged<String>>,
 }
 
@@ -261,9 +283,13 @@ impl Services {
             reads: places.reads.clone(),
             fetches: places.fetches.clone(),
             lock_changes: places.lock_changes.clone(),
-            _background: background,
+            background,
             logged: Arc::new(Logged::again_after(LOG_AGAIN)),
         }
+    }
+
+    pub(crate) async fn jobs_stopped(&self) {
+        self.background.jobs_stopped().await;
     }
 
     /// The limits for deployments on this node.
@@ -379,7 +405,7 @@ impl Services {
                         topic: waiting.topic,
                     },
                     "user_task" => WaitsFor::User,
-                    "async_before" | "async_after" => WaitsFor::Job,
+                    "async_before" | "async_after" => WaitsFor::Job(waiting.job.map(job_state)),
                     "join" => WaitsFor::Paths {
                         missing: missing.remove(&waiting.id),
                     },
@@ -562,5 +588,17 @@ impl Services {
             }
             error
         })
+    }
+}
+
+fn job_state(row: rows::Job) -> JobState {
+    let message = row.error;
+    JobState {
+        retries: row.retries,
+        next_attempt_at: (row.retries > 0 && !row.is_leased).then_some(row.due_at),
+        error: row.error_code.map(|code| JobError {
+            code,
+            message: message.unwrap_or_default(),
+        }),
     }
 }

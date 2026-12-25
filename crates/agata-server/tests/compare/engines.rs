@@ -32,6 +32,38 @@ pub struct Wanted<'a> {
     pub lock: u64,
 }
 
+pub struct Job {
+    pub id: String,
+    pub element: String,
+    pub retries: i64,
+    pub due: Option<Timestamp>,
+    pub has_failed: bool,
+}
+
+impl Job {
+    /// Nobody runs it now.
+    fn rests(&self) -> bool {
+        self.retries == 0 || (self.has_failed && self.due.is_some_and(|due| due > Timestamp::now()))
+    }
+
+    /// The engines do not calculate the pause at the same time, so only hours count.
+    /// After a short pause, the next attempt can come at any moment, so the number of
+    /// those that are left does not count.
+    fn text(&self) -> String {
+        let left = self.retries;
+        let pause = self.due.map(|due| {
+            let pause = due.duration_since(Timestamp::now());
+            (pause.as_mins() + 30).div_euclid(60)
+        });
+        match (left, pause) {
+            (0, None) => "no attempts left".into(),
+            (0, Some(pause)) => format!("no attempts left, due in {pause} h"),
+            (_, None | Some(0)) => "attempts left, soon".into(),
+            (_, Some(pause)) => format!("{left} attempts left, in {pause} h"),
+        }
+    }
+}
+
 /// What both REST APIs can do.
 pub trait Api {
     async fn deploy(&self, name: &str, xml: &str) -> Done;
@@ -49,6 +81,10 @@ pub trait Api {
     async fn state(&self, instance: &str) -> String;
     /// Each element that ran, with the state of each run.
     async fn elements(&self, instance: &str) -> Vec<(String, String)>;
+    /// The jobs of async boundaries.
+    async fn jobs(&self, instance: &str) -> Vec<Job>;
+    /// Sets the attempts that a job has left, and makes it due.
+    async fn set_retries(&self, job: &str, retries: i64) -> Done;
     /// The variables of the process instance, not those of its tasks.
     async fn variables(&self, instance: &str) -> Vec<(String, String)>;
 }
@@ -118,6 +154,7 @@ impl<A: Api> Run<'_, A> {
 
         // The IDs of the tasks that workers have got, by element.
         let mut fetched: HashMap<String, String> = HashMap::new();
+        self.see_jobs(0, &instance).await;
         self.see_tasks(0, &instance).await;
         for (at, step) in case.steps.iter().enumerate() {
             let at = at + 1;
@@ -150,6 +187,21 @@ impl<A: Api> Run<'_, A> {
                     let done = api.fail(external(element), worker, *retries).await;
                     (format!("{worker} fails {element}"), done)
                 }
+                Step::Again(element) => {
+                    let jobs = api.jobs(&instance).await;
+                    let job = jobs.iter().find(|job| job.element == *element);
+                    let job = job.unwrap_or_else(|| panic!("{}: no job", case.name));
+                    let done = api.set_retries(&job.id, job.retries).await;
+                    if done.is_ok() {
+                        // Until then, the due time of before could still be seen.
+                        until("the job has failed again", async || {
+                            let jobs = api.jobs(&instance).await;
+                            jobs.iter().all(|now| now.retries < job.retries)
+                        })
+                        .await;
+                    }
+                    (format!("again {element}"), done)
+                }
                 Step::Cancel => ("cancel".to_owned(), api.cancel(&instance, false).await),
                 Step::CancelWithoutOutputs => {
                     ("cancel".to_owned(), api.cancel(&instance, true).await)
@@ -176,9 +228,34 @@ impl<A: Api> Run<'_, A> {
                 }
             };
             self.note(format!("{at} {what}"), done);
+            self.see_jobs(at, &instance).await;
             self.see_tasks(at, &instance).await;
         }
         self.see_end(&instance).await;
+    }
+
+    /// Waits until no job runs or is due, and keeps those that have failed.
+    async fn see_jobs(&mut self, at: usize, instance: &str) {
+        if !self.case.nodes.contains("camunda:async") {
+            return;
+        }
+        let mut jobs = Vec::new();
+        until("the jobs rest", async || {
+            jobs = self.api.jobs(instance).await;
+            jobs.iter().all(Job::rests)
+        })
+        .await;
+        let mut texts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for job in &jobs {
+            texts.entry(&job.element).or_default().push(job.text());
+        }
+        for (element, texts) in texts {
+            let mut texts = texts;
+            texts.sort();
+            // Each job of an element counts, also if they are the same.
+            self.results
+                .insert(format!("{at} job {element}"), texts.join("; "));
+        }
     }
 
     async fn see_end(&mut self, instance: &str) {
@@ -288,6 +365,11 @@ fn fields(value: &Value) -> &Map<String, Value> {
 fn due_or_nothing(value: &Value) -> String {
     let now = Timestamp::now();
     value.as_str().map_or(NOTHING.into(), |text| due(text, now))
+}
+
+fn optional_moment(value: &Value) -> Option<Timestamp> {
+    let text = value.as_str()?;
+    Some(moment(text).parse().expect("a moment"))
 }
 
 fn object(vars: Vars, to_json: impl Fn(In) -> Value) -> Value {
@@ -515,6 +597,31 @@ impl Api for Test {
         .await
         .expect("the history");
         rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+    }
+
+    async fn jobs(&self, instance: &str) -> Vec<Job> {
+        let instance = self.instance(instance).await;
+        let waiting = list(&instance["waiting"]).iter();
+        waiting
+            .filter(|waiting| waiting["waitsFor"] == "job")
+            .map(|waiting| {
+                let job = &waiting["job"];
+                Job {
+                    id: text(&waiting["id"]),
+                    element: text(&waiting["elementId"]),
+                    retries: job["retries"].as_i64().expect("a number"),
+                    due: optional_moment(&job["nextAttemptAt"]),
+                    has_failed: job["error"].is_object(),
+                }
+            })
+            .collect()
+    }
+
+    async fn set_retries(&self, job: &str, retries: i64) -> Done {
+        let path = format!("/api/v1/jobs/{job}/retries");
+        let body = json!({"retries": retries}).to_string();
+        let request = common::request("PUT", &path, "", &body);
+        agata_done(&common::raw(self.address, request.as_bytes()).await).map(drop)
     }
 
     async fn variables(&self, instance: &str) -> Vec<(String, String)> {
@@ -783,6 +890,36 @@ impl Api for Camunda {
             .iter()
             .map(|run| (text(&run["activityId"]), state(run).into()))
             .collect()
+    }
+
+    async fn jobs(&self, instance: &str) -> Vec<Job> {
+        let mut jobs = Vec::new();
+        let found = self
+            .get(&format!("/job?processInstanceId={instance}"))
+            .await;
+        for job in list(&found) {
+            let definition = text(&job["jobDefinitionId"]);
+            let definition = self.get(&format!("/job-definition/{definition}")).await;
+            jobs.push(Job {
+                id: text(&job["id"]),
+                element: text(&definition["activityId"]),
+                retries: job["retries"].as_i64().expect("a number"),
+                due: optional_moment(&job["dueDate"]),
+                has_failed: job["exceptionMessage"].is_string(),
+            });
+        }
+        jobs
+    }
+
+    /// Here, the due time does not change with the attempts.
+    async fn set_retries(&self, job: &str, retries: i64) -> Done {
+        let kind = "application/json";
+        let due = json!({"duedate": null}).to_string();
+        let retries = json!({"retries": retries}).to_string();
+        let path = format!("/job/{job}/retries");
+        Self::done(self.send("PUT", &path, kind, &retries).await)?;
+        let path = format!("/job/{job}/duedate");
+        Self::done(self.send("PUT", &path, kind, &due).await).map(drop)
     }
 
     async fn variables(&self, instance: &str) -> Vec<(String, String)> {

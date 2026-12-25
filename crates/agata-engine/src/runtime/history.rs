@@ -115,13 +115,8 @@ pub(super) fn warnings<'a>(
     history: &'a [HistoryEvent],
 ) -> Option<Vec<rows::Warning<'a>>> {
     let mut all = Vec::new();
-    // Only a task that has just started evaluates its fields.
-    let mut started = BTreeMap::new();
     for event in history {
-        if let HistoryEvent::ElementStarted { id, element, .. } = event {
-            started.insert(*id, *element);
-        }
-        let Some(entry) = entry(process, &started, event)? else {
+        let Some(entry) = entry(process, event)? else {
             continue;
         };
         let messages: Vec<Option<&str>> = match entry.messages {
@@ -164,16 +159,11 @@ struct Entry<'a> {
 }
 
 /// `Some(None)` if the step has no warnings.
-fn entry<'a>(
-    process: &'a CompiledProcess,
-    started: &BTreeMap<Uuid, ElementIdx>,
-    event: &'a HistoryEvent,
-) -> Option<Option<Entry<'a>>> {
+fn entry<'a>(process: &'a CompiledProcess, event: &'a HistoryEvent) -> Option<Option<Entry<'a>>> {
     let source_of = |id: ExprId| Some(shortened(&process.get_expression(id)?.source));
-    let of_field = |id: &Uuid, field: Field, messages: Option<&'a [agata_feel::Warning]>| {
-        let element = *started.get(id)?;
+    let of_field = |id, element, field: Field, messages: Option<&'a [agata_feel::Warning]>| {
         Some(Entry {
-            id: *id,
+            id,
             element: element_id(process, element)?,
             source: if messages.is_some() {
                 "field"
@@ -217,10 +207,11 @@ fn entry<'a>(
         },
         HistoryEvent::FieldWarnings {
             id,
+            element,
             field,
             warnings,
-        } => of_field(id, *field, Some(warnings.as_slice()))?,
-        HistoryEvent::FieldNotSet { id, field } => of_field(id, *field, None)?,
+        } => of_field(*id, *element, *field, Some(warnings.as_slice()))?,
+        HistoryEvent::FieldNotSet { id, element, field } => of_field(*id, *element, *field, None)?,
         _ => return Some(None),
     };
     Some(Some(entry))
@@ -232,7 +223,11 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
         [id] => Some(*id),
         _ => None,
     };
-    match &process.get_element(element)?.behavior {
+    let element = process.get_element(element)?;
+    if field == Field::RetryCycle {
+        return element.retry_time_cycle;
+    }
+    match &element.behavior {
         Behavior::ServiceTask(task) | Behavior::BusinessRuleTask(BusinessRule::External(task)) => {
             match field {
                 Field::Topic => Some(task.topic),
@@ -279,15 +274,13 @@ fn shortened(source: &str) -> &str {
 /// The most memory that writing the history of a command takes, with the steps that
 /// it is made from.
 pub(super) fn writing_memory(process: &CompiledProcess, history: &[HistoryEvent]) -> usize {
-    let mut started = BTreeMap::new();
     let (mut rows, mut texts) = (0_usize, 0_usize);
     for event in history {
         rows += 1;
-        if let HistoryEvent::ElementStarted { id, element, .. } = event {
-            started.insert(*id, *element);
+        if let HistoryEvent::ElementStarted { element, .. } = event {
             texts = texts.saturating_add(element_id(process, *element).map_or(0, str::len));
         }
-        let Some(Some(entry)) = entry(process, &started, event) else {
+        let Some(Some(entry)) = entry(process, event) else {
             continue;
         };
         // Every warning repeats the texts of its step.

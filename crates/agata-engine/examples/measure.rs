@@ -1,4 +1,4 @@
-//! Measures commands with a process of three external tasks (NFR-1).
+//! Measures commands with a process of three external tasks, and jobs (NFR-1).
 //!
 //! ```sh
 //! AGATA_TEST_DATABASE_URL=postgres://agata:agata@localhost/agata_test \
@@ -35,6 +35,19 @@ const MODEL: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPM
 <bpmn:serviceTask id="A" camunda:type="external" camunda:topic="a"/>
 <bpmn:serviceTask id="B" camunda:type="external" camunda:topic="b"/>
 <bpmn:serviceTask id="C" camunda:type="external" camunda:topic="c"/>
+<bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+<bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>
+<bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="C"/>
+<bpmn:sequenceFlow id="f4" sourceRef="C" targetRef="E"/>
+</bpmn:process></bpmn:definitions>"#;
+
+/// Three jobs, one after another.
+const JOBS: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
+<bpmn:process id="J" isExecutable="true">
+<bpmn:startEvent id="S"/><bpmn:endEvent id="E"/>
+<bpmn:task id="A" camunda:asyncBefore="true"/>
+<bpmn:task id="B" camunda:asyncBefore="true"/>
+<bpmn:task id="C" camunda:asyncBefore="true"/>
 <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
 <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>
 <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="C"/>
@@ -97,6 +110,7 @@ async fn measure(url: &str, schema: &str, time: Duration, callers: usize) -> Res
     for batch in [0, 1, 10] {
         load_test(&node, batch, time, callers).await?;
     }
+    jobs(&node, time, callers).await?;
     node.engine.shutdown().await;
     node.engine.pool().close().await;
     Ok(())
@@ -215,6 +229,76 @@ async fn load_test(
         }
     }
     Ok(())
+}
+
+/// How long an instance with three jobs takes alone, and how many jobs the node does if
+/// many instances start at once. `callers` start them.
+async fn jobs(node: &Arc<Node>, time: Duration, callers: usize) -> Result<(), Failure> {
+    let new = NewDeployment {
+        name: "jobs".into(),
+        files: vec![ModelFile {
+            name: "j.bpmn".into(),
+            content: JOBS.into(),
+        }],
+    };
+    let definition = node.engine.deployments().deploy(new).await?.definitions[0].id;
+    let start = || Start {
+        variables: node.variables.clone(),
+        ..Start::default()
+    };
+    let mut times = Vec::new();
+    let begin = Instant::now();
+    while begin.elapsed() < time {
+        let begin = Instant::now();
+        let started = node.engine.commands().start(definition, start()).await?;
+        while is_running(&node.engine, started.instance).await? {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        times.push(begin.elapsed());
+    }
+    times.sort_unstable();
+    let at = |percent| times.get(times.len() * percent / 100);
+    if let (Some(median), Some(p99)) = (at(50), at(99)) {
+        println!("one instance with 3 jobs: median {median:?}, p99 {p99:?}");
+    }
+
+    let each = 3_000 / callers;
+    let begin = Instant::now();
+    let mut starting = JoinSet::new();
+    for _ in 0..callers {
+        let (node, start) = (node.clone(), start());
+        starting.spawn(async move {
+            for _ in 0..each {
+                let started = node.engine.commands().start(definition, start.clone());
+                started.await?;
+            }
+            Ok::<_, Failure>(())
+        });
+    }
+    while let Some(caller) = starting.join_next().await {
+        caller??;
+    }
+    let started = begin.elapsed();
+    let left = "SELECT count(*) FROM job";
+    // Seldom, because counting takes time from the jobs.
+    while sqlx::query_scalar::<_, i64>(left)
+        .fetch_one(node.engine.pool())
+        .await?
+        > 0
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let count = each * callers;
+    let rate = 3.0 * count as f64 / begin.elapsed().as_secs_f64();
+    println!("{count} instances with 3 jobs, started in {started:?}: {rate:.0} jobs/s");
+    Ok(())
+}
+
+async fn is_running(engine: &Engine, instance: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM process_instance WHERE id = $1)")
+        .bind(instance)
+        .fetch_one(engine.pool())
+        .await
 }
 
 /// The steps of a completion one by one, without anybody else.

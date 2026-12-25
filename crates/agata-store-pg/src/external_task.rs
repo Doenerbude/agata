@@ -46,6 +46,8 @@ const IN_WORK: [i64; 3] = [100, 1_000, 5_000];
 /// order and stops when it has locked enough. So nothing else is locked, also with many
 /// topics, and what others are fetching is skipped.
 ///
+/// Each candidate is looked up by its ID, so no plan can read the whole table for them.
+///
 /// The limit for expired locks is never less than the one for candidates. So fewer
 /// candidates than that are all that there are.
 #[doc(hidden)]
@@ -68,11 +70,16 @@ pub const CHOOSE: &str = concat!(
               ORDER BY e.priority DESC, e.created_at LIMIT $4)) f
          ORDER BY f.priority DESC, f.created_at LIMIT $4
      ), locked AS MATERIALIZED (
-         SELECT t.*, c.lock_ms FROM candidates c JOIN external_task t ON t.id = c.id
-         WHERE (t.lock_expires_at IS NULL OR t.lock_expires_at <= now()) AND ",
+         SELECT t.*, c.lock_ms
+         FROM (SELECT * FROM candidates ORDER BY priority DESC, created_at) c
+         CROSS JOIN LATERAL (
+             SELECT * FROM external_task t
+             WHERE t.id = c.id
+                 AND coalesce((t.lock_expires_at IS NULL OR t.lock_expires_at <= now()) AND ",
     ready!(),
-    "    ORDER BY c.priority DESC, c.created_at LIMIT $3
-         FOR UPDATE OF t SKIP LOCKED
+    "            , false)
+             LIMIT 1 FOR UPDATE SKIP LOCKED) t
+         LIMIT $3
      )
      SELECT all_candidates.count AS candidates, l.id, l.process_instance_id, l.topic,
             l.element_id, l.business_key, l.priority, l.retries, l.error_message, l.not_set,
@@ -330,8 +337,9 @@ pub async fn values(
 
 /// The statement of [`lock`]; public only for tests of its plan.
 #[doc(hidden)]
-pub const LOCK: &str = "UPDATE external_task t SET worker_id = $1, lock_expires_at = n.expires_at
-     FROM unnest($2::uuid[], $3::timestamptz[]) AS n (id, expires_at) WHERE t.id = n.id";
+pub const LOCK: &str = "UPDATE external_task SET worker_id = $1,
+         lock_expires_at = ($3::timestamptz[])[array_position($2::uuid[], id)]
+     WHERE id = ANY($2)";
 
 /// Gives tasks that [`choose`] has returned in this transaction to a worker, each until
 /// its time. Returns how many there were.
@@ -413,7 +421,8 @@ pub struct ChangedTask {
 
 /// Changes the row of one task if it is `$needed` and the worker `$holds` the lock, in
 /// one statement that does not wait for the row. A lock that has ended is `$valid` for a
-/// failure, but not if it should end later.
+/// failure, but not if it should end later. A plan from when the table was empty also
+/// finds the row by its ID: there is nothing that it could compare all rows with.
 macro_rules! change_statement {
     ($needed:literal, $holds:literal, $valid:literal, $set:literal) => {
         concat!(
@@ -432,7 +441,7 @@ macro_rules! change_statement {
              ), changed AS (
                  UPDATE external_task t SET ",
             $set,
-            " FROM task WHERE t.id = task.id AND task.holds AND task.valid
+            " WHERE t.id = (SELECT id FROM task WHERE holds AND valid)
                  RETURNING t.process_instance_id, t.topic, t.lock_expires_at, t.retries
              ), result AS (
                  SELECT * FROM changed UNION ALL
@@ -552,16 +561,26 @@ pub async fn topics_with_tasks(
 /// From now on, the server ends each statement of this transaction after `left`. So it
 /// does not go on, with its locks, long after nobody waits for it any more: closing a
 /// connection does not stop a statement.
+///
+/// Its plans also use only the ways of reading that take what an index gives and stop at
+/// the limit. A connection keeps its plans for some time. One that was made while a table
+/// was small could otherwise read all of it once it is large.
 pub async fn limit_statements(
     connection: &mut PgConnection,
     left: Duration,
 ) -> Result<(), sqlx::Error> {
     // 0 would be no limit.
     let millis = left.as_millis().max(1);
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(millis.to_string())
-        .execute(connection)
-        .await?;
+    sqlx::query(
+        "SELECT set_config('statement_timeout', $1, true),
+                set_config('enable_seqscan', 'off', true),
+                set_config('enable_bitmapscan', 'off', true),
+                set_config('enable_hashjoin', 'off', true),
+                set_config('enable_mergejoin', 'off', true)",
+    )
+    .bind(millis.to_string())
+    .execute(connection)
+    .await?;
     Ok(())
 }
 

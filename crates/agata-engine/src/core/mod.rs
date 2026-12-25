@@ -31,5 +31,5 @@ pub use state::{ElementInstance, InstanceState, Kind};
 pub use stored::{
     DecodeError, EncodeError, MAX_STORED_LEN, MAX_STORED_SOURCE, STORED_FORMAT, StoredDefinition,
 };
-pub use tasks::{ExternalTaskRow, Field, Form, FormBinding, UserTaskRow};
+pub use tasks::{ExternalTaskRow, Field, Form, FormBinding, JobRow, UserTaskRow};
 pub use variables::{Direction, MappingError};

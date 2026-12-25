@@ -60,9 +60,13 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
             continue;
         }
         let uri = node.tag_name().namespace();
-        let activiti = uri == Some(ns::ACTIVITI);
-        let candidate = if activiti {
-            parent.tag_name().namespace() != Some(ns::ACTIVITI)
+        let older = match uri {
+            Some(ns::ACTIVITI) => Some("activiti"),
+            Some(ns::FOX) if node.tag_name().name() == "failedJobRetryTimeCycle" => Some("fox"),
+            _ => None,
+        };
+        let candidate = if older.is_some() {
+            parent.tag_name().namespace() != uri
         } else {
             uri.and_then(VendorNs::from_uri).is_some()
                 && parent.tag_name().namespace() == Some(ns::BPMN)
@@ -76,11 +80,11 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
             continue;
         }
         let name = quote(node.tag_name().name());
-        let (code, message) = if activiti {
+        let (code, message) = if let Some(prefix) = older {
             (
                 Code::IgnoredExtension,
                 format!(
-                    "<{name}> of the namespace activiti: is not read and is ignored; use camunda:"
+                    "<{name}> of the namespace {prefix}: is not read and is ignored; use camunda:"
                 ),
             )
         } else if is_known_extension(node.tag_name().name()) {

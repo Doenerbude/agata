@@ -9,19 +9,30 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 ///
 /// Whoever holds one never waits for another command, only for the database.
 #[derive(Debug, Clone)]
-pub struct ComputingSlots(Arc<Semaphore>);
+pub struct ComputingSlots {
+    slots: Arc<Semaphore>,
+    count: usize,
+}
 
 impl ComputingSlots {
     /// At least one.
     pub fn new(count: usize) -> Self {
         let count = count.clamp(1, Semaphore::MAX_PERMITS);
-        Self(Arc::new(Semaphore::new(count)))
+        Self {
+            slots: Arc::new(Semaphore::new(count)),
+            count,
+        }
+    }
+
+    /// How many there are, free or not.
+    pub(super) fn count(&self) -> usize {
+        self.count
     }
 
     /// Waits for a slot, in the order of the callers. It is free again when the
     /// result is dropped. `None` never happens: nobody closes the slots.
     pub(super) async fn acquire(&self) -> Option<OwnedSemaphorePermit> {
-        self.0.clone().acquire_owned().await.ok()
+        self.slots.clone().acquire_owned().await.ok()
     }
 }
 
@@ -41,9 +52,9 @@ mod tests {
     async fn clones_share_their_slots_and_there_is_always_one() {
         let slots = ComputingSlots::new(0);
         let slot = slots.acquire().await.expect("a slot");
-        assert_eq!(slots.clone().0.available_permits(), 0);
+        assert_eq!(slots.clone().slots.available_permits(), 0);
         drop(slot);
-        assert_eq!(slots.0.available_permits(), 1);
-        assert!(ComputingSlots::default().0.available_permits() >= 2);
+        assert_eq!(slots.slots.available_permits(), 1);
+        assert!(ComputingSlots::default().count() >= 2);
     }
 }

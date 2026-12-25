@@ -844,18 +844,6 @@ fn unsupported(process: &CompiledProcess, max: usize, found: &mut Vec<Diagnostic
             }
             _ => {}
         }
-        // M4, feature 10. The model does not say which of the two names of the
-        // first one the file has.
-        if element.asynchrony.before {
-            refuse(
-                "'asyncBefore' (or its older name 'async') is not supported yet: no jobs run that would continue the process",
-            );
-        }
-        if element.asynchrony.after {
-            refuse(
-                "'asyncAfter' is not supported yet: no jobs run that would continue the process",
-            );
-        }
     }
 }
 

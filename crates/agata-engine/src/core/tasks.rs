@@ -20,6 +20,7 @@ use super::changes::{HistoryEvent, RowChange};
 use super::execute::{Cause, Run, warnings_size};
 use super::state::{ElementInstance, Kind, Visible, hidden};
 use crate::expr::{CompiledExpressions, Evaluation, ExprError, Typed};
+use crate::retry::RetryCycle;
 use crate::variable::{MIN_WRITTEN, Variable};
 
 /// The priority of an external task if neither it nor its process has one, as in
@@ -82,6 +83,15 @@ impl fmt::Debug for UserTaskRow {
     }
 }
 
+/// A new job, which goes on behind an async boundary. Its key is the ID of the
+/// boundary (ADR-0066).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRow {
+    /// [`CommandLimits::default_retry_cycle`](super::CommandLimits) if the model has
+    /// none, or if it is `null`.
+    pub retry_cycle: RetryCycle,
+}
+
 /// The form of a user task. Whether it exists is not checked.
 ///
 /// `Debug` shows only the variants: the texts can come from variables.
@@ -124,7 +134,7 @@ impl fmt::Debug for FormBinding {
     }
 }
 
-/// A field of a task that is evaluated when the task is created.
+/// A field of a task or job that is evaluated when the task or job is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Field {
@@ -141,6 +151,8 @@ pub enum Field {
     FormKey,
     FormRef,
     FormVersion,
+    /// Of a job.
+    RetryCycle,
 }
 
 impl fmt::Display for Field {
@@ -157,6 +169,7 @@ impl fmt::Display for Field {
             Self::FormKey => "form key",
             Self::FormRef => "form reference",
             Self::FormVersion => "form version",
+            Self::RetryCycle => "retry cycle",
         })
     }
 }
@@ -169,20 +182,22 @@ type Evaluate<T> = fn(
     &mut Evaluation<'_>,
 ) -> Result<Typed<T>, ExprError>;
 
-/// A task whose fields are being evaluated.
+/// A task or job whose fields are being evaluated.
 struct Task<'s> {
-    /// The instance of the element.
+    /// The instance of the element, or the boundary.
     id: Uuid,
+    element: ElementIdx,
     scopes: &'s [Uuid],
     /// Of the row.
     not_set: Vec<Field>,
 }
 
 impl<'s> Task<'s> {
-    fn new(id: Uuid, scopes: &'s [Uuid]) -> Self {
+    fn new(id: Uuid, element: ElementIdx, scopes: &'s [Uuid]) -> Self {
         let not_set = Vec::new();
         Self {
             id,
+            element,
             scopes,
             not_set,
         }
@@ -202,7 +217,7 @@ impl Run<'_> {
     ) -> Result<(), Cause> {
         self.wait(idx, id, Kind::ExternalTask)?;
         self.charge_task()?;
-        let task = &mut Task::new(id, scopes);
+        let task = &mut Task::new(id, idx, scopes);
         let evaluate = CompiledExpressions::priority;
         let mut priority = self.optional(task, Field::Priority, def.priority, evaluate)?;
         if priority.is_none() {
@@ -232,7 +247,7 @@ impl Run<'_> {
     ) -> Result<(), Cause> {
         self.wait(idx, id, Kind::UserTask)?;
         self.charge_task()?;
-        let task = &mut Task::new(id, scopes);
+        let task = &mut Task::new(id, idx, scopes);
         let date = CompiledExpressions::timestamp;
         let due_at = self.optional(task, Field::DueDate, def.due_date, date)?;
         let follow_up_at = self.optional(task, Field::FollowUpDate, def.follow_up_date, date)?;
@@ -258,6 +273,27 @@ impl Run<'_> {
         };
         RowChange::Insert(row.clone()).add_to(&mut self.changes.user_tasks, id);
         self.record_charged(HistoryEvent::UserTaskCreated { id, task: row });
+        Ok(())
+    }
+
+    /// Creates the job of the async boundary `id`. Its retry cycle is that of the
+    /// element, before and after it. It sees only the variables of the instance: the
+    /// element has not started yet, or has ended with its local variables.
+    pub(super) fn create_job(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
+        self.charge(0)?;
+        let scopes = [self.state.id];
+        let task = &mut Task::new(id, idx, &scopes);
+        let cycle = self.definition.process().element(idx).retry_time_cycle;
+        let evaluate = CompiledExpressions::retry_cycle;
+        let retry_cycle = self.optional(task, Field::RetryCycle, cycle, evaluate)?;
+        let retry_cycle = match retry_cycle {
+            Some(cycle) => {
+                self.charge(cycle.as_str().len())?;
+                cycle
+            }
+            None => self.ctx.limits.default_retry_cycle.clone(),
+        };
+        RowChange::Insert(JobRow { retry_cycle }).add_to(&mut self.changes.jobs, id);
         Ok(())
     }
 
@@ -327,7 +363,8 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Removes the row of the element instance `id` and of its task, if it waits.
+    /// Removes the row of the element instance `id` and of its task or job, if it
+    /// waits.
     pub(super) fn remove_waiting(&mut self, id: Uuid) {
         let Some(instance) = self.state.elements.remove(&id) else {
             return;
@@ -337,7 +374,10 @@ impl Run<'_> {
         match instance.kind {
             Kind::ExternalTask => RowChange::Delete.add_to(&mut self.changes.external_tasks, id),
             Kind::UserTask => RowChange::Delete.add_to(&mut self.changes.user_tasks, id),
-            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } | Kind::Join { .. } => {}
+            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
+                RowChange::Delete.add_to(&mut self.changes.jobs, id);
+            }
+            Kind::Join { .. } => {}
         }
     }
 
@@ -375,11 +415,12 @@ impl Run<'_> {
         if !warnings.is_empty() {
             warnings.shrink_to_fit();
             let size = warnings_size(&warnings);
-            let id = task.id;
+            let (id, element) = (task.id, task.element);
             self.record(
                 size,
                 HistoryEvent::FieldWarnings {
                     id,
+                    element,
                     field,
                     warnings,
                 },
@@ -432,7 +473,8 @@ impl Run<'_> {
     }
 
     fn not_set(&mut self, task: &mut Task<'_>, field: Field) -> Result<(), Cause> {
-        self.record(0, HistoryEvent::FieldNotSet { id: task.id, field })?;
+        let (id, element) = (task.id, task.element);
+        self.record(0, HistoryEvent::FieldNotSet { id, element, field })?;
         task.not_set.push(field);
         Ok(())
     }

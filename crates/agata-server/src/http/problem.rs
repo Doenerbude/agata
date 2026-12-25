@@ -219,6 +219,10 @@ impl From<ServiceError> for Problem {
                 "no-such-task",
                 format!("There is no task {id}, or it is done."),
             ),
+            ServiceError::NoSuchJob(id) => not_found(
+                "no-such-job",
+                format!("There is no job {id}, or it is done."),
+            ),
             ServiceError::NotLocked(id) => Self::new(
                 StatusCode::CONFLICT,
                 "task-not-locked",
@@ -255,7 +259,7 @@ impl From<CommandError> for Problem {
             CommandError::NoSuchInstance(id) => ServiceError::NoSuchInstance(id).into(),
             CommandError::NoSuchTask(id) => ServiceError::NoSuchTask(id).into(),
             CommandError::NotLocked(id) => ServiceError::NotLocked(id).into(),
-            CommandError::Busy => Self::busy(),
+            CommandError::Busy | CommandError::SlowInstance { .. } => Self::busy(),
             CommandError::ShuttingDown => Self::unavailable(
                 "shutting-down",
                 "The server is shutting down. Nothing has changed; try again later.",

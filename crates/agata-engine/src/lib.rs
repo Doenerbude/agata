@@ -14,6 +14,7 @@ pub mod clock;
 pub mod core;
 pub mod expr;
 pub mod id;
+pub mod retry;
 pub mod runtime;
 pub mod services;
 pub mod variable;
@@ -32,7 +33,7 @@ use agata_store_pg::{Pool, StoreConfig, StoreError};
 pub use clock::{Clock, SystemClock};
 use runtime::{
     Background, CommandOptions, CommandOptionsError, Commands, ComputingSlots, Definitions,
-    DeploymentOptions, Deployments, MAX_CACHED_MEMORY, Places,
+    DeploymentOptions, Deployments, Executor, JobOptions, MAX_CACHED_MEMORY, Places,
 };
 use services::Services;
 use tokio::sync::Semaphore;
@@ -60,13 +61,14 @@ pub struct EngineConfig {
     /// PostgreSQL schema holding all Agata tables (ADO-9).
     pub schema: String,
     /// Connections of the pool; 20 by default. One more, outside of the pool, hears of the
-    /// tasks of other nodes.
+    /// tasks and jobs of other nodes.
     ///
     /// Commands get [`CommandOptions::database_slots`]. What they leave is divided, so that
     /// nobody waits for a connection of others: two for `Cancel`, one each for changing the
     /// lock of a task, for messages and looking for tasks, and for [`Engine::ping`], a
     /// quarter of the rest for fetching tasks, and what is left for reads, deployments and
-    /// loading definitions. If commands leave less than 7, that is with fewer than 16
+    /// loading definitions. From 9 on, acquiring jobs has one, too; otherwise it shares
+    /// that of the messages. If commands leave less than 7, that is with fewer than 16
     /// connections by default, some of these share a place and wait for each other: first
     /// the ping and the messages, then changes of a lock, then fetches and reads. If they
     /// leave one or none, `Cancel` also waits for all others.
@@ -83,12 +85,15 @@ pub struct EngineConfig {
     /// [`Definition::memory`](core::Definition::memory) estimates it; 64 MiB by
     /// default and at least [`MAX_DEFINITION_MEMORY`](runtime::MAX_DEFINITION_MEMORY).
     pub max_cached_memory: usize,
-    /// How often a node looks for external tasks that nobody has announced, such as those
-    /// whose lock has expired, if requests wait for them; 5 s by default.
+    /// How often a node looks for jobs and external tasks that nobody has announced, such
+    /// as those whose lock has expired; 5 s by default. For external tasks, only if
+    /// requests wait for them.
     pub poll_interval: Duration,
     /// Limits for commands. More database slots than connections, or too little
     /// memory, is an error at the start.
     pub commands: CommandOptions,
+    /// How the node runs jobs, such as those of async boundaries.
+    pub jobs: JobOptions,
     /// Limits for deployments. `expressions` applies to loaded definitions, too.
     pub deployments: DeploymentOptions,
 }
@@ -106,6 +111,7 @@ impl fmt::Debug for EngineConfig {
             max_cached_memory,
             poll_interval,
             commands,
+            jobs,
             deployments: _,
         } = self;
         f.debug_struct("EngineConfig")
@@ -117,6 +123,7 @@ impl fmt::Debug for EngineConfig {
             .field("max_cached_memory", max_cached_memory)
             .field("poll_interval", poll_interval)
             .field("commands", commands)
+            .field("jobs", jobs)
             .finish_non_exhaustive()
     }
 }
@@ -133,6 +140,7 @@ impl Default for EngineConfig {
             max_cached_memory: MAX_CACHED_MEMORY,
             poll_interval: Duration::from_secs(5),
             commands: CommandOptions::default(),
+            jobs: JobOptions::default(),
             deployments: DeploymentOptions::default(),
         }
     }
@@ -196,6 +204,13 @@ impl Engine {
         .execute(&pool)
         .await?;
         tracing::info!(node_id, "engine node started");
+        let jobs = Executor::start(
+            &commands,
+            places.jobs.clone(),
+            node_id.clone(),
+            cfg.poll_interval,
+            &cfg.jobs,
+        )?;
         let services = Services::new(
             pool.clone(),
             deployments.clone(),
@@ -207,6 +222,7 @@ impl Engine {
                 places.background.clone(),
                 store,
                 cfg.poll_interval,
+                jobs,
             ),
             &places,
         );
@@ -239,9 +255,12 @@ impl Engine {
         &self.services
     }
 
-    /// Finishes the commands that run, and refuses all others. Requests that wait for
-    /// external tasks end at once. Reads still work.
+    /// Finishes the commands and jobs that run, gives back the other jobs, and refuses
+    /// all other commands. Requests that wait for external tasks end at once. Reads still
+    /// work.
     pub async fn shutdown(&self) {
+        self.commands.close();
+        self.services.jobs_stopped().await;
         self.commands.shutdown().await;
     }
 
