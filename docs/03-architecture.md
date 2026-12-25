@@ -121,12 +121,14 @@ UPDATE job SET lock_owner = $node, lock_expires_at = now() + $lease
 WHERE id IN (
   SELECT id FROM job
   WHERE due_at <= now() AND retries > 0 AND NOT suspended
-    AND (lock_expires_at IS NULL OR lock_expires_at < now())
+    AND lock_expires_at IS NULL
   ORDER BY priority DESC, due_at
   LIMIT $n
   FOR UPDATE SKIP LOCKED)
 RETURNING *;
 ```
+
+*(ADR-0066, simplified here: at most one job of each instance and as many as the node can run at once; process definitions take turns; priorities follow with JOB-6. A statement of its own frees leases that have expired.)*
 
 **Wake-up.**
 - An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*

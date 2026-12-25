@@ -8,8 +8,8 @@ Agata is an open-source workflow engine in Rust, in early development. The goal 
 
 | | |
 |---|---|
-| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks and external tasks, runs them in PostgreSQL, and gives external tasks to workers in any language. The UI shows the status of the server |
-| **In progress** | The engine: jobs, which async boundaries need before such a process can be deployed. Lists in the REST API |
+| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks and async boundaries, runs them in PostgreSQL, tries failed jobs again, and gives external tasks to workers in any language. The UI shows the status of the server |
+| **In progress** | The engine: tests with crashes and under load. Lists in the REST API |
 | **Planned** | Timers, messages and subprocesses. A UI for operations and tasks. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 

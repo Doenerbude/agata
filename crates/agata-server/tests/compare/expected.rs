@@ -23,6 +23,8 @@ const DOCUMENTATION: &str = "The documentation of a user task is not shown";
 const JAVA: &str = "Java delegates become external tasks";
 const IGNORED: &str = "Listeners, form fields and error definitions are ignored";
 const PRIORITY: &str = "An external task can have no priority";
+const PAUSES: &str = "A failed job pauses before the next attempt";
+const CYCLES: &str = "A mistake in a retry cycle is an error";
 
 pub const EXPECTED: &[Expected] = &[
     entry(
@@ -274,6 +276,29 @@ pub const EXPECTED: &[Expected] = &[
         "completed",
         IGNORED,
     ),
+    entry(
+        "async-parallel",
+        "element Join",
+        "completed, completed, completed",
+        "completed",
+        HISTORY,
+    ),
+    entry(
+        "job-cycle-default",
+        "0 job A",
+        "no attempts left",
+        "2 attempts left, soon",
+        PAUSES,
+    ),
+    entry(
+        "job-cycle-null",
+        "0 job A",
+        "no attempts left",
+        "2 attempts left, soon",
+        PAUSES,
+    ),
+    entry("job-cycle-wrong", "start", "ok", "refused", CYCLES),
+    entry("job-cycle-wrong-literal", "deploy", "ok", "refused", CYCLES),
 ];
 
 /// The failures that the cases are about, by engine, with the cause in Agata.
@@ -564,6 +589,18 @@ pub const MEANT: &[Meant] = &[
         "refused",
         By::Agata("task-field U"),
     ),
+    meant(
+        "job-cycle-wrong",
+        "start",
+        "refused",
+        By::Agata("task-field A"),
+    ),
+    meant(
+        "job-cycle-wrong-literal",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
 ];
 
 /// What the engine that goes on does if only the other one refuses the start.
@@ -765,6 +802,19 @@ pub const PINS: &[Pin] = &[
         Engine::Agata,
         "element No",
         "completed",
+    ),
+    // Camunda 7 ignores the cycle.
+    pin(
+        "job-cycle-wrong",
+        Engine::Camunda,
+        "0 job A",
+        "no attempts left",
+    ),
+    pin(
+        "job-cycle-wrong-literal",
+        Engine::Camunda,
+        "0 job A",
+        "no attempts left",
     ),
 ];
 

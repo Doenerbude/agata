@@ -1,6 +1,6 @@
 # REST API
 
-The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, and write workers for external tasks. Lists and jobs come next.
+The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, write workers for external tasks, and start a job again that has failed. Lists come next.
 
 ## Who can use it
 
@@ -92,6 +92,34 @@ done
 
 **A task can be done twice.** If a worker takes longer than its lock, another one gets the task. So a repeated task must do no harm, for example by using the `id` of the task as a key in the other system. The first worker can still complete the task as long as nobody else has fetched it; after that, it gets `409 task-not-locked`. A lock also stays until it expires if the connection breaks while the answer is on its way.
 
+## Jobs
+
+Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job goes on with the process: the server runs it by itself, and tries it again if it fails. A process instance shows its jobs under `waiting`:
+
+```json
+{
+  "id": "019b…",
+  "elementId": "Check",
+  "elementType": "exclusiveGateway",
+  "waitsFor": "job",
+  "job": {
+    "retries": 0,
+    "nextAttemptAt": null,
+    "error": { "code": "execution-failed", "message": "…" }
+  }
+}
+```
+
+- `retries` counts the attempts that are left. With 0, the job has failed, and nobody runs it. `nextAttemptAt` is `null` then, and also while the job runs.
+- By default, a job has 3 attempts, with a pause of 10 seconds and one of a minute. A model can say something else with `camunda:failedJobRetryTimeCycle`: `R5/PT10M` means 5 attempts with pauses of 10 minutes, and `PT1M,PT1H` 3 attempts with these two pauses.
+- `error` is the one of the last attempt that failed: `execution-failed` or `instance-too-large`, as below; `node-cannot-run`: no server has been able to run this process, because of its version or limits; `lease-lost`: the servers that ran the job were gone or too slow, four times in a row; `internal-error`: the details are in the log of the server.
+
+Once the cause is gone, give the job new attempts. It runs at once:
+
+```sh
+curl -s -X PUT "$api/jobs/$job/retries" --json '{"retries": 3}'
+```
+
 ## Variables
 
 A variable is `{"type": …, "value": …}`. The type can be left out in requests: a number stays exact, and a text stays a text. Dates need their type: `{"type": "date", "value": "2026-12-24"}`.
@@ -128,7 +156,7 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 |---|---|
 | 400 | `malformed-request`, `invalid-variable`, `invalid-business-key`, `invalid-deployment`, `idempotency-key-not-supported` |
 | 403 | `host-not-allowed`, `origin-not-allowed` |
-| 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-route` |
+| 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-job`, `no-such-route` |
 | 405 | `method-not-allowed` |
 | 408 | `request-timeout`: the body came too slowly |
 | 409 | `task-not-locked`: another worker has the task, or nobody. `lock-expired`: too late to extend the lock, but the task can still be completed |
@@ -157,14 +185,14 @@ New codes, causes, states and fields can come at any time, so accept what you do
 
 ## Limits
 
-They are fixed for now, except for the connections to the database: `max_connections` (`AGATA_MAX_CONNECTIONS`) is 20 by default, **and each node has one more** to hear of the tasks of other nodes. So PostgreSQL needs 21 for each node. With fewer than 16, some kinds of requests share a connection and wait for each other. A client is one IPv4 address or one IPv6 network (`/64`), so all programs behind one proxy are one client.
+They are fixed for now, except for the connections to the database: `max_connections` (`AGATA_MAX_CONNECTIONS`) is 20 by default, **and each node has one more** to hear of the tasks and jobs of other nodes. So PostgreSQL needs 21 for each node. With fewer than 16, some kinds of requests share a connection and wait for each other. A client is one IPv4 address or one IPv6 network (`/64`), so all programs behind one proxy are one client.
 
 | Limit | All clients | One client |
 |---|---|---|
 | Connections | 512 | 256 |
 | Requests that wait for an external task | 256 | 128 |
 | Requests that look for external tasks at the same moment; others wait | 32 | 8 |
-| Changes of locks (`failure`, `extend-lock`, `unlock`) at the same moment; others wait | 512 | 4 |
+| Changes of locks (`failure`, `extend-lock`, `unlock`) and of the retries of jobs at the same moment; others wait | 512 | 4 |
 | Memory for requests and their variables, until their work is done | 32 MiB | 24 MiB |
 | Memory for reading and for answers, until they are received | 64 MiB | 48 MiB |
 
