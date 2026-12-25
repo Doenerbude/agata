@@ -284,19 +284,34 @@ pub const EXPECTED: &[Expected] = &[
         HISTORY,
     ),
     entry(
+        "job-after-join",
+        "element Join",
+        "completed, completed",
+        "completed",
+        HISTORY,
+    ),
+    entry(
         "job-cycle-default",
         "0 job A",
         "no attempts left",
-        "2 attempts left, soon",
+        "attempts left, soon",
         PAUSES,
     ),
     entry(
         "job-cycle-null",
         "0 job A",
         "no attempts left",
-        "2 attempts left, soon",
+        "attempts left, soon",
         PAUSES,
     ),
+    entry(
+        "job-cycle-once",
+        "0 job A",
+        "no attempts left, due in 1 h",
+        "no attempts left",
+        PAUSES,
+    ),
+    entry("job-cycle-missing", "start", "ok", "refused", CYCLES),
     entry("job-cycle-wrong", "start", "ok", "refused", CYCLES),
     entry("job-cycle-wrong-literal", "deploy", "ok", "refused", CYCLES),
 ];
@@ -590,6 +605,12 @@ pub const MEANT: &[Meant] = &[
         By::Agata("task-field U"),
     ),
     meant(
+        "job-cycle-missing",
+        "start",
+        "refused",
+        By::Agata("task-field A"),
+    ),
+    meant(
         "job-cycle-wrong",
         "start",
         "refused",
@@ -804,6 +825,12 @@ pub const PINS: &[Pin] = &[
         "completed",
     ),
     // Camunda 7 ignores the cycle.
+    pin(
+        "job-cycle-missing",
+        Engine::Camunda,
+        "0 job A",
+        "no attempts left",
+    ),
     pin(
         "job-cycle-wrong",
         Engine::Camunda,
