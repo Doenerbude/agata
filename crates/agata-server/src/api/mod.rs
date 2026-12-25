@@ -292,7 +292,7 @@ impl Api {
     fn answer(&self, status: StatusCode, value: &impl Serialize, mut room: Share) -> Answer {
         let mut bytes = json(value)?;
         bytes.shrink_to_fit();
-        room.try_resize(bytes.len());
+        room.set(bytes.len());
         Ok(held_answer(status, bytes, room))
     }
 }

@@ -366,7 +366,7 @@ pub async fn read(
 }
 
 /// The states of an instance that a list can be filtered by.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 enum WantedState {
     Active,
@@ -379,7 +379,7 @@ enum WantedState {
 #[into_params(parameter_in = Query, rename_all = "camelCase")]
 pub struct WantedInstances {
     /// `active`, `completed` or `terminated`. Alone, or with one of the next three.
-    #[param(value_type = Option<String>, example = "active")]
+    #[param(inline)]
     state: Option<WantedState>,
     /// All versions of a process: its ID in the model.
     definition_key: Option<String>,
@@ -402,7 +402,7 @@ pub struct WantedInstances {
     after: Option<String>,
     /// `desc` for the newest first, which is the default, or `asc`.
     #[serde(default)]
-    #[param(value_type = Option<String>, example = "asc")]
+    #[param(inline)]
     order: Direction,
 }
 
@@ -621,7 +621,7 @@ pub async fn variables(
     json.push(b'}');
     json.shrink_to_fit();
     // It never needs more room than before, except for a few bytes.
-    share.try_resize(json.len());
+    share.set(json.len());
     Ok(held_answer(StatusCode::OK, json, share))
 }
 

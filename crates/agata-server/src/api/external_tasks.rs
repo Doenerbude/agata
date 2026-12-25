@@ -52,6 +52,9 @@ const NAME: usize = 32;
 /// have [`MAX_TEXTS`], and JSON can write each of their bytes as six.
 const MAX_SMALL_BODY: usize = 256 * 1024;
 
+/// The longest body for setting retries: it has one number.
+const MAX_RETRIES_BODY: usize = 1024;
+
 /// What a text takes in memory besides its bytes, while the list with it grows.
 const TEXT_MEMORY: usize = 3 * size_of::<String>();
 
@@ -351,7 +354,7 @@ pub async fn fetch_and_lock(
     json.extend_from_slice(END);
     json.shrink_to_fit();
     // It never needs more room than before.
-    room.try_resize(json.len());
+    room.set(json.len());
     Ok(held_answer(StatusCode::OK, json, room))
 }
 
@@ -589,7 +592,7 @@ pub struct WantedExternalTasks {
     after: Option<String>,
     /// `desc` for the newest first, which is the default, or `asc`.
     #[serde(default)]
-    #[param(value_type = Option<String>, example = "asc")]
+    #[param(inline)]
     order: Direction,
 }
 
@@ -752,7 +755,7 @@ pub async fn set_retries(
         }
         Ok(LockChange::SetRetries(retries))
     };
-    let bodies = api.bodies.up_to(MAX_SMALL_BODY);
+    let bodies = api.bodies.up_to(MAX_RETRIES_BODY);
     change(&api, &bodies, client, id, request, parse).await
 }
 

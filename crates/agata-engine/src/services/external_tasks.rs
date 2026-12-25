@@ -353,17 +353,14 @@ impl Services {
             cut(message, MAX_ERROR_MESSAGE);
             cut(details, MAX_ERROR_DETAILS);
         }
+        if let LockChange::SetRetries(retries) = &mut change {
+            *retries = (*retries).clamp(0, MAX_TASK_RETRIES);
+        }
         let deadline = Instant::now() + READ_LIMIT;
         let change = Arc::new(change);
         let mut guard = guard;
         loop {
             let (wakes, wanted) = (self.commands.wakes().clone(), change.clone());
-            let is_free = match &*change {
-                LockChange::Extend { .. } => false,
-                LockChange::Fail { retries, pause, .. } => *retries > 0 && pause.is_zero(),
-                LockChange::Unlock => true,
-                LockChange::SetRetries(retries) => *retries > 0,
-            };
             let changed = self.transaction(
                 &self.lock_changes,
                 guard,
@@ -377,8 +374,9 @@ impl Services {
                 },
                 move |changed: Option<&Changed>| {
                     if let Some(Changed::Done(changed)) = changed
-                        && is_free
                         && changed.is_written
+                        && changed.is_free
+                        && changed.retries.is_none_or(|retries| retries > 0)
                     {
                         wakes.created([&*changed.topic]);
                     }
@@ -501,7 +499,7 @@ fn millis(time: Duration) -> i64 {
 }
 
 /// Shortens a text to `max` bytes at a character, with a mark.
-fn cut(text: &mut Option<String>, max: usize) {
+pub(super) fn cut(text: &mut Option<String>, max: usize) {
     const MARK: char = '…';
     if let Some(text) = text
         && text.len() > max

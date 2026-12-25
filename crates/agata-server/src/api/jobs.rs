@@ -100,7 +100,7 @@ pub struct WantedJobs {
     after: Option<String>,
     /// `desc` for the newest first, which is the default, or `asc`.
     #[serde(default)]
-    #[param(value_type = Option<String>, example = "asc")]
+    #[param(inline)]
     order: Direction,
 }
 
