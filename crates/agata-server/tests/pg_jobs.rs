@@ -1,0 +1,777 @@
+//! Jobs behind async boundaries: retries, several nodes, nodes that die, outages and
+//! shutting down (ENG-10, JOB-1 to JOB-5, ADR-0066).
+
+mod common;
+
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use agata_engine::runtime::JobOptions;
+use agata_engine::{Engine, EngineConfig};
+use agata_server::http::limits::Limits;
+use agata_store_pg::StoreConfig;
+use common::database::{forward, plain_connection, with_schema};
+use common::*;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+
+/// The schema in which a child process runs jobs.
+const CHILD_SCHEMA: &str = "AGATA_TEST_NODE_SCHEMA";
+
+/// Async before and after `A`, and a user task.
+const TASK: &str = r#"<bpmn:startEvent id="S" camunda:asyncBefore="true"/>
+    <bpmn:manualTask id="A" camunda:asyncBefore="true" camunda:asyncAfter="true"/>
+    <bpmn:userTask id="U"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="U"/>"#;
+
+/// It goes on only if `x` is more than 1, and names `secret` in a condition. `cycle` is
+/// for its attempts.
+fn choice(cycle: &str) -> String {
+    let cycle = match cycle {
+        "" => String::new(),
+        cycle => format!(
+            "<bpmn:extensionElements><camunda:failedJobRetryTimeCycle>{cycle}</camunda:failedJobRetryTimeCycle></bpmn:extensionElements>"
+        ),
+    };
+    format!(
+        r#"<bpmn:startEvent id="S"/>
+        <bpmn:exclusiveGateway id="G" camunda:asyncBefore="true">{cycle}</bpmn:exclusiveGateway>
+        <bpmn:userTask id="U"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="G"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="G" targetRef="U"><bpmn:conditionExpression>${{x > 1 and secret != "a"}}</bpmn:conditionExpression></bpmn:sequenceFlow>
+        <bpmn:sequenceFlow id="f3" sourceRef="G" targetRef="U"><bpmn:conditionExpression>${{x > 5}}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+    )
+}
+
+fn number(x: i32) -> Value {
+    json!({"x": {"value": x}, "secret": {"value": SECRET}})
+}
+
+/// The settings of a node that never looks for jobs by itself.
+fn settings(config: &StoreConfig, max_running: Option<u32>) -> EngineConfig {
+    EngineConfig {
+        database_url: config.database_url.clone(),
+        schema: config.schema.clone(),
+        max_connections: 8,
+        poll_interval: Duration::from_secs(3600),
+        commands: agata_engine::runtime::CommandOptions {
+            database_slots: Some(4),
+            ..Default::default()
+        },
+        jobs: JobOptions {
+            max_running,
+            ..JobOptions::default()
+        },
+        ..EngineConfig::default()
+    }
+}
+
+/// `api` is a node that runs no jobs itself.
+async fn with_api(test: impl AsyncFnOnce(&StoreConfig, Test)) {
+    with_schema(async |config| {
+        let api = settings(&config, Some(0));
+        run(config.clone(), api, Limits::default(), async |api| {
+            test(&config, api).await;
+        })
+        .await;
+    })
+    .await;
+}
+
+async fn worker(config: &StoreConfig) -> Engine {
+    Engine::start(settings(config, None)).await.expect("a node")
+}
+
+async fn stop(node: Engine) {
+    tokio::time::timeout(PATIENT, node.shutdown())
+        .await
+        .expect("the node stops");
+    node.pool().close().await;
+}
+
+impl Test {
+    async fn number(&self, statement: &str) -> i64 {
+        sqlx::query_scalar(AssertSqlSafe(statement.to_owned()))
+            .fetch_one(&self.pool)
+            .await
+            .expect("a number")
+    }
+
+    async fn jobs(&self, condition: &str) -> i64 {
+        self.number(&format!("SELECT count(*) FROM job WHERE {condition}"))
+            .await
+    }
+
+    async fn until_jobs(&self, count: i64, condition: &str) {
+        until(condition, async || self.jobs(condition).await == count).await;
+    }
+
+    /// The only element of an instance that waits.
+    async fn waiting(&self, instance: &str) -> Value {
+        let instance = self.instance(instance).await;
+        let waiting = instance["waiting"].as_array().expect("a list");
+        assert_eq!(waiting.len(), 1, "{instance}");
+        waiting[0].clone()
+    }
+
+    async fn until_at(&self, instance: &str, element: &str) {
+        until("the instance goes on", async || {
+            let waiting = self.waiting(instance).await;
+            waiting["elementId"] == element && waiting["waitsFor"] == "user"
+        })
+        .await;
+    }
+
+    async fn set_retries(&self, job: &str, body: &str) -> Answer {
+        let path = format!("/api/v1/jobs/{job}/retries");
+        raw(self.address, request("PUT", &path, "", body).as_bytes()).await
+    }
+
+    /// A transaction that has locked a table of the test.
+    async fn hold(&self, table: &str) -> PgConnection {
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(&self.pool)
+            .await
+            .expect("the schema");
+        let mut holder = plain_connection().await;
+        let lock = format!("BEGIN; LOCK TABLE {schema}.{table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::raw_sql(AssertSqlSafe(lock))
+            .execute(&mut holder)
+            .await
+            .expect("locked");
+        holder
+    }
+
+    /// Sessions that wait for a table of the test.
+    async fn blocked(&self) -> i64 {
+        self.number(
+            "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+             WHERE NOT l.granted AND c.relnamespace = current_schema()::regnamespace",
+        )
+        .await
+    }
+
+    /// Whatever does `event` on a job then waits while a test holds the table `gate`.
+    async fn gate(&self, event: &str) {
+        self.sql(&format!(
+            "CREATE TABLE gate ();
+             CREATE FUNCTION wait_at_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 LOCK TABLE gate IN ACCESS SHARE MODE;
+                 RETURN coalesce(NEW, OLD);
+             END $$;
+             CREATE TRIGGER wait_at_gate BEFORE {event} EXECUTE FUNCTION wait_at_gate()"
+        ))
+        .await;
+    }
+
+    /// Keeps every change of the retries of a job in the table `tried`.
+    async fn note_attempts(&self) {
+        self.sql(
+            "CREATE TABLE tried (job uuid, retries int);
+             CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO tried VALUES (NEW.id, NEW.retries); RETURN NEW;
+             END $$;
+             CREATE TRIGGER note BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.retries <> OLD.retries) EXECUTE FUNCTION note()",
+        )
+        .await;
+    }
+}
+
+async fn free(holder: PgConnection) {
+    holder.close().await.expect("free");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_instance_goes_on_behind_each_async_boundary_by_itself() {
+    with_server(async |test| {
+        test.deploy(TASK).await;
+        let id = test.start(json!({})).await;
+        test.until_at(&id, "U").await;
+        assert_eq!(test.jobs("true").await, 0);
+        let ended = "SELECT count(*) FROM hist_element_instance WHERE element_id IN ('S', 'A')
+                     AND state = 'completed'";
+        assert_eq!(test.number(ended).await, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn cancel_deletes_the_jobs_also_while_one_runs() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        let id = api.start(json!({})).await;
+        let waiting = api.waiting(&id).await;
+        assert_eq!(waiting["elementId"], "S");
+        assert_eq!(waiting["waitsFor"], "job");
+        assert_eq!(waiting["job"]["retries"], 3);
+        assert!(waiting["job"]["nextAttemptAt"].is_string() && waiting["job"]["error"].is_null());
+        let path = format!("/process-instances/{id}/cancel");
+        api.post(&path, &json!({})).await.ok(200);
+        assert_eq!(api.jobs("true").await, 0);
+
+        // The job is leased, and waits for the instance that somebody else has.
+        let id = api.start(json!({})).await;
+        let holder = api.hold("process_instance").await;
+        let node = worker(config).await;
+        until("the command waits", async || api.blocked().await > 0).await;
+        let address = api.address;
+        let cancel = tokio::spawn(async move {
+            let path = format!("/api/v1/process-instances/{id}/cancel");
+            raw(address, request("POST", &path, "", "").as_bytes()).await
+        });
+        until("both wait", async || api.blocked().await > 1).await;
+        free(holder).await;
+        cancel.await.expect("an answer").ok(200);
+        api.until_jobs(0, "true").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_that_fails_pauses_as_its_cycle_says_and_stops_until_somebody_sets_its_retries() {
+    with_server(async |test| {
+        test.deploy(&choice("R3/PT5M")).await;
+        let id = test.start(number(1)).await;
+        for left in [2, 1] {
+            test.until_jobs(1, &format!("retries = {left} AND lock_owner IS NULL"))
+                .await;
+            let next =
+                "due_at BETWEEN now() + interval '4 minutes' AND now() + interval '5 minutes'";
+            assert_eq!(test.jobs(next).await, 1);
+            let job = &test.waiting(&id).await["job"];
+            assert_eq!(job["retries"], left);
+            assert!(job["nextAttemptAt"].is_string());
+            assert_eq!(job["error"]["code"], "execution-failed");
+            test.sql("UPDATE job SET due_at = now()").await;
+        }
+        test.until_jobs(1, "retries = 0 AND lock_owner IS NULL")
+            .await;
+        let waiting = test.waiting(&id).await;
+        let job = &waiting["job"];
+        assert!(job["nextAttemptAt"].is_null(), "{waiting}");
+        let message = job["error"]["message"].as_str().expect("a text");
+        assert!(
+            message.contains('G') && !message.contains(SECRET),
+            "{message}"
+        );
+
+        // Also when it is due, nobody runs it, while others go on.
+        test.sql("UPDATE job SET due_at = now()").await;
+        let other = test.start(number(2)).await;
+        test.until_at(&other, "U").await;
+        assert_eq!(test.jobs("retries = 0 AND lock_owner IS NULL").await, 1);
+
+        test.sql("UPDATE variable SET value = '2' WHERE name = 'x'")
+            .await;
+        let job = text(&waiting["id"]);
+        let set = test.set_retries(&job, r#"{"retries": 2}"#).await.ok(200);
+        assert_eq!(
+            set,
+            json!({"id": job, "processInstanceId": id, "retries": 2})
+        );
+        test.until_at(&id, "U").await;
+        test.set_retries(&job, r#"{"retries": 2}"#)
+            .await
+            .problem(404, "no-such-job");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_cycle_can_be_a_list_or_an_expression_and_mistakes_are_errors() {
+    with_api(async |_, api| {
+        for (cycle, value, retries, kept) in [
+            ("PT1M,PT2M", Value::Null, 3, "PT1M,PT2M"),
+            ("${c}", json!("R7/PT1H"), 7, "R7/PT1H"),
+            ("${c}", Value::Null, 3, "PT10S,PT1M"),
+            ("", Value::Null, 3, "PT10S,PT1M"),
+        ] {
+            api.deploy(&choice(cycle)).await;
+            api.start(json!({"c": {"value": value}})).await;
+            let found = format!("retries = {retries} AND retry_policy = '{kept}'");
+            assert_eq!(api.jobs(&found).await, 1, "{cycle}");
+            api.sql("DELETE FROM job").await;
+        }
+        api.deploy(&choice("${c}")).await;
+        for wrong in [
+            json!(SECRET),
+            json!("R3/PT0S"),
+            json!("R99999/PT1M"),
+            json!(5),
+        ] {
+            let body = json!({"definitionKey": "P", "variables": {"c": {"value": wrong}}});
+            let answer = api.post("/process-instances", &body).await;
+            assert_eq!(answer.problem(422, "execution-failed")["elementId"], "G");
+        }
+        let wrong = deployment(&document("P", &choice("R3/tomorrow")));
+        assert_eq!(api.post("/deployments", &wrong).await.status, 422);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn setting_retries_refuses_wrong_requests() {
+    with_api(async |_, api| {
+        api.deploy(TASK).await;
+        let id = api.start(json!({})).await;
+        let job = text(&api.waiting(&id).await["id"]);
+        for body in [
+            "",
+            "{}",
+            r#"{"retries": -1}"#,
+            r#"{"retries": 10001}"#,
+            r#"{"retries": 1.5}"#,
+            r#"{"retries": 1, "x": 1}"#,
+        ] {
+            let answer = api.set_retries(&job, body).await;
+            assert_eq!(answer.status, 400, "{body}: {answer:?}");
+        }
+        api.set_retries("x", r#"{"retries": 1}"#)
+            .await
+            .problem(400, "malformed-request");
+        api.set_retries(NOBODY, r#"{"retries": 1}"#)
+            .await
+            .problem(404, "no-such-job");
+        api.set_retries(&job, r#"{"retries": 0}"#).await.ok(200);
+        assert!(api.waiting(&id).await["job"]["nextAttemptAt"].is_null());
+    })
+    .await;
+}
+
+/// Starts this many instances, several at once.
+async fn start_many(test: &Test, count: usize) {
+    let mut starting = JoinSet::new();
+    for _ in 0..count {
+        if starting.len() == 8 {
+            starting.join_next().await;
+        }
+        let address = test.address;
+        starting.spawn(async move {
+            let body = r#"{"definitionKey": "P"}"#;
+            let request = request("POST", "/api/v1/process-instances", "", body);
+            raw(address, request.as_bytes()).await.ok(201);
+        });
+    }
+    starting.join_all().await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn two_nodes_do_a_thousand_jobs_once() {
+    const ONE: &str = r#"<bpmn:startEvent id="S"/><bpmn:userTask id="U" camunda:asyncBefore="true"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="U"/>"#;
+    with_api(async |config, api| {
+        api.deploy(ONE).await;
+        api.note_attempts().await;
+        start_many(&api, 1_000).await;
+        assert_eq!(api.jobs("true").await, 1_000);
+        let (one, two) = tokio::join!(worker(config), worker(config));
+        api.until_jobs(0, "true").await;
+        let once = "SELECT count(DISTINCT process_instance_id) FROM user_task";
+        assert_eq!(api.number(once).await, 1_000);
+        assert_eq!(api.number("SELECT count(*) FROM user_task").await, 1_000);
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        stop(one).await;
+        stop(two).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_thousand_jobs_of_one_instance_do_not_stop_others() {
+    let mut body = String::from(
+        r#"<bpmn:startEvent id="S"/><bpmn:parallelGateway id="G"/>
+        <bpmn:sequenceFlow id="f" sourceRef="S" targetRef="G"/>"#,
+    );
+    for n in 0..1_000 {
+        body += &format!(
+            r#"<bpmn:userTask id="U{n}" camunda:asyncBefore="true"/><bpmn:sequenceFlow id="f{n}" sourceRef="G" targetRef="U{n}"/>"#
+        );
+    }
+    with_api(async |config, api| {
+        api.deploy(&body).await;
+        api.start(json!({})).await;
+        assert_eq!(api.jobs("true").await, 1_000);
+        api.deploy(TASK).await;
+        api.note_attempts().await;
+        let (one, two) = tokio::join!(worker(config), worker(config));
+        until("the big instance goes on", async || {
+            api.jobs("true").await < 1_000
+        })
+        .await;
+        let small = api.start(json!({})).await;
+        api.until_at(&small, "U").await;
+        let left = api.jobs("true").await;
+        assert!(left > 0, "the other instance had to wait for all jobs");
+        api.until_jobs(0, "true").await;
+        assert_eq!(api.number("SELECT count(*) FROM user_task").await, 1_001);
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        stop(one).await;
+        stop(two).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_that_hears_nothing_finds_jobs_by_looking() {
+    with_schema(async |config| {
+        let mut other = settings(&config, None);
+        // Its messages have another name.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        tokio::spawn(forward(listener, "LISTEN \"agata\"", "LISTEN \"other\""));
+        let target = config.database_url.split('@').nth(1).expect("a host");
+        let host = target.split('/').next().expect("a host");
+        other.database_url = config
+            .database_url
+            .replace(host, &format!("127.0.0.1:{port}"));
+        other.poll_interval = Duration::from_millis(100);
+        let node = Engine::start(other).await.expect("a node");
+        let api = settings(&config, Some(0));
+        run(config.clone(), api, Limits::default(), async |api| {
+            api.deploy(TASK).await;
+            let id = api.start(json!({})).await;
+            api.until_at(&id, "U").await;
+        })
+        .await;
+        stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn other_nodes_hear_of_jobs_at_once() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        let node = worker(config).await;
+        until("the node listens", async || node.services().is_listening()).await;
+        // It never looks by itself, and its first look has found nothing.
+        let id = api.start(json!({})).await;
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn unknown_kinds_and_higher_formats_are_left_alone() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        for change in ["kind = 'newer'", "compiled_format = 99"] {
+            api.start(json!({})).await;
+            api.sql(&format!(
+                "UPDATE job SET {change} WHERE kind = 'async' AND compiled_format < 99"
+            ))
+            .await;
+        }
+        let node = worker(config).await;
+        let id = api.start(json!({})).await;
+        api.until_at(&id, "U").await;
+        assert_eq!(api.jobs("lock_owner IS NULL AND retries = 3").await, 2);
+        stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn shutting_down_finishes_running_jobs_and_gives_back_the_others() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.note_attempts().await;
+        let first = api.start(json!({})).await;
+        // It waits for its commit, so it is running.
+        api.gate("DELETE ON job FOR EACH ROW").await;
+        let gate = api.hold("gate").await;
+        let node = worker(config).await;
+        until("the first one runs", async || api.blocked().await == 1).await;
+        // This one waits for its instance, which somebody else has.
+        let second = api.start(json!({})).await;
+        let mut holder = plain_connection().await;
+        let lock = format!(
+            "BEGIN; SELECT FROM {}.process_instance WHERE id = '{second}' FOR UPDATE",
+            config.schema
+        );
+        sqlx::raw_sql(AssertSqlSafe(lock))
+            .execute(&mut holder)
+            .await
+            .expect("locked");
+        api.until_jobs(2, "lock_owner IS NOT NULL").await;
+
+        let stopping = tokio::spawn(stop(node));
+        api.until_jobs(1, "lock_owner IS NOT NULL").await;
+        assert!(!stopping.is_finished(), "one still runs");
+        free(gate).await;
+        stopping.await.expect("stopped");
+        assert_eq!(api.jobs("lock_owner IS NOT NULL").await, 0);
+        assert_eq!(api.waiting(&first).await["elementId"], "A");
+        assert_eq!(api.waiting(&second).await["elementId"], "S");
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        assert_eq!(api.jobs("lost_leases > 0").await, 0);
+        free(holder).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_outage_of_the_database_takes_no_attempts() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.note_attempts().await;
+        start_many(&api, 200).await;
+        // All sessions of this node go through one address that can go away.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let proxy = tokio::spawn(outages(listener));
+        let target = config.database_url.split('@').nth(1).expect("a host");
+        let host = target.split('/').next().expect("a host");
+        let mut settings = settings(config, None);
+        settings.database_url = config
+            .database_url
+            .replace(host, &format!("127.0.0.1:{port}"));
+        settings.poll_interval = Duration::from_millis(200);
+        let node = Engine::start(settings).await.expect("a node");
+        api.until_jobs(0, "true").await;
+        assert_eq!(api.number("SELECT count(*) FROM user_task").await, 200);
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        proxy.abort();
+        node.pool().close().await;
+    })
+    .await;
+}
+
+/// Passes connections on, and cuts all of them three times after some traffic.
+async fn outages(listener: TcpListener) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = common::database::database_url();
+    let host = url
+        .split('@')
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .expect("a host")
+        .to_owned();
+    let traffic = Arc::new(AtomicUsize::new(0));
+    for outage in 1..=4 {
+        let mut connections = JoinSet::new();
+        loop {
+            let Ok(accepted) =
+                tokio::time::timeout(Duration::from_millis(5), listener.accept()).await
+            else {
+                if outage < 4 && traffic.load(Ordering::Relaxed) > outage * 400 {
+                    break;
+                }
+                continue;
+            };
+            let (mut client, _) = accepted.expect("a connection");
+            let (host, traffic) = (host.clone(), traffic.clone());
+            connections.spawn(async move {
+                let Ok(mut server) = tokio::net::TcpStream::connect(host).await else {
+                    return;
+                };
+                let (mut up, mut down) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
+                loop {
+                    tokio::select! {
+                        Ok(length @ 1..) = client.read(&mut up) => {
+                            traffic.fetch_add(1, Ordering::Relaxed);
+                            if server.write_all(&up[..length]).await.is_err() { return; }
+                        }
+                        Ok(length @ 1..) = server.read(&mut down) => {
+                            if client.write_all(&down[..length]).await.is_err() { return; }
+                        }
+                        else => return,
+                    }
+                }
+            });
+        }
+        connections.shutdown().await;
+    }
+}
+
+/// A node in a process of its own, which can be killed.
+struct Node(Child);
+
+impl Node {
+    fn start(config: &StoreConfig) -> Self {
+        let child = Command::new(std::env::current_exe().expect("this program"))
+            .args(["--ignored", "--exact", "a_node_in_a_process_of_its_own"])
+            .env(CHILD_SCHEMA, &config.schema)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a process");
+        Self(child)
+    }
+}
+
+impl Drop for Node {
+    /// Without any chance to clean up.
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Not a test, but the program of [`Node`].
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_in_a_process_of_its_own() {
+    let Ok(schema) = std::env::var(CHILD_SCHEMA) else {
+        return;
+    };
+    let config = StoreConfig {
+        database_url: common::database::database_url(),
+        schema,
+        max_connections: 4,
+    };
+    let mut settings = settings(&config, Some(8));
+    settings.max_connections = 20;
+    settings.commands.database_slots = Some(12);
+    let _node = Engine::start(settings).await.expect("a node");
+    // Only if the test that has started it is gone.
+    tokio::time::sleep(2 * PATIENT).await;
+}
+
+impl Test {
+    /// Kills a node whose sessions wait. PostgreSQL ends them itself as soon as they have
+    /// waited for too long, and the leases expire; both only take time.
+    async fn kill(&self, node: Node, holder: PgConnection) {
+        drop(node);
+        self.sql(
+            "SELECT pg_terminate_backend(l.pid, 10000) FROM pg_locks l
+             JOIN pg_class c ON c.oid = l.relation
+             WHERE NOT l.granted AND c.relnamespace = current_schema()::regnamespace",
+        )
+        .await;
+        free(holder).await;
+        self.sql("UPDATE job SET lock_expires_at = now() WHERE lock_owner IS NOT NULL")
+            .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_effect_is_there_once_whenever_a_node_dies() {
+    for moment in ["before", "commit", "after", "failure"] {
+        with_api(async |config, api| {
+            api.deploy(&choice("R3/PT1S")).await;
+            let fails = moment == "failure";
+            let id = api.start(number(if fails { 1 } else { 2 })).await;
+            let (table, event) = match moment {
+                "commit" => ("gate", "DELETE ON job FOR EACH ROW"),
+                "failure" => (
+                    "gate",
+                    "UPDATE ON job FOR EACH ROW WHEN (NEW.retries < OLD.retries)",
+                ),
+                "after" => ("gate", "TRUNCATE ON job"),
+                _ => ("process_instance", "TRUNCATE ON job"),
+            };
+            api.gate(event).await;
+            let holder = api.hold(table).await;
+            let node = Node::start(config);
+            if moment == "after" {
+                api.until_jobs(0, "true").await;
+            } else {
+                until("the node waits", async || api.blocked().await == 1).await;
+                assert_eq!(api.jobs("lock_owner IS NOT NULL").await, 1);
+            }
+            api.kill(node, holder).await;
+            if moment != "after" {
+                // Nothing of it was stored, and no attempt is lost.
+                assert_eq!(api.jobs("retries = 3").await, 1, "{moment}");
+                assert_eq!(api.number("SELECT count(*) FROM user_task").await, 0);
+            }
+            api.sql("UPDATE variable SET value = '2' WHERE name = 'x'")
+                .await;
+
+            let node = worker(config).await;
+            api.until_at(&id, "U").await;
+            stop(node).await;
+            for (count, table) in [(1, "user_task"), (0, "job")] {
+                let rows = format!("SELECT count(*) FROM {table}");
+                assert_eq!(api.number(&rows).await, count, "{moment}: {table}");
+            }
+            let passed = "SELECT count(*) FROM hist_element_instance WHERE element_id = 'G'";
+            assert_eq!(api.number(passed).await, 1, "{moment}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_that_kills_its_nodes_is_stopped_and_seven_others_finish() {
+    with_api(async |config, api| {
+        api.note_attempts().await;
+        api.deploy(&choice("")).await;
+        let killer = api.start(number(2)).await;
+        // The others are deployed later, so that only the commit of the first one waits.
+        api.sql(&format!(
+            "CREATE TABLE gate ();
+             CREATE FUNCTION kill() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 IF OLD.process_instance_id = '{killer}' THEN
+                     LOCK TABLE gate IN ACCESS SHARE MODE;
+                 END IF;
+                 RETURN OLD;
+             END $$;
+             CREATE TRIGGER kill BEFORE DELETE ON job FOR EACH ROW EXECUTE FUNCTION kill()"
+        ))
+        .await;
+        let mut others = Vec::new();
+        for _ in 0..7 {
+            others.push(api.start(number(2)).await);
+        }
+
+        // The first node dies while it runs all of them.
+        let all = api.hold("process_instance").await;
+        let node = Node::start(config);
+        api.until_jobs(8, "lock_owner IS NOT NULL").await;
+        until("they wait", async || api.blocked().await > 0).await;
+        api.kill(node, all).await;
+        // The next ones run it alone, and die again.
+        for lost in 1..4 {
+            let gate = api.hold("gate").await;
+            let node = Node::start(config);
+            until("the job runs", async || api.blocked().await == 1).await;
+            let alone = "lock_owner IS NOT NULL";
+            assert_eq!(api.jobs(alone).await, 1, "after {lost}");
+            api.kill(node, gate).await;
+        }
+
+        let node = worker(config).await;
+        for other in &others {
+            api.until_at(other, "U").await;
+        }
+        api.until_jobs(1, "retries = 0 AND lock_owner IS NULL")
+            .await;
+        let job = &api.waiting(&killer).await["job"];
+        assert_eq!(job["error"]["code"], "lease-lost");
+        let of_others = format!(
+            "SELECT count(*) FROM tried WHERE job NOT IN
+                 (SELECT id FROM job WHERE process_instance_id = '{killer}')"
+        );
+        assert_eq!(
+            api.number(&of_others).await,
+            0,
+            "no other one has lost an attempt"
+        );
+        stop(node).await;
+    })
+    .await;
+}

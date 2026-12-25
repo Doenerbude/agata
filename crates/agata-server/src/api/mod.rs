@@ -4,6 +4,7 @@
 mod deployments;
 mod external_tasks;
 mod instances;
+mod jobs;
 mod types;
 mod user_tasks;
 
@@ -18,7 +19,7 @@ use axum::http::header::{CONTENT_TYPE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{MethodRouter, get, post, put};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
@@ -76,6 +77,7 @@ pub struct Api {
         external_tasks::fail,
         external_tasks::extend_lock,
         external_tasks::unlock,
+        jobs::set_retries,
     )
 )]
 struct Document;
@@ -128,6 +130,7 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
             "/api/v1/external-tasks/{id}/unlock",
             post(external_tasks::unlock),
         ),
+        ("/api/v1/jobs/{id}/retries", put(jobs::set_retries)),
     ]
 }
 
@@ -164,7 +167,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         guarded = guarded.layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(origins))
-                .allow_methods([Method::GET, Method::POST])
+                .allow_methods([Method::GET, Method::POST, Method::PUT])
                 .allow_headers([CONTENT_TYPE])
                 // The only one that a script cannot read otherwise.
                 .expose_headers([RETRY_AFTER]),
