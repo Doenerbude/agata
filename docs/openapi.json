@@ -427,6 +427,69 @@
         }
       }
     },
+    "/api/v1/jobs/{id}/retries": {
+      "put": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Sets how often a job is tried from now on, and makes it due at once.",
+        "description": "This starts a job again that has no attempts left. Its last error stays until the next\none. The ID of a job is that of the waiting element in the process instance.",
+        "operationId": "setJobRetries",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobRetries"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The job has these retries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedJob"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-job`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/process-instances": {
       "post": {
         "tags": [
@@ -878,6 +941,31 @@
           "stuck": {
             "type": "boolean",
             "description": "Whether it can never go on, because only joins wait that nothing can reach."
+          }
+        }
+      },
+      "ChangedJob": {
+        "type": "object",
+        "description": "A job after a change.",
+        "required": [
+          "id",
+          "retries"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "processInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -1418,6 +1506,73 @@
           }
         }
       },
+      "Job": {
+        "type": "object",
+        "description": "The job that goes on behind an async boundary.",
+        "required": [
+          "retries"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobError",
+                "description": "Why the last attempt has failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nextAttemptAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it runs, or has run, at the earliest. `null` if it runs right now or has no\nattempts left."
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The attempts that are left. With 0, nobody runs the job until its retries are set."
+          }
+        }
+      },
+      "JobError": {
+        "type": "object",
+        "description": "The error of a job. It has no values of variables.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`execution-failed`, `instance-too-large`, `node-cannot-run`, `lease-lost` or\n`internal-error`. There can be more in later versions."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "JobRetries": {
+        "type": "object",
+        "description": "How often a job is tried from now on.",
+        "required": [
+          "retries"
+        ],
+        "properties": {
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "description": "With the next attempt. With 0, nobody runs the job until this is set again.",
+            "maximum": 10000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "LockExtension": {
         "type": "object",
         "description": "More time for a worker.",
@@ -1794,7 +1949,18 @@
           "id": {
             "type": "string",
             "format": "uuid",
-            "description": "If it waits for a `worker` or `user`, also the ID of the task."
+            "description": "If it waits for a `worker`, `user` or `job`, also the ID of the task or job."
+          },
+          "job": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Job",
+                "description": "If it waits for a `job`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "missingFlows": {
             "type": [

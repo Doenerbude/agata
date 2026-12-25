@@ -219,6 +219,10 @@ impl From<ServiceError> for Problem {
                 "no-such-task",
                 format!("There is no task {id}, or it is done."),
             ),
+            ServiceError::NoSuchJob(id) => not_found(
+                "no-such-job",
+                format!("There is no job {id}, or it is done."),
+            ),
             ServiceError::NotLocked(id) => Self::new(
                 StatusCode::CONFLICT,
                 "task-not-locked",
