@@ -552,16 +552,26 @@ pub async fn topics_with_tasks(
 /// From now on, the server ends each statement of this transaction after `left`. So it
 /// does not go on, with its locks, long after nobody waits for it any more: closing a
 /// connection does not stop a statement.
+///
+/// Its plans also use only the ways of reading that take what an index gives and stop at
+/// the limit. A connection keeps its plans for some time. One that was made while a table
+/// was small could otherwise read all of it once it is large.
 pub async fn limit_statements(
     connection: &mut PgConnection,
     left: Duration,
 ) -> Result<(), sqlx::Error> {
     // 0 would be no limit.
     let millis = left.as_millis().max(1);
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(millis.to_string())
-        .execute(connection)
-        .await?;
+    sqlx::query(
+        "SELECT set_config('statement_timeout', $1, true),
+                set_config('enable_seqscan', 'off', true),
+                set_config('enable_bitmapscan', 'off', true),
+                set_config('enable_hashjoin', 'off', true),
+                set_config('enable_mergejoin', 'off', true)",
+    )
+    .bind(millis.to_string())
+    .execute(connection)
+    .await?;
     Ok(())
 }
 

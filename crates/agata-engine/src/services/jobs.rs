@@ -1,4 +1,4 @@
-//! Jobs: what somebody can do with one that has failed (JOB-3, ADR-0066 point 6).
+//! Jobs: what somebody can do with one that has failed (JOB-5, ADR-0066 point 6).
 
 use agata_store_pg::job::{self as rows, SetRetries};
 use tokio::time::{Instant, sleep};

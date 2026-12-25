@@ -1,4 +1,4 @@
-//! Retry cycles of jobs (JOB-3, ADR-0066 point 5).
+//! Retry cycles of jobs (JOB-5, ADR-0066 point 5).
 
 use std::fmt;
 use std::str::FromStr;
@@ -11,7 +11,8 @@ const MAX_LEN: usize = 1024;
 const MAX_ATTEMPTS: u32 = 10_000;
 const LEAST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-/// A pause has no date that it starts at, so a month is as long as this one: 31 days.
+/// A pause has no date that it starts at, so months and years count from this one: `P1M`
+/// is 31 days, and `P2M` 59.
 const REFERENCE: civil::Date = civil::date(2026, 1, 1);
 
 /// How often a job is tried, and how long it pauses in between.

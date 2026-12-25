@@ -1036,7 +1036,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Reports literal retry cycles that no job could have (JOB-3). Without an async
+    /// Reports literal retry cycles that no job could have (JOB-5). Without an async
     /// boundary, an element has no job, and nobody would notice the mistake.
     fn check_retry_cycles(&mut self, process: &CompiledProcess) {
         for element in &process.elements {

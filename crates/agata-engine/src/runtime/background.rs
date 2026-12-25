@@ -394,11 +394,15 @@ mod tests {
         let (wakes, other) = (Wakes::new(), Wakes::new());
         wakes.jobs_created();
         assert!(is_woken(&wakes).await);
-        wakes.looked_for_jobs(false);
-        // It has run them itself.
-        wakes.looked_for_jobs(true);
+        assert!(wakes.take_own_jobs());
+        // These come while it looks, and it does not see them.
         wakes.jobs_created();
-        wakes.looked_for_jobs(true);
+        assert!(is_woken(&wakes).await, "it looks again");
+        assert!(wakes.take_own_jobs(), "the others may have to hear of them");
+        assert!(!wakes.take_own_jobs());
+        wakes.owe_own_jobs();
+        assert!(wakes.take_own_jobs(), "the look has failed");
+        wakes.tell_of_jobs();
         let news = wakes.next_news().await;
         assert!(news.jobs && !news.all);
         let message = messages(&news, "one", "x").remove(0);
@@ -406,9 +410,10 @@ mod tests {
         assert!(!is_woken(&other).await, "another schema");
         receive(&other, &message, "one", "y");
         assert!(is_woken(&other).await);
-        other.looked_for_jobs(true);
-        let told = timeout(Duration::from_millis(20), other.next_news()).await;
-        assert!(told.is_err(), "it was heard, and is not told again");
+        assert!(
+            !other.take_own_jobs(),
+            "it was heard, and is not told again"
+        );
     }
 
     #[tokio::test]

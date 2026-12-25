@@ -76,7 +76,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
 | `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
-| `job` | new `compiled_format`, `lost_leases`, `error_code`, `unusable_since`; an index each for jobs that wait, for suspects and for leases, in place of `job_acquire` |
+| `job` | new `compiled_format`, `lost_leases`, `error_code`, `unusable_since`, `put_backs`; an index each for jobs that wait, for suspects and for leases, in place of `job_acquire` |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
@@ -399,13 +399,14 @@ Async boundaries can be deployed from here on.
 - shutting down finishes running jobs and gives back the others
 
 Done in #116. The decisions of the implementation are notes in ADR-0066. The executor is in `runtime/jobs.rs`, its statements in `agata_store_pg::job`, and `tests/pg_jobs.rs` of the server kills nodes in processes of their own. For later features:
-- **The format of definitions stays 1.** The stored form has had async boundaries from the beginning, and no version could deploy them.
+- **Definitions with an async boundary have format 2** (ADR-0063 point 2), the others stay at 1. The stored form looks the same, but older nodes would not create the jobs.
 - **Feature 11:** the list of failed jobs needs an index for `retries = 0`. Setting retries is in `services/jobs.rs`.
 - **Feature 12:** nodes that are killed at random, and the `fillfactor` of `job` in long runs.
 - **Feature 15:** the priority has to go into `job_due` and into the order of a round.
 - **M5, timers:** a job that is due later needs no message; a node sleeps until the next one that it has seen, and at most for `poll_interval`. Kinds that a node runs are in `KINDS` in `runtime/jobs.rs`.
+- **All features:** statements of short transactions that begin with `limit_statements` may read only by index, so that a plan for a small table never reads a large one.
 - **M6:** a job with `retries = 0` becomes an incident where `job::fail`, `reclaim` and `put_back_unusable` stop it.
-- **JOB-7:** how many jobs a node runs at once is `JobOptions::max_running`. There is no limit for the jobs of one process or in a period of time.
+- **JOB-7:** how many jobs a node runs at once is `JobOptions::max_running`. Limits per process and rate limits follow with JOB-7.
 
 **Measured** like feature 9, on the same kind of machine (2 shared cores, PostgreSQL 17 on the same machine, release build, 32 callers, 10 s for each number). Four runs of each version in turns, mean (lowest to highest):
 
@@ -416,6 +417,16 @@ Done in #116. The decisions of the implementation are notes in ADR-0066. The exe
 | tasks completed per second, ten per fetch | 260 (245 to 278) | 264 (246 to 283) | 267 (261 to 280) |
 | jobs per second, 2,976 instances with three jobs each that start within 6 to 7 s | – | 185 (172 to 204) | 184 (168 to 193) |
 | one instance with three jobs alone, median from the start to the end | – | 28 to 30 ms | 27 to 34 ms |
+
+Measured again on 2026-12-25, with turns that count running jobs, longer pauses of busy instances and reads only by index. Again four runs of each version in turns:
+
+| | first version of the jobs | final version |
+|---|---|---|
+| only starts, per second | 624 (608 to 635) | 611 (557 to 639) |
+| tasks completed per second, one per fetch | 111 (98 to 129) | 113 (103 to 136) |
+| tasks completed per second, ten per fetch | 296 (292 to 301) | 301 (286 to 319) |
+| jobs per second, 2,976 instances with three jobs each | 154 (93 to 229) | 209 (199 to 227) |
+| one instance with three jobs alone, median from the start to the end | 24 to 32 ms | 24 to 33 ms |
 
 - So `job` keeps the default `fillfactor`. Leasing a job changes columns that its indexes use, so the new version of the row can never stay on its page without new entries in the indexes.
 - With many jobs waiting, a look at them took 4 to 35 ms and brought about three jobs. The two cores were busy all the time.

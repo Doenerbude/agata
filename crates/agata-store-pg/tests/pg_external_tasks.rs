@@ -7,7 +7,7 @@ use agata_store_pg::external_task::{
     VALUES, change, choose, hold, lock, sizes, topics_with_tasks, values,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
-use common::with_schema;
+use common::{Prepared, with_old_plans, with_schema};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
@@ -531,4 +531,76 @@ async fn a_fetch_reads_only_some_of_many_expired_locks() {
         assert_eq!(numbers(&mut connection, &["a"], 2).await, [1_000, 999]);
     })
     .await;
+}
+
+/// A connection keeps its plans while the tables grow. They still read only a few rows.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn plans_for_small_tables_do_not_read_large_ones() {
+    /// Tasks with a variable each, a fifth of them with a lock that has expired.
+    fn more(first: u32, last: u32) -> String {
+        format!(
+            "INSERT INTO external_task (id, topic, process_instance_id, element_id,
+                 definition_id, definition_key, priority, not_set, lock_expires_at)
+             SELECT ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid, 't' || n % 20,
+                 '{INSTANCE}', 'A', '{INSTANCE}', 'P', n % 7, '{{}}',
+                 CASE WHEN n % 5 = 0 THEN now() - n * interval '1 second' END
+             FROM generate_series({first}, {last}) n;
+             INSERT INTO variable (id, process_instance_id, scope_id, name, type, value, size,
+                 json_size)
+             SELECT gen_random_uuid(), '{INSTANCE}',
+                 ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid, 'v', 'number',
+                 '1', 64, 1
+             FROM generate_series({first}, {last}) n"
+        )
+    }
+    let task = "'{00000000-0000-0000-0002-000000000009}'";
+    let topics = "'{t1,t2,t3,none}'";
+    let statements = [
+        (
+            "text[], bigint[], bigint, bigint",
+            CHOOSE,
+            format!("{topics}, '{{1,1,1,1}}', 5, 25"),
+        ),
+        ("text[]", TOPICS_WITH_TASKS, topics.to_owned()),
+        (
+            "uuid[], uuid[], jsonb[], bigint",
+            SIZES,
+            format!("{task}, '{{{INSTANCE}}}', '{{NULL}}', 9"),
+        ),
+        (
+            "uuid[], uuid[], jsonb[], bigint, bigint, bigint",
+            VALUES,
+            format!(r#"{task}, '{{{INSTANCE}}}', ARRAY['["v","w"]'::jsonb], 9, 9, 9"#),
+        ),
+        (
+            "text, uuid[], timestamptz[]",
+            LOCK,
+            format!("'w', {task}, ARRAY[now()]"),
+        ),
+    ]
+    .map(|(types, statement, values)| Prepared {
+        types,
+        statement,
+        values,
+    });
+    for before in [1, 100, 1_000] {
+        with_instance(async |pool| {
+            // Nothing else may make new plans.
+            sql(
+                &pool,
+                "ALTER TABLE external_task SET (autovacuum_enabled = off);
+                 ALTER TABLE variable SET (autovacuum_enabled = off)",
+            )
+            .await;
+            sql(&pool, &more(1, before)).await;
+            sql(&pool, "VACUUM ANALYZE external_task").await;
+            sql(&pool, "VACUUM ANALYZE variable").await;
+            let found = with_old_plans(&pool, &statements, &more(before + 1, 40_000)).await;
+            for (plan, buffers) in found {
+                assert!(buffers < 2_000.0, "after {before}: {buffers}\n{plan}");
+            }
+        })
+        .await;
+    }
 }

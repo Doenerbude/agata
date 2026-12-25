@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agata_engine::runtime::CommandOptions;
+use agata_engine::runtime::{CommandOptions, JobOptions};
 use agata_engine::{Engine, EngineConfig};
 use agata_server::api::router;
 use agata_server::http::limits::Limits;
@@ -209,6 +209,11 @@ pub async fn with_limits(limits: Limits, commands: CommandOptions, test: impl As
         let engine = EngineConfig {
             database_url: config.database_url.clone(),
             schema: config.schema.clone(),
+            // A lease has to be longer than a command waits.
+            jobs: JobOptions {
+                lease: commands.max_wait + JobOptions::default().lease,
+                ..JobOptions::default()
+            },
             commands,
             ..EngineConfig::default()
         };

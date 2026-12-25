@@ -47,8 +47,8 @@ struct Inner {
     has_checks: Notify,
     /// There can be new jobs.
     has_jobs: Notify,
-    /// Of them, this node has created some. It has not told the others yet, because
-    /// most of the time it runs them itself.
+    /// Of them, this node has created some since its last look began. It has not told the
+    /// others yet, because most of the time it runs them itself.
     own_jobs: AtomicBool,
     /// Whether other nodes are heard; only for tests.
     listening: AtomicBool,
@@ -252,13 +252,22 @@ impl Wakes {
         self.0.has_jobs.notified().await;
     }
 
-    /// The node has looked for jobs. If it has left some, or could not look, the others
-    /// hear of those that it has created since the last call.
-    pub fn looked_for_jobs(&self, has_left_some: bool) {
-        if self.0.own_jobs.swap(false, Ordering::AcqRel) && has_left_some {
-            self.state().news.jobs = true;
-            self.0.has_news.notify_one();
-        }
+    /// Whether this node has created jobs since the last call. Call it **before** looking
+    /// for jobs: the look may not see those that come later. If it leaves some,
+    /// [`tell_of_jobs`](Self::tell_of_jobs).
+    pub fn take_own_jobs(&self) -> bool {
+        self.0.own_jobs.swap(false, Ordering::AcqRel)
+    }
+
+    /// The look has failed, so the next one has to care for the same jobs.
+    pub fn owe_own_jobs(&self) {
+        self.0.own_jobs.store(true, Ordering::Release);
+    }
+
+    /// Other nodes hear that there can be jobs for them.
+    pub fn tell_of_jobs(&self) {
+        self.state().news.jobs = true;
+        self.0.has_news.notify_one();
     }
 
     /// The topics of all requests that wait.

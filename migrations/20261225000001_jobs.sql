@@ -6,7 +6,10 @@ ALTER TABLE job
     ADD COLUMN error_code text,
     -- Since when no node has been able to run the job, for example because its
     -- definition needs a newer version.
-    ADD COLUMN unusable_since timestamptz;
+    ADD COLUMN unusable_since timestamptz,
+    -- How often in a row it was put back without an attempt, because its instance, its
+    -- node or the database was busy.
+    ADD COLUMN put_backs integer NOT NULL DEFAULT 0;
 
 DROP INDEX job_acquire;
 

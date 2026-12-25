@@ -3,11 +3,12 @@
 mod common;
 
 use agata_store_pg::job::{
-    ACQUIRE, ACQUIRE_SUSPECT, Cursor, Failure, Found, LEASE_LOST, RECLAIM, SetRetries, Terms,
-    acquire, acquire_suspect, fail, hold, put_back, put_back_unusable, reclaim, set_retries,
+    ACQUIRE, ACQUIRE_SUSPECT, Cursor, Failure, Found, LEASE_LOST, OFTEN, RECLAIM,
+    RECLAIMED_AT_ONCE, RELEASE, SetRetries, Taken, Terms, acquire, acquire_suspect, fail,
+    give_back, hold, put_back, put_back_unusable, reclaim, release, set_retries,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
-use common::with_schema;
+use common::{Prepared, with_old_plans, with_schema};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
@@ -72,7 +73,11 @@ fn numbers(found: &Found) -> Vec<u128> {
 }
 
 async fn get(connection: &mut PgConnection, limit: i64, busy: &[Uuid]) -> Found {
-    let found = acquire(connection, TERMS, limit, busy, Cursor::default()).await;
+    let taken = Taken {
+        instances: busy,
+        ..Taken::default()
+    };
+    let found = acquire(connection, TERMS, limit, taken, Cursor::default()).await;
     found.expect("jobs")
 }
 
@@ -163,8 +168,76 @@ async fn only_jobs_that_can_run_now_are_acquired() {
             .expect("no error");
         assert!(none.is_none());
         assert!(!get(&mut connection, 9, &[]).await.suspects);
+
+        // One that pauses is also a reason to look again.
+        sql(
+            &pool,
+            "UPDATE job SET lock_expires_at = NULL, due_at = now() + interval '1 minute'
+             WHERE lost_leases > 0",
+        )
+        .await;
+        let next = get(&mut connection, 9, &[]).await.next_ms;
+        let next = next.expect("a suspect of the future");
+        assert!((50_000..=60_000).contains(&next), "{next}");
     })
     .await;
+}
+
+/// Adds this many jobs of a definition, each of another instance, all due since a day.
+async fn add_many(pool: &Pool, count: u32, definition: u32) {
+    sql(
+        pool,
+        &format!(
+            "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+                 due_at)
+             SELECT gen_random_uuid(), 'async', gen_random_uuid(), '{}', 1,
+                 now() - interval '1 day' + n * interval '1 millisecond'
+             FROM generate_series(1, {count}) n",
+            id(definition)
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_jobs_that_run_are_turns_of_their_definitions() {
+    // Behind 300 older ones, the job is in the second window of the first look. Behind
+    // 5,000, the cursor comes to it.
+    for (older, most) in [(10, 1), (300, 1), (5_000, 26)] {
+        with_jobs(async |pool| {
+            add_many(&pool, older, 100).await;
+            add(&pool, &[(86_000, 20, 200)]).await;
+            let mut connection = pool.acquire().await.expect("a connection");
+            let runs = [(id(100), 3)];
+            let mut cursor = Cursor::default();
+            for look in 1.. {
+                let taken = Taken {
+                    definitions: &runs,
+                    ..Taken::default()
+                };
+                let found = acquire(&mut connection, TERMS, 1, taken, cursor).await;
+                let found = found.expect("jobs");
+                assert_eq!(found.jobs.len(), 1);
+                if found.jobs[0].definition == Some(id(200)) {
+                    break;
+                }
+                assert!(look < most, "{older}: only jobs of the first definition");
+                cursor = found.cursor;
+            }
+
+            // If the other definition runs more, it is the turn of the first one.
+            add(&pool, &[(86_001, 21, 200)]).await;
+            let runs = [(id(100), 3), (id(200), 4)];
+            let taken = Taken {
+                definitions: &runs,
+                ..Taken::default()
+            };
+            let found = acquire(&mut connection, TERMS, 1, taken, cursor).await;
+            assert_eq!(found.expect("jobs").jobs[0].definition, Some(id(100)));
+        })
+        .await;
+    }
 }
 
 /// 1,000 jobs of one instance are due before the one of another instance.
@@ -189,7 +262,11 @@ async fn an_instance_with_many_jobs_does_not_hide_others() {
         let mut cursor = Cursor::default();
         let mut looks = 0;
         loop {
-            let found = acquire(&mut connection, TERMS, 2, &[id(10)], cursor).await;
+            let taken = Taken {
+                instances: &[id(10)],
+                ..Taken::default()
+            };
+            let found = acquire(&mut connection, TERMS, 2, taken, cursor).await;
             let found = found.expect("jobs");
             looks += 1;
             if !found.jobs.is_empty() {
@@ -200,7 +277,7 @@ async fn an_instance_with_many_jobs_does_not_hide_others() {
             assert!(found.is_more);
             cursor = found.cursor;
         }
-        assert_eq!(looks, 6);
+        assert_eq!(looks, 5, "the first one reads two windows");
     })
     .await;
 }
@@ -253,18 +330,17 @@ async fn a_job_changes_only_for_the_owner_of_its_lease() {
                 .expect("no error"),
             None
         );
-        assert!(!put_back(connection, job, "n/2", 0).await.expect("no error"));
+        let none = put_back(connection, job, "n/2", WHY, 0).await;
+        assert_eq!(none.expect("no error"), None);
+        assert!(!give_back(connection, job, "n/2").await.expect("no error"));
         let none = put_back_unusable(connection, job, "n/2", WHY).await;
         assert_eq!(none.expect("no error"), None);
 
         // Without an attempt, and at the same place.
-        assert!(put_back(connection, job, "n/1", 0).await.expect("no error"));
+        assert!(give_back(connection, job, "n/1").await.expect("no error"));
         assert_eq!(numbers(&get(connection, 1, &[]).await), [1]);
-        assert!(
-            put_back(connection, job, "n/1", 60_000)
-                .await
-                .expect("no error")
-        );
+        let times = put_back(connection, job, "n/1", WHY, 60_000).await;
+        assert_eq!(times.expect("no error"), Some(1));
         assert!(get(connection, 1, &[]).await.jobs.is_empty());
         assert_eq!(field(&pool, job, "retries").await.as_deref(), Some("3"));
 
@@ -285,6 +361,98 @@ async fn a_job_changes_only_for_the_owner_of_its_lease() {
         );
         let gone = set_retries(connection, id(9), 2).await.expect("an answer");
         assert_eq!(gone, SetRetries::NoSuchJob);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_that_is_put_back_often_pauses_longer_and_keeps_the_reason() {
+    with_jobs(async |pool| {
+        add(&pool, &[(1, 10, 100)]).await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        let connection = &mut *connection;
+        let state = "retries || ' ' || coalesce(error_code, '-') || ' '
+            || round(extract(epoch FROM due_at - now()))";
+        let mut put_back_once = async |times, expected: &str| {
+            sql(&pool, "UPDATE job SET due_at = now()").await;
+            assert_eq!(numbers(&get(connection, 1, &[]).await), [1]);
+            let found = put_back(connection, id(1), "n/1", WHY, 2_000).await;
+            assert_eq!(found.expect("no error"), Some(times));
+            let found = field(&pool, id(1), state).await;
+            assert_eq!(found.as_deref(), Some(expected), "{times}");
+        };
+        for (times, expected) in (1..).zip([
+            "3 - 2", "3 - 2", "3 - 2", "3 - 2", "3 c 4", "3 c 8", "3 c 16", "3 c 32", "3 c 60",
+            "3 c 60",
+        ]) {
+            assert_eq!(times >= OFTEN, expected.contains('c'));
+            put_back_once(times, expected).await;
+        }
+        sql(&pool, "UPDATE job SET put_backs = 2000000000").await;
+        put_back_once(1_000_001, "3 c 60").await;
+
+        // An attempt ends the row, and so does somebody who sets the retries.
+        let reset = "put_backs = 0";
+        for change in 0..3 {
+            sql(&pool, "UPDATE job SET put_backs = 7, due_at = now()").await;
+            get(connection, 1, &[]).await;
+            match change {
+                0 => drop(fail(connection, id(1), "n/1", WHY, 0).await),
+                1 => drop(put_back_unusable(connection, id(1), "n/1", WHY).await),
+                _ => drop(set_retries(connection, id(1), 2).await),
+            }
+            let is_reset = field(&pool, id(1), reset).await;
+            assert_eq!(is_reset.as_deref(), Some("true"), "{change}");
+        }
+    })
+    .await;
+}
+
+/// The answer to acquiring them was lost, so nobody runs them.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn leases_that_nobody_has_heard_of_end_without_a_trace() {
+    with_jobs(async |pool| {
+        add(&pool, &[(1, 10, 100), (2, 11, 100), (3, 12, 100)]).await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        let connection = &mut *connection;
+        for token in ["n/1", "n/2"] {
+            let terms = Terms { token, ..TERMS };
+            let found = acquire(connection, terms, 1, Taken::default(), Cursor::default()).await;
+            assert_eq!(found.expect("jobs").jobs.len(), 1);
+        }
+        let tokens = ["n/1".to_owned(), "n/9".to_owned()];
+        assert_eq!(release(connection, &tokens).await.expect("no error"), 1);
+        assert_eq!(numbers(&get(connection, 9, &[]).await), [1, 3]);
+        let state = "lost_leases || ' ' || put_backs || ' ' || retries";
+        assert_eq!(field(&pool, id(1), state).await.as_deref(), Some("0 0 3"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn many_leases_that_have_expired_end_in_parts() {
+    with_jobs(async |pool| {
+        add_many(&pool, 250, 100).await;
+        sql(
+            &pool,
+            "UPDATE job SET lock_owner = 'x', lock_expires_at = now() - interval '1 s'",
+        )
+        .await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        for expected in [RECLAIMED_AT_ONCE, RECLAIMED_AT_ONCE, 50, 0] {
+            let found = reclaim(&mut connection, TERMS.kinds, 1, "lost").await;
+            let found = found.expect("no error");
+            assert_eq!(found.len(), expected);
+            assert!(found.iter().all(|job| job.definition == Some(id(100))));
+        }
+        let once: i64 = sqlx::query_scalar("SELECT count(*) FROM job WHERE lost_leases = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("a number");
+        assert_eq!(once, 250);
     })
     .await;
 }
@@ -392,10 +560,12 @@ async fn jobs_that_cannot_run_are_not_read() {
             let mut transaction = begin(&mut connection).await.expect("a transaction");
             for (types, statement, values, indexes) in [
                 (
-                    "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[]",
+                    "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], \
+                     bigint[]",
                     ACQUIRE,
                     "'t', 60000, 8, '{async}', 1, '1970-01-01', \
-                     '00000000-0000-0000-0000-000000000000', '{}'",
+                     '00000000-0000-0000-0000-000000000000', '{}', \
+                     '{00000000-0000-0000-0000-000000000001}', '{3}'",
                     // Dead rows of the first transaction count, too.
                     &[("job_due", 200), ("job_suspect", 25), ("job_pkey", 1)][..],
                 ),
@@ -410,6 +580,13 @@ async fn jobs_that_cannot_run_are_not_read() {
                     RECLAIM,
                     "'{async}', 1, 'c', 'm'",
                     &[("job_lease", 100), ("job_pkey", 1)],
+                ),
+                (
+                    "text[]",
+                    RELEASE,
+                    "'{none}'",
+                    // All leases, which are at most as many as jobs run at once.
+                    &[("job_lease", 10_100)],
                 ),
             ] {
                 let prepare = format!("DEALLOCATE ALL; PREPARE s ({types}) AS {statement}");
@@ -434,10 +611,65 @@ async fn jobs_that_cannot_run_are_not_read() {
                     assert!(rows.iter().all(|rows| *rows <= most), "{index}: {text}");
                 }
                 let removed = counts(&text, "Rows Removed by Filter: ");
+                if statement == RELEASE {
+                    continue;
+                }
                 assert_eq!(removed.iter().sum::<f64>(), 0.0, "{text}");
             }
             transaction.rollback().await.expect("free");
         }
     })
     .await;
+}
+
+/// A connection keeps its plans while the table grows. They still read only a few rows.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn plans_for_a_small_table_do_not_read_a_large_one() {
+    /// Jobs that are due; a tenth are suspects, and a tenth have a lease that has expired.
+    fn more(count: u32) -> String {
+        format!(
+            "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+                 due_at, lost_leases, lock_expires_at)
+             SELECT gen_random_uuid(), 'async', gen_random_uuid(), gen_random_uuid(), 1,
+                 now() - interval '1 hour', CASE WHEN n % 10 = 0 THEN 1 ELSE 0 END,
+                 CASE WHEN n % 10 = 1 THEN now() - interval '1 minute' END
+             FROM generate_series(1, {count}) n"
+        )
+    }
+    let statements = [
+        (
+            "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], bigint[]",
+            ACQUIRE,
+            "'t', 60000, 8, '{async}', 1, '1970-01-01', '00000000-0000-0000-0000-000000000000',
+             '{}', '{}', '{}'",
+        ),
+        (
+            "text, bigint, text[], smallint",
+            ACQUIRE_SUSPECT,
+            "'t', 60000, '{async}', 1",
+        ),
+        (
+            "text[], smallint, text, text",
+            RECLAIM,
+            "'{async}', 1, 'c', 'm'",
+        ),
+    ]
+    .map(|(types, statement, values)| Prepared {
+        types,
+        statement,
+        values: values.to_owned(),
+    });
+    for before in [1, 100, 1_000] {
+        with_jobs(async |pool| {
+            // Nothing else may make new plans.
+            sql(&pool, "ALTER TABLE job SET (autovacuum_enabled = off)").await;
+            sql(&pool, &more(before)).await;
+            sql(&pool, "VACUUM ANALYZE job").await;
+            for (plan, buffers) in with_old_plans(&pool, &statements, &more(40_000)).await {
+                assert!(buffers < 2_000.0, "after {before}: {buffers}\n{plan}");
+            }
+        })
+        .await;
+    }
 }

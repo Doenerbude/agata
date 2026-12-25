@@ -240,15 +240,17 @@ struct Job {
     /// attempts left.
     #[schema(value_type = Option<String>, format = DateTime)]
     next_attempt_at: Option<Timestamp>,
-    /// Why the last attempt has failed.
+    /// Why the last attempt has failed, or why the job could not run for some time.
     error: Option<JobError>,
 }
 
 /// The error of a job. It has no values of variables.
 #[derive(Serialize, ToSchema)]
 struct JobError {
-    /// `execution-failed`, `instance-too-large`, `node-cannot-run`, `lease-lost` or
-    /// `internal-error`. There can be more in later versions.
+    /// `execution-failed`, `instance-too-large`, `instance-too-slow`, `node-cannot-run`,
+    /// `lease-lost` or `internal-error`. With `busy` or `database`, no attempt has failed,
+    /// but the job could not run several times in a row. There can be more in later
+    /// versions.
     code: String,
     message: String,
 }
