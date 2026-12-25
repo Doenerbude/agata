@@ -4,6 +4,7 @@
 use agata_engine::services::{MAX_PAGE, Order, Page, Range};
 use axum::http::StatusCode;
 use serde::Deserialize;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::Api;
@@ -21,7 +22,7 @@ const VERSION: u8 = 1;
 const CURSOR: usize = 1 + 8 + 16;
 
 /// `asc` has the oldest entries first.
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     Asc,

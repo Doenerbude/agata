@@ -505,7 +505,7 @@ impl Services {
         let (row, guard) = row.await?;
         let row = row.ok_or(ServiceError::NoSuchTask(id))?;
         let name = match self.usable_definition(row.definition).await? {
-            Some(definition) => element_name(&definition, &row.element),
+            Some(definition) => element_name(&definition, &row.element).map(str::to_owned),
             None => None,
         };
         let view = UserTaskView {
@@ -591,10 +591,10 @@ impl Services {
     }
 }
 
-fn element_name(definition: &Definition, element: &str) -> Option<String> {
+fn element_name<'a>(definition: &'a Definition, element: &str) -> Option<&'a str> {
     let process = definition.process();
     let element = process.get_element(*process.by_id.get(element)?)?;
-    element.name.clone()
+    element.name.as_deref()
 }
 
 fn job_state(row: rows::Job) -> JobState {

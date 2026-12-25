@@ -134,7 +134,7 @@ impl Definitions {
     }
 
     /// The definition, if it is in the cache.
-    pub(super) fn cached(&self, id: Uuid) -> Option<Arc<Definition>> {
+    pub(crate) fn cached(&self, id: Uuid) -> Option<Arc<Definition>> {
         self.cache.peek(id)
     }
 

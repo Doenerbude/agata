@@ -124,9 +124,13 @@
             "description": "`desc` for the newest first, which is the default, or `asc`.",
             "required": false,
             "schema": {
-              "type": "string"
-            },
-            "example": "asc"
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "responses": {
@@ -644,9 +648,13 @@
             "description": "`desc` for the newest first, which is the default, or `asc`.",
             "required": false,
             "schema": {
-              "type": "string"
-            },
-            "example": "asc"
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "responses": {
@@ -761,9 +769,14 @@
             "description": "`active`, `completed` or `terminated`. Alone, or with one of the next three.",
             "required": false,
             "schema": {
-              "type": "string"
-            },
-            "example": "active"
+              "type": "string",
+              "description": "The states of an instance that a list can be filtered by.",
+              "enum": [
+                "active",
+                "completed",
+                "terminated"
+              ]
+            }
           },
           {
             "name": "definitionKey",
@@ -836,9 +849,13 @@
             "description": "`desc` for the newest first, which is the default, or `asc`.",
             "required": false,
             "schema": {
-              "type": "string"
-            },
-            "example": "asc"
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "responses": {
@@ -1153,7 +1170,7 @@
           "user tasks"
         ],
         "summary": "Lists the user tasks that wait, in the order in which they were created.",
-        "description": "Only one filter can be used at a time.",
+        "description": "Only one filter can be used at a time. A `name` of more than 1 KiB is cut here and ends\nwith `…`. It is `null` if the model was not read in time; the task itself has it.",
         "operationId": "listUserTasks",
         "parameters": [
           {
@@ -1209,9 +1226,13 @@
             "description": "`desc` for the newest first, which is the default, or `asc`.",
             "required": false,
             "schema": {
-              "type": "string"
-            },
-            "example": "asc"
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "responses": {

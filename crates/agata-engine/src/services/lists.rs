@@ -1,14 +1,16 @@
-//! Lists of instances, tasks and jobs (API-2, ADR-0068 point 3). What each one reads is
-//! bounded, see [`agata_store_pg::list`].
+//! Lists of instances, tasks and jobs (API-2, ADR-0068 point 3). For what each one reads, see
+//! [`agata_store_pg::list`].
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use agata_store_pg::list as rows;
+use agata_store_pg::read::UserTask;
 use sqlx::PgConnection;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use super::external_tasks::End;
+use super::external_tasks::{End, cut};
 use super::{Caller, DefinitionRef, JobState, READ_LIMIT, ServiceError, Services, Statement};
 use super::{UserTaskView, job_state};
 
@@ -21,8 +23,21 @@ pub use agata_store_pg::list::{
 pub const MAX_PAGE: usize = 100;
 
 /// The most memory for the candidates of all tasks of a page, unless its first one needs
-/// more alone. The other texts of a page have less than that together.
+/// more alone. The other texts of a task, such as its IDs, its form and its assignee, have at
+/// most 1 KiB each with the usual limits, and its name has [`MAX_LISTED_NAME`].
 const MAX_CANDIDATES: i64 = 1024 * 1024;
+
+/// The longest name of an element in a list, in bytes. A longer one is cut: a model can have
+/// names of many kilobytes, and each task of a page would have its own copy.
+const MAX_LISTED_NAME: usize = 1024;
+
+/// How long a page waits for the definitions of its tasks, for all of them together. Without
+/// them, only the names are missing.
+const NAMES_LIMIT: Duration = Duration::from_secs(2);
+
+/// How many definitions a page loads at most. Those that this node has in memory do not
+/// count, so the next page of the same tasks can have more names.
+const MAX_LOADS: usize = 10;
 
 /// A part of a list.
 pub struct Page<T> {
@@ -62,7 +77,8 @@ impl Services {
         .await
     }
 
-    /// User tasks that wait. A page can have fewer than wanted, although there are more.
+    /// User tasks that wait. A page can have fewer than wanted, although there are more. Long
+    /// names are cut, and a name is missing if its definition was not there in time.
     ///
     /// # Errors
     ///
@@ -80,26 +96,10 @@ impl Services {
             })
         });
         let (page, guard) = page.await?;
-        // One after another, so that a page with many definitions leaves room for others
-        // that need one.
-        let mut names = HashMap::new();
-        for (_, row) in &page.items {
-            let elements: &mut HashMap<_, _> = names.entry(row.definition).or_default();
-            elements.insert(row.element.clone(), None);
-        }
-        for (definition, elements) in &mut names {
-            let Some(definition) = self.usable_definition(*definition).await? else {
-                continue;
-            };
-            for (element, name) in elements {
-                *name = super::element_name(&definition, element);
-            }
-        }
+        let mut names = self.listed_names(&page.items).await;
         let items = page.items.into_iter().map(|(id, row)| UserTaskView {
             id,
-            name: names
-                .get(&row.definition)
-                .and_then(|elements| elements.get(&row.element)?.clone()),
+            name: names.remove(&id),
             definition: DefinitionRef {
                 id: row.definition,
                 key: row.definition_key.clone(),
@@ -112,6 +112,40 @@ impl Services {
             next: page.next,
         };
         Ok((page, guard))
+    }
+
+    /// The names of the elements of these tasks, by the ID of the task. Definitions are loaded
+    /// one after another, so that others who need one get their turn.
+    async fn listed_names(&self, tasks: &[(Uuid, UserTask)]) -> HashMap<Uuid, String> {
+        let deadline = Instant::now() + NAMES_LIMIT;
+        let mut of_definition: HashMap<_, Vec<_>> = HashMap::new();
+        let mut definitions = Vec::new();
+        for (id, task) in tasks {
+            let of_definition = of_definition.entry(task.definition).or_default();
+            if of_definition.is_empty() {
+                definitions.push(task.definition);
+            }
+            of_definition.push((*id, &task.element));
+        }
+        let (mut names, mut loads) = (HashMap::new(), 0);
+        for id in definitions {
+            let mut definition = self.definitions.cached(id);
+            if definition.is_none() && loads < MAX_LOADS {
+                loads += 1;
+                // An error is in the log. The page is there without these names.
+                let loaded = timeout_at(deadline, self.usable_definition(id)).await;
+                definition = loaded.ok().and_then(Result::ok).flatten();
+            }
+            let Some(definition) = definition else {
+                continue;
+            };
+            for (task, element) in of_definition.remove(&id).unwrap_or_default() {
+                let mut name = super::element_name(&definition, element).map(str::to_owned);
+                cut(&mut name, MAX_LISTED_NAME);
+                names.extend(name.map(|name| (task, name)));
+            }
+        }
+        names
     }
 
     /// External tasks that wait, are locked or have failed.

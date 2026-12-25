@@ -5,8 +5,12 @@ mod common;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use agata_engine::EngineConfig;
 use agata_engine::runtime::CommandOptions;
+use agata_engine::services::{Caller, LockChange};
 use agata_server::http::limits::Limits;
+use agata_store_pg::StoreConfig;
+use common::database::with_schema;
 use common::*;
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -603,6 +607,17 @@ async fn a_damaged_row_does_not_hide_others() {
             .await;
         assert_eq!(jobs[0]["definition"], Value::Null);
         assert_eq!(jobs[0]["elementId"], Value::Null);
+        // A time that is none.
+        test.sql(&format!(
+            "UPDATE job SET created_at = 'infinity' WHERE process_instance_id = '{middle}';
+             UPDATE process_instance SET started_at = 'infinity' WHERE id = '{middle}'"
+        ))
+        .await;
+        for limit in [1, 2, 100] {
+            for (list, expected) in [("/jobs", 2), ("/process-instances", 2)] {
+                assert_eq!(test.pages(list, limit).await.len(), expected, "{list}");
+            }
+        }
         // A page can be empty and still have a next one.
         let page = test.get("/external-tasks?limit=1").await.ok(200);
         let next = format!("/external-tasks?limit=1&after={}", text(&page["next"]));
@@ -722,62 +737,289 @@ async fn one_client_cannot_take_all_places_for_reading() {
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn new_retries_bring_a_failed_task_back_to_the_workers() {
+    // The node looks for tasks by itself only once an hour.
+    with_node(
+        |node| node.poll_interval = Duration::from_secs(3600),
+        async |test| {
+            until("the node listens", async || {
+                test.engine.services().is_listening()
+            })
+            .await;
+            test.deploy_as("work", WORK).await;
+            let instance = test.start_as("work", None).await;
+            let fetch = |worker: &str, wait: u64| {
+                json!({"workerId": worker, "waitTimeout": wait,
+                   "topics": [{"topic": "mail", "lockDuration": 600_000}]})
+            };
+            let fetched = test
+                .post("/external-tasks/fetch-and-lock", &fetch("a", 0))
+                .await;
+            let task = text(&fetched.ok(200)["tasks"][0]["id"]);
+            let retries = format!("/external-tasks/{task}/retries");
+
+            // A worker that has the task keeps it.
+            let changed = test.put(&retries, r#"{"retries": 5}"#).await.ok(200);
+            assert_eq!(changed["processInstanceId"], json!(instance));
+            assert_eq!(changed["retries"], 5);
+            assert!(changed["lockExpiresAt"].is_string());
+            let failure = json!({"workerId": "a", "retries": 0, "errorMessage": "no paper"});
+            test.post(&format!("/external-tasks/{task}/failure"), &failure)
+                .await
+                .ok(200);
+            assert_eq!(test.list("/external-tasks?failed=true").await.len(), 1);
+
+            // Another worker waits for it.
+            let body = fetch("b", 50_000);
+            let waits = test.post("/external-tasks/fetch-and-lock", &body);
+            let services = test.engine.services();
+            let sets = async {
+                until("a request waits", async || services.waiting_requests() == 1).await;
+                let changed = test.put(&retries, r#"{"retries": 3}"#).await.ok(200);
+                assert_eq!(changed["lockExpiresAt"], Value::Null);
+            };
+            let (fetched, ()) = tokio::join!(waits, sets);
+            // Without being woken, it would have no task at the end of its time.
+            let fetched = fetched.ok(200);
+            assert_eq!(fetched["tasks"][0]["id"], json!(task));
+            assert_eq!(fetched["tasks"][0]["retries"], 3);
+            assert_eq!(fetched["tasks"][0]["errorMessage"], "no paper");
+            assert!(test.list("/external-tasks?failed=true").await.is_empty());
+
+            for wrong in [r#"{"retries": -1}"#, r#"{"retries": 10001}"#, "{}", "", "3"] {
+                let answer = test.put(&retries, wrong).await;
+                assert_eq!(answer.status / 100, 4, "{answer:?}");
+            }
+            // One number needs no large body.
+            let long = format!("{{\"retries\": 1{}}}", " ".repeat(2_000));
+            test.put(&retries, &long)
+                .await
+                .problem(413, "request-too-large");
+            test.put(
+                &format!("/external-tasks/{NOBODY}/retries"),
+                r#"{"retries": 1}"#,
+            )
+            .await
+            .problem(404, "no-such-task");
+            // With 0, nobody gets it.
+            test.put(&retries, r#"{"retries": 0}"#).await.ok(200);
+            assert_eq!(test.list("/external-tasks?failed=true").await.len(), 1);
+        },
+    )
+    .await;
+}
+
+/// A pause after a failure goes on with new retries. A task of an instance that has ended or
+/// was canceled is gone.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn new_retries_change_only_the_retries() {
     with_server(async |test| {
         test.deploy_as("work", WORK).await;
-        let instance = test.start_as("work", None).await;
-        let fetch = |worker: &str, wait: u64| {
-            json!({"workerId": worker, "waitTimeout": wait,
-                   "topics": [{"topic": "mail", "lockDuration": 600_000}]})
+        let fetch = async |worker: &str| {
+            let body =
+                json!({"workerId": worker, "topics": [{"topic": "mail", "lockDuration": 600_000}]});
+            let fetched = test.post("/external-tasks/fetch-and-lock", &body).await;
+            fetched.ok(200)["tasks"].as_array().expect("tasks").clone()
         };
-        let fetched = test
-            .post("/external-tasks/fetch-and-lock", &fetch("a", 0))
-            .await;
-        let task = text(&fetched.ok(200)["tasks"][0]["id"]);
-        let retries = format!("/external-tasks/{task}/retries");
+        let retries_of = |task: &str| format!("/external-tasks/{task}/retries");
+        let three = r#"{"retries": 3}"#;
 
-        // A worker that has the task keeps it.
-        let changed = test.put(&retries, r#"{"retries": 5}"#).await.ok(200);
-        assert_eq!(changed["processInstanceId"], json!(instance));
-        assert_eq!(changed["retries"], 5);
-        assert!(changed["lockExpiresAt"].is_string());
-        let failure = json!({"workerId": "a", "retries": 0, "errorMessage": "no paper"});
-        test.post(&format!("/external-tasks/{task}/failure"), &failure)
+        test.start_as("work", None).await;
+        let task = text(&fetch("a").await[0]["id"]);
+        let failure = json!({"workerId": "a", "retries": 0, "retryTimeout": 600_000});
+        let path = format!("/external-tasks/{task}/failure");
+        let paused = test.post(&path, &failure).await.ok(200)["lockExpiresAt"].clone();
+        assert!(paused.is_string());
+        let set = test.put(&retries_of(&task), three).await.ok(200);
+        assert_eq!(
+            (&set["retries"], &set["lockExpiresAt"]),
+            (&json!(3), &paused)
+        );
+        assert!(fetch("b").await.is_empty());
+
+        // Whoever uses the engine without the API gets the nearest number that is allowed.
+        let id = task.parse().expect("an ID");
+        for (wanted, given) in [(-5, 0), (i32::MAX, 10_000)] {
+            let set = test.engine.services().change_lock(
+                Caller::ANONYMOUS,
+                id,
+                LockChange::SetRetries(wanted),
+                (),
+            );
+            assert_eq!(set.await.expect("set").retries, Some(given));
+        }
+
+        let complete = json!({"workerId": "a"});
+        test.post(&format!("/external-tasks/{task}/complete"), &complete)
             .await
             .ok(200);
-        assert_eq!(test.list("/external-tasks?failed=true").await.len(), 1);
+        test.put(&retries_of(&task), three)
+            .await
+            .problem(404, "no-such-task");
+        let canceled = test.start_as("work", None).await;
+        let task = text(&fetch("a").await[0]["id"]);
+        test.cancel(&canceled).await;
+        test.put(&retries_of(&task), three)
+            .await
+            .problem(404, "no-such-task");
+    })
+    .await;
+}
 
-        // Another worker waits for it.
-        let body = fetch("b", 50_000);
-        let waits = test.post("/external-tasks/fetch-and-lock", &body);
-        let services = test.engine.services();
-        let sets = async {
-            until("a request waits", async || services.waiting_requests() == 1).await;
-            let changed = test.put(&retries, r#"{"retries": 3}"#).await.ok(200);
-            assert_eq!(changed["lockExpiresAt"], Value::Null);
-            // It comes at once, and not with the next regular look.
-            tokio::time::Instant::now()
-        };
-        let (fetched, set) = tokio::join!(waits, sets);
-        let fetched = fetched.ok(200);
-        assert!(set.elapsed() < Duration::from_secs(4));
-        assert_eq!(fetched["tasks"][0]["id"], json!(task));
-        assert_eq!(fetched["tasks"][0]["retries"], 3);
-        assert_eq!(fetched["tasks"][0]["errorMessage"], "no paper");
-        assert!(test.list("/external-tasks?failed=true").await.is_empty());
+/// The settings of a node, with changes.
+async fn with_node(change: impl FnOnce(&mut EngineConfig), test: impl AsyncFnOnce(Test)) {
+    with_schema(async |config| {
+        let mut node = node(&config);
+        change(&mut node);
+        run(config, node, Limits::default(), test).await;
+    })
+    .await;
+}
 
-        for wrong in [r#"{"retries": -1}"#, r#"{"retries": 10001}"#, "{}", "", "3"] {
-            let answer = test.put(&retries, wrong).await;
-            assert_eq!(answer.status / 100, 4, "{answer:?}");
+fn node(config: &StoreConfig) -> EngineConfig {
+    EngineConfig {
+        database_url: config.database_url.clone(),
+        schema: config.schema.clone(),
+        ..EngineConfig::default()
+    }
+}
+
+/// A list has the beginning of a long name, and the task itself all of it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn long_names_are_cut_in_a_list() {
+    with_server(async |test| {
+        // Each character has two bytes, and the limit is in the middle of one.
+        let long = format!("x{}", "ä".repeat(30_000));
+        let model = TASK.replace("name=\"Check\"", &format!("name=\"{long}\""));
+        test.deploy_as("long", &model).await;
+        for _ in 0..100 {
+            test.start_as("long", None).await;
         }
-        test.put(
-            &format!("/external-tasks/{NOBODY}/retries"),
-            r#"{"retries": 1}"#,
+        let page = test.get("/user-tasks?limit=100").await;
+        assert!(page.body.len() < 1024 * 1024, "{}", page.body.len());
+        let page = page.ok(200);
+        assert_eq!(ids(&page).len(), 100);
+        for item in page["items"].as_array().expect("a list") {
+            let name = text(&item["name"]);
+            assert!(name.len() <= 1024 && name.len() > 1000, "{}", name.len());
+            let start = name.strip_suffix('…').expect("a mark");
+            assert!(long.starts_with(start));
+        }
+        let task = format!("/user-tasks/{}", ids(&page)[0]);
+        assert_eq!(test.get(&task).await.ok(200)["name"], long.as_str());
+    })
+    .await;
+}
+
+/// A page needs the definitions only for the names of its tasks. It does not wait long for
+/// them, and it is there without them.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_page_of_tasks_does_not_need_their_definitions() {
+    with_schema(async |config| {
+        let count = 14;
+        run(
+            config.clone(),
+            node(&config),
+            Limits::default(),
+            async |test| {
+                for n in 0..count {
+                    let key = format!("task{n}");
+                    test.deploy_as(&key, TASK).await;
+                    test.start_as(&key, None).await;
+                }
+            },
         )
-        .await
-        .problem(404, "no-such-task");
-        // With 0, nobody gets it.
-        test.put(&retries, r#"{"retries": 0}"#).await.ok(200);
-        assert_eq!(test.list("/external-tasks?failed=true").await.len(), 1);
+        .await;
+        let named = async |test: &Test| {
+            let tasks = test.list("/user-tasks").await;
+            assert_eq!(tasks.len(), count);
+            tasks.iter().filter(|task| task["name"] == "Check").count()
+        };
+        // Other nodes, which have no definition yet. For this one, they cannot be read.
+        run(
+            config.clone(),
+            node(&config),
+            Limits::default(),
+            async |test| {
+                test.sql("ALTER TABLE process_definition RENAME COLUMN compiled TO away")
+                    .await;
+                assert_eq!(named(&test).await, 0);
+                test.sql("ALTER TABLE process_definition RENAME COLUMN away TO compiled")
+                    .await;
+                // Each page loads a few.
+                let first = named(&test).await;
+                assert!((1..count).contains(&first), "{first}");
+                until("all names are there", async || named(&test).await == count).await;
+            },
+        )
+        .await;
+        // For this one, reading each of them takes long.
+        run(
+            config.clone(),
+            node(&config),
+            Limits::default(),
+            async |test| {
+                test.sql(
+                    "ALTER TABLE process_definition RENAME COLUMN compiled TO away;
+                 ALTER TABLE process_definition RENAME TO stored;
+                 CREATE FUNCTION slowly(bytea) RETURNS bytea STABLE LANGUAGE plpgsql AS
+                     'BEGIN PERFORM pg_sleep(6); RETURN $1; END';
+                 CREATE VIEW process_definition AS
+                     SELECT s.*, slowly(s.away) AS compiled FROM stored s",
+                )
+                .await;
+                assert_eq!(named(&test).await, 0);
+            },
+        )
+        .await;
+    })
+    .await;
+}
+
+/// The turn of a client is free again when nobody waits for its list any more.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_client_that_is_gone_does_not_keep_its_turn() {
+    let limits = Limits {
+        wait: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        test.deploy_as("task", TASK).await;
+        test.start_as("task", None).await;
+        let mut holder = test.pool.acquire().await.expect("a connection");
+        let mut held = holder.begin().await.expect("a transaction");
+        sqlx::raw_sql("LOCK TABLE user_task IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .expect("locked");
+        // One reads, and the others wait for the turn.
+        let list = request("GET", "/api/v1/user-tasks", "", "");
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let mut client = tokio::net::TcpStream::connect(test.address)
+                .await
+                .expect("a connection");
+            client.write_all(list.as_bytes()).await.expect("sent");
+            clients.push(client);
+        }
+        until("a list waits", async || {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted
+                     AND relation = 'user_task'::regclass",
+            )
+            .fetch_one(&test.pool)
+            .await
+            .expect("a number");
+            waiting == 1
+        })
+        .await;
+        drop(clients);
+        held.rollback().await.expect("free");
+        assert_eq!(test.list("/user-tasks").await.len(), 1);
+        assert_eq!(test.list("/jobs").await.len(), 0);
     })
     .await;
 }

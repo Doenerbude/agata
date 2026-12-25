@@ -124,7 +124,7 @@ pub struct WantedTasks {
     after: Option<String>,
     /// `desc` for the newest first, which is the default, or `asc`.
     #[serde(default)]
-    #[param(value_type = Option<String>, example = "asc")]
+    #[param(inline)]
     order: Direction,
 }
 
@@ -140,7 +140,8 @@ struct UserTaskPage {
 
 /// Lists the user tasks that wait, in the order in which they were created.
 ///
-/// Only one filter can be used at a time.
+/// Only one filter can be used at a time. A `name` of more than 1 KiB is cut here and ends
+/// with `…`. It is `null` if the model was not read in time; the task itself has it.
 #[utoipa::path(
     get, path = "/api/v1/user-tasks", operation_id = "listUserTasks", tag = "user tasks",
     params(WantedTasks),
