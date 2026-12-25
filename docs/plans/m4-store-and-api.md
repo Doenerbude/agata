@@ -60,7 +60,7 @@ SQL is written with `sqlx::query` and bound parameters. The macros that check SQ
   Expressions, elements and flows are named by their position in their lists. The lookups by ID and the incoming and outgoing flows are not stored, because loading makes them again.
 - `compiled_format` is the oldest format that a reader must know. A definition gets a higher number only if it uses something new. Jobs have a copy, so older nodes leave them alone.
 - An expression that a newer version refuses does not stop the definition: only evaluating it is an error, `NotCompiled`. The deployment refuses such expressions, so this always means "this node cannot", never "the model is wrong".
-- A deployment refuses inclusive and event-based gateways. The parser already does, and they have no stored form. Support for them needs format 2.
+- A deployment refuses inclusive and event-based gateways. The parser already does, and they have no stored form. Support for them needs format 3, because format 2 has the async boundaries (#116).
 - The cache keeps definitions up to 64 MiB of estimated memory per node (`Definition::memory`), and loads each one once. Definitions do not change, so nothing has to be cleared; "the latest version" is always asked of the database.
 - A deployment is all or nothing, and expressions share the limits of their document (`compile_processes`, ADR-0046). A file without an executable process, or one key twice, is an error. Deployments run one after another per schema; waiting ones hold no connection.
 
@@ -427,6 +427,8 @@ Measured again on 2026-12-25, with turns that count running jobs, longer pauses 
 | tasks completed per second, ten per fetch | 296 (292 to 301) | 301 (286 to 319) |
 | jobs per second, 2,976 instances with three jobs each | 154 (93 to 229) | 209 (199 to 227) |
 | one instance with three jobs alone, median from the start to the end | 24 to 32 ms | 24 to 33 ms |
+
+Measured once more on 2026-12-25, after the statements were written so that they find each row by its ID, and with turns that remember the last start of a definition: 566 (495 to 604) starts, 114 (101 to 123) and 272 (261 to 291) completed tasks, and 197 (185 to 205) jobs per second, against 561 (532 to 577), 114 (111 to 120), 280 (276 to 284) and 194 (186 to 207) before. So nothing has changed for these.
 
 - So `job` keeps the default `fillfactor`. Leasing a job changes columns that its indexes use, so the new version of the row can never stay on its page without new entries in the indexes.
 - With many jobs waiting, a look at them took 4 to 35 ms and brought about three jobs. The two cores were busy all the time.
