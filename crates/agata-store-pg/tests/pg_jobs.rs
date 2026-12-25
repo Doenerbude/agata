@@ -12,7 +12,7 @@ use agata_store_pg::job::{
     set_retries,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
-use common::{Done, Prepared, with_old_plans, with_schema};
+use common::{Done, Prepared, Small, with_old_plans, with_schema};
 use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
@@ -813,13 +813,22 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
         (20.0, 3.0),
     ];
     // A table is small after all jobs are done, too.
-    let mut wrong = Vec::new();
     let sizes = [0, 1, 2, 5, 20, 50, 100, 1_000].map(|before| (before, 1));
+    let mut all = Vec::new();
     // Without a suspect, nothing ends the search for one early.
     for (before, lost) in sizes.into_iter().chain([(0, 0), (1, 0)]) {
-        with_jobs(async |pool| {
-            let (small, large) = (more(before, lost), more(40_000, lost));
-            let found = with_old_plans(&pool, &statements, &["job"], &small, &large).await;
+        for is_vacuumed in [true, false] {
+            all.push(Small {
+                name: format!("{before}, {lost} lost, vacuumed: {is_vacuumed}"),
+                rows: more(before, lost),
+                large: more(40_000, lost),
+                is_vacuumed,
+            });
+        }
+    }
+    let mut wrong = Vec::new();
+    with_jobs(async |pool| {
+        for (small, found) in with_old_plans(&pool, &statements, &["job"], &all).await {
             for (most, done) in limits.iter().zip(found) {
                 let Done {
                     plan,
@@ -828,12 +837,12 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
                 } = done;
                 if buffers >= most.0 || rows >= most.1 {
                     wrong.push(format!(
-                        "after {before}, {lost} lost: {buffers} buffers, {rows} rows\n{plan}"
+                        "after {small}: {buffers} buffers, {rows} rows\n{plan}"
                     ));
                 }
             }
-        })
-        .await;
-    }
+        }
+    })
+    .await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }

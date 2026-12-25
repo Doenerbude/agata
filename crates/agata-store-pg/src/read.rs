@@ -54,7 +54,7 @@ pub struct Job {
 }
 
 /// `None` if there is none.
-fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
+pub(crate) fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
     let Some(retries) = row.try_get("retries")? else {
         return Ok(None);
     };
@@ -74,6 +74,22 @@ pub async fn snapshot(connection: &mut PgConnection) -> Result<PgTransaction<'_>
         .await
 }
 
+/// The row of an instance in [`instance`]; public only for tests of its plan. The instance
+/// comes first, and then its definition, so no plan can go through all instances of one.
+#[doc(hidden)]
+pub const INSTANCE: &str =
+    "SELECT p.definition_id, d.key, d.version, p.business_key, p.state, p.started_at,
+            NULL::timestamptz AS ended_at, p.stuck
+     FROM (SELECT * FROM process_instance WHERE id = $1 LIMIT 1) p
+     CROSS JOIN LATERAL (SELECT d.key, d.version FROM process_definition d
+         WHERE d.id = p.definition_id LIMIT 1) d
+     UNION ALL
+     SELECT definition_id, definition_key, definition_version, business_key, state,
+            started_at, ended_at, false
+     FROM hist_process_instance
+     WHERE id = $1 AND NOT EXISTS (SELECT FROM process_instance WHERE id = $1)
+     LIMIT 1";
+
 /// One instance, running or not, with at most `max_waiting` of the elements that
 /// wait in it, all of the same moment. The flows that have arrived at joins take at
 /// most `max_arrivals` bytes of memory together; the joins after that have none.
@@ -84,21 +100,10 @@ pub async fn instance(
     max_arrivals: i64,
 ) -> Result<Option<Instance>, sqlx::Error> {
     let mut transaction = snapshot(connection).await?;
-    let row = sqlx::query(
-        "SELECT p.definition_id, d.key, d.version, p.business_key, p.state, p.started_at,
-                NULL::timestamptz AS ended_at, p.stuck
-         FROM process_instance p JOIN process_definition d ON d.id = p.definition_id
-         WHERE p.id = $1
-         UNION ALL
-         SELECT definition_id, definition_key, definition_version, business_key, state,
-                started_at, ended_at, false
-         FROM hist_process_instance
-         WHERE id = $1 AND NOT EXISTS (SELECT FROM process_instance WHERE id = $1)
-         LIMIT 1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *transaction)
-    .await?;
+    let row = sqlx::query(INSTANCE)
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
     let Some(row) = row else {
         transaction.rollback().await?;
         return Ok(None);
@@ -139,16 +144,19 @@ pub async fn instance(
         business_key: row.try_get("business_key")?,
         state: row.try_get("state")?,
         started_at: time(row.try_get("started_at")?),
-        ended_at: row
-            .try_get::<Option<jiff_sqlx::Timestamp>, _>("ended_at")?
-            .map(time),
+        ended_at: optional_time(&row, "ended_at")?,
         stuck: row.try_get("stuck")?,
         waiting,
     }))
 }
 
-fn time(at: jiff_sqlx::Timestamp) -> Timestamp {
+pub(crate) fn time(at: jiff_sqlx::Timestamp) -> Timestamp {
     at.to_jiff()
+}
+
+pub(crate) fn optional_time(row: &PgRow, column: &str) -> Result<Option<Timestamp>, sqlx::Error> {
+    let at: Option<jiff_sqlx::Timestamp> = row.try_get(column)?;
+    Ok(at.map(time))
 }
 
 /// Where the variables of an instance are.
@@ -298,30 +306,31 @@ pub async fn user_task(
     .bind(id)
     .fetch_optional(connection)
     .await?;
-    let Some(row) = row else { return Ok(None) };
-    let date = |column| {
-        let at: Option<jiff_sqlx::Timestamp> = row.try_get(column)?;
-        Ok::<_, sqlx::Error>(at.map(time))
-    };
-    Ok(Some(UserTask {
-        instance: row.try_get("process_instance_id")?,
-        element: row.try_get("element_id")?,
-        definition: row.try_get("definition_id")?,
-        definition_key: row.try_get("key")?,
-        definition_version: row.try_get("version")?,
-        deployment: row.try_get("deployment_id")?,
-        assignee: row.try_get("assignee")?,
-        candidate_users: row.try_get("candidate_users")?,
-        candidate_groups: row.try_get("candidate_groups")?,
-        priority: row.try_get("priority")?,
-        due_at: date("due_at")?,
-        follow_up_at: date("follow_up_at")?,
-        form_key: row.try_get("form_key")?,
-        form_ref: row.try_get("form_ref")?,
-        form_binding: row.try_get("form_binding")?,
-        form_version: row.try_get("form_version")?,
-        form_version_tag: row.try_get("form_version_tag")?,
-        not_set: row.try_get("not_set")?,
-        created_at: time(row.try_get("created_at")?),
-    }))
+    row.as_ref().map(UserTask::read).transpose()
+}
+
+impl UserTask {
+    pub(crate) fn read(row: &PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            instance: row.try_get("process_instance_id")?,
+            element: row.try_get("element_id")?,
+            definition: row.try_get("definition_id")?,
+            definition_key: row.try_get("key")?,
+            definition_version: row.try_get("version")?,
+            deployment: row.try_get("deployment_id")?,
+            assignee: row.try_get("assignee")?,
+            candidate_users: row.try_get("candidate_users")?,
+            candidate_groups: row.try_get("candidate_groups")?,
+            priority: row.try_get("priority")?,
+            due_at: optional_time(row, "due_at")?,
+            follow_up_at: optional_time(row, "follow_up_at")?,
+            form_key: row.try_get("form_key")?,
+            form_ref: row.try_get("form_ref")?,
+            form_binding: row.try_get("form_binding")?,
+            form_version: row.try_get("form_version")?,
+            form_version_tag: row.try_get("form_version_tag")?,
+            not_set: row.try_get("not_set")?,
+            created_at: time(row.try_get("created_at")?),
+        })
+    }
 }

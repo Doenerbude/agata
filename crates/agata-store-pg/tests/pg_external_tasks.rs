@@ -3,11 +3,12 @@
 mod common;
 
 use agata_store_pg::external_task::{
-    CHOOSE, Change, Changed, EXTEND, FAIL, LOCK, Reader, SIZES, Sizes, TOPICS_WITH_TASKS, UNLOCK,
-    VALUES, change, choose, hold, lock, sizes, topics_with_tasks, values,
+    CHOOSE, Change, Changed, EXTEND, FAIL, LOCK, Reader, SET_RETRIES, SIZES, Sizes,
+    TOPICS_WITH_TASKS, UNLOCK, VALUES, change, choose, hold, lock, sizes, topics_with_tasks,
+    values,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
-use common::{Done, Prepared, with_old_plans, with_schema};
+use common::{Done, Prepared, Small, with_old_plans, with_schema};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
@@ -321,7 +322,20 @@ async fn a_lock_changes_only_for_its_worker_and_never_waits() {
         let unlocked = done(&mut connection, Change::Unlock).await;
         assert_eq!((unlocked.expires_at, unlocked.retries), (None, Some(1)));
         assert_eq!(unlocked.topic, "a");
-        assert!(unlocked.is_written);
+        assert!(unlocked.is_written && unlocked.is_free);
+
+        // New retries leave a pause as it is. Only after it, somebody else can have the task.
+        lock(&mut connection, "w", &[(task, free.expires_at)])
+            .await
+            .expect("locked");
+        assert!(!done(&mut connection, extend("w")).await.is_free);
+        let paused = done(&mut connection, fail(0)).await;
+        let set = done(&mut connection, Change::SetRetries(3)).await;
+        assert_eq!((set.expires_at, set.retries), (paused.expires_at, Some(3)));
+        assert!(set.is_written && !set.is_free);
+        sql(&pool, "UPDATE external_task SET lock_expires_at = now()").await;
+        assert!(done(&mut connection, Change::SetRetries(1)).await.is_free);
+        done(&mut connection, Change::Unlock).await;
 
         // There is nothing to unlock, so the row stays as it is.
         let version = async || {
@@ -476,6 +490,12 @@ async fn each_topic_and_each_variable_is_found_with_an_index() {
                     &[(ID, 1)],
                 ),
                 ("uuid", UNLOCK, one.to_owned(), &[(ID, 1)]),
+                (
+                    "uuid, integer",
+                    SET_RETRIES,
+                    format!("{one}, 1"),
+                    &[(ID, 1)],
+                ),
             ] {
                 let prepare = format!("DEALLOCATE ALL; PREPARE s ({types}) AS {statement}");
                 sqlx::raw_sql(AssertSqlSafe(prepare))
@@ -537,24 +557,26 @@ async fn a_fetch_reads_only_some_of_many_expired_locks() {
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn plans_for_small_tables_do_not_read_large_ones() {
-    /// Tasks with a variable each. A fifth of them has a lock that has expired, and
-    /// another one a lock of `w` that has not. The newest ones have a topic of their own.
+    /// Instances with a task and a variable each. A fifth of the tasks has a lock that has
+    /// expired, and another one a lock of `w` that has not. The newest ones have a topic of
+    /// their own.
     fn more(first: u32, last: u32) -> String {
+        let id = "('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid";
         format!(
-            "INSERT INTO external_task (id, topic, process_instance_id, element_id,
+            "INSERT INTO process_instance (id, definition_id, root_instance_id, state, stuck,
+                 variables_size, variables_json_size)
+             SELECT {id}, '{INSTANCE}', {id}, 'active', false, 0, 0
+             FROM generate_series({first}, {last}) n;
+             INSERT INTO external_task (id, topic, process_instance_id, element_id,
                  definition_id, definition_key, priority, not_set, lock_expires_at, worker_id)
-             SELECT ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid,
-                 CASE WHEN n > 39000 THEN 'new' ELSE 't' || n % 20 END,
-                 '{INSTANCE}', 'A', '{INSTANCE}', 'P', n % 7, '{{}}',
+             SELECT {id}, CASE WHEN n > 39000 THEN 'new' ELSE 't' || n % 20 END, {id}, 'A', '{INSTANCE}', 'P', n % 7, '{{}}',
                  CASE n % 5 WHEN 0 THEN now() - n * interval '1 second'
                      WHEN 4 THEN now() + interval '1 hour' END,
                  CASE WHEN n % 5 IN (0, 4) THEN 'w' END
              FROM generate_series({first}, {last}) n;
              INSERT INTO variable (id, process_instance_id, scope_id, name, type, value, size,
                  json_size)
-             SELECT gen_random_uuid(), '{INSTANCE}',
-                 ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid, 'v', 'number',
-                 '1', 64, 1
+             SELECT gen_random_uuid(), {id}, {id}, 'v', 'number', '1', 64, 1
              FROM generate_series({first}, {last}) n"
         )
     }
@@ -581,12 +603,12 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
         (
             "uuid[], uuid[], jsonb[], bigint",
             SIZES,
-            format!("{task}, '{{{INSTANCE}}}', '{{NULL}}', 9"),
+            format!("{task}, {task}, '{{NULL}}', 9"),
         ),
         (
             "uuid[], uuid[], jsonb[], bigint, bigint, bigint",
             VALUES,
-            format!(r#"{task}, '{{{INSTANCE}}}', ARRAY['["v","w"]'::jsonb], 9, 9, 9"#),
+            format!(r#"{task}, {task}, ARRAY['["v","w"]'::jsonb], 9, 9, 9"#),
         ),
         (
             "text, uuid[], timestamptz[]",
@@ -600,6 +622,7 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
             format!("{one}, 'w', 5, 1, NULL, NULL"),
         ),
         ("uuid", UNLOCK, one.to_owned()),
+        ("uuid, integer", SET_RETRIES, format!("{one}, 1")),
     ]
     .map(|(types, statement, values)| Prepared {
         types,
@@ -618,13 +641,23 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
         small,
         small,
         small,
+        small,
     ];
-    let mut wrong = Vec::new();
+    let mut all = Vec::new();
     for before in [0, 1, 2, 5, 20, 50, 100, 1_000] {
-        with_instance(async |pool| {
-            let tables = ["external_task", "variable"];
-            let (small, large) = (more(1, before), more(before + 1, 40_000));
-            let found = with_old_plans(&pool, &statements, &tables, &small, &large).await;
+        for is_vacuumed in [true, false] {
+            all.push(Small {
+                name: format!("{before}, vacuumed: {is_vacuumed}"),
+                rows: more(1, before),
+                large: more(before + 1, 40_000),
+                is_vacuumed,
+            });
+        }
+    }
+    let mut wrong = Vec::new();
+    with_instance(async |pool| {
+        let tables = ["process_instance", "external_task", "variable"];
+        for (small, found) in with_old_plans(&pool, &statements, &tables, &all).await {
             for (most, done) in limits.iter().zip(found) {
                 let Done {
                     plan,
@@ -633,12 +666,12 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
                 } = done;
                 if buffers >= most.0 || rows >= most.1 {
                     wrong.push(format!(
-                        "after {before}: {buffers} buffers, {rows} rows\n{plan}"
+                        "after {small}: {buffers} buffers, {rows} rows\n{plan}"
                     ));
                 }
             }
-        })
-        .await;
-    }
+        }
+    })
+    .await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
