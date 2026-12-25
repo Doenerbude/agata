@@ -1,19 +1,20 @@
-//! User tasks: reading and completing one.
+//! User tasks: listing them, reading and completing one.
 
 use std::collections::BTreeMap;
 
-use agata_engine::services::{READ_MEMORY, UserTaskView};
+use agata_engine::services::{READ_MEMORY, UserTaskFilter, UserTaskView};
 use axum::Extension;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::lists::{Direction, Paging, Yes, check_filters, check_text, yes};
 use super::types::{ChangedInstance, Definition, NewVariableSchema, camel_case};
-use super::{Answer, Api, Id, changed};
+use super::{Answer, Api, Id, Parameters, changed};
 use crate::http::body::{Parsed, from_json};
 use crate::http::limits::Client;
 use crate::http::problem::Details;
@@ -101,6 +102,96 @@ impl From<UserTaskView> for UserTask {
             created_at: row.created_at,
         }
     }
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[into_params(parameter_in = Query, rename_all = "camelCase")]
+pub struct WantedTasks {
+    /// The tasks of one process instance. Not with other filters.
+    process_instance_id: Option<Uuid>,
+    /// The tasks of this user, without those that the user could take. Not with other
+    /// filters.
+    assignee: Option<String>,
+    /// Only `true`: tasks with neither an assignee nor candidates, which nobody will find
+    /// in a list of their own. Not with other filters.
+    #[param(value_type = Option<bool>)]
+    unassigned: Option<Yes>,
+    /// From 1 to 100; 50 by default. A page can have fewer entries, although there are more:
+    /// `next` tells.
+    limit: Option<usize>,
+    /// The `next` of the page before, with the same filters and `order`.
+    after: Option<String>,
+    /// `desc` for the newest first, which is the default, or `asc`.
+    #[serde(default)]
+    #[param(inline)]
+    order: Direction,
+}
+
+/// A part of the list of user tasks.
+#[derive(Serialize, ToSchema)]
+struct UserTaskPage {
+    items: Vec<UserTask>,
+    /// If there can be more: the value for `after`. The last page has none.
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+/// Lists the user tasks that wait, in the order in which they were created.
+///
+/// Only one filter can be used at a time. A `name` of more than 1 KiB is cut here and ends
+/// with `…`. It is `null` if the model was not read in time; the task itself has it.
+#[utoipa::path(
+    get, path = "/api/v1/user-tasks", operation_id = "listUserTasks", tag = "user tasks",
+    params(WantedTasks),
+    responses(
+        (status = 200, description = "A page", body = UserTaskPage),
+        (status = 400, description = "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together", body = Details, content_type = "application/problem+json"),
+        (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
+    )
+)]
+pub async fn list(
+    State(api): State<Api>,
+    Extension(client): Extension<Client>,
+    Parameters(wanted): Parameters<WantedTasks>,
+) -> Answer {
+    let instance = wanted.process_instance_id.map(|id| id.to_string());
+    let filters = [
+        ("processInstanceId", instance.as_deref()),
+        ("assignee", wanted.assignee.as_deref()),
+        ("unassigned", yes(wanted.unassigned)),
+    ];
+    check_filters(
+        &filters,
+        &[&["processInstanceId"], &["assignee"], &["unassigned"]],
+    )?;
+    let max_len = api
+        .services()
+        .deployment_options()
+        .expressions
+        .max_identifier_len;
+    check_text("assignee", wanted.assignee.as_deref(), max_len)?;
+    let after = wanted.after.as_deref();
+    let paging = Paging::new("user-tasks", &filters, wanted.order, wanted.limit, after)?;
+    // At most one of these is there.
+    let filter = if wanted.unassigned.is_some() {
+        UserTaskFilter::Unassigned
+    } else if let Some(id) = wanted.process_instance_id {
+        UserTaskFilter::Instance(id)
+    } else if let Some(user) = wanted.assignee {
+        UserTaskFilter::Assignee(user)
+    } else {
+        UserTaskFilter::All
+    };
+    let (turn, room) = api.turn_for_list(client).await?;
+    let page = api
+        .services()
+        .user_tasks(api.caller(), filter, paging.range, (turn, room));
+    let (page, (turn, room)) = page.await?;
+    drop(turn);
+    let (items, next) = paging.answer(page);
+    api.answer(StatusCode::OK, &UserTaskPage { items, next }, room)
 }
 
 /// The result of a task.

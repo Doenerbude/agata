@@ -5,7 +5,9 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use agata_store_pg::{StoreConfig, StoreError, connect, migrate, migrations};
+use agata_store_pg::{
+    Pool, StoreConfig, StoreError, connect, migrate, migration_connection, migrations,
+};
 use common::{forward, plain_connection, schema_exists, with_options, with_schema};
 use sqlx::migrate::{Migrate, MigrateError};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
@@ -329,4 +331,231 @@ fn through(config: StoreConfig, address: SocketAddr) -> StoreConfig {
         ),
         ..config
     }
+}
+
+/// The tables as the last version without lists has left them.
+async fn old_tables(config: &StoreConfig) {
+    let all = migrations();
+    let old = all.iter().filter(|m| m.version <= 20261225000001);
+    let mut old = sqlx::migrate::Migrator::with_migrations(old.cloned().collect());
+    old.set_locking(false);
+    old.create_schema(config.schema.clone());
+    let mut connection = migration_connection(config, Duration::from_secs(30))
+        .await
+        .expect("a connection");
+    old.run(&mut connection).await.expect("the old tables");
+    connection.close().await.expect("closed");
+}
+
+/// How long the migration has been waiting for the table, in seconds, if it is.
+async fn migration_waits(pool: &Pool, table: &str) -> Option<f64> {
+    sqlx::query_scalar(
+        "SELECT extract(epoch FROM clock_timestamp() - l.waitstart)::float8
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+         WHERE NOT l.granted AND l.relation = to_regclass($1) AND l.waitstart IS NOT NULL
+             AND l.mode IN ('ShareLock', 'AccessExclusiveLock')",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .expect("an answer")
+}
+
+async fn until_migration_waits(pool: &Pool, table: &str, seconds: f64) {
+    let start = std::time::Instant::now();
+    while migration_waits(pool, table)
+        .await
+        .is_none_or(|waited| waited < seconds)
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "it never waits {seconds} s for {table}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn has_index(pool: &Pool, name: &str) -> bool {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("an answer")
+}
+
+/// While somebody uses a table for long, a migration waits for it, but not at its door:
+/// others can still use the table.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_migration_that_waits_for_a_table_does_not_block_others() {
+    with_schema(async |config| {
+        old_tables(&config).await;
+        let pool = connect(&config).await.expect("a pool");
+        let mut long = pool.begin().await.expect("a transaction");
+        let uses = "LOCK TABLE user_task IN ROW EXCLUSIVE MODE";
+        sqlx::raw_sql(uses).execute(&mut *long).await.expect("used");
+        let observe = async {
+            until_migration_waits(&pool, "user_task", 0.0).await;
+            let mut other = pool.begin().await.expect("a transaction");
+            let used = sqlx::raw_sql(uses).execute(&mut *other);
+            tokio::time::timeout(Duration::from_secs(20), used)
+                .await
+                .expect("it does not wait for the long transaction")
+                .expect("used");
+            other.rollback().await.expect("free");
+            long.rollback().await.expect("free");
+        };
+        let (migrated, ()) = tokio::join!(migrate(&config), observe);
+        migrated.expect("migrated");
+        assert!(has_index(&pool, "user_task_unassigned").await);
+        pool.close().await;
+    })
+    .await;
+}
+
+/// PostgreSQL stops an automatic VACUUM only for somebody who has waited for longer than
+/// `deadlock_timeout`. So a migration has to wait a little longer than that.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_migration_waits_long_enough_to_stop_a_vacuum() {
+    with_schema(async |config| {
+        old_tables(&config).await;
+        let pool = connect(&config).await.expect("a pool");
+        let limit: f64 = sqlx::query_scalar(
+            "SELECT setting::float8 / 1000 FROM pg_settings WHERE name = 'deadlock_timeout'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("a setting");
+        let mut long = pool.begin().await.expect("a transaction");
+        // As a VACUUM does.
+        sqlx::raw_sql("LOCK TABLE user_task IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *long)
+            .await
+            .expect("used");
+        let observe = async {
+            until_migration_waits(&pool, "user_task", limit + 0.3).await;
+            long.rollback().await.expect("free");
+        };
+        let (migrated, ()) = tokio::join!(migrate(&config), observe);
+        migrated.expect("migrated");
+        pool.close().await;
+    })
+    .await;
+}
+
+/// A command locks the row of its instance, computes, and writes. A migration that comes in
+/// between and waits for the table must not hold anything that the command needs then.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_command_can_write_while_a_migration_waits_for_it() {
+    with_schema(async |config| {
+        old_tables(&config).await;
+        // Each command has a connection and looks at the migration with another one.
+        let more = StoreConfig {
+            max_connections: 10,
+            ..config.clone()
+        };
+        let pool = connect(&more).await.expect("a pool");
+        let id = "00000000-0000-0000-0000-000000000001";
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "INSERT INTO deployment (id, name) VALUES ('{id}', 'd');
+             INSERT INTO resource (id, deployment_id, name, content, sha256)
+             VALUES ('{id}', '{id}', 'r', '', '');
+             INSERT INTO process_definition
+                 (id, key, version, deployment_id, resource_id, compiled, compiled_format)
+             VALUES ('{id}', 'P', 1, '{id}', '{id}', '', 1);
+             INSERT INTO process_instance (id, definition_id, root_instance_id, state, stuck,
+                 variables_size, variables_json_size)
+             VALUES ('{id}', '{id}', '{id}', 'active', false, 0, 0);
+             INSERT INTO hist_process_instance (id, definition_id, definition_key,
+                 definition_version, root_instance_id, state, started_at)
+             VALUES ('{id}', '{id}', 'P', 1, '{id}', 'active', now());
+             INSERT INTO user_task (id, process_instance_id, element_id, definition_id, not_set)
+             VALUES ('{id}', '{id}', 'e', '{id}', '{{}}');
+             INSERT INTO external_task (id, topic, process_instance_id, element_id,
+                 definition_id, definition_key, not_set)
+             VALUES ('{id}', 't', '{id}', 'e', '{id}', 'P', '{{}}');
+             INSERT INTO job (id, kind, process_instance_id, retries)
+             VALUES ('{id}', 'async', '{id}', 3)"
+        )))
+        .execute(&pool)
+        .await
+        .expect("an instance");
+        let is_done = std::sync::atomic::AtomicBool::new(false);
+        // Each table has a command that has locked its row until the migration waits for it,
+        // or has gone on.
+        let command = async |table: &'static str, set: &'static str| {
+            while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut command = pool.begin().await.expect("a transaction");
+                let lock = format!("SELECT FROM {table} WHERE id = '{id}' FOR UPDATE");
+                sqlx::raw_sql(AssertSqlSafe(lock))
+                    .execute(&mut *command)
+                    .await
+                    .expect("locked");
+                while migration_waits(&pool, table).await.is_none()
+                    && !is_done.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let write = format!("UPDATE {table} SET {set} WHERE id = '{id}'");
+                sqlx::raw_sql(AssertSqlSafe(write))
+                    .execute(&mut *command)
+                    .await
+                    .unwrap_or_else(|error| panic!("{table}: {error}"));
+                command.commit().await.expect("stored");
+                // Now the migration gets the table.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let migrated = async {
+            let migrated = migrate(&config).await;
+            is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+            migrated
+        };
+        let (migrated, (), (), (), (), ()) = tokio::join!(
+            migrated,
+            command("process_instance", "revision = revision + 1"),
+            command("hist_process_instance", "state = 'active'"),
+            command("user_task", "priority = 1"),
+            command("external_task", "priority = 1"),
+            command("job", "priority = 1"),
+        );
+        migrated.expect("migrated at the first try of each migration");
+        assert!(!has_index(&pool, "process_instance_definition").await);
+        pool.close().await;
+    })
+    .await;
+}
+
+/// If a migration and somebody else wait for each other, PostgreSQL ends one of them. That
+/// is no reason for a node not to start.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_migration_that_is_ended_by_a_deadlock_tries_again() {
+    with_schema(async |config| {
+        old_tables(&config).await;
+        let pool = connect(&config).await.expect("a pool");
+        let mut other = pool.begin().await.expect("a transaction");
+        let lock = |table| format!("LOCK TABLE ONLY {table} IN ROW EXCLUSIVE MODE");
+        sqlx::raw_sql(AssertSqlSafe(lock("hist_process_instance_open")))
+            .execute(&mut *other)
+            .await
+            .expect("used");
+        let observe = async {
+            // It has the table of all partitions already. It has waited for longer, so it
+            // is the first to look for a deadlock, and ends.
+            until_migration_waits(&pool, "hist_process_instance_open", 0.5).await;
+            sqlx::raw_sql(AssertSqlSafe(lock("hist_process_instance")))
+                .execute(&mut *other)
+                .await
+                .expect("the migration has given up");
+            other.rollback().await.expect("free");
+        };
+        let (migrated, ()) = tokio::join!(migrate(&config), observe);
+        migrated.expect("migrated");
+        assert!(has_index(&pool, "hist_process_instance_state").await);
+        pool.close().await;
+    })
+    .await;
 }

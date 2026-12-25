@@ -191,7 +191,7 @@ Behind an async boundary, both engines try a job three times if the model does n
 Also good to know about jobs:
 
 - **When an expression counts.** Agata evaluates the cycle once, when the job is created. Camunda 7 does so for the number of attempts, but evaluates the pause again after each failure, and after the first one also the number of attempts (*not compared*). If a variable changes in between, Agata keeps the first cycle.
-- **After the last attempt,** the job waits until somebody sets its retries, as in Camunda 7. Agata does not create an incident yet; that comes with milestone M6. Until then, a process instance shows its failed jobs under `waiting`, with `retries: 0` and the error, and the log of the server names the first one of each process and kind of error. A failed job has no due date in Agata.
+- **After the last attempt,** the job waits until somebody sets its retries, as in Camunda 7. Agata does not create an incident yet; that comes with milestone M6. Until then, `GET /api/v1/jobs?failed=true` lists the failed jobs and `GET /api/v1/external-tasks?failed=true` the failed external tasks, a process instance shows its failed jobs under `waiting`, with `retries: 0` and the error, and the log of the server names the first one of each process and kind of error. A failed job has no due date in Agata.
 - **Setting the retries** makes the job due at once in Agata. In Camunda 7, a failed job has a due date that is one pause ahead, also after its last attempt, and keeps it: with `R1/PT1H`, new retries start the job only after the rest of the hour, unless the request has a `dueDate` (*not compared*).
 - **`camunda:exclusive="false"`** has no effect: Agata runs the jobs of one process instance one after another.
 

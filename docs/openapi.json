@@ -62,6 +62,111 @@
         }
       }
     },
+    "/api/v1/external-tasks": {
+      "get": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Lists the external tasks that wait, are locked or have failed, in the order in which\nthey were created.",
+        "description": "It locks nothing: workers get their tasks with `fetch-and-lock`.",
+        "operationId": "listExternalTasks",
+        "parameters": [
+          {
+            "name": "processInstanceId",
+            "in": "query",
+            "description": "The tasks of one process instance. Alone or with `failed`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "description": "Only `true`: tasks with 0 retries, which no worker gets any more. Alone, or with one\nof the other two.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "topic",
+            "in": "query",
+            "description": "The tasks of this topic. Only with `failed`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "From 1 to 100; 50 by default. A page can have fewer entries, although there are more:\n`next` tells.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the page before, with the same filters and `order`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "`desc` for the newest first, which is the default, or `asc`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalTaskPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/external-tasks/fetch-and-lock": {
       "post": {
         "tags": [
@@ -343,6 +448,69 @@
         }
       }
     },
+    "/api/v1/external-tasks/{id}/retries": {
+      "put": {
+        "tags": [
+          "external tasks"
+        ],
+        "summary": "Sets how often a task can be tried from now on.",
+        "description": "This gives a task that has failed back to the workers. It needs no worker ID. A lock or a\npause that has not expired goes on; `unlock` ends it. The last error stays until the next\none.",
+        "operationId": "setExternalTaskRetries",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskRetries"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The task has these retries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedTask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-task`: it never existed, or it is done",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/external-tasks/{id}/unlock": {
       "post": {
         "tags": [
@@ -427,6 +595,102 @@
         }
       }
     },
+    "/api/v1/jobs": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Lists the jobs that wait, run or have failed, in the order in which they were created.",
+        "description": "A job that is done is gone.",
+        "operationId": "listJobs",
+        "parameters": [
+          {
+            "name": "processInstanceId",
+            "in": "query",
+            "description": "The jobs of one process instance. Alone or with `failed`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "description": "Only `true`: jobs with 0 retries, which nobody runs until their retries are set.\nAlone or with `processInstanceId`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "From 1 to 100; 50 by default. A page can have fewer entries, although there are more:\n`next` tells.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the page before, with the same filters and `order`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "`desc` for the newest first, which is the default, or `asc`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/jobs/{id}/retries": {
       "put": {
         "tags": [
@@ -491,6 +755,142 @@
       }
     },
     "/api/v1/process-instances": {
+      "get": {
+        "tags": [
+          "process instances"
+        ],
+        "summary": "Lists process instances, also those that have ended, in the order in which they were\ncreated.",
+        "description": "`state` can be combined with `definitionKey`, `definitionId` or `businessKey`. No other\nfilters go together.",
+        "operationId": "listProcessInstances",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "description": "`active`, `completed` or `terminated`. Alone, or with one of the next three.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The states of an instance that a list can be filtered by.",
+              "enum": [
+                "active",
+                "completed",
+                "terminated"
+              ]
+            }
+          },
+          {
+            "name": "definitionKey",
+            "in": "query",
+            "description": "All versions of a process: its ID in the model.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "definitionId",
+            "in": "query",
+            "description": "One version of a process.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "businessKey",
+            "in": "query",
+            "description": "Exactly this one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "description": "Only `true`: those with a job or an external task that has no retries left. Not with\nother filters.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "stuck",
+            "in": "query",
+            "description": "Only `true`: those that can never go on, because only joins wait that nothing can\nreach. Not with other filters.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "From 1 to 100; 50 by default. A page can have fewer entries, although there are more:\n`next` tells.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the page before, with the same filters and `order`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "`desc` for the newest first, which is the default, or `asc`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstancePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "process instances"
@@ -743,6 +1143,111 @@
           },
           "404": {
             "description": "`no-such-instance`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user-tasks": {
+      "get": {
+        "tags": [
+          "user tasks"
+        ],
+        "summary": "Lists the user tasks that wait, in the order in which they were created.",
+        "description": "Only one filter can be used at a time. A `name` of more than 1 KiB is cut here and ends\nwith `…`. It is `null` if the model was not read in time; the task itself has it.",
+        "operationId": "listUserTasks",
+        "parameters": [
+          {
+            "name": "processInstanceId",
+            "in": "query",
+            "description": "The tasks of one process instance. Not with other filters.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "assignee",
+            "in": "query",
+            "description": "The tasks of this user, without those that the user could take. Not with other\nfilters.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "description": "Only `true`: tasks with neither an assignee nor candidates, which nobody will find\nin a list of their own. Not with other filters.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "From 1 to 100; 50 by default. A page can have fewer entries, although there are more:\n`next` tells.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the page before, with the same filters and `order`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "`desc` for the newest first, which is the default, or `asc`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserTaskPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1254,6 +1759,109 @@
         ],
         "description": "An external task that a worker has locked."
       },
+      "ExternalTaskItem": {
+        "type": "object",
+        "description": "An external task in a list.",
+        "required": [
+          "id",
+          "topic",
+          "processInstanceId",
+          "definition",
+          "elementId",
+          "priority",
+          "notSet",
+          "createdAt"
+        ],
+        "properties": {
+          "businessKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/Definition"
+          },
+          "elementId": {
+            "type": "string"
+          },
+          "errorMessage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of the last failure."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "lockExpiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Until then, nobody else gets the task. After a failure, this is the end of its pause."
+          },
+          "notSet": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields of this object whose expression in the model gave no value: `priority`."
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "processInstanceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "retries": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`null` until the task has failed. With 0, no worker gets it until its retries are set."
+          },
+          "topic": {
+            "type": "string"
+          },
+          "workerId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The worker that has the task or had it last."
+          }
+        }
+      },
+      "ExternalTaskPage": {
+        "type": "object",
+        "description": "A part of the list of external tasks.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalTaskItem"
+            }
+          },
+          "next": {
+            "type": "string",
+            "description": "If there can be more: the value for `after`. The last page has none."
+          }
+        }
+      },
       "Failure": {
         "type": "object",
         "description": "What has gone wrong.",
@@ -1458,6 +2066,70 @@
           }
         }
       },
+      "InstanceItem": {
+        "type": "object",
+        "description": "A process instance in a list. What it waits for is in the instance itself.",
+        "required": [
+          "id",
+          "definition",
+          "state",
+          "startedAt",
+          "stuck"
+        ],
+        "properties": {
+          "businessKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "definition": {
+            "$ref": "#/components/schemas/Definition"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `completed` or `terminated`. There can be more in later versions."
+          },
+          "stuck": {
+            "type": "boolean",
+            "description": "Whether it can never go on, because only joins wait that nothing can reach."
+          }
+        }
+      },
+      "InstancePage": {
+        "type": "object",
+        "description": "A part of the list of process instances.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstanceItem"
+            }
+          },
+          "next": {
+            "type": "string",
+            "description": "If there can be more: the value for `after`. The last page has none."
+          }
+        }
+      },
       "InstanceRequest": {
         "type": "object",
         "description": "A new process instance. Either `definitionId` or `definitionKey` is needed.",
@@ -1553,6 +2225,104 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "JobItem": {
+        "allOf": [
+          {
+            "type": "object",
+            "description": "The job that goes on behind an async boundary.",
+            "required": [
+              "retries"
+            ],
+            "properties": {
+              "error": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/JobError",
+                    "description": "Why the last attempt has failed, or why the job could not run for some time."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "nextAttemptAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it runs, or has run, at the earliest. `null` if it runs right now or has no\nattempts left."
+              },
+              "retries": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The attempts that are left. With 0, nobody runs the job until its retries are set."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "createdAt"
+            ],
+            "properties": {
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "definition": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Definition"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "elementId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Also the ID of the waiting element in the process instance."
+              },
+              "processInstanceId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              }
+            }
+          }
+        ],
+        "description": "A job in a list."
+      },
+      "JobPage": {
+        "type": "object",
+        "description": "A part of the list of jobs.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobItem"
+            }
+          },
+          "next": {
+            "type": "string",
+            "description": "If there can be more: the value for `after`. The last page has none."
           }
         }
       },
@@ -1770,6 +2540,23 @@
           }
         }
       },
+      "TaskRetries": {
+        "type": "object",
+        "description": "How often a task can be tried from now on.",
+        "required": [
+          "retries"
+        ],
+        "properties": {
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "description": "With 0, no worker gets the task until this is set again.",
+            "maximum": 10000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "UserTask": {
         "type": "object",
         "description": "A user task that waits.",
@@ -1874,6 +2661,25 @@
           "processInstanceId": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "UserTaskPage": {
+        "type": "object",
+        "description": "A part of the list of user tasks.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserTask"
+            }
+          },
+          "next": {
+            "type": "string",
+            "description": "If there can be more: the value for `after`. The last page has none."
           }
         }
       },

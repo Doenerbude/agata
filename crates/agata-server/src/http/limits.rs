@@ -47,8 +47,13 @@ pub struct Limits {
     /// after another in the order in which they came, so a few of each client keep the
     /// queue short for others. The others of a client wait before the queue.
     pub lock_changes: (usize, usize),
-    /// How long an answer waits for room, and a request for its look for tasks or for its
-    /// change of a lock.
+    /// Lists that are read at once, for all clients and for one. A node reads only a few
+    /// things at once, two by default. So the lists of one client run one after another, and
+    /// those that wait are not in the queue for the database, where other reads would have to
+    /// wait behind them.
+    pub lists: (usize, usize),
+    /// How long an answer waits for room, and a request for its look for tasks, for its
+    /// change of a lock or for its list.
     pub wait: Duration,
     /// The longest JSON of variables in one answer.
     pub max_variables: usize,
@@ -70,6 +75,7 @@ impl Default for Limits {
             long_polls: (256, 128),
             fetches: (32, 8),
             lock_changes: (512, 4),
+            lists: (512, 1),
             wait: Duration::from_secs(10),
             max_variables: 16 * MIB,
         }
@@ -199,8 +205,9 @@ impl Share {
         true
     }
 
-    /// Counts this amount, also if there is no room for it.
-    fn set(&mut self, amount: usize) {
+    /// Counts this amount, also if there is no room for it: for something that is there
+    /// already. Then nobody else gets anything until there is room again.
+    pub fn set(&mut self, amount: usize) {
         let shares = self.shares.clone();
         self.change(shares.used(), amount);
     }
@@ -311,6 +318,11 @@ mod tests {
         assert!(shares.try_take(b, 1).is_none(), "nobody else gets any");
         assert!(large.try_resize(2), "less is always possible");
         assert!(shares.try_take(b, 6).is_some());
+        // An answer that is there counts, even if it has become longer than its room.
+        assert!(!large.try_resize(11));
+        large.set(11);
+        assert_eq!(large.amount(), 11);
+        assert!(shares.try_take(b, 1).is_none());
         drop(large);
         assert!(shares.is_unused());
 

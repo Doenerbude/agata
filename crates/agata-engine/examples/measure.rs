@@ -138,6 +138,7 @@ impl Node {
         for _ in 0..batch.max(1) {
             let start = Start {
                 variables: self.variables.clone(),
+                business_key: Some(new_id().to_string()),
                 ..Start::default()
             };
             let begin = Instant::now();
@@ -244,6 +245,7 @@ async fn jobs(node: &Arc<Node>, time: Duration, callers: usize) -> Result<(), Fa
     let definition = node.engine.deployments().deploy(new).await?.definitions[0].id;
     let start = || Start {
         variables: node.variables.clone(),
+        business_key: Some(new_id().to_string()),
         ..Start::default()
     };
     let mut times = Vec::new();
@@ -319,6 +321,7 @@ async fn steps(engine: &Engine, id: Uuid, variables: &Variables) -> Result<(), F
     for _ in 0..ROUNDS {
         let start = Start {
             variables: variables.clone(),
+            business_key: Some(new_id().to_string()),
             ..Start::default()
         };
         let instance = engine.commands().start(id, start).await?.instance;

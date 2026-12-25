@@ -5,6 +5,7 @@ mod deployments;
 mod external_tasks;
 mod instances;
 mod jobs;
+mod lists;
 mod types;
 mod user_tasks;
 
@@ -51,6 +52,7 @@ pub struct Api {
     long_polls: Shares,
     fetches: Shares,
     lock_changes: Shares,
+    lists: Shares,
     limits: Arc<Limits>,
     probes: Arc<Semaphore>,
 }
@@ -67,16 +69,21 @@ pub struct Api {
         info,
         deployments::deploy,
         instances::start,
+        instances::list,
         instances::read,
         instances::cancel,
         instances::variables,
+        user_tasks::list,
         user_tasks::read,
         user_tasks::complete,
+        external_tasks::list,
         external_tasks::fetch_and_lock,
         external_tasks::complete,
         external_tasks::fail,
         external_tasks::extend_lock,
         external_tasks::unlock,
+        external_tasks::set_retries,
+        jobs::list,
         jobs::set_retries,
     )
 )]
@@ -95,7 +102,10 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
     vec![
         ("/api/v1/info", get(info)),
         ("/api/v1/deployments", post(deployments::deploy)),
-        ("/api/v1/process-instances", post(instances::start)),
+        (
+            "/api/v1/process-instances",
+            get(instances::list).post(instances::start),
+        ),
         ("/api/v1/process-instances/{id}", get(instances::read)),
         (
             "/api/v1/process-instances/{id}/cancel",
@@ -105,11 +115,13 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
             "/api/v1/process-instances/{id}/variables",
             get(instances::variables),
         ),
+        ("/api/v1/user-tasks", get(user_tasks::list)),
         ("/api/v1/user-tasks/{id}", get(user_tasks::read)),
         (
             "/api/v1/user-tasks/{id}/complete",
             post(user_tasks::complete),
         ),
+        ("/api/v1/external-tasks", get(external_tasks::list)),
         (
             "/api/v1/external-tasks/fetch-and-lock",
             post(external_tasks::fetch_and_lock),
@@ -130,6 +142,11 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
             "/api/v1/external-tasks/{id}/unlock",
             post(external_tasks::unlock),
         ),
+        (
+            "/api/v1/external-tasks/{id}/retries",
+            put(external_tasks::set_retries),
+        ),
+        ("/api/v1/jobs", get(jobs::list)),
         ("/api/v1/jobs/{id}/retries", put(jobs::set_retries)),
     ]
 }
@@ -144,6 +161,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         long_polls: Shares::new(limits.long_polls),
         fetches: Shares::new(limits.fetches),
         lock_changes: Shares::new(limits.lock_changes),
+        lists: Shares::new(limits.lists),
         limits,
         probes: Arc::new(Semaphore::new(PROBES)),
     };
@@ -274,7 +292,7 @@ impl Api {
     fn answer(&self, status: StatusCode, value: &impl Serialize, mut room: Share) -> Answer {
         let mut bytes = json(value)?;
         bytes.shrink_to_fit();
-        room.try_resize(bytes.len());
+        room.set(bytes.len());
         Ok(held_answer(status, bytes, room))
     }
 }

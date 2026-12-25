@@ -39,6 +39,9 @@ pub const MAX_ERROR_MESSAGE: usize = 1024;
 /// The longest details of an error of a worker, in bytes. Longer ones are cut.
 pub const MAX_ERROR_DETAILS: usize = 64 * 1024;
 
+/// The most retries that somebody can give to a task. A worker is free to send more.
+pub const MAX_TASK_RETRIES: i32 = super::MAX_JOB_RETRIES;
+
 /// How long the last look of a request can go on after the request has waited long
 /// enough. Without waiting, that is all of its time.
 const RESERVE: Duration = READ_LIMIT;
@@ -144,6 +147,9 @@ pub enum LockChange {
     },
     /// Everybody can have the task now.
     Unlock,
+    /// It can be tried so often from now on, from 0 to [`MAX_TASK_RETRIES`]. A lock and a
+    /// pause go on.
+    SetRetries(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,16 +353,14 @@ impl Services {
             cut(message, MAX_ERROR_MESSAGE);
             cut(details, MAX_ERROR_DETAILS);
         }
+        if let LockChange::SetRetries(retries) = &mut change {
+            *retries = (*retries).clamp(0, MAX_TASK_RETRIES);
+        }
         let deadline = Instant::now() + READ_LIMIT;
         let change = Arc::new(change);
         let mut guard = guard;
         loop {
             let (wakes, wanted) = (self.commands.wakes().clone(), change.clone());
-            let is_free = match &*change {
-                LockChange::Extend { .. } => false,
-                LockChange::Fail { retries, pause, .. } => *retries > 0 && pause.is_zero(),
-                LockChange::Unlock => true,
-            };
             let changed = self.transaction(
                 &self.lock_changes,
                 guard,
@@ -370,8 +374,9 @@ impl Services {
                 },
                 move |changed: Option<&Changed>| {
                     if let Some(Changed::Done(changed)) = changed
-                        && is_free
                         && changed.is_written
+                        && changed.is_free
+                        && changed.retries.is_none_or(|retries| retries > 0)
                     {
                         wakes.created([&*changed.topic]);
                     }
@@ -484,6 +489,7 @@ impl LockChange {
                 details: details.as_deref(),
             },
             Self::Unlock => Change::Unlock,
+            Self::SetRetries(retries) => Change::SetRetries(*retries),
         }
     }
 }
@@ -493,7 +499,7 @@ fn millis(time: Duration) -> i64 {
 }
 
 /// Shortens a text to `max` bytes at a character, with a mark.
-fn cut(text: &mut Option<String>, max: usize) {
+pub(super) fn cut(text: &mut Option<String>, max: usize) {
     const MARK: char = '…';
     if let Some(text) = text
         && text.len() > max
