@@ -411,6 +411,7 @@ impl Api for Test {
                 element: text(&task["elementId"]),
                 fields: vec![
                     ("name".into(), text_or_nothing(&task["name"])),
+                    // Agata has no such field yet. If it gets another name, change it here.
                     (
                         "documentation".into(),
                         text_or_nothing(&task["documentation"]),

@@ -39,7 +39,7 @@ This is the default of Camunda 7. Its REST API can skip the outputs for one inst
 In both engines, an assignee, priority, date or form key that is `null` is not set. They differ in two cases:
 
 - **A missing key or position**, such as `${order.assignee}` or `${people[0]}`: **Camunda 7** treats it as `null`, also for the priority, the dates and the form key. In **Agata**, it is an error, and the process does not go on.
-- **A blank text**: **Camunda 7** keeps it as the assignee, the form key or the name of a candidate user or group. In **Agata**, it is an error. A blank priority or date is an error in both. An attribute that is empty in the model, such as `camunda:candidateGroups=""`, names nobody in both.
+- **A blank text**: **Camunda 7** keeps it as the assignee, the form key or the name of a candidate user or group. In **Agata**, it is an error. A blank priority or date is an error in both. An empty list of candidates in the model, such as `camunda:candidateGroups=""`, names nobody in both. **Agata** treats the other attributes in the same way if they are empty in the model, while Camunda 7 reads them as a blank text (*not compared*).
 
 *Why:* a task with an empty or misspelled assignee is easily missed by everybody.
 
@@ -69,7 +69,7 @@ This also concerns constants in the model. The value of `<camunda:inputParameter
 
 *Why:* a path that depends on a division by zero is hardly ever meant.
 
-*What to do:* check the divisor first: `${count > 0 && amount / count > 1}`. This also works in both engines if `count` is `null`. `count != 0` is not enough, because it is true for `null`. ([ADR-0053](adr/0053-juel-mode-for-null.md))
+*What to do:* check the divisor first: `${count > 0 && amount / count > 1}`. This also works in both engines if `count` is `null`, but it is only right for a divisor that is never negative. `count != 0` is not enough, because it is true for `null`. ([ADR-0053](adr/0053-juel-mode-for-null.md))
 
 ### Java methods in expressions
 
@@ -86,7 +86,7 @@ Agata translates the expressions of Camunda 7 to FEEL. Some work in **Camunda 7*
 | Expression | Example | What to write instead |
 |---|---|---|
 | sum of variables without a number | `${net + tax > 100}` | `${0 + net + tax > 100}`, works in both |
-| remainder | `${a % 2 == 1}` | `=modulo(a, 2) = 1` |
+| remainder | `${a % 2 == 1}` | `=modulo(a, 2) = 1`, if `a` is never negative |
 | position in a variable | `${list[i] == 'y'}` | `=list[i + 1] = "y"`, because FEEL counts from 1 |
 | the execution | `${execution.processBusinessKey == null}` | a variable that has the value |
 | functions other than `now()` | `${dateTime() != null}` | `now()`, works in both |
@@ -134,7 +134,7 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 
 *Why:* a date should not change its meaning with the server that runs the process. Durations and the other form of offsets are not supported yet.
 
-*What to do:* write the offset with a colon, `2026-12-24T10:00:00+01:00`, or `Z` for UTC; this is the same in both engines. Replace a duration with a variable that has the date. ([ADR-0047](adr/0047-typed-targets.md))
+*What to do:* write the offset with a colon, `2026-12-24T10:00:00+01:00`, or `Z` for UTC; this is the same in both engines. Replace a duration with a variable that has the date, or in Agata with `=now() + duration("P3D")`. ([ADR-0047](adr/0047-typed-targets.md))
 
 ### Names of user tasks are plain text
 
@@ -166,17 +166,17 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 
 - **Listeners** of executions and tasks. In **Camunda 7**, an execution listener with `${execution.setVariable('seen', true)}` sets the variable; in Agata, nobody does. Task listeners are *not compared*.
 - **Form fields** (`camunda:formData`). People can complete the task in both engines. The fields themselves, with default values and checks, are *not compared*.
-- **Error definitions of external tasks** (`camunda:errorEventDefinition`). In **Camunda 7**, a BPMN error occurs if the expression is true when the worker completes the task. If nothing catches it, this path ends there. In Agata, **the process goes on as if there was no error**.
+- **Error definitions of external tasks** (`camunda:errorEventDefinition`). In **Camunda 7**, a BPMN error occurs if the expression is true when the worker completes the task, or reports a failure (*not compared*). If nothing catches it, this path ends there. In Agata, **the process goes on as if there was no error**.
 
 *Why:* Agata runs neither Java nor scripts. BPMN errors and forms are not supported yet.
 
-*What to do:* look for the warning before you move a model. Replace a listener that sets variables with input or output parameters. Let the worker send a variable instead of an error, and decide with an exclusive gateway. ([ADR-0024](adr/0024-unsupported-elements-and-extensions.md))
+*What to do:* look for the warning before you move a model. Replace a listener that sets variables with an output parameter, or with an input parameter if only this element needs the value. Let the worker send a variable instead of an error, and decide with an exclusive gateway. ([ADR-0024](adr/0024-unsupported-elements-and-extensions.md))
 
 ### An external task can have no priority
 
 If the priority of an external task is an expression that gives `null`, **Camunda 7** reports an error. **Agata** uses the priority of the process. If that one is `null` too, Camunda 7 reports an error as well, and Agata uses 0.
 
-*Why:* user tasks treat an empty priority as "not set" in both engines, so both kinds of tasks follow one rule.
+*Why:* user tasks treat a priority that is `null` as "not set" in both engines, so both kinds of tasks follow one rule.
 
 *What to do:* nothing. ([ADR-0061](adr/0061-null-in-task-fields.md), [ADR-0062](adr/0062-process-task-priority-and-names.md))
 

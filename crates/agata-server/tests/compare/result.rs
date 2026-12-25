@@ -226,7 +226,8 @@ pub fn moment(text: &str) -> String {
 }
 
 /// A due date. If it is still to come, only the number of days counts, because the
-/// engines do not calculate it at the same time.
+/// engines do not calculate it at the same time. Cases about time zones use dates that
+/// have passed.
 pub fn due(text: &str, now: Timestamp) -> String {
     let at: Timestamp = moment(text).parse().expect("a moment");
     if at <= now {
