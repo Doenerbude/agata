@@ -5,7 +5,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use agata_store_pg::{StoreConfig, StoreError, connect, migrate, migrations};
+use agata_store_pg::{StoreConfig, StoreError, connect, migrate, migration_connection, migrations};
 use common::{forward, plain_connection, schema_exists, with_options, with_schema};
 use sqlx::migrate::{Migrate, MigrateError};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
@@ -329,4 +329,59 @@ fn through(config: StoreConfig, address: SocketAddr) -> StoreConfig {
         ),
         ..config
     }
+}
+
+/// While somebody uses a table for long, a migration waits for it, but not at its door:
+/// others can still use the table.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_migration_that_waits_for_a_table_does_not_block_others() {
+    with_schema(async |config| {
+        // As an earlier version has left it.
+        let mut first = migrations();
+        let old = first.iter().filter(|m| m.version <= 20261225000001);
+        first = sqlx::migrate::Migrator::with_migrations(old.cloned().collect());
+        first.set_locking(false);
+        first.create_schema(config.schema.clone());
+        let mut connection = migration_connection(&config, Duration::from_secs(30))
+            .await
+            .expect("a connection");
+        first.run(&mut connection).await.expect("the old tables");
+
+        let pool = connect(&config).await.expect("a pool");
+        let mut long = pool.begin().await.expect("a transaction");
+        let uses = "LOCK TABLE user_task IN ROW EXCLUSIVE MODE";
+        sqlx::raw_sql(uses).execute(&mut *long).await.expect("used");
+        let waits = "SELECT EXISTS (SELECT FROM pg_locks l WHERE NOT l.granted
+                         AND l.relation = 'user_task'::regclass)";
+        let observe = async {
+            let start = std::time::Instant::now();
+            while !sqlx::query_scalar::<_, bool>(waits)
+                .fetch_one(&pool)
+                .await
+                .expect("an answer")
+            {
+                assert!(start.elapsed() < Duration::from_secs(60), "it never waits");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut other = pool.begin().await.expect("a transaction");
+            let used = sqlx::raw_sql(uses).execute(&mut *other);
+            tokio::time::timeout(Duration::from_secs(20), used)
+                .await
+                .expect("it does not wait for the long transaction")
+                .expect("used");
+            other.rollback().await.expect("free");
+            long.rollback().await.expect("free");
+        };
+        let (migrated, ()) = tokio::join!(migrate(&config), observe);
+        migrated.expect("migrated");
+        let index = "SELECT to_regclass('user_task_unassigned') IS NOT NULL";
+        let is_there: bool = sqlx::query_scalar(index)
+            .fetch_one(&pool)
+            .await
+            .expect("an answer");
+        assert!(is_there);
+        pool.close().await;
+    })
+    .await;
 }

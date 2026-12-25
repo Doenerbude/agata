@@ -3,8 +3,9 @@
 mod common;
 
 use agata_store_pg::external_task::{
-    CHOOSE, Change, Changed, EXTEND, FAIL, LOCK, Reader, SIZES, Sizes, TOPICS_WITH_TASKS, UNLOCK,
-    VALUES, change, choose, hold, lock, sizes, topics_with_tasks, values,
+    CHOOSE, Change, Changed, EXTEND, FAIL, LOCK, Reader, SET_RETRIES, SIZES, Sizes,
+    TOPICS_WITH_TASKS, UNLOCK, VALUES, change, choose, hold, lock, sizes, topics_with_tasks,
+    values,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
 use common::{Done, Prepared, with_old_plans, with_schema};
@@ -476,6 +477,12 @@ async fn each_topic_and_each_variable_is_found_with_an_index() {
                     &[(ID, 1)],
                 ),
                 ("uuid", UNLOCK, one.to_owned(), &[(ID, 1)]),
+                (
+                    "uuid, integer",
+                    SET_RETRIES,
+                    format!("{one}, 1"),
+                    &[(ID, 1)],
+                ),
             ] {
                 let prepare = format!("DEALLOCATE ALL; PREPARE s ({types}) AS {statement}");
                 sqlx::raw_sql(AssertSqlSafe(prepare))
@@ -600,6 +607,7 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
             format!("{one}, 'w', 5, 1, NULL, NULL"),
         ),
         ("uuid", UNLOCK, one.to_owned()),
+        ("uuid, integer", SET_RETRIES, format!("{one}, 1")),
     ]
     .map(|(types, statement, values)| Prepared {
         types,
@@ -615,6 +623,7 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
         small,
         small,
         (2_000.0, 110.0),
+        small,
         small,
         small,
         small,
