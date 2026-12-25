@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use agata_engine::model::identifier::{self, IdentifierError};
 use agata_engine::services::{
-    ChangedLock, Completion, FetchQuery, LockChange, LockedTask, TopicQuery,
+    ChangedLock, Completion, DefinitionRef, ExternalTaskFilter, FetchQuery, ListedExternalTask,
+    LockChange, LockedTask, MAX_TASK_RETRIES, TopicQuery,
 };
 use axum::Extension;
 use axum::extract::{Request, State};
@@ -18,13 +19,14 @@ use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use tokio::time::Instant;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::lists::{Direction, Paging, Yes, check_filters, check_text, yes};
 use super::types::{
     ChangedInstance, Definition, NewVariableSchema, NumbersAs, VariableSchema, camel_case,
 };
-use super::{Answer, Api, Id, changed};
+use super::{Answer, Api, Id, Parameters, changed};
 use crate::http::body::{Bodies, Parsed, at_most, from_json, reserve};
 use crate::http::held_answer;
 use crate::http::limits::{Client, Share};
@@ -566,6 +568,192 @@ pub async fn unlock(
     Id(id): Id,
 ) -> Answer {
     change_lock(&api, client, id, LockChange::Unlock, ()).await
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[into_params(parameter_in = Query, rename_all = "camelCase")]
+pub struct WantedExternalTasks {
+    /// The tasks of one process instance. Alone or with `failed`.
+    process_instance_id: Option<Uuid>,
+    /// Only `true`: tasks with 0 retries, which no worker gets any more. Alone, or with one
+    /// of the other two.
+    #[param(value_type = Option<bool>)]
+    failed: Option<Yes>,
+    /// The tasks of this topic. Only with `failed`.
+    topic: Option<String>,
+    /// From 1 to 100; 50 by default. A page can have fewer entries, although there are more:
+    /// `next` tells.
+    limit: Option<usize>,
+    /// The `next` of the page before, with the same filters and `order`.
+    after: Option<String>,
+    /// `desc` for the newest first, which is the default, or `asc`.
+    #[serde(default)]
+    #[param(value_type = Option<String>, example = "asc")]
+    order: Direction,
+}
+
+/// An external task in a list.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExternalTaskItem {
+    id: Uuid,
+    topic: String,
+    /// The worker that has the task or had it last.
+    worker_id: Option<String>,
+    /// Until then, nobody else gets the task. After a failure, this is the end of its pause.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    lock_expires_at: Option<Timestamp>,
+    process_instance_id: Uuid,
+    definition: Definition,
+    element_id: String,
+    business_key: Option<String>,
+    priority: i32,
+    /// `null` until the task has failed. With 0, no worker gets it until its retries are set.
+    retries: Option<i32>,
+    /// Of the last failure.
+    error_message: Option<String>,
+    /// Fields of this object whose expression in the model gave no value: `priority`.
+    not_set: Vec<String>,
+    #[schema(value_type = String, format = DateTime)]
+    created_at: Timestamp,
+}
+
+impl From<ListedExternalTask> for ExternalTaskItem {
+    fn from(row: ListedExternalTask) -> Self {
+        let definition = DefinitionRef {
+            id: row.definition,
+            key: row.definition_key,
+            version: row.definition_version,
+        };
+        Self {
+            id: row.id,
+            topic: row.topic,
+            worker_id: row.worker,
+            lock_expires_at: row.lock_expires_at,
+            process_instance_id: row.instance,
+            definition: definition.into(),
+            element_id: row.element,
+            business_key: row.business_key,
+            priority: row.priority,
+            retries: row.retries,
+            error_message: row.error_message,
+            not_set: row.not_set.iter().map(|name| camel_case(name)).collect(),
+            created_at: row.created_at,
+        }
+    }
+}
+
+/// A part of the list of external tasks.
+#[derive(Serialize, ToSchema)]
+struct ExternalTaskPage {
+    items: Vec<ExternalTaskItem>,
+    /// If there can be more: the value for `after`. The last page has none.
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+/// Lists the external tasks that wait, are locked or have failed, in the order in which
+/// they were created.
+///
+/// It locks nothing: workers get their tasks with `fetch-and-lock`.
+#[utoipa::path(
+    get, path = "/api/v1/external-tasks", operation_id = "listExternalTasks", tag = "external tasks",
+    params(WantedExternalTasks),
+    responses(
+        (status = 200, description = "A page", body = ExternalTaskPage),
+        (status = 400, description = "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together", body = Details, content_type = "application/problem+json"),
+        (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
+    )
+)]
+pub async fn list(
+    State(api): State<Api>,
+    Extension(client): Extension<Client>,
+    Parameters(wanted): Parameters<WantedExternalTasks>,
+) -> Answer {
+    let instance = wanted.process_instance_id.map(|id| id.to_string());
+    let filters = [
+        ("failed", yes(wanted.failed)),
+        ("processInstanceId", instance.as_deref()),
+        ("topic", wanted.topic.as_deref()),
+    ];
+    check_filters(
+        &filters,
+        &[
+            &["failed"],
+            &["failed", "processInstanceId"],
+            &["failed", "topic"],
+            &["processInstanceId"],
+        ],
+    )?;
+    let max_len = api
+        .services()
+        .deployment_options()
+        .expressions
+        .max_identifier_len;
+    check_text("topic", wanted.topic.as_deref(), max_len)?;
+    let after = wanted.after.as_deref();
+    let list = "external-tasks";
+    let paging = Paging::new(list, &filters, wanted.order, wanted.limit, after)?;
+    let filter = match (wanted.failed, wanted.process_instance_id, wanted.topic) {
+        (None, None, _) => ExternalTaskFilter::All,
+        (None, Some(id), _) => ExternalTaskFilter::Instance(id),
+        (Some(_), Some(id), _) => ExternalTaskFilter::FailedOfInstance(id),
+        (Some(_), None, Some(topic)) => ExternalTaskFilter::FailedOfTopic(topic),
+        (Some(_), None, None) => ExternalTaskFilter::Failed,
+    };
+    let (turn, room) = api.turn_for_list(client).await?;
+    let page = api
+        .services()
+        .external_tasks(api.caller(), filter, paging.range, (turn, room));
+    let (page, (turn, room)) = page.await?;
+    drop(turn);
+    let (items, next) = paging.answer(page);
+    api.answer(StatusCode::OK, &ExternalTaskPage { items, next }, room)
+}
+
+/// How often a task can be tried from now on.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRetries {
+    /// With 0, no worker gets the task until this is set again.
+    #[schema(minimum = 0, maximum = 10_000)]
+    retries: i32,
+}
+
+/// Sets how often a task can be tried from now on.
+///
+/// This gives a task that has failed back to the workers. It needs no worker ID. A lock or a
+/// pause that has not expired goes on; `unlock` ends it. The last error stays until the next
+/// one.
+#[utoipa::path(
+    put, path = "/api/v1/external-tasks/{id}/retries", operation_id = "setExternalTaskRetries", tag = "external tasks",
+    params(("id" = Uuid, Path)),
+    request_body = TaskRetries,
+    responses(
+        (status = 200, description = "The task has these retries", body = ChangedTask),
+        (status = 404, description = "`no-such-task`: it never existed, or it is done", body = Details, content_type = "application/problem+json"),
+        (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
+    )
+)]
+pub async fn set_retries(
+    State(api): State<Api>,
+    Extension(client): Extension<Client>,
+    Id(id): Id,
+    request: Request,
+) -> Answer {
+    let parse = |text: &str, _: &mut _| {
+        let TaskRetries { retries } = from_json(text)?;
+        if !(0..=MAX_TASK_RETRIES).contains(&retries) {
+            return Err(Problem::malformed(format!(
+                "'retries' must be from 0 to {MAX_TASK_RETRIES}."
+            )));
+        }
+        Ok(LockChange::SetRetries(retries))
+    };
+    let bodies = api.bodies.up_to(MAX_SMALL_BODY);
+    change(&api, &bodies, client, id, request, parse).await
 }
 
 async fn change(

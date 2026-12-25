@@ -6,8 +6,8 @@ use agata_engine::core::Start;
 use agata_engine::model::identifier::IdentifierError;
 use agata_engine::runtime::DeploymentOptions;
 use agata_engine::services::{
-    InstanceView, JobState, NewInstance, READ_MEMORY, VariableQuery, WaitingElement, WaitsFor,
-    Which,
+    DefinitionRef, InstanceFilter, InstanceView, JobState, ListedInstance, NewInstance,
+    READ_MEMORY, States, VariableQuery, WaitingElement, WaitsFor, Which,
 };
 use axum::Extension;
 use axum::extract::{Request, State};
@@ -18,6 +18,7 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::lists::{Direction, Paging, Yes, check_filters, check_text, yes};
 use super::types::{Definition, NewVariableSchema, NumbersAs, Reader, VariableSchema, state};
 use super::{Answer, Api, Id, Parameters, changed};
 use crate::http::body::{Parsed, from_json};
@@ -233,7 +234,7 @@ struct Instance {
 /// The job that goes on behind an async boundary.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct Job {
+pub struct Job {
     /// The attempts that are left. With 0, nobody runs the job until its retries are set.
     retries: i32,
     /// When it runs, or has run, at the earliest. `null` if it runs right now or has no
@@ -246,7 +247,7 @@ struct Job {
 
 /// The error of a job. It has no values of variables.
 #[derive(Serialize, ToSchema)]
-struct JobError {
+pub struct JobError {
     /// `execution-failed`, `instance-too-large`, `instance-too-slow`, `node-cannot-run`,
     /// `lease-lost` or `internal-error`. With `busy` or `database`, no attempt has failed,
     /// but the job could not run several times in a row. There can be more in later
@@ -362,6 +363,187 @@ pub async fn read(
     let room = api.room(client, READ_MEMORY).await?;
     let (instance, room) = api.services().instance(api.caller(), id, room).await?;
     api.answer(StatusCode::OK, &Instance::from(instance), room)
+}
+
+/// The states of an instance that a list can be filtered by.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WantedState {
+    Active,
+    Completed,
+    Terminated,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[into_params(parameter_in = Query, rename_all = "camelCase")]
+pub struct WantedInstances {
+    /// `active`, `completed` or `terminated`. Alone, or with one of the next three.
+    #[param(value_type = Option<String>, example = "active")]
+    state: Option<WantedState>,
+    /// All versions of a process: its ID in the model.
+    definition_key: Option<String>,
+    /// One version of a process.
+    definition_id: Option<Uuid>,
+    /// Exactly this one.
+    business_key: Option<String>,
+    /// Only `true`: those with a job or an external task that has no retries left. Not with
+    /// other filters.
+    #[param(value_type = Option<bool>)]
+    failed: Option<Yes>,
+    /// Only `true`: those that can never go on, because only joins wait that nothing can
+    /// reach. Not with other filters.
+    #[param(value_type = Option<bool>)]
+    stuck: Option<Yes>,
+    /// From 1 to 100; 50 by default. A page can have fewer entries, although there are more:
+    /// `next` tells.
+    limit: Option<usize>,
+    /// The `next` of the page before, with the same filters and `order`.
+    after: Option<String>,
+    /// `desc` for the newest first, which is the default, or `asc`.
+    #[serde(default)]
+    #[param(value_type = Option<String>, example = "asc")]
+    order: Direction,
+}
+
+/// A process instance in a list. What it waits for is in the instance itself.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct InstanceItem {
+    id: Uuid,
+    definition: Definition,
+    business_key: Option<String>,
+    /// `active`, `completed` or `terminated`. There can be more in later versions.
+    state: String,
+    #[schema(value_type = String, format = DateTime)]
+    started_at: Timestamp,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    ended_at: Option<Timestamp>,
+    /// Whether it can never go on, because only joins wait that nothing can reach.
+    stuck: bool,
+}
+
+impl From<ListedInstance> for InstanceItem {
+    fn from(row: ListedInstance) -> Self {
+        let definition = DefinitionRef {
+            id: row.definition,
+            key: row.definition_key,
+            version: row.definition_version,
+        };
+        Self {
+            id: row.id,
+            definition: definition.into(),
+            business_key: row.business_key,
+            state: row.state,
+            started_at: row.started_at,
+            ended_at: row.ended_at,
+            stuck: row.stuck,
+        }
+    }
+}
+
+/// A part of the list of process instances.
+#[derive(Serialize, ToSchema)]
+struct InstancePage {
+    items: Vec<InstanceItem>,
+    /// If there can be more: the value for `after`. The last page has none.
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+/// Lists process instances, also those that have ended, in the order in which they were
+/// created.
+///
+/// `state` can be combined with `definitionKey`, `definitionId` or `businessKey`. No other
+/// filters go together.
+#[utoipa::path(
+    get, path = "/api/v1/process-instances", operation_id = "listProcessInstances", tag = "process instances",
+    params(WantedInstances),
+    responses(
+        (status = 200, description = "A page", body = InstancePage),
+        (status = 400, description = "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, so begin again. `filters-not-supported`: these filters do not go together", body = Details, content_type = "application/problem+json"),
+        (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
+    )
+)]
+pub async fn list(
+    State(api): State<Api>,
+    Extension(client): Extension<Client>,
+    Parameters(wanted): Parameters<WantedInstances>,
+) -> Answer {
+    let definition_id = wanted.definition_id.map(|id| id.to_string());
+    let filters = [
+        ("definitionKey", wanted.definition_key.as_deref()),
+        ("definitionId", definition_id.as_deref()),
+        ("businessKey", wanted.business_key.as_deref()),
+        (
+            "state",
+            wanted.state.map(|state| match state {
+                WantedState::Active => "active",
+                WantedState::Completed => "completed",
+                WantedState::Terminated => "terminated",
+            }),
+        ),
+        ("failed", yes(wanted.failed)),
+        ("stuck", yes(wanted.stuck)),
+    ];
+    check_filters(
+        &filters,
+        &[
+            &["state"],
+            &["definitionKey"],
+            &["definitionKey", "state"],
+            &["definitionId"],
+            &["definitionId", "state"],
+            &["businessKey"],
+            &["businessKey", "state"],
+            &["failed"],
+            &["stuck"],
+        ],
+    )?;
+    let max_len = MaxLen::new(api.services().deployment_options());
+    let WantedInstances {
+        definition_key,
+        business_key,
+        ..
+    } = &wanted;
+    check_text(
+        "definitionKey",
+        definition_key.as_deref(),
+        max_len.definition_key,
+    )?;
+    check_text("businessKey", business_key.as_deref(), max_len.business_key)?;
+    let after = wanted.after.as_deref();
+    let list = "process-instances";
+    let paging = Paging::new(list, &filters, wanted.order, wanted.limit, after)?;
+    let states = match wanted.state {
+        None => States::All,
+        Some(WantedState::Active) => States::Active,
+        Some(WantedState::Completed) => States::Completed,
+        Some(WantedState::Terminated) => States::Terminated,
+    };
+    // At most one of these is there.
+    let filter = if wanted.failed.is_some() {
+        InstanceFilter::Failed
+    } else if wanted.stuck.is_some() {
+        InstanceFilter::Stuck
+    } else if let Some(key) = wanted.definition_key {
+        InstanceFilter::Key(key, states)
+    } else if let Some(id) = wanted.definition_id {
+        InstanceFilter::Definition(id, states)
+    } else if let Some(key) = wanted.business_key {
+        InstanceFilter::BusinessKey(key, states)
+    } else {
+        InstanceFilter::State(states)
+    };
+    let (turn, room) = api.turn_for_list(client).await?;
+    let page = api
+        .services()
+        .instances(api.caller(), filter, paging.range, (turn, room));
+    let (page, (turn, room)) = page.await?;
+    drop(turn);
+    let (items, next) = paging.answer(page);
+    api.answer(StatusCode::OK, &InstancePage { items, next }, room)
 }
 
 #[derive(Deserialize, IntoParams)]
