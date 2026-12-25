@@ -10,10 +10,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
 use std::str::FromStr;
 use std::task::Poll;
+use std::time::Duration;
 
-use agata_store_pg::StoreConfig;
+use agata_store_pg::external_task::limit_statements;
+use agata_store_pg::{Pool, StoreConfig, begin};
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -228,4 +230,72 @@ pub async fn schema_exists(connection: &mut PgConnection, schema: &str) -> bool 
         .fetch_one(connection)
         .await
         .expect("a look at the schemas")
+}
+
+/// A statement with the types of its parameters, and with values for them.
+pub struct Prepared<'a> {
+    pub types: &'a str,
+    pub statement: &'a str,
+    pub values: String,
+}
+
+/// The plan of each statement, and how many buffers it reads, on a connection that has
+/// made its plans before `grow` has filled the tables. Nothing tells the server to make
+/// new ones.
+pub async fn with_old_plans(
+    pool: &Pool,
+    statements: &[Prepared<'_>],
+    grow: &str,
+) -> Vec<(String, f64)> {
+    let mut connection = pool.acquire().await.expect("a connection");
+    let mut sql = async |statement: String| -> Vec<String> {
+        // As the engine does before its statements.
+        let mut transaction = begin(&mut connection).await.expect("a transaction");
+        limit_statements(&mut transaction, Duration::from_secs(60))
+            .await
+            .expect("limited");
+        let rows = sqlx::raw_sql(AssertSqlSafe(statement))
+            .fetch_all(&mut *transaction)
+            .await
+            .expect("SQL");
+        transaction.rollback().await.expect("rolled back");
+        let lines = rows.iter().filter_map(|row| row.try_get(0).ok());
+        lines.collect()
+    };
+    for (n, prepared) in statements.iter().enumerate() {
+        let Prepared {
+            types,
+            statement,
+            values,
+        } = prepared;
+        sql(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE s{n} ({types}) AS {statement}; EXPLAIN EXECUTE s{n} ({values})"
+        ))
+        .await;
+    }
+    pool.execute(AssertSqlSafe(grow.to_owned()))
+        .await
+        .expect("more rows");
+    let mut found = Vec::new();
+    for (n, prepared) in statements.iter().enumerate() {
+        let plan = sql(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) EXECUTE s{n} ({})",
+            prepared.values
+        ))
+        .await;
+        // The first line is about the whole statement.
+        let all = plan.iter().find(|line| line.contains("Buffers: shared"));
+        let words = all.expect("a number of buffers").split([' ', ',']);
+        let buffers = words
+            .filter_map(|word| {
+                let hit = word.strip_prefix("hit=");
+                hit.or_else(|| word.strip_prefix("read="))
+            })
+            .map(|number| number.parse::<f64>().expect("a number"))
+            .sum();
+        found.push((plan.join("\n"), buffers));
+    }
+    found
 }

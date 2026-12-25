@@ -4,7 +4,8 @@
 //! and runs each one as a command ([`Commands::run_job`]). The command deletes the job
 //! in its own transaction. If it does not succeed, a second transaction ends the lease:
 //! the job loses an attempt and pauses, or goes back without losing one if it was not to
-//! blame ([`Verdict`]).
+//! blame ([`Verdict`]). If that happens often in a row, it pauses longer each time and
+//! keeps the reason.
 //!
 //! If a node dies, its leases expire. Whoever finds an expired one counts it, and from
 //! then on the job is a suspect: it may be the reason. A suspect runs alone. So a job
@@ -13,13 +14,15 @@
 //!
 //! No job holds a connection while it waits for anything but the database.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agata_store_pg::external_task::limit_statements;
-use agata_store_pg::job::{self as rows, Acquired, Cursor, Failure, Found, Reclaimed, Terms};
+use agata_store_pg::job::{
+    self as rows, Acquired, Cursor, Failure, Found, Reclaimed, Taken, Terms,
+};
 use agata_store_pg::{Pool, StoreError, begin, is_away, sqlstate, tested};
 use sqlx::PgConnection;
 use tokio::sync::{Semaphore, watch};
@@ -41,15 +44,31 @@ const KINDS: &[&str] = &[agata_store_pg::instance::ASYNC_JOB];
 /// How long the database can take to lease jobs, or to end one lease.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// The pause of a job whose instance was busy.
+/// The pause of a job whose instance was busy, at first. So long, the node also takes no
+/// other jobs of this instance.
 const BUSY: (Duration, Duration) = (Duration::from_millis(50), Duration::from_millis(250));
 
-/// The pause of a job, and before the next try to end its lease, if the database was the
-/// problem.
+/// The pause of a job if the database was the problem, at first, and the one before the
+/// next try to end its lease.
 const NO_DATABASE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(3));
 
-/// The pause between two looks that have found only jobs that cannot run now.
-const LOOK_ON: Duration = Duration::from_millis(20);
+/// The pause between two looks that have found only jobs that cannot run now: the first
+/// one, and the longest. It doubles each time.
+const LOOK_ON: (Duration, Duration) = (Duration::from_millis(20), Duration::from_millis(250));
+
+/// The longest lease. After that, another node would find a job that a dead one had.
+const MAX_LEASE: Duration = Duration::from_secs(60 * 60);
+
+/// The longest time between two polls. It only keeps the clock from overflowing.
+const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many leases that it has not heard of a node remembers.
+const MAX_UNHEARD: usize = 100;
+
+/// How long the end of a lease waits for the row of a job after its instance was too
+/// slow. The server does not notice at once that nobody waits for the instance any more,
+/// and keeps both locked until its statement has ended.
+const LOCKED: Duration = Duration::from_secs(1);
 
 /// The longest text of an error that a job keeps, in bytes.
 const MAX_MESSAGE: usize = 1024;
@@ -67,9 +86,9 @@ pub struct JobOptions {
     /// for others.
     pub max_running: Option<u32>,
     /// After this time without a sign, a node counts as dead, and another one can have
-    /// its jobs; 60 s by default. A shorter one than
-    /// [`CommandOptions::max_wait`](super::CommandOptions) makes nodes lose jobs that
-    /// they still wait for.
+    /// its jobs; 60 s by default and at most an hour. It must be longer than
+    /// [`CommandOptions::max_wait`](super::CommandOptions): otherwise nodes would lose
+    /// jobs that they still wait for.
     pub lease: Duration,
 }
 
@@ -83,12 +102,22 @@ impl Default for JobOptions {
 }
 
 impl JobOptions {
-    fn max_running(&self, slots: u32) -> Result<u32, CommandOptionsError> {
-        match self.max_running {
-            None => Ok((slots * 2 / 3).max(1)),
-            Some(jobs) if jobs > slots => Err(CommandOptionsError::Jobs { jobs, slots }),
-            Some(jobs) => Ok(jobs),
+    /// How many jobs run at once, if the options fit to so many database slots and to
+    /// the time that a command waits.
+    fn check(&self, slots: u32, max_wait: Duration) -> Result<u32, CommandOptionsError> {
+        let max_running = match self.max_running {
+            None => slots.saturating_mul(2).div_euclid(3).max(1),
+            Some(jobs) if jobs > slots => return Err(CommandOptionsError::Jobs { jobs, slots }),
+            Some(jobs) => jobs,
+        };
+        // A node that runs no jobs has no leases.
+        if max_running > 0 && (self.lease <= max_wait || self.lease > MAX_LEASE) {
+            return Err(CommandOptionsError::Lease {
+                least: max_wait,
+                most: MAX_LEASE,
+            });
         }
+        Ok(max_running)
     }
 }
 
@@ -117,7 +146,7 @@ impl Executor {
         poll: Duration,
         options: &JobOptions,
     ) -> Result<Self, CommandOptionsError> {
-        let max_running = options.max_running(commands.database_slots())?;
+        let max_running = options.check(commands.database_slots(), commands.max_wait())?;
         let (stop, stopped) = watch::channel(false);
         let runner = Arc::new(Runner {
             commands: commands.clone(),
@@ -128,13 +157,15 @@ impl Executor {
             runner,
             places,
             node,
-            poll: poll.max(Duration::from_millis(1)),
+            poll: poll.clamp(Duration::from_millis(1), MAX_POLL),
             lease: options.lease,
             max_running: max_running as usize,
             running: Running::default(),
             cursor: Cursor::default(),
             suspects: Suspects::None,
             owes_poll: true,
+            unheard: Vec::new(),
+            look_on: LOOK_ON.0,
             is_failing: false,
         };
         let task = tokio::spawn(async move {
@@ -158,12 +189,18 @@ impl Executor {
     }
 }
 
-/// The jobs that run, with their instances.
+/// The jobs that run.
 #[derive(Default)]
 struct Running {
-    tasks: JoinSet<()>,
-    instances: HashMap<Id, Uuid>,
+    tasks: JoinSet<After>,
+    /// Their instances and definitions.
+    of: HashMap<Id, (Uuid, Option<Uuid>)>,
+    /// Instances that were busy, and until when the node takes no jobs of them.
+    busy: HashMap<Uuid, Instant>,
 }
+
+/// How long the node leaves the instance of a job alone after it.
+type After = Option<Duration>;
 
 impl Running {
     /// Waits until one has ended. Never ends if there is none.
@@ -178,10 +215,29 @@ impl Running {
         }
     }
 
-    fn ended(&mut self, ended: Result<(Id, ()), tokio::task::JoinError>) {
+    fn ended(&mut self, ended: Result<(Id, After), tokio::task::JoinError>) {
         // Of a task that has panicked, the lease expires.
-        let id = ended.map_or_else(|error| error.id(), |(id, ())| id);
-        self.instances.remove(&id);
+        let (id, after) = ended.unwrap_or_else(|error| (error.id(), None));
+        if let (Some((instance, _)), Some(pause)) = (self.of.remove(&id), after) {
+            self.busy.insert(instance, Instant::now() + pause);
+        }
+    }
+
+    /// The instances of which the node takes no jobs now.
+    fn instances(&mut self) -> Vec<Uuid> {
+        let now = Instant::now();
+        self.busy.retain(|_, until| *until > now);
+        let running = self.of.values().map(|(instance, _)| instance);
+        running.chain(self.busy.keys()).copied().collect()
+    }
+
+    /// How many jobs of each definition run.
+    fn definitions(&self) -> Vec<(Uuid, i64)> {
+        let mut jobs = BTreeMap::new();
+        for definition in self.of.values().filter_map(|(_, definition)| *definition) {
+            *jobs.entry(definition).or_default() += 1;
+        }
+        jobs.into_iter().collect()
     }
 }
 
@@ -209,6 +265,11 @@ struct Looking {
     suspects: Suspects,
     /// It is time to look for leases that have expired.
     owes_poll: bool,
+    /// The tokens of looks that have failed, and until when their leases can last. If
+    /// only the answer was lost, nobody runs the jobs, so the next looks end the leases.
+    unheard: Vec<(String, Instant)>,
+    /// The pause if the next look finds only jobs that cannot run.
+    look_on: Duration,
     /// The last look has failed, and the log has said so.
     is_failing: bool,
 }
@@ -232,8 +293,15 @@ impl Looking {
         loop {
             tokio::select! {
                 () = self.runner.commands.closed() => return,
-                () = self.wakes.next_jobs() => self.wakes.looked_for_jobs(true),
+                () = self.wakes.next_jobs() => self.pass_on(),
             }
+        }
+    }
+
+    /// The others hear of the jobs that this node has created and does not look for now.
+    fn pass_on(&self) {
+        if self.wakes.take_own_jobs() {
+            self.wakes.tell_of_jobs();
         }
     }
 
@@ -266,19 +334,30 @@ impl Looking {
             if !has_room {
                 // Whoever ends makes room, and then it looks again.
                 next_look = next_poll;
-                self.wakes.looked_for_jobs(true);
+                self.pass_on();
                 continue;
             }
+            // Before the look: it may not see jobs that come later.
+            let has_created = self.wakes.take_own_jobs();
             next_look = match self.look().await {
                 Ok(look) => {
                     self.is_failing = false;
-                    self.owes_poll = false;
-                    self.begin(look)
-                        .map_or(next_poll, |pause| Instant::now() + pause)
+                    self.owes_poll = look.reclaimed.len() >= rows::RECLAIMED_AT_ONCE;
+                    let pause = self.begin(look, has_created);
+                    let next = pause.map_or(next_poll, |pause| Instant::now() + pause);
+                    if self.owes_poll {
+                        Instant::now()
+                    } else {
+                        // Then there can be other jobs of an instance that was busy.
+                        self.running.busy.values().copied().fold(next, Instant::min)
+                    }
                 }
                 Err(error) => {
                     self.failed(&error);
-                    self.wakes.looked_for_jobs(true);
+                    if has_created {
+                        self.wakes.tell_of_jobs();
+                        self.wakes.owe_own_jobs();
+                    }
                     next_poll
                 }
             };
@@ -289,13 +368,21 @@ impl Looking {
     }
 
     /// Leases what this node can run now.
-    async fn look(&self) -> Result<Look, StoreError> {
-        let _place = self.places.acquire().await;
+    async fn look(&mut self) -> Result<Look, StoreError> {
+        let places = self.places.clone();
+        let _place = places.acquire().await;
         let token = format!("{}/{}", self.node, new_id().simple());
         let lease_ms = i64::try_from(self.lease.as_millis()).unwrap_or(i64::MAX);
         let limit = self.max_running - self.running.tasks.len();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let busy: Vec<_> = self.running.instances.values().copied().collect();
+        let instances = self.running.instances();
+        let definitions = self.running.definitions();
+        self.unheard.retain(|(_, until)| *until > Instant::now());
+        let unheard: Vec<_> = self
+            .unheard
+            .iter()
+            .map(|(token, _)| token.clone())
+            .collect();
         let (cursor, owes_poll) = (self.cursor, self.owes_poll);
         let is_suspect = self.suspects == Suspects::Waiting;
         let of_lease = token.clone();
@@ -307,6 +394,9 @@ impl Looking {
                     kinds: KINDS,
                     format: STORED_FORMAT,
                 };
+                if !unheard.is_empty() {
+                    rows::release(connection, &unheard).await?;
+                }
                 let reclaimed = if owes_poll {
                     rows::reclaim(connection, KINDS, STORED_FORMAT, LEASE_LOST).await?
                 } else {
@@ -315,12 +405,25 @@ impl Looking {
                 let leased = if is_suspect {
                     Leased::Suspect(rows::acquire_suspect(connection, terms).await?)
                 } else {
-                    Leased::Jobs(rows::acquire(connection, terms, limit, &busy, cursor).await?)
+                    let taken = Taken {
+                        instances: &instances,
+                        definitions: &definitions,
+                    };
+                    Leased::Jobs(rows::acquire(connection, terms, limit, taken, cursor).await?)
                 };
                 Ok((reclaimed, leased))
             })
         });
-        let (reclaimed, leased) = transaction(self.runner.commands.pool(), work).await?;
+        let done = transaction(self.runner.commands.pool(), work).await;
+        let (reclaimed, leased) = done.inspect_err(|_| {
+            // The server may have done it, or may still do it. The token stays for as
+            // long as the leases can last.
+            if self.unheard.len() >= MAX_UNHEARD {
+                self.unheard.remove(0);
+            }
+            let until = Instant::now() + self.lease;
+            self.unheard.push((token.clone(), until));
+        })?;
         Ok(Look {
             token,
             reclaimed,
@@ -328,23 +431,35 @@ impl Looking {
         })
     }
 
-    /// Runs what a look has brought. Returns when the next one is due, if that is not
-    /// when the node looks anyway.
-    fn begin(&mut self, look: Look) -> Option<Duration> {
-        for Reclaimed { id, stopped } in look.reclaimed {
+    /// Runs what a look has brought. `has_created`: the node has created jobs before.
+    /// Returns when the next look is due, if that is not when the node looks anyway.
+    fn begin(&mut self, look: Look, has_created: bool) -> Option<Duration> {
+        for Reclaimed {
+            id,
+            definition,
+            stopped,
+        } in look.reclaimed
+        {
+            let problem = (definition, rows::LEASE_LOST, stopped);
+            if !self.runner.logged.is_new(problem) {
+                continue;
+            }
+            let definition = definition.map(tracing::field::display);
             if stopped {
-                tracing::error!(job = %id, "a job is stopped, because the nodes that have run it are gone or were too slow");
+                tracing::error!(job = %id, definition, "a job is stopped, because the nodes that have run it are gone or were too slow");
             } else {
-                tracing::warn!(job = %id, "the node that has run a job is gone or was too slow, so the job runs again, without others next to it");
+                tracing::warn!(job = %id, definition, "the node that has run a job is gone or was too slow, so the job runs again, without others next to it");
             }
         }
         let found = match look.leased {
             Leased::Suspect(job) => {
-                self.wakes.looked_for_jobs(true);
+                if has_created {
+                    self.wakes.tell_of_jobs();
+                }
                 self.suspects = Suspects::None;
                 let Some(job) = job else {
                     // Another node has it.
-                    return Some(LOOK_ON);
+                    return Some(self.look_later());
                 };
                 self.suspects = Suspects::Runs;
                 self.spawn(job, look.token);
@@ -357,13 +472,22 @@ impl Looking {
         for job in found.jobs {
             self.spawn(job, look.token.clone());
         }
-        self.wakes.looked_for_jobs(found.is_more);
+        if has_created && found.is_more {
+            self.wakes.tell_of_jobs();
+        }
+        if !is_empty {
+            self.look_on = LOOK_ON.0;
+        }
         if found.suspects {
             self.suspects = Suspects::Waiting;
             return self.running.tasks.is_empty().then_some(Duration::ZERO);
         }
         if found.is_more && self.running.tasks.len() < self.max_running {
-            return Some(if is_empty { LOOK_ON } else { Duration::ZERO });
+            return Some(if is_empty {
+                self.look_later()
+            } else {
+                Duration::ZERO
+            });
         }
         let next = found.next_ms.and_then(|ms| u64::try_from(ms).ok());
         // Rounded up, so that the job is due then.
@@ -371,11 +495,18 @@ impl Looking {
             .filter(|next| *next < self.poll)
     }
 
+    /// The pause after a look that has found nothing to run, longer each time.
+    fn look_later(&mut self) -> Duration {
+        let pause = self.look_on;
+        self.look_on = (pause * 2).min(LOOK_ON.1);
+        pause
+    }
+
     fn spawn(&mut self, job: Acquired, token: String) {
-        let instance = job.instance;
+        let of = (job.instance, job.definition);
         let run = self.runner.clone().run(job, token, self.lease);
         let task = self.running.tasks.spawn(run);
-        self.running.instances.insert(task.id(), instance);
+        self.running.of.insert(task.id(), of);
     }
 
     fn failed(&mut self, error: &StoreError) {
@@ -443,18 +574,62 @@ type Problem = (Option<Uuid>, &'static str, bool);
 enum Verdict {
     /// The attempt was one.
     Failed,
-    /// The job was not to blame. It comes back after a pause between these two.
-    NotNow(Duration, Duration),
+    /// The job was not to blame. It comes back after a pause.
+    NotNow(Reason),
+    /// The node shuts down, so others can have the job at once.
+    GiveBack,
     /// Another node may be able to run it.
     NotHere,
     /// It is not the job of this node any more.
     Gone,
 }
 
+/// Why a job could not run that was not to blame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    /// It has waited in vain for its instance, a place or room in the memory.
+    Busy,
+    Database,
+}
+
+impl Reason {
+    /// The first pause.
+    fn pause(self) -> Duration {
+        let (least, most) = match self {
+            Self::Busy => BUSY,
+            Self::Database => NO_DATABASE,
+        };
+        random_between(least, most)
+    }
+
+    /// What the job keeps if it was put back often.
+    fn failure(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Busy => (
+                "busy",
+                "The process instance or the server was busy, several times in a row. The job is tried again.",
+            ),
+            Self::Database => (
+                "database",
+                "The database was gone or did not answer in time, several times in a row. The job is tried again.",
+            ),
+        }
+    }
+}
+
+/// What the end of a lease has left.
+enum Ended {
+    /// So many attempts.
+    Attempts(i32),
+    /// The job was put back so many times in a row.
+    PutBack(i32),
+    GivenBack,
+}
+
 impl Verdict {
     fn of(error: &CommandError) -> Self {
-        let busy = Self::NotNow(BUSY.0, BUSY.1);
-        let no_database = Self::NotNow(NO_DATABASE.0, NO_DATABASE.1);
+        let busy = Self::NotNow(Reason::Busy);
+        let no_database = Self::NotNow(Reason::Database);
         if let Some(error) = error.database() {
             // `40`: another transaction was in the way.
             let is_conflict = sqlstate(error).is_some_and(|code| code.starts_with("40"));
@@ -469,9 +644,8 @@ impl Verdict {
         }
         match error {
             CommandError::LeaseLost(_) => Self::Gone,
-            CommandError::Busy
-            | CommandError::ShuttingDown
-            | CommandError::Definition(LoadError::Busy) => busy,
+            CommandError::ShuttingDown => Self::GiveBack,
+            CommandError::Busy | CommandError::Definition(LoadError::Busy) => busy,
             // If it is stored, there is no job any more.
             CommandError::Timeout
             | CommandError::UnknownResult
@@ -494,6 +668,10 @@ fn failure(error: &CommandError) -> (&'static str, String) {
     let (code, mut text) = match error {
         CommandError::Execution(error) => ("execution-failed", error.to_string()),
         CommandError::TooLarge { .. } => ("instance-too-large", error.to_string()),
+        CommandError::SlowInstance => (
+            "instance-too-slow",
+            "Loading the process instance has taken too long.".into(),
+        ),
         CommandError::NotCompiled(_)
         | CommandError::TooLargeForNode { .. }
         | CommandError::Definition(_) => (
@@ -513,27 +691,45 @@ fn failure(error: &CommandError) -> (&'static str, String) {
     (code, text)
 }
 
+/// Whether the statement has ended because somebody else has locked the row.
+fn is_locked(error: &StoreError) -> bool {
+    match error {
+        StoreError::Db(error) => sqlstate(error).as_deref() == Some("55P03"),
+        _ => false,
+    }
+}
+
 impl Runner {
-    async fn run(self: Arc<Self>, job: Acquired, token: String, lease: Duration) {
+    async fn run(self: Arc<Self>, job: Acquired, token: String, lease: Duration) -> After {
         let deadline = Instant::now() + lease;
         let Err(error) = self.commands.run_job(job.id, token.clone()).await else {
-            return;
+            return None;
         };
-        let verdict = Verdict::of(&error);
+        let mut verdict = Verdict::of(&error);
         tracing::debug!(job = %job.id, %error, ?verdict, "a job has not succeeded");
         if verdict == Verdict::Gone {
-            return;
+            return None;
         }
-        let (code, text) = failure(&error);
+        let is_slow = matches!(error, CommandError::SlowInstance);
         // Without the database, it tries again as long as nobody else can have the job.
         loop {
-            match self.end_lease(&job, &token, verdict, code, &text).await {
-                Ok(Some(left)) => return self.log(&job, verdict, code, &error, left),
-                Ok(None) => return,
-                Err(error) => {
-                    tracing::debug!(job = %job.id, %error, "a job was not given back");
+            match self.end_lease(&job, &token, verdict, &error).await {
+                Ok(ended) => {
+                    if let Some(ended) = ended {
+                        self.log(&job, verdict, &error, &ended);
+                    }
+                    let is_busy = verdict == Verdict::NotNow(Reason::Busy);
+                    return is_busy.then(|| Reason::Busy.pause());
+                }
+                Err(problem) => {
+                    if is_slow && !is_locked(&problem) {
+                        // The database does not answer this either, so it was not the
+                        // instance.
+                        verdict = Verdict::NotNow(Reason::Database);
+                    }
+                    tracing::debug!(job = %job.id, error = %problem, "a job was not given back");
                     if self.commands.is_closed() || Instant::now() >= deadline {
-                        return;
+                        return None;
                     }
                 }
             }
@@ -541,74 +737,89 @@ impl Runner {
         }
     }
 
-    /// Returns how many attempts are left, or `None` if the lease is lost or the job is
-    /// gone.
+    /// Returns `None` if the lease is lost or the job is gone.
     async fn end_lease(
         &self,
         job: &Acquired,
         token: &str,
         verdict: Verdict,
-        code: &'static str,
-        text: &str,
-    ) -> Result<Option<i32>, StoreError> {
-        let (id, retries) = (job.id, job.retries);
-        let (token, text) = (token.to_owned(), text.to_owned());
+        error: &CommandError,
+    ) -> Result<Option<Ended>, StoreError> {
+        let (id, token) = (job.id, token.to_owned());
         let millis = |pause: Duration| i64::try_from(pause.as_millis()).unwrap_or(i64::MAX);
-        let pause = match verdict {
-            Verdict::NotNow(least, most) => millis(random_between(least, most)),
+        let ((code, text), pause) = match verdict {
+            Verdict::NotNow(reason) => {
+                let (code, text) = reason.failure();
+                ((code, text.to_owned()), reason.pause())
+            }
             _ => {
                 let cycle = job
                     .retry_policy
                     .as_deref()
                     .and_then(|text| text.parse().ok());
                 let cycle: RetryCycle = cycle.unwrap_or_default();
-                millis(cycle.pause(u32::try_from(retries - 1).unwrap_or(0)))
+                let left = u32::try_from(job.retries - 1).unwrap_or(0);
+                (failure(error), cycle.pause(left))
             }
         };
-        let work: Work<Option<i32>> = Box::new(move |connection| {
+        let pause = millis(pause);
+        let is_slow = matches!(error, CommandError::SlowInstance);
+        let work: Work<Option<Ended>> = Box::new(move |connection| {
             Box::pin(async move {
+                if is_slow {
+                    rows::limit_locks(connection, LOCKED).await?;
+                }
                 let failure = Failure {
                     code,
                     message: &text,
                 };
-                match verdict {
-                    Verdict::Failed => rows::fail(connection, id, &token, failure, pause).await,
-                    Verdict::NotHere => {
-                        rows::put_back_unusable(connection, id, &token, failure).await
-                    }
-                    Verdict::NotNow(..) | Verdict::Gone => {
-                        let is_back = rows::put_back(connection, id, &token, pause).await?;
-                        Ok(is_back.then_some(retries))
-                    }
-                }
+                Ok(match verdict {
+                    Verdict::Failed => rows::fail(connection, id, &token, failure, pause)
+                        .await?
+                        .map(Ended::Attempts),
+                    Verdict::NotHere => rows::put_back_unusable(connection, id, &token, failure)
+                        .await?
+                        .map(Ended::Attempts),
+                    Verdict::NotNow(_) => rows::put_back(connection, id, &token, failure, pause)
+                        .await?
+                        .map(Ended::PutBack),
+                    Verdict::GiveBack | Verdict::Gone => rows::give_back(connection, id, &token)
+                        .await?
+                        .then_some(Ended::GivenBack),
+                })
             })
         });
         let _place = self.commands.place().await;
         transaction(self.commands.pool(), work).await
     }
 
-    /// Once for each definition and kind of error, and once more when the first job stops.
-    /// Nothing here has values.
-    fn log(
-        &self,
-        job: &Acquired,
-        verdict: Verdict,
-        code: &'static str,
-        error: &CommandError,
-        left: i32,
-    ) {
-        let is_stopped = left <= 0;
-        if matches!(verdict, Verdict::NotNow(..))
-            || !self.logged.is_new((job.definition, code, is_stopped))
-        {
+    /// Once for each definition and kind of error, once more when the first job stops, and
+    /// once for each reason why jobs are put back often. Nothing here has values.
+    fn log(&self, job: &Acquired, verdict: Verdict, error: &CommandError, ended: &Ended) {
+        let code = match verdict {
+            Verdict::NotNow(reason) => reason.failure().0,
+            _ => failure(error).0,
+        };
+        let is_stopped = match ended {
+            Ended::Attempts(left) => *left <= 0,
+            Ended::PutBack(times) if *times >= rows::OFTEN => false,
+            Ended::PutBack(_) | Ended::GivenBack => return,
+        };
+        if !self.logged.is_new((job.definition, code, is_stopped)) {
             return;
         }
         let definition = job.definition.map(tracing::field::display);
         let (id, instance) = (job.id, job.instance);
-        if is_stopped {
-            tracing::error!(job = %id, %instance, definition, code, %error, "a job has no attempts left. It runs again when somebody sets its retries");
-        } else {
-            tracing::warn!(job = %id, %instance, definition, code, %error, left, "a job has failed and is tried again");
+        match ended {
+            _ if is_stopped => {
+                tracing::error!(job = %id, %instance, definition, code, %error, "a job has no attempts left. It runs again when somebody sets its retries");
+            }
+            Ended::Attempts(left) => {
+                tracing::warn!(job = %id, %instance, definition, code, %error, left, "a job has failed and is tried again");
+            }
+            _ => {
+                tracing::warn!(job = %id, %instance, definition, code, %error, "a job was put back several times in a row without an attempt. It pauses longer each time, up to a minute");
+            }
         }
     }
 }
@@ -616,13 +827,15 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use uuid::Uuid;
 
-    use super::{JobOptions, LoadError, MAX_MESSAGE, Verdict, failure};
+    use super::{JobOptions, LoadError, MAX_LEASE, MAX_MESSAGE, Running, Verdict, failure};
     use crate::core::{Cause, DecodeError, ExecutionError};
     use crate::expr::ExprError;
     use crate::runtime::{CommandError, CommandOptionsError, RuntimeError};
+    use tokio::time::{Instant, sleep};
 
     fn execution(cause: Cause) -> CommandError {
         ExecutionError {
@@ -658,13 +871,26 @@ mod tests {
             (CommandError::Lost, "Failed", "internal-error"),
             (CommandError::NoSuchJob(id), "Failed", "internal-error"),
             (db(sqlx::Error::RowNotFound), "Failed", "internal-error"),
-            (db(sqlx::Error::PoolTimedOut), "NotNow", "internal-error"),
-            (CommandError::Busy, "NotNow", "internal-error"),
-            (CommandError::ShuttingDown, "NotNow", "internal-error"),
-            (CommandError::Timeout, "NotNow", "internal-error"),
-            (CommandError::UnknownResult, "NotNow", "internal-error"),
-            (LoadError::Busy.into(), "NotNow", "node-cannot-run"),
-            (LoadError::Timeout.into(), "NotNow", "node-cannot-run"),
+            (
+                db(sqlx::Error::PoolTimedOut),
+                "NotNow(Database)",
+                "internal-error",
+            ),
+            (CommandError::Busy, "NotNow(Busy)", "internal-error"),
+            (CommandError::ShuttingDown, "GiveBack", "internal-error"),
+            (CommandError::SlowInstance, "Failed", "instance-too-slow"),
+            (CommandError::Timeout, "NotNow(Database)", "internal-error"),
+            (
+                CommandError::UnknownResult,
+                "NotNow(Database)",
+                "internal-error",
+            ),
+            (LoadError::Busy.into(), "NotNow(Busy)", "node-cannot-run"),
+            (
+                LoadError::Timeout.into(),
+                "NotNow(Database)",
+                "node-cannot-run",
+            ),
             (unusable.into(), "NotHere", "node-cannot-run"),
             (LoadError::Tenant(id).into(), "NotHere", "node-cannot-run"),
             (execution(not_compiled), "NotHere", "node-cannot-run"),
@@ -699,7 +925,7 @@ mod tests {
                 max_running,
                 ..JobOptions::default()
             };
-            options.max_running(slots)
+            options.check(slots, Duration::from_secs(10))
         };
         assert_eq!(running(None, 12), Ok(8));
         assert_eq!(running(None, 1), Ok(1));
@@ -707,5 +933,45 @@ mod tests {
         assert_eq!(running(Some(3), 3), Ok(3));
         let error = CommandOptionsError::Jobs { jobs: 4, slots: 3 };
         assert_eq!(running(Some(4), 3), Err(error));
+    }
+
+    #[tokio::test]
+    async fn an_instance_that_was_busy_is_left_alone_for_a_moment() {
+        let ids = [1, 2, 3].map(Uuid::from_u128);
+        let mut running = Running::default();
+        let pause = Duration::from_millis(100);
+        for (instance, after) in [(ids[0], None), (ids[1], Some(pause))] {
+            let task = running.tasks.spawn(async move { after });
+            running.of.insert(task.id(), (instance, Some(ids[2])));
+        }
+        assert_eq!(running.definitions(), [(ids[2], 2)]);
+        let begin = Instant::now();
+        while !running.tasks.is_empty() {
+            running.next().await;
+        }
+        assert!(running.definitions().is_empty());
+        let left_alone = running.instances();
+        if begin.elapsed() < pause {
+            assert_eq!(left_alone, [ids[1]]);
+        }
+        sleep(pause).await;
+        assert!(running.instances().is_empty());
+    }
+
+    #[test]
+    fn a_lease_is_longer_than_a_command_waits_and_has_a_limit() {
+        let wait = Duration::from_secs(10);
+        let check = |max_running, lease| JobOptions { max_running, lease }.check(3, wait);
+        let error = CommandOptionsError::Lease {
+            least: wait,
+            most: MAX_LEASE,
+        };
+        for wrong in [Duration::ZERO, wait, MAX_LEASE + wait, Duration::MAX] {
+            assert_eq!(check(None, wrong), Err(error.clone()), "{wrong:?}");
+            assert_eq!(check(Some(0), wrong), Ok(0), "it has no leases");
+        }
+        for lease in [wait + Duration::from_millis(1), MAX_LEASE] {
+            assert_eq!(check(None, lease), Ok(2));
+        }
     }
 }

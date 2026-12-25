@@ -4,6 +4,8 @@
 mod common;
 
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agata_engine::runtime::JobOptions;
@@ -14,7 +16,9 @@ use common::database::{forward, plain_connection, with_schema};
 use common::*;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 /// The schema in which a child process runs jobs.
@@ -483,9 +487,17 @@ async fn other_nodes_hear_of_jobs_at_once() {
         api.deploy(TASK).await;
         let node = worker(config).await;
         until("the node listens", async || node.services().is_listening()).await;
-        // It never looks by itself, and its first look has found nothing.
-        let id = api.start(json!({})).await;
-        api.until_at(&id, "U").await;
+        // It never looks by itself, except once when it begins to listen and after a
+        // minute without a message.
+        let begin = Instant::now();
+        for _ in 0..3 {
+            let id = api.start(json!({})).await;
+            api.until_at(&id, "U").await;
+        }
+        assert!(
+            begin.elapsed() < Duration::from_secs(30),
+            "without a message"
+        );
         stop(node).await;
     })
     .await;
@@ -518,40 +530,34 @@ async fn shutting_down_finishes_running_jobs_and_gives_back_the_others() {
     with_api(async |config, api| {
         api.deploy(TASK).await;
         api.note_attempts().await;
-        let first = api.start(json!({})).await;
-        // This one waits for its instance, which somebody else has.
-        let second = api.start(json!({})).await;
-        let mut holder = plain_connection().await;
-        let lock = format!(
-            "BEGIN; SELECT FROM {}.process_instance WHERE id = '{second}' FOR UPDATE",
-            config.schema
-        );
-        sqlx::raw_sql(AssertSqlSafe(lock))
-            .execute(&mut holder)
-            .await
-            .expect("locked");
-        // The other one waits for its commit, so it is running.
-        api.gate("DELETE ON job FOR EACH ROW").await;
-        let gate = api.hold("gate").await;
-        let node = worker(config).await;
-        until("the first one runs", async || {
-            api.blocked("gate").await == 1
-        })
-        .await;
+        let ids = [api.start(number(1)).await, api.start(number(1)).await];
+        // One loads its instance, and has the only computing slot. So the other one waits
+        // for as long as that takes.
+        let variables = api.hold("variable").await;
+        let mut settings = settings(config, None);
+        settings.computing_slots = Some(1);
+        let node = Engine::start(settings).await.expect("a node");
+        until("one loads", async || api.blocked("variable").await == 1).await;
         api.until_jobs(2, "lock_owner IS NOT NULL").await;
 
         let stopping = tokio::spawn(stop(node));
         api.until_jobs(1, "lock_owner IS NOT NULL").await;
-        assert!(!stopping.is_finished(), "one still runs");
-        free(gate).await;
+        assert_eq!(api.blocked("variable").await, 1, "one still runs");
+        assert!(!stopping.is_finished());
+        // The other one is as before, and due at once.
+        let as_before = "lock_owner IS NULL AND put_backs = 0 AND due_at <= now()";
+        assert_eq!(api.jobs(as_before).await, 1);
+        free(variables).await;
         stopping.await.expect("stopped");
         assert_eq!(api.jobs("lock_owner IS NOT NULL").await, 0);
-        let first = api.waiting(&first).await;
-        assert_eq!(first["elementId"], "A", "{first}");
-        assert_eq!(api.waiting(&second).await["elementId"], "S");
+        let mut elements = Vec::new();
+        for id in &ids {
+            elements.push(text(&api.waiting(id).await["elementId"]));
+        }
+        elements.sort();
+        assert_eq!(elements, ["A", "S"]);
         assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
         assert_eq!(api.jobs("lost_leases > 0").await, 0);
-        free(holder).await;
     })
     .await;
 }
@@ -566,7 +572,8 @@ async fn an_outage_of_the_database_takes_no_attempts() {
         // All sessions of this node go through one address that can go away.
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let port = listener.local_addr().expect("an address").port();
-        let proxy = tokio::spawn(outages(listener));
+        let cuts = Arc::new(AtomicUsize::new(0));
+        let proxy = tokio::spawn(outages(listener, cuts.clone()));
         let target = config.database_url.split('@').nth(1).expect("a host");
         let host = target.split('/').next().expect("a host");
         let mut settings = settings(config, None);
@@ -574,10 +581,9 @@ async fn an_outage_of_the_database_takes_no_attempts() {
             .database_url
             .replace(host, &format!("127.0.0.1:{port}"));
         settings.poll_interval = Duration::from_millis(200);
-        // If the answer to leasing a job is lost, nobody runs it until the lease has expired.
-        settings.jobs.lease = Duration::from_secs(5);
         let node = Engine::start(settings).await.expect("a node");
         api.until_jobs(0, "true").await;
+        assert_eq!(cuts.load(Ordering::Relaxed), 3, "all while jobs were left");
         assert_eq!(api.number("SELECT count(*) FROM user_task").await, 200);
         assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
         proxy.abort();
@@ -586,18 +592,10 @@ async fn an_outage_of_the_database_takes_no_attempts() {
     .await;
 }
 
-/// Passes connections on, and cuts all of them three times after some traffic.
-async fn outages(listener: TcpListener) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let url = common::database::database_url();
-    let host = url
-        .split('@')
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .expect("a host")
-        .to_owned();
+/// Passes connections on, and cuts all of them three times after some traffic. Counts
+/// the times that it has cut connections that were open.
+async fn outages(listener: TcpListener, cuts: Arc<AtomicUsize>) {
+    let host = database_host();
     let traffic = Arc::new(AtomicUsize::new(0));
     for outage in 1..=4 {
         let mut connections = JoinSet::new();
@@ -613,7 +611,7 @@ async fn outages(listener: TcpListener) {
             let (mut client, _) = accepted.expect("a connection");
             let (host, traffic) = (host.clone(), traffic.clone());
             connections.spawn(async move {
-                let Ok(mut server) = tokio::net::TcpStream::connect(host).await else {
+                let Ok(mut server) = TcpStream::connect(host).await else {
                     return;
                 };
                 let (mut up, mut down) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
@@ -631,8 +629,414 @@ async fn outages(listener: TcpListener) {
                 }
             });
         }
+        while connections.try_join_next().is_some() {}
+        if !connections.is_empty() {
+            cuts.fetch_add(1, Ordering::Relaxed);
+        }
         connections.shutdown().await;
     }
+}
+
+/// Passes connections on. The first one that leases jobs is cut when the server has
+/// committed that, before the node hears of it.
+async fn lose_an_answer(listener: TcpListener, lost: Arc<AtomicUsize>) {
+    let host = database_host();
+    while let Ok((mut client, _)) = listener.accept().await {
+        let (host, lost) = (host.clone(), lost.clone());
+        tokio::spawn(async move {
+            let mut server = TcpStream::connect(host).await.expect("the database");
+            let (mut up, mut down) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
+            let has = |bytes: &[u8], text: &str| {
+                let mut places = bytes.windows(text.len());
+                places.any(|place| place == text.as_bytes())
+            };
+            let mut has_leased = false;
+            loop {
+                tokio::select! {
+                    Ok(length @ 1..) = client.read(&mut up) => {
+                        let bytes = &up[..length];
+                        has_leased |= has(bytes, "acquired AS (");
+                        if server.write_all(bytes).await.is_err() { return; }
+                        if has_leased && has(bytes, "COMMIT")
+                            && lost.fetch_add(1, Ordering::Relaxed) == 0
+                        {
+                            let answer = server.read(&mut down).await.expect("an answer");
+                            assert!(has(&down[..answer], "COMMIT"));
+                            return;
+                        }
+                    }
+                    Ok(length @ 1..) = server.read(&mut down) => {
+                        if client.write_all(&down[..length]).await.is_err() { return; }
+                    }
+                    else => return,
+                }
+            }
+        });
+    }
+}
+
+/// The host and port of the test database.
+fn database_host() -> String {
+    let url = common::database::database_url();
+    let rest = url.split('@').nth(1).expect("a host");
+    rest.split('/').next().expect("a host").to_owned()
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn jobs_whose_lease_the_node_has_not_heard_of_run_soon() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        // Whoever has lost a lease leaves a trace, also if the job is done.
+        api.sql(
+            "CREATE TABLE lost (job uuid);
+             CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO lost VALUES (NEW.id); RETURN NEW;
+             END $$;
+             CREATE TRIGGER note BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.lost_leases > OLD.lost_leases) EXECUTE FUNCTION note()",
+        )
+        .await;
+        start_many(&api, 3).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let lost = Arc::new(AtomicUsize::new(0));
+        let proxy = tokio::spawn(lose_an_answer(listener, lost.clone()));
+        let mut settings = settings(config, None);
+        settings.database_url = config
+            .database_url
+            .replace(&database_host(), &format!("127.0.0.1:{port}"));
+        settings.poll_interval = Duration::from_millis(200);
+        let begin = Instant::now();
+        let node = Engine::start(settings).await.expect("a node");
+        until("the answer is lost", async || {
+            lost.load(Ordering::Relaxed) > 0
+        })
+        .await;
+        api.until_jobs(0, "true").await;
+        // A lease has 60 s.
+        assert!(begin.elapsed() < Duration::from_secs(30));
+        assert_eq!(api.number("SELECT count(*) FROM lost").await, 0);
+        assert_eq!(api.number("SELECT count(*) FROM user_task").await, 3);
+        proxy.abort();
+        node.pool().close().await;
+    })
+    .await;
+}
+
+/// The other session stands for a node that works on the instance for a long time.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_whose_instance_is_busy_for_long_says_so_and_goes_on_afterwards() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.note_attempts().await;
+        let id = api.start(json!({})).await;
+        let mut holder = plain_connection().await;
+        let lock = format!(
+            "BEGIN; SELECT FROM {}.process_instance WHERE id = '{id}' FOR UPDATE",
+            config.schema
+        );
+        sqlx::raw_sql(AssertSqlSafe(lock))
+            .execute(&mut holder)
+            .await
+            .expect("locked");
+        let node = worker(config).await;
+        api.until_jobs(1, "put_backs = 4 AND lock_owner IS NULL")
+            .await;
+        assert!(api.waiting(&id).await["job"]["error"].is_null());
+        api.until_jobs(1, "put_backs = 6 AND lock_owner IS NULL")
+            .await;
+        // 50 to 250 ms four times over.
+        let pause = "due_at - now() BETWEEN interval '10 ms' AND interval '1 s'";
+        assert_eq!(api.jobs(pause).await, 1);
+        let job = &api.waiting(&id).await["job"];
+        assert_eq!(job["error"]["code"], "busy");
+        assert_eq!(job["retries"], 3);
+        assert!(job["nextAttemptAt"].is_string());
+        free(holder).await;
+        api.until_at(&id, "U").await;
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        stop(node).await;
+    })
+    .await;
+}
+
+/// The settings of a node whose commands give up after two seconds.
+fn impatient(config: &StoreConfig) -> EngineConfig {
+    let mut settings = settings(config, None);
+    settings.commands.max_wait = Duration::from_secs(2);
+    settings
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_instance_that_takes_too_long_to_load_takes_an_attempt() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        let id = api.start(number(1)).await;
+        let variables = api.hold("variable").await;
+        let node = Engine::start(impatient(config)).await.expect("a node");
+        // The command has given up, but its session goes on and keeps the job locked.
+        until("the end of the lease waits for the session", async || {
+            api.number(
+                "SELECT count(*) FROM pg_stat_activity a, pg_locks l
+                 WHERE l.pid = ANY(pg_blocking_pids(a.pid)) AND NOT l.granted
+                     AND l.locktype = 'relation' AND l.relation = 'variable'::regclass",
+            )
+            .await
+                > 0
+        })
+        .await;
+        free(variables).await;
+        api.until_jobs(1, "retries = 2 AND lock_owner IS NULL")
+            .await;
+        let job = &api.waiting(&id).await["job"];
+        assert_eq!(job["error"]["code"], "instance-too-slow");
+        assert_eq!(api.jobs("put_backs = 0").await, 1);
+        api.set_retries(&text(&api.waiting(&id).await["id"]), r#"{"retries": 1}"#)
+            .await
+            .ok(200);
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// Passes connections on while `works`, and otherwise keeps them open in silence.
+async fn go_silent(listener: TcpListener, works: watch::Receiver<bool>) {
+    async fn copy(
+        mut from: impl AsyncReadExt + Unpin,
+        mut to: impl AsyncWriteExt + Unpin,
+        mut works: watch::Receiver<bool>,
+    ) {
+        let mut bytes = vec![0; 16 * 1024];
+        while let Ok(length @ 1..) = from.read(&mut bytes).await {
+            if works.wait_for(|works| *works).await.is_err()
+                || to.write_all(&bytes[..length]).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+    let host = database_host();
+    while let Ok((client, _)) = listener.accept().await {
+        let server = TcpStream::connect(&host).await.expect("the database");
+        let (from_client, to_client) = client.into_split();
+        let (from_server, to_server) = server.into_split();
+        tokio::spawn(copy(from_client, to_server, works.clone()));
+        tokio::spawn(copy(from_server, to_client, works.clone()));
+    }
+}
+
+/// If the database does not answer the end of the lease either, the instance is not the
+/// reason.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_database_that_answers_nothing_takes_no_attempt() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.note_attempts().await;
+        let id = api.start(number(1)).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let (works, is_working) = watch::channel(true);
+        let proxy = tokio::spawn(go_silent(listener, is_working));
+        let mut settings = impatient(config);
+        settings.database_url = config
+            .database_url
+            .replace(&database_host(), &format!("127.0.0.1:{port}"));
+        let variables = api.hold("variable").await;
+        let node = Engine::start(settings).await.expect("a node");
+        until("it loads", async || api.blocked("variable").await == 1).await;
+        works.send_replace(false);
+        // The command gives up after 2 s, and the end of the lease after 10 s more.
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        free(variables).await;
+        works.send_replace(true);
+        api.until_at(&id, "U").await;
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        proxy.abort();
+        stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn jobs_that_wait_for_each_other_leave_database_slots_to_commands() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        for _ in 0..4 {
+            api.start(number(1)).await;
+        }
+        // One loads its instance, and has the computing slot of jobs. The others wait for
+        // it, as many as there are database slots.
+        let variables = api.hold("variable").await;
+        let mut node = settings(config, Some(4));
+        node.computing_slots = Some(2);
+        run(config.clone(), node, Limits::default(), async |node| {
+            until("one loads", async || api.blocked("variable").await == 1).await;
+            api.until_jobs(4, "lock_owner IS NOT NULL").await;
+            node.start(json!({})).await;
+            assert_eq!(api.blocked("variable").await, 1, "it still loads");
+            free(variables).await;
+            api.until_jobs(0, "true").await;
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_counts_the_jobs_that_it_runs_as_turns_of_their_definitions() {
+    with_api(async |config, api| {
+        const OTHER: &str = r#"<bpmn:startEvent id="S"/><bpmn:userTask id="V" camunda:asyncBefore="true"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="V"/>"#;
+        api.deploy(TASK).await;
+        let running = api.start(json!({})).await;
+        // All others wait until the first one runs, and it stays at its end.
+        api.sql(
+            "CREATE TABLE waits (); INSERT INTO waits DEFAULT VALUES;
+             CREATE FUNCTION wait_for_all() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 NEW.suspended = EXISTS (SELECT FROM waits); RETURN NEW;
+             END $$;
+             CREATE TRIGGER wait_for_all BEFORE INSERT ON job FOR EACH ROW
+                 EXECUTE FUNCTION wait_for_all();
+             CREATE TABLE leased (n serial, definition uuid, instance uuid);
+             CREATE FUNCTION note_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO leased (definition, instance)
+                 VALUES (NEW.definition_id, NEW.process_instance_id);
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER note_lease BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.lock_owner IS NOT NULL) EXECUTE FUNCTION note_lease()",
+        )
+        .await;
+        api.gate(&format!(
+            "DELETE ON job FOR EACH ROW WHEN (OLD.process_instance_id = '{running}')"
+        ))
+        .await;
+        let gate = api.hold("gate").await;
+        let mut settings = settings(config, Some(2));
+        settings.poll_interval = Duration::from_millis(50);
+        let node = Engine::start(settings).await.expect("a node");
+        until("it runs", async || api.blocked("gate").await == 1).await;
+        for _ in 0..10 {
+            api.start(json!({})).await;
+        }
+        // A second version of the process is another definition.
+        api.deploy(OTHER).await;
+        api.start(json!({})).await;
+        api.sql("DELETE FROM waits; UPDATE job SET suspended = false WHERE suspended")
+            .await;
+        until("all others are done", async || {
+            api.number("SELECT count(DISTINCT process_instance_id) FROM user_task").await == 11
+        })
+        .await;
+        let second = "SELECT count(*) FROM (SELECT * FROM leased ORDER BY n OFFSET 1 LIMIT 1) l
+                      WHERE definition <> (SELECT definition FROM leased WHERE n = 1)";
+        assert_eq!(api.number(second).await, 1, "the older ones came first");
+        free(gate).await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// The mistake is found when the job behind the first boundary creates the next one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_cycle_that_fails_behind_a_boundary_keeps_the_job_and_takes_an_attempt() {
+    with_api(async |config, api| {
+        api.deploy(
+            r#"<bpmn:startEvent id="S"/><bpmn:task id="A" camunda:asyncBefore="true"/>
+            <bpmn:userTask id="U" camunda:asyncBefore="true"><bpmn:extensionElements>
+            <camunda:failedJobRetryTimeCycle>${c}</camunda:failedJobRetryTimeCycle>
+            </bpmn:extensionElements></bpmn:userTask>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="U"/>"#,
+        )
+        .await;
+        let id = api.start(json!({"c": {"value": SECRET}})).await;
+        let node = worker(config).await;
+        api.until_jobs(1, "retries = 2 AND lock_owner IS NULL")
+            .await;
+        let waiting = api.waiting(&id).await;
+        assert_eq!(waiting["elementId"], "A");
+        let error = &waiting["job"]["error"];
+        assert_eq!(error["code"], "execution-failed");
+        let message = error["message"].as_str().expect("a text");
+        assert!(
+            message.contains('U') && !message.contains(SECRET),
+            "{message}"
+        );
+        api.sql("UPDATE variable SET value = '\"PT100S\"'").await;
+        api.set_retries(&text(&waiting["id"]), r#"{"retries": 1}"#)
+            .await
+            .ok(200);
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// Everything that is logged on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_log_names_a_problem_once_for_all_jobs_of_a_definition() {
+    let log = Log::default();
+    let to = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    with_api(async |config, api| {
+        api.deploy(&choice("R1/PT1S")).await;
+        for _ in 0..10 {
+            api.start(number(1)).await;
+        }
+        // Five are damaged, and the leases of all have expired.
+        api.sql(
+            "UPDATE variable SET type = 'newer' WHERE name = 'x' AND process_instance_id IN
+                 (SELECT process_instance_id FROM job ORDER BY id LIMIT 5);
+             UPDATE job SET lock_owner = 'x', lock_expires_at = now()",
+        )
+        .await;
+        let node = worker(config).await;
+        api.until_jobs(10, "retries = 0 AND lock_owner IS NULL")
+            .await;
+        for (code, jobs) in [("internal-error", 5), ("execution-failed", 5)] {
+            let condition = format!("error_code = '{code}'");
+            assert_eq!(api.jobs(&condition).await, jobs, "{code}");
+        }
+        stop(node).await;
+    })
+    .await;
+    let log = String::from_utf8(log.0.lock().expect("the log").clone()).expect("UTF-8");
+    let about_jobs = log
+        .lines()
+        .filter(|line| line.to_lowercase().contains("job"));
+    let about_jobs: Vec<_> = about_jobs.collect();
+    // The lost leases, and a line for each kind of error.
+    assert_eq!(about_jobs.len(), 3, "{log}");
+    assert!(!log.contains(SECRET));
 }
 
 /// A node in a process of its own, which can be killed.

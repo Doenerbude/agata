@@ -28,8 +28,11 @@
 //!
 //! A job (`runtime/jobs.rs`) is a command like all others, with these differences: it
 //! has no place among the commands that wait, because the node takes only a few jobs at
-//! once; jobs leave a computing slot to the others; and if its instance is locked, it
-//! waits for one turn on this node, and otherwise goes back to the database.
+//! once; if its instance is locked, it waits for one turn on this node, and otherwise
+//! goes back to the database; and jobs leave a computing slot to the others. For that,
+//! a job takes one of a few places **before** its database slot, so that no job has a
+//! database slot while it waits for other jobs. Nobody who has such a slot waits for one
+//! of these places.
 //!
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting. The attempt keeps the [`Guard`] of its command until it has ended.
@@ -118,7 +121,8 @@ pub struct CommandOptions {
     /// [`CommandLimits::max_written`] in each computing slot.
     pub memory: usize,
     /// How long a command waits for everything together before it is
-    /// [`CommandError::Busy`]; 10 s by default.
+    /// [`CommandError::Busy`]; 10 s by default. The lease of jobs
+    /// ([`JobOptions::lease`](super::JobOptions::lease)) has to be longer.
     pub max_wait: Duration,
     /// How long the database may take for each statement that stores a command, and
     /// again to commit it; 40 s by default. There are two statements if the command
@@ -174,6 +178,9 @@ pub enum CommandOptionsError {
     NoSlots,
     #[error("commands need at least {least} bytes of memory for variables")]
     Memory { least: usize },
+    /// Otherwise a node could lose jobs that it still waits for.
+    #[error("the lease of jobs must be longer than {least:?} and at most {most:?} long")]
+    Lease { least: Duration, most: Duration },
 }
 
 /// What a command has left behind.
@@ -212,6 +219,10 @@ pub enum CommandError {
     /// Trying again later can help.
     #[error("the engine or the process instance is busy")]
     Busy,
+    /// Loading the process instance alone has taken most of the time that a command has.
+    /// So waiting for others was not the reason.
+    #[error("loading the process instance has taken too long")]
+    SlowInstance,
     #[error("this node is shutting down")]
     ShuttingDown,
     #[error("the definition cannot be used: {0}")]
@@ -551,6 +562,8 @@ struct Held {
     /// `Cancel` has none.
     slot: Option<Slot>,
     room: Room,
+    /// When it has begun to load the instance.
+    loads_since: Option<Instant>,
 }
 
 /// A computing slot, and for a job also one of those that jobs can have.
@@ -743,6 +756,11 @@ impl Commands {
             .await;
     }
 
+    /// See [`CommandOptions::max_wait`].
+    pub(crate) fn max_wait(&self) -> Duration {
+        self.node.options.max_wait
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         *self.node.closing.borrow()
     }
@@ -839,6 +857,7 @@ impl Node {
                 _place: place,
                 slot,
                 room,
+                loads_since: None,
             };
             let attempt = self.clone().logged_attempt(
                 work.clone(),
@@ -955,14 +974,14 @@ impl Node {
                 let place = self.cancel_places.clone().acquire_owned().await;
                 return Some((place.ok()?, None));
             }
-            let place = self.places.clone().acquire_owned().await.ok()?;
-            count(database, begin);
-            let begin = Instant::now();
             let of_jobs = if work.is_job() {
                 Some(self.computing_jobs.clone().acquire_owned().await.ok()?)
             } else {
                 None
             };
+            let place = self.places.clone().acquire_owned().await.ok()?;
+            count(database, begin);
+            let begin = Instant::now();
             let slot = Slot {
                 _slot: self.computing.acquire().await?,
                 _of_jobs: of_jobs,
@@ -1105,7 +1124,16 @@ impl Node {
             Ok(Ok(Ok(prepared))) => prepared,
             Ok(Ok(Err(step))) => return (true, Ok(step)),
             Ok(Err(error)) => return (!error.is_begin(), Err(error)),
-            Err(_) => return (false, Err(CommandError::Busy)),
+            Err(_) => {
+                let loading = held.loads_since.map(|since| since.elapsed());
+                let is_slow = loading.is_some_and(|time| time >= self.options.max_wait / 2);
+                let error = if is_slow {
+                    CommandError::SlowInstance
+                } else {
+                    CommandError::Busy
+                };
+                return (false, Err(error));
+            }
         };
         // From here on, nothing stops it but a failure.
         let changed = self.change(&mut transaction, work, ready, held).await;
@@ -1204,6 +1232,7 @@ impl Node {
             if !self.memory.try_grow(&mut held.room, bytes) {
                 return Ok(Err(Step::NoRoom(bytes)));
             }
+            held.loads_since = Some(Instant::now());
             let state = load(transaction, &instance, &definition).await?;
             // What has received the variables is not needed any more.
             transaction.shrink_buffers();
@@ -1480,6 +1509,8 @@ impl Node {
             CommandError::Runtime(_) if error.database().is_some() => {
                 Problem::Database(kind, sqlstate.clone())
             }
+            // The executor names it once for each definition, and not for each job.
+            CommandError::Runtime(_) | CommandError::Lost if work.is_job() => return,
             CommandError::Runtime(_) | CommandError::Lost => Problem::Of(work.id(), kind),
             _ => return,
         };
