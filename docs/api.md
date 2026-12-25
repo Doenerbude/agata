@@ -1,6 +1,6 @@
 # REST API
 
-The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, write workers for external tasks, and start a job again that has failed. Lists come next.
+The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, write workers for external tasks, start a job or an external task again that has failed, and list all of these.
 
 ## Who can use it
 
@@ -86,9 +86,9 @@ done
 - **Long polling:** with `waitTimeout`, a request without a task waits up to 60 seconds and answers as soon as there is one. This is faster and cheaper than asking again and again. An empty list means that the time is over: ask again. The answer can come a few seconds after `waitTimeout`, or up to 20 if the database is slow. Set the time limit of your HTTP client higher than both together; otherwise tasks can be locked for a worker that does not listen any more.
 - **Variables:** a task sees the variables of its process. Its own ones, such as its input parameters, hide those of the same name.
 - **Complete:** `variables` go to the process. `localVariables` are only for the conditions and output parameters of the task. If the process cannot go on, the answer is `422 execution-failed`, and the task is still yours.
-- **Failure:** `POST …/failure` with `retries` says how often the task can be tried again, and `retryTimeout` in how many milliseconds. `errorMessage` and `errorDetails` are kept with the task and cut after 1 KiB and 64 KiB. **With `retries: 0`, no worker gets the task any more.** For now, only the same `workerId` can bring it back, by sending `/failure` again with more retries. A worker whose ID changes when it restarts, like the one above, cannot do this later. A way to set the retries from outside comes with a later version. Without a `retryTimeout`, everybody can have the task at once, and `lockExpiresAt` is `null`.
+- **Failure:** `POST …/failure` with `retries` says how often the task can be tried again, and `retryTimeout` in how many milliseconds. `errorMessage` and `errorDetails` are kept with the task and cut after 1 KiB and 64 KiB. **With `retries: 0`, no worker gets the task any more** until somebody [sets its retries](#what-has-failed). Without a `retryTimeout`, everybody can have the task at once, and `lockExpiresAt` is `null`.
 - **More time:** `POST …/extend-lock` sets a new `lockDuration` from now. It has to come before the lock expires.
-- **Give back:** `POST …/unlock` frees a task at once. It needs no `workerId`, so it also helps with a worker that is gone. **It does not change the retries:** a task with 0 retries still waits after the answer `200`, as its `retries` show, and then no worker can bring it back until its retries can be set from outside. So do not unlock such a task.
+- **Give back:** `POST …/unlock` frees a task at once. It needs no `workerId`, so it also helps with a worker that is gone. **It does not change the retries:** a task with 0 retries still waits after the answer `200`, as its `retries` show.
 
 **A task can be done twice.** If a worker takes longer than its lock, another one gets the task. So a repeated task must do no harm, for example by using the `id` of the task as a key in the other system. The first worker can still complete the task as long as nobody else has fetched it; after that, it gets `409 task-not-locked`. A lock also stays until it expires if the connection breaks while the answer is on its way.
 
@@ -115,11 +115,55 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - `error` is the one of the last attempt that failed: `execution-failed` or `instance-too-large`, as below; `instance-too-slow`: loading the process instance took too long, and its variables are large; `node-cannot-run`: no server has been able to run this process, because of its version or limits; `lease-lost`: the servers that ran the job were gone or too slow, four times in a row; `internal-error`: the details are in the log of the server.
 - With `busy` or `database`, no attempt has failed. The job could not run several times in a row, because the process instance or the server was busy, or because the database did not answer. It is tried again by itself, after at most a minute.
 
-Once the cause is gone, give the job new attempts. It runs at once:
+`GET /jobs?failed=true` lists the failed jobs of all process instances. The next section says how to start one again.
+
+## What has failed
+
+Nobody goes on with a job or an external task that has 0 retries. These lists find them, the newest first:
+
+```sh
+curl -s "$api/jobs?failed=true" | jq '.items[] | {id, processInstanceId, elementId, error}'
+curl -s "$api/external-tasks?failed=true" | jq '.items[] | {id, topic, elementId, errorMessage}'
+
+# The process instances that have at least one of both
+curl -s "$api/process-instances?failed=true" | jq '.items[] | {id, businessKey}'
+```
+
+Once the cause is gone, give the job or the task new retries, from 0 to 10,000:
 
 ```sh
 curl -s -X PUT "$api/jobs/$job/retries" --json '{"retries": 3}'
+curl -s -X PUT "$api/external-tasks/$task/retries" --json '{"retries": 3}'
 ```
+
+A job runs at once. An external task goes to the next worker that asks for its topic, also to one that is waiting already. If the task still has a lock, or a pause after its failure, that goes on, as `lockExpiresAt` in the answer shows; `unlock` ends it.
+
+`GET /process-instances?stuck=true` finds instances that wait for something that cannot come: only parallel joins are left, and no path can reach them any more. Read one of them to see its `missingFlows`. The model has to change, so all you can do with such an instance is to cancel it.
+
+## Lists
+
+| `GET` | Filters |
+|---|---|
+| `/process-instances` | `state` (`active`, `completed` or `terminated`) and one of `definitionKey`, `definitionId` and `businessKey`, together or alone. Or only `failed=true`, or only `stuck=true` |
+| `/user-tasks` | one of `processInstanceId`, `assignee` and `unassigned=true`, which means neither an assignee nor candidates |
+| `/external-tasks` | `failed=true`, also with `processInstanceId` or `topic`. Or only `processInstanceId` |
+| `/jobs` | `failed=true` and `processInstanceId`, together or alone |
+
+```sh
+# The orders that are running, 20 at a time
+curl -s "$api/process-instances?definitionKey=order&state=active&limit=20" | jq
+
+# The next 20: the same filters, and the `next` of the answer
+curl -s "$api/process-instances?definitionKey=order&state=active&limit=20&after=$next" | jq
+```
+
+- **Order:** as they were created, the newest first, or the oldest first with `order=asc`. Entries of the same millisecond from different servers can come in any order, but always in the same one.
+- **Pages:** `limit` is 50 by default and at most 100. As long as there can be more, the answer has a `next`: send it as `after`, with the same filters and the same `order`. **Only a missing `next` means the end:** a page can have fewer entries than `limit`, for example if its tasks have very many candidates.
+- **While you read,** entries come and go. None comes twice, and none is left out that was there and fitted the filter all the time. With the newest first, you do not see what is created after your first page.
+- **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata. Begin again with the first page. A cursor does not expire.
+- **`400 filters-not-supported`:** these filters do not go together. Agata offers only what it can answer quickly, also with millions of process instances. The error names what works.
+- `businessKey`, `assignee` and `topic` compare the whole text, with upper and lower case.
+- No list has variables. An instance in a list does not say what it waits for; read the instance itself.
 
 ## Variables
 
@@ -155,7 +199,7 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 
 | Status | `code` |
 |---|---|
-| 400 | `malformed-request`, `invalid-variable`, `invalid-business-key`, `invalid-deployment`, `idempotency-key-not-supported` |
+| 400 | `malformed-request`, `invalid-cursor`, `filters-not-supported`, `invalid-variable`, `invalid-business-key`, `invalid-deployment`, `idempotency-key-not-supported` |
 | 403 | `host-not-allowed`, `origin-not-allowed` |
 | 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-job`, `no-such-route` |
 | 405 | `method-not-allowed` |
@@ -193,7 +237,8 @@ They are fixed for now, except for the connections to the database: `max_connect
 | Connections | 512 | 256 |
 | Requests that wait for an external task | 256 | 128 |
 | Requests that look for external tasks at the same moment; others wait | 32 | 8 |
-| Changes of locks (`failure`, `extend-lock`, `unlock`) and of the retries of jobs at the same moment; others wait | 512 | 4 |
+| Changes of locks (`failure`, `extend-lock`, `unlock`) and of the retries of tasks and jobs at the same moment; others wait | 512 | 4 |
+| Lists that are read at the same moment; others wait | 512 | 1 |
 | Memory for requests and their variables, until their work is done | 32 MiB | 24 MiB |
 | Memory for reading and for answers, until they are received | 64 MiB | 48 MiB |
 
