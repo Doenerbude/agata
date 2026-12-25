@@ -231,7 +231,8 @@ async fn load_test(
     Ok(())
 }
 
-/// How long an instance with three jobs takes, alone and with many others.
+/// How long an instance with three jobs takes alone, and how many jobs the node does if
+/// many instances start at once. `callers` start them.
 async fn jobs(node: &Arc<Node>, time: Duration, callers: usize) -> Result<(), Failure> {
     let new = NewDeployment {
         name: "jobs".into(),
@@ -241,50 +242,35 @@ async fn jobs(node: &Arc<Node>, time: Duration, callers: usize) -> Result<(), Fa
         }],
     };
     let definition = node.engine.deployments().deploy(new).await?.definitions[0].id;
-    for callers in [1, callers] {
+    let start = || Start {
+        variables: node.variables.clone(),
+        ..Start::default()
+    };
+    let mut times = Vec::new();
+    let begin = Instant::now();
+    while begin.elapsed() < time {
         let begin = Instant::now();
-        let mut running = JoinSet::new();
-        for _ in 0..callers {
-            let node = node.clone();
-            running.spawn(async move {
-                let mut times = Vec::new();
-                while begin.elapsed() < time {
-                    let start = Start {
-                        variables: node.variables.clone(),
-                        ..Start::default()
-                    };
-                    let begin = Instant::now();
-                    let started = node.engine.commands().start(definition, start).await?;
-                    while is_running(&node.engine, started.instance).await? {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    times.push(begin.elapsed());
-                }
-                Ok::<_, Failure>(times)
-            });
+        let started = node.engine.commands().start(definition, start()).await?;
+        while is_running(&node.engine, started.instance).await? {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let mut times = Vec::new();
-        while let Some(caller) = running.join_next().await {
-            times.extend(caller??);
-        }
-        let rate = 3.0 * times.len() as f64 / begin.elapsed().as_secs_f64();
-        times.sort_unstable();
-        let at = |percent| times.get(times.len() * percent / 100);
-        if let (Some(median), Some(p99)) = (at(50), at(99)) {
-            println!(
-                "{callers} instances with 3 jobs: {rate:.0} jobs/s, median {median:?}, p99 {p99:?}"
-            );
-        }
+        times.push(begin.elapsed());
     }
-    // All at once: the instances are there before the node has done their jobs.
+    times.sort_unstable();
+    let at = |percent| times.get(times.len() * percent / 100);
+    if let (Some(median), Some(p99)) = (at(50), at(99)) {
+        println!("one instance with 3 jobs: median {median:?}, p99 {p99:?}");
+    }
+
+    let each = 3_000 / callers;
     let begin = Instant::now();
     let mut starting = JoinSet::new();
     for _ in 0..callers {
-        let node = node.clone();
+        let (node, start) = (node.clone(), start());
         starting.spawn(async move {
-            for _ in 0..(3_000 / callers) {
-                let start = Start::default();
-                node.engine.commands().start(definition, start).await?;
+            for _ in 0..each {
+                let started = node.engine.commands().start(definition, start.clone());
+                started.await?;
             }
             Ok::<_, Failure>(())
         });
@@ -294,16 +280,17 @@ async fn jobs(node: &Arc<Node>, time: Duration, callers: usize) -> Result<(), Fa
     }
     let started = begin.elapsed();
     let left = "SELECT count(*) FROM job";
-    let count = || sqlx::query_scalar::<_, i64>(left).fetch_one(node.engine.pool());
-    let waiting = count().await?;
-    while count().await? > 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    // Seldom, because counting takes time from the jobs.
+    while sqlx::query_scalar::<_, i64>(left)
+        .fetch_one(node.engine.pool())
+        .await?
+        > 0
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    println!(
-        "{} instances at once: started after {started:?} with {waiting} jobs left, done after {:?}",
-        3_000 / callers * callers,
-        begin.elapsed()
-    );
+    let count = each * callers;
+    let rate = 3.0 * count as f64 / begin.elapsed().as_secs_f64();
+    println!("{count} instances with 3 jobs, started in {started:?}: {rate:.0} jobs/s");
     Ok(())
 }
 
