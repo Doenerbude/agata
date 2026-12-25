@@ -4,8 +4,9 @@
 mod common;
 
 use agata_store_pg::list::*;
+use agata_store_pg::read::INSTANCE;
 use agata_store_pg::{Pool, connect, migrate};
-use common::{Done, Prepared, with_old_plans, with_schema};
+use common::{Done, Prepared, Small, with_new_plans, with_old_plans, with_schema};
 use sqlx::AssertSqlSafe;
 
 /// A page, with the row that tells whether there are more.
@@ -43,22 +44,52 @@ fn definition(n: u32) -> String {
     format!("019a0000-0000-7000-8000-{n:012x}")
 }
 
-/// Adds two instances for each `n` from `from` to `to`: the even ID runs, and the odd one has ended. Each
-/// running one has a user task, an external task and a job.
+/// What is special about the rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Mixed,
+    /// No job or external task is without retries.
+    NothingFailed,
+    AllFailed,
+    /// All instances belong to one version, and all tasks and jobs to one instance.
+    AllOfOne,
+    /// Half of the user tasks have candidates and no assignee, and the others an assignee.
+    Candidates,
+}
+
+/// Adds two instances for each `n` from `from` to `to`: the even ID runs, and the odd one has
+/// ended. Each running one has a user task, an external task and a job.
 ///
 /// Almost all belong together: `many`, the business key `same`, the assignee `busy`, the
 /// state `completed`, the topic `t`. The others are among the oldest: `few`, `rare`,
 /// `terminated`, stuck and unassigned ones. One instance has a tenth of all tasks and jobs,
-/// all without retries, and another tenth of the instances has a failed task.
-fn rows(from: u32, to: u32) -> String {
+/// all without retries, and another tenth of the instances has a failed task. A tenth of the
+/// user tasks has candidates and no assignee.
+fn rows(from: u32, to: u32, kind: Kind) -> String {
     let id = |n: &str| format!("('019b0000-0000-7000-8000-' || lpad(to_hex({n}), 12, '0'))::uuid");
     let (even, odd) = (id("2 * n"), id("2 * n + 1"));
-    let instance = format!(
-        "CASE WHEN n > 20 AND n % 10 = 3 THEN {} ELSE {even} END",
-        id("40")
-    );
-    let definition = "('019a0000-0000-7000-8000-' || lpad(to_hex(
-        CASE WHEN n <= 3 THEN 0 ELSE 1 + n % 50 END), 12, '0'))::uuid";
+    let (instance, definition) = match kind {
+        Kind::AllOfOne => (id("2"), "1"),
+        _ => (
+            format!(
+                "CASE WHEN n > 20 AND n % 10 = 3 THEN {} ELSE {even} END",
+                id("40")
+            ),
+            "CASE WHEN n <= 3 THEN 0 ELSE 1 + n % 50 END",
+        ),
+    };
+    let definition =
+        format!("('019a0000-0000-7000-8000-' || lpad(to_hex({definition}), 12, '0'))::uuid");
+    let (failed_task, failed_job) = match kind {
+        Kind::NothingFailed => ("false", "false"),
+        Kind::AllFailed => ("true", "true"),
+        _ => ("n % 10 IN (3, 4)", "n % 10 = 3"),
+    };
+    // Whether a task has candidates, and whether nobody.
+    let (candidates, nobody) = match kind {
+        Kind::Candidates => ("n % 2 = 0", "false"),
+        _ => ("n > 6 AND n % 10 = 7", "n <= 3"),
+    };
     let business = "CASE WHEN n <= 3 THEN 'rare' ELSE 'same' END";
     let all = format!("generate_series({from}, {to}) n");
     format!(
@@ -75,19 +106,20 @@ fn rows(from: u32, to: u32) -> String {
          INSERT INTO user_task (id, process_instance_id, element_id, definition_id, assignee,
              candidate_users, candidate_groups, not_set)
          SELECT {even}, {instance}, 'e', {definition},
-             CASE WHEN n <= 3 THEN NULL WHEN n <= 6 THEN 'rare' ELSE 'busy' END,
-             '{{}}', '{{}}', '{{}}'
+             CASE WHEN {nobody} OR {candidates} THEN NULL WHEN n <= 6 THEN 'rare'
+                 ELSE 'busy' END,
+             CASE WHEN {candidates} THEN '{{ann}}'::text[] ELSE '{{}}' END, '{{}}', '{{}}'
          FROM {all};
          INSERT INTO external_task (id, topic, process_instance_id, element_id, definition_id,
              definition_key, retries, not_set)
          SELECT {even}, CASE WHEN n <= 6 THEN 'rare' ELSE 't' END, {instance}, 'e',
-             {definition}, 'k', CASE WHEN n % 10 IN (3, 4) THEN 0 WHEN n % 2 = 0 THEN 1 END,
+             {definition}, 'k', CASE WHEN {failed_task} THEN 0 WHEN n % 2 = 0 THEN 1 END,
              '{{}}'
          FROM {all};
          INSERT INTO job (id, kind, process_instance_id, element_instance_id, definition_id,
              retries)
          SELECT {even}, 'async', {instance}, {even}, {definition},
-             CASE WHEN n % 10 = 3 THEN 0 ELSE 3 END
+             CASE WHEN {failed_job} THEN 0 ELSE 3 END
          FROM {all};"
     )
 }
@@ -223,8 +255,14 @@ fn lists() -> Vec<List> {
         let values = format!("'{user}', 1000000");
         add(&name, &USER_TASKS_OF_ASSIGNEE, "text, bigint", values, most);
     }
+    // Not a list, but it finds an instance in the same two tables. The ID of a late page is
+    // that of one.
+    add("one instance", &ONE, "", String::new(), 5.0);
     lists
 }
+
+/// It needs only the first parameter.
+const ONE: [&str; 2] = [INSTANCE; 2];
 
 /// Each statement in both orders, for the first page and for a late one, reads a bounded
 /// number of rows of 100,000 instances that run and 100,000 that have ended, also with a
@@ -238,10 +276,11 @@ async fn a_page_reads_few_rows_of_large_tables() {
     for list in &lists {
         let first = ["ffffffff-ffff-ffff-ffff-ffffffffffff", &id(0)].map(str::to_owned);
         for (order, (statement, first)) in list.statements.iter().zip(first).enumerate() {
+            // One that runs, and one that has ended.
             let late = if order == 0 {
                 id(ALL / 5)
             } else {
-                id(ALL / 5 * 9)
+                id(ALL / 5 * 9 + 1)
             };
             for (page, after) in [("first", first), ("late", late)] {
                 names.push((
@@ -262,31 +301,53 @@ async fn a_page_reads_few_rows_of_large_tables() {
         }
     }
     let show = std::env::var_os("AGATA_SHOW_PLANS").is_some();
+    let mut all_small = Vec::new();
+    for before in [0, 1, 2, 5, 20, 50, 100, 1_000] {
+        for kind in [
+            Kind::Mixed,
+            Kind::NothingFailed,
+            Kind::AllFailed,
+            Kind::AllOfOne,
+            Kind::Candidates,
+        ] {
+            for is_vacuumed in [true, false] {
+                if before > 0 || kind == Kind::Mixed {
+                    all_small.push(Small {
+                        name: format!("{before} of {kind:?}, vacuumed: {is_vacuumed}"),
+                        rows: rows(1, before, kind),
+                        large: rows(before + 1, ALL, Kind::Mixed),
+                        is_vacuumed,
+                    });
+                }
+            }
+        }
+    }
     let mut wrong = Vec::new();
-    for before in [0, 1, 5, 100, ALL] {
-        with_schema(async |config| {
-            migrate(&config).await.expect("the tables");
-            let pool = connect(&config).await.expect("a pool");
-            let (deployment, resource) = (id(1), id(2));
-            sql(
-                &pool,
-                format!(
-                    // An automatic ANALYZE would make the server forget all plans.
-                    "ALTER TABLE process_definition SET (autovacuum_enabled = off);
-                     INSERT INTO deployment (id, name) VALUES ('{deployment}', 'd');
-                     INSERT INTO resource VALUES ('{resource}', '{deployment}', 'r', '', '');
-                     INSERT INTO process_definition (id, key, version, deployment_id,
-                         resource_id, compiled, compiled_format)
-                     SELECT ('019a0000-0000-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
-                         CASE WHEN n = 0 THEN 'few' ELSE 'many' END, n, '{deployment}',
-                         '{resource}', '', 1
-                     FROM generate_series(0, {VERSIONS}) n;"
-                ),
-            )
-            .await;
-            // The last size is that of the large tables, so those plans know them.
-            let (small, large) = (rows(1, before), rows(before + 1, ALL));
-            let found = with_old_plans(&pool, &prepared, &TABLES, &small, &large).await;
+    with_schema(async |config| {
+        migrate(&config).await.expect("the tables");
+        let pool = connect(&config).await.expect("a pool");
+        let (deployment, resource) = (id(1), id(2));
+        sql(
+            &pool,
+            format!(
+                // An automatic ANALYZE would make the server forget all plans.
+                "ALTER TABLE process_definition SET (autovacuum_enabled = off);
+                 INSERT INTO deployment (id, name) VALUES ('{deployment}', 'd');
+                 INSERT INTO resource VALUES ('{resource}', '{deployment}', 'r', '', '');
+                 INSERT INTO process_definition (id, key, version, deployment_id,
+                     resource_id, compiled, compiled_format)
+                 SELECT ('019a0000-0000-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+                     CASE WHEN n = 0 THEN 'few' ELSE 'many' END, n, '{deployment}',
+                     '{resource}', '', 1
+                 FROM generate_series(0, {VERSIONS}) n;"
+            ),
+        )
+        .await;
+        let mut found = with_old_plans(&pool, &prepared, &TABLES, &all_small).await;
+        // Plans that know the large tables.
+        let new = with_new_plans(&pool, &prepared, &TABLES).await;
+        found.push(("all", new));
+        for (small, found) in found {
             for ((list, name), done) in names.iter().zip(found) {
                 let Done {
                     plan,
@@ -294,22 +355,27 @@ async fn a_page_reads_few_rows_of_large_tables() {
                     rows,
                 } = done;
                 if show {
-                    println!("{before:6} | {name}: {rows} rows, {buffers} buffers");
+                    println!("{small} | {name}: {rows} rows, {buffers} buffers");
                 }
                 // An index has at most four levels here, and rows of a page are apart.
                 if rows > list.most || buffers > 6.0 * list.most + 50.0 || plan.contains("Seq Scan")
                 {
                     let most = list.most;
                     wrong.push(format!(
-                        "after {before}: {name}: {rows} rows of {most}, {buffers} buffers\n{plan}"
+                        "after {small}: {name}: {rows} rows of {most}, {buffers} buffers\n{plan}"
                     ));
                 }
             }
-            pool.close().await;
-        })
-        .await;
-    }
+        }
+        pool.close().await;
+    })
+    .await;
     let count = wrong.len();
+    if show {
+        for wrong in &wrong {
+            println!("WRONG {}", wrong.lines().next().unwrap_or_default());
+        }
+    }
     wrong.truncate(4);
     assert!(
         wrong.is_empty(),

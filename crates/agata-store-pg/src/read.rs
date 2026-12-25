@@ -74,6 +74,22 @@ pub async fn snapshot(connection: &mut PgConnection) -> Result<PgTransaction<'_>
         .await
 }
 
+/// The row of an instance in [`instance`]; public only for tests of its plan. The instance
+/// comes first, and then its definition, so no plan can go through all instances of one.
+#[doc(hidden)]
+pub const INSTANCE: &str =
+    "SELECT p.definition_id, d.key, d.version, p.business_key, p.state, p.started_at,
+            NULL::timestamptz AS ended_at, p.stuck
+     FROM (SELECT * FROM process_instance WHERE id = $1 LIMIT 1) p
+     CROSS JOIN LATERAL (SELECT d.key, d.version FROM process_definition d
+         WHERE d.id = p.definition_id LIMIT 1) d
+     UNION ALL
+     SELECT definition_id, definition_key, definition_version, business_key, state,
+            started_at, ended_at, false
+     FROM hist_process_instance
+     WHERE id = $1 AND NOT EXISTS (SELECT FROM process_instance WHERE id = $1)
+     LIMIT 1";
+
 /// One instance, running or not, with at most `max_waiting` of the elements that
 /// wait in it, all of the same moment. The flows that have arrived at joins take at
 /// most `max_arrivals` bytes of memory together; the joins after that have none.
@@ -84,21 +100,10 @@ pub async fn instance(
     max_arrivals: i64,
 ) -> Result<Option<Instance>, sqlx::Error> {
     let mut transaction = snapshot(connection).await?;
-    let row = sqlx::query(
-        "SELECT p.definition_id, d.key, d.version, p.business_key, p.state, p.started_at,
-                NULL::timestamptz AS ended_at, p.stuck
-         FROM process_instance p JOIN process_definition d ON d.id = p.definition_id
-         WHERE p.id = $1
-         UNION ALL
-         SELECT definition_id, definition_key, definition_version, business_key, state,
-                started_at, ended_at, false
-         FROM hist_process_instance
-         WHERE id = $1 AND NOT EXISTS (SELECT FROM process_instance WHERE id = $1)
-         LIMIT 1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *transaction)
-    .await?;
+    let row = sqlx::query(INSTANCE)
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
     let Some(row) = row else {
         transaction.rollback().await?;
         return Ok(None);

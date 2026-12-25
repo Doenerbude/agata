@@ -259,8 +259,12 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const QUIET_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a migration waits for a table that others use. Everybody who comes after it
-/// waits behind it, so it gives up soon, and tries again after a pause.
-const TABLE_WAIT: Duration = Duration::from_secs(1);
+/// waits behind it, so it gives up soon, and tries again after a pause. But it waits for a
+/// second longer than `deadlock_timeout`, which is one second by default: only after that,
+/// PostgreSQL stops an automatic VACUUM for it. The setting is in milliseconds.
+const TABLE_WAIT: &str = "SELECT set_config('lock_timeout',
+    least(setting::bigint + 1000, 2147483647)::text, false)
+    FROM pg_settings WHERE name = 'deadlock_timeout'";
 const TABLE_PAUSE: Duration = Duration::from_secs(1);
 
 /// How often it tries. No transaction of Agata is open for as long as that.
@@ -318,14 +322,11 @@ async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), S
     migrator.set_locking(false);
     // sqlx puts the name into its SQL as it is: `options` has checked it.
     migrator.create_schema(schema.to_owned());
-    sqlx::query("SELECT set_config('lock_timeout', $1, false)")
-        .bind(TABLE_WAIT.as_millis().to_string())
-        .execute(&mut *connection)
-        .await?;
+    sqlx::query(TABLE_WAIT).execute(&mut *connection).await?;
     for _ in 1..TABLE_TRIES {
         match migrator.run(&mut *connection).await {
             // Nothing of this migration is there, and those before it stay.
-            Err(error) if is_lock_timeout(&error) => {
+            Err(error) if has_not_got_its_table(&error) => {
                 tracing::warn!(schema, "a migration waits until nobody uses its table");
                 tokio::time::sleep(TABLE_PAUSE).await;
             }
@@ -335,11 +336,12 @@ async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), S
     Ok(migrator.run(connection).await?)
 }
 
-fn is_lock_timeout(error: &MigrateError) -> bool {
+/// It has waited for too long, or PostgreSQL has ended a deadlock. Both can go well next time.
+fn has_not_got_its_table(error: &MigrateError) -> bool {
     let (MigrateError::Execute(error) | MigrateError::ExecuteMigration(error, _)) = error else {
         return false;
     };
-    sqlstate(error).as_deref() == Some("55P03")
+    matches!(sqlstate(error).as_deref(), Some("55P03" | "40P01"))
 }
 
 /// The value to bind for a `timestamptz` column. PostgreSQL keeps microseconds,

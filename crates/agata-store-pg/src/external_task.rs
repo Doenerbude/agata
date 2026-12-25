@@ -46,7 +46,8 @@ const IN_WORK: [i64; 3] = [100, 1_000, 5_000];
 /// order and stops when it has locked enough. So nothing else is locked, also with many
 /// topics, and what others are fetching is skipped.
 ///
-/// Each candidate is looked up by its ID, so no plan can read the whole table for them.
+/// Each candidate, its instance and its definition are looked up by their ID, so no plan can
+/// read a whole table for them.
 ///
 /// The limit for expired locks is never less than the one for candidates. So fewer
 /// candidates than that are all that there are.
@@ -87,8 +88,10 @@ pub const CHOOSE: &str = concat!(
             clock_timestamp() + l.lock_ms * interval '1 millisecond' AS expires_at
      FROM (SELECT count(*) FROM candidates) all_candidates
      LEFT JOIN (locked l
-         JOIN process_instance p ON p.id = l.process_instance_id
-         JOIN process_definition d ON d.id = p.definition_id) ON true
+         CROSS JOIN LATERAL (SELECT p.definition_id, p.variables_size FROM process_instance p
+             WHERE p.id = l.process_instance_id LIMIT 1) p
+         CROSS JOIN LATERAL (SELECT d.id, d.key, d.version FROM process_definition d
+             WHERE d.id = p.definition_id LIMIT 1) d) ON true
      ORDER BY l.priority DESC, l.created_at"
 );
 
@@ -402,7 +405,7 @@ pub enum Change<'a> {
 pub enum Changed {
     Done(ChangedTask),
     NoSuchTask,
-    /// Another transaction is working on the task.
+    /// Another transaction is working on the task, or has just deleted it. Trying again tells.
     Busy,
     /// Another worker has the lock, or nobody.
     NotLocked,
@@ -419,6 +422,8 @@ pub struct ChangedTask {
     pub retries: Option<i32>,
     /// Whether anything was written. A task that nobody has locked cannot be unlocked.
     pub is_written: bool,
+    /// Whether no lock or pause goes on.
+    pub is_free: bool,
 }
 
 /// Changes the row of one task if it is `$needed` and the worker `$holds` the lock, in
@@ -450,7 +455,8 @@ macro_rules! change_statement {
                  SELECT process_instance_id, topic, lock_expires_at, retries FROM seen
                  WHERE NOT needed
              )
-             SELECT seen.needed, task.holds, task.valid, result.*
+             SELECT seen.needed, task.holds, task.valid, result.*,
+                    coalesce(result.lock_expires_at <= clock_timestamp(), true) AS free
              FROM (SELECT) one LEFT JOIN seen ON true LEFT JOIN task ON true
              LEFT JOIN result ON true"
         )
@@ -532,6 +538,7 @@ pub async fn change(
                 .map(jiff_sqlx::Timestamp::to_jiff),
             retries: row.try_get("retries")?,
             is_written: is_needed,
+            is_free: row.try_get::<Option<bool>, _>("free")?.unwrap_or(false),
         }),
     })
 }

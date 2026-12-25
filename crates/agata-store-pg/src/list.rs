@@ -16,6 +16,8 @@
 //!   could go through the primary key and compare the topic of every row.
 //! - PostgreSQL ends a search early only by its first column that is no equality. So the
 //!   columns before the last filter are compared with `=`.
+//! - A filter without a value, such as `assignee IS NULL`, is a column of its index, too, if
+//!   other filters could make the primary key look as good.
 //! - Other rows are looked up by their ID, each in a `LATERAL` with `LIMIT 1`.
 //! - An index that begins with another column than the ID is partial, if only with
 //!   `WHERE topic IS NOT NULL`. Otherwise it costs the same as the primary key for
@@ -220,6 +222,9 @@ macro_rules! instances {
 
 /// `$3` says whether those that run are wanted, and `$4` has the states of those that have
 /// ended. Both tables are read up to the limit, and the first ones of both are the page.
+///
+/// No instance has the ID that is excluded. The comparison only tells PostgreSQL that the ID
+/// is not `NULL`, which the index for this statement asks for.
 macro_rules! by_state {
     ($next:literal, $bound:literal, $dir:literal, $first:literal) => {
         concat!(
@@ -234,6 +239,7 @@ macro_rules! by_state {
                  (SELECT e.id FROM unnest($4::text[]) s (state) CROSS JOIN LATERAL (
                       SELECT h.id FROM hist_process_instance h
                       WHERE h.ended_at IS NOT NULL
+                          AND h.id <> '00000000-0000-0000-0000-000000000000'::uuid
                           AND (h.state, h.id) ",
             $next,
             " (s.state, $1) AND h.state ",
@@ -536,10 +542,10 @@ macro_rules! rows {
     };
 }
 
-/// Those in which `$column` is `$3`.
+/// Those in which `$column` is `$value`.
 macro_rules! rows_with {
     ($next:literal, $bound:literal, $dir:literal, $table:literal, $condition:literal,
-     $column:literal) => {
+     $column:literal, $value:literal) => {
         concat!(
             "(SELECT * FROM ",
             $table,
@@ -550,11 +556,15 @@ macro_rules! rows_with {
             $column,
             ", id) ",
             $next,
-            " ($3, $1) AND ",
+            " (",
+            $value,
+            ", $1) AND ",
             $column,
             " ",
             $bound,
-            " $3
+            " ",
+            $value,
+            "
               ORDER BY ",
             $column,
             " ",
@@ -566,14 +576,19 @@ macro_rules! rows_with {
     };
 }
 
-/// `all` rows with this condition, or those `with` a value in a column.
+/// `all` rows with this condition, those `with` the value `$3` in a column, or those for
+/// `which` an expression is true. An index has to begin with the column or the expression.
 macro_rules! source {
     ($next:literal, $bound:literal, $dir:literal, $table:literal, (all $condition:literal)) => {
         rows!($next, $dir, $table, $condition)
     };
     ($next:literal, $bound:literal, $dir:literal, $table:literal,
      (with $column:literal, $condition:literal)) => {
-        rows_with!($next, $bound, $dir, $table, $condition, $column)
+        rows_with!($next, $bound, $dir, $table, $condition, $column, "$3")
+    };
+    ($next:literal, $bound:literal, $dir:literal, $table:literal,
+     (which $expression:literal, $condition:literal)) => {
+        rows_with!($next, $bound, $dir, $table, $condition, $expression, "true")
     };
 }
 
@@ -590,7 +605,9 @@ pub enum UserTaskFilter {
 }
 
 /// `$4` is the most memory for the candidates of all tasks. Each one takes about 64 bytes
-/// besides its text. Behind that, a task has no candidates and does not `fit`.
+/// besides its text. Behind that, a task has no candidates and does not `fit`. Nor does the
+/// row `$2`: it only tells that there are more, so nobody reads its candidates, not even
+/// their size.
 macro_rules! user_tasks {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $source:tt) => {
         concat!(
@@ -602,13 +619,16 @@ macro_rules! user_tasks {
                         AS candidate_users,
                     CASE WHEN t.fits OR t.n = 1 THEN t.candidate_groups ELSE '{}' END
                         AS candidate_groups
-             FROM (SELECT t.*, row_number() OVER (ORDER BY t.id ", $dir, ") AS n,
-                          sum(octet_length(array_to_string(t.candidate_users, ''))
-                              + octet_length(array_to_string(t.candidate_groups, ''))
-                              + 64 * (cardinality(t.candidate_users)
-                                      + cardinality(t.candidate_groups)))
-                              OVER (ORDER BY t.id ", $dir, ") <= coalesce($4::bigint, 0) AS fits
-                   FROM ", source!($next, $bound, $dir, "user_task", $source), ") t ",
+             FROM (SELECT t.*, t.n < $2 AND
+                          sum(CASE WHEN t.n < $2 THEN
+                                  octet_length(array_to_string(t.candidate_users, ''))
+                                  + octet_length(array_to_string(t.candidate_groups, ''))
+                                  + 64 * (cardinality(t.candidate_users)
+                                          + cardinality(t.candidate_groups))
+                              END) OVER (ORDER BY t.id ", $dir, ") <= coalesce($4::bigint, 0)
+                              AS fits
+                   FROM (SELECT t.*, row_number() OVER (ORDER BY t.id ", $dir, ") AS n
+                         FROM ", source!($next, $bound, $dir, "user_task", $source), ") t) t ",
             definition_of_row!(),
             " ORDER BY t.id ", $dir
         )
@@ -625,7 +645,8 @@ pub const USER_TASKS_OF_ASSIGNEE: BothOrders = both_orders!(user_tasks, (with "a
 #[doc(hidden)]
 pub const UNASSIGNED: BothOrders = both_orders!(
     user_tasks,
-    (all "assignee IS NULL AND candidate_users = '{}' AND candidate_groups = '{}'")
+    (which "(assignee IS NULL)",
+     "assignee IS NULL AND candidate_users = '{}' AND candidate_groups = '{}'")
 );
 
 /// A page of user tasks. It ends before their candidates take more than `max_candidates`
