@@ -26,6 +26,11 @@
 //! without sending them, so it needs no room and no computing slot. It has places of
 //! its own for everything else, but not for 6.
 //!
+//! A job (`runtime/jobs.rs`) is a command like all others, with these differences: it
+//! has no place among the commands that wait, because the node takes only a few jobs at
+//! once; jobs leave a computing slot to the others; and if its instance is locked, it
+//! waits for one turn on this node, and otherwise goes back to the database.
+//!
 //! An attempt runs in a task of its own, so a caller that gives up stops only
 //! waiting. The attempt keeps the [`Guard`] of its command until it has ended.
 
@@ -41,6 +46,7 @@ use std::time::Duration;
 use agata_model::diagnostics::quote;
 use agata_store_pg::external_task;
 use agata_store_pg::instance::{self as rows, Target};
+use agata_store_pg::job as job_rows;
 use agata_store_pg::{Pool, StoreError, begin, sqlstate};
 use sqlx::{Connection, PgConnection, PgTransaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
@@ -162,6 +168,8 @@ pub enum CommandOptionsError {
         "{slots} database slots need at least as many connections, but there are {connections}"
     )]
     Slots { slots: u32, connections: u32 },
+    #[error("{jobs} jobs at once need at least as many database slots, but there are {slots}")]
+    Jobs { jobs: u32, slots: u32 },
     #[error("commands need at least one database slot")]
     NoSlots,
     #[error("commands need at least {least} bytes of memory for variables")]
@@ -194,6 +202,12 @@ pub enum CommandError {
     /// it, somebody has unlocked the task, or another worker has fetched it since.
     #[error("the task {0} is not locked by this worker")]
     NotLocked(Uuid),
+    /// Somebody has done the job, or its instance has ended.
+    #[error("there is no job {0}")]
+    NoSuchJob(Uuid),
+    /// This node had the job for too long, so another one can have it.
+    #[error("the lease of the job {0} is lost")]
+    LeaseLost(Uuid),
     /// Waiting took too long: for the instance, a slot, room or a connection.
     /// Trying again later can help.
     #[error("the engine or the process instance is busy")]
@@ -267,7 +281,7 @@ impl From<ExecutionError> for CommandError {
 
 impl CommandError {
     /// The error of the database, if there is one.
-    fn database(&self) -> Option<&sqlx::Error> {
+    pub(super) fn database(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Runtime(
                 RuntimeError::Db(error)
@@ -355,6 +369,8 @@ struct Node {
     /// Who waits for external tasks.
     wakes: Wakes,
     computing: ComputingSlots,
+    /// How many of the computing slots jobs can have at once.
+    computing_jobs: Arc<Semaphore>,
     /// For loading and writing.
     memory: Budget,
     closing: watch::Sender<bool>,
@@ -392,6 +408,11 @@ enum Work {
         variables: BTreeMap<String, Variable>,
     },
     Cancel(Uuid),
+    Job {
+        id: Uuid,
+        /// Of the lease that this node has.
+        token: String,
+    },
 }
 
 /// A command with what its caller wants to keep as long as anything uses it.
@@ -416,15 +437,17 @@ impl Work {
             Self::ExternalTask { id, .. } => Some(Target::ExternalTask(*id)),
             Self::UserTask { id, .. } => Some(Target::UserTask(*id)),
             Self::Cancel(id) => Some(Target::Instance(*id)),
+            Self::Job { id, .. } => Some(Target::Job(*id)),
         }
     }
 
-    /// Of the task or instance, or of the definition of a start.
+    /// Of the task, job or instance, or of the definition of a start.
     fn id(&self) -> Uuid {
         match self {
             Self::ExternalTask { id, .. }
             | Self::UserTask { id, .. }
             | Self::Cancel(id)
+            | Self::Job { id, .. }
             | Self::Start { definition: id, .. } => *id,
         }
     }
@@ -440,8 +463,12 @@ impl Work {
                 ..
             } => memory_for(variables).saturating_add(memory_for(local_variables)),
             Self::UserTask { variables, .. } => memory_for(variables),
-            Self::Cancel(_) => 0,
+            Self::Cancel(_) | Self::Job { .. } => 0,
         }
+    }
+
+    fn is_job(&self) -> bool {
+        matches!(self, Self::Job { .. })
     }
 
     fn is_cancel(&self) -> bool {
@@ -454,6 +481,7 @@ impl Work {
                 CommandError::NoSuchTask(*id)
             }
             Self::Cancel(id) => CommandError::NoSuchInstance(*id),
+            Self::Job { id, .. } => CommandError::NoSuchJob(*id),
             Self::Start { definition, .. } => LoadError::NotFound(*definition).into(),
         }
     }
@@ -477,6 +505,10 @@ impl Work {
                 variables: variables.clone(),
             },
             Self::Cancel(_) => Command::Cancel,
+            // A job has the ID of its boundary.
+            Self::Job { id, .. } => Command::ContinueAsync {
+                element_instance: *id,
+            },
         }
     }
 }
@@ -517,8 +549,22 @@ struct Held {
     _place: OwnedSemaphorePermit,
     /// Free again as soon as the core has run and there is room for the result. A
     /// `Cancel` has none.
-    slot: Option<OwnedSemaphorePermit>,
+    slot: Option<Slot>,
     room: Room,
+}
+
+/// A computing slot, and for a job also one of those that jobs can have.
+struct Slot {
+    _slot: OwnedSemaphorePermit,
+    _of_jobs: Option<OwnedSemaphorePermit>,
+}
+
+/// What a command has created that somebody waits for.
+#[derive(Default)]
+struct Created {
+    /// The topics of external tasks, each one once.
+    topics: HashSet<String>,
+    jobs: bool,
 }
 
 /// What the core works on.
@@ -586,6 +632,7 @@ impl Commands {
             cancel_definition_place: Arc::new(Semaphore::new(1)),
             turns: Arc::default(),
             wakes: Wakes::new(),
+            computing_jobs: Arc::new(Semaphore::new(computing.count().saturating_sub(1).max(1))),
             computing,
             memory: Budget::new(options.memory.saturating_add(most_to_write(options.memory))),
             closing: watch::Sender::new(false),
@@ -673,11 +720,51 @@ impl Commands {
         self.run(Work::Cancel(instance)).await
     }
 
+    /// Goes on behind an async boundary, if this node has the lease `token` on its job.
+    /// The job is deleted in the same transaction.
+    pub(crate) async fn run_job(&self, id: Uuid, token: String) -> Result<Completed, CommandError> {
+        self.run(Work::Job { id, token }).await
+    }
+
+    /// Refuses new commands and stops those that wait.
+    pub(crate) fn close(&self) {
+        self.node.closing.send_replace(true);
+        self.node.wakes.close();
+    }
+
+    /// Ends as soon as the node shuts down.
+    pub(crate) async fn closed(&self) {
+        // Nobody drops the sender while this has the node.
+        let _ = self
+            .node
+            .closing
+            .subscribe()
+            .wait_for(|closing| *closing)
+            .await;
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.node.closing.borrow()
+    }
+
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.node.pool
+    }
+
+    /// One of the connections for commands, for as long as the place is kept.
+    pub(crate) async fn place(&self) -> Option<OwnedSemaphorePermit> {
+        self.node.places.clone().acquire_owned().await.ok()
+    }
+
+    /// How many commands use the database at once.
+    pub(crate) fn database_slots(&self) -> u32 {
+        self.node.all_places
+    }
+
     /// Stops commands that wait, and waits for those that run. Later ones are
     /// [`CommandError::ShuttingDown`].
     pub async fn shutdown(&self) {
-        self.node.closing.send_replace(true);
-        self.node.wakes.close();
+        self.close();
         // Whoever waits for a place gives up now, so this gets all of them as soon
         // as the running commands have ended.
         let all = self.node.places.acquire_many(self.node.all_places).await;
@@ -711,7 +798,7 @@ fn most_to_write(memory: usize) -> usize {
 impl Node {
     async fn run(self: Arc<Self>, work: Arc<Guarded>) -> Result<Completed, CommandError> {
         let deadline = Instant::now() + self.options.max_wait;
-        let _command = self.enter(work.is_cancel())?;
+        let _command = self.enter(&work)?;
         let mut turn: Option<Turn> = None;
         let mut needs = Needs::Cached;
         match &work.work {
@@ -738,7 +825,7 @@ impl Node {
                     place: None,
                 }),
             };
-            let (place, slot) = self.slots(work.is_cancel(), deadline).await?;
+            let (place, slot) = self.slots(&work, deadline).await?;
             if deadline - Instant::now() < self.least_time() {
                 return Err(CommandError::Busy);
             }
@@ -773,6 +860,10 @@ impl Node {
                 Ok(Step::Locked(instance)) => {
                     let has_turn = turn.is_some();
                     tracing::debug!(target = ?work.target(), turn = has_turn, "the process instance is locked");
+                    if has_turn && work.is_job() {
+                        // Another node has the instance, or a `Cancel`.
+                        return Err(CommandError::Busy);
+                    }
                     if has_turn {
                         self.pause(&mut pauses, deadline).await?;
                     } else {
@@ -818,17 +909,19 @@ impl Node {
         self.pool.options().get_max_connections()
     }
 
-    /// Counts a command until the result is dropped.
-    fn enter(&self, is_cancel: bool) -> Result<SemaphorePermit<'_>, CommandError> {
+    /// Counts a command until the result is dropped. Jobs do not count: the node limits
+    /// them itself, and many requests must not stop them.
+    fn enter(&self, work: &Work) -> Result<Option<SemaphorePermit<'_>>, CommandError> {
         if *self.closing.borrow() {
             return Err(CommandError::ShuttingDown);
         }
-        let commands = if is_cancel {
-            &self.cancels
-        } else {
-            &self.commands
+        let commands = match work {
+            Work::Job { .. } => return Ok(None),
+            Work::Cancel(_) => &self.cancels,
+            _ => &self.commands,
         };
-        commands.try_acquire().map_err(|_| CommandError::Busy)
+        let place = commands.try_acquire().map_err(|_| CommandError::Busy)?;
+        Ok(Some(place))
     }
 
     /// Waits until the deadline or until the node shuts down.
@@ -848,9 +941,9 @@ impl Node {
     /// A database slot, and a computing slot unless it is for a `Cancel`.
     async fn slots(
         &self,
-        is_cancel: bool,
+        work: &Work,
         deadline: Instant,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>), CommandError> {
+    ) -> Result<(OwnedSemaphorePermit, Option<Slot>), CommandError> {
         let count = |waited: &AtomicU64, since: Instant| {
             let time = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
             waited.fetch_add(time, Ordering::Relaxed);
@@ -858,14 +951,22 @@ impl Node {
         let [database, computing] = &self.waited;
         self.wait(deadline, async {
             let begin = Instant::now();
-            if is_cancel {
+            if work.is_cancel() {
                 let place = self.cancel_places.clone().acquire_owned().await;
                 return Some((place.ok()?, None));
             }
             let place = self.places.clone().acquire_owned().await.ok()?;
             count(database, begin);
             let begin = Instant::now();
-            let slot = self.computing.acquire().await?;
+            let of_jobs = if work.is_job() {
+                Some(self.computing_jobs.clone().acquire_owned().await.ok()?)
+            } else {
+                None
+            };
+            let slot = Slot {
+                _slot: self.computing.acquire().await?,
+                _of_jobs: of_jobs,
+            };
             count(computing, begin);
             Some((place, Some(slot)))
         })
@@ -877,10 +978,7 @@ impl Node {
         let (least, most) = PAUSE;
         let longest = (least * 2_u32.saturating_pow(*pauses + 1)).min(most);
         *pauses = pauses.saturating_add(1).min(10);
-        // Its keys are random, which is good enough to spread the attempts.
-        let random = RandomState::new().build_hasher().finish() % 1_000;
-        let part = f64::from(u32::try_from(random).unwrap_or(0)) / 1_000.0;
-        let pause = least + (longest - least).mul_f64(part);
+        let pause = random_between(least, longest);
         self.wait(deadline, tokio::time::sleep(pause)).await
     }
 
@@ -1013,9 +1111,9 @@ impl Node {
         let changed = self.change(&mut transaction, work, ready, held).await;
         let limit = self.options.max_store;
         match changed {
-            Ok(Ok((completed, topics))) => {
+            Ok(Ok((completed, created))) => {
                 let (reusable, result) = self.commit(transaction).await;
-                self.announce(&result, topics);
+                self.announce(&result, &created);
                 (reusable, result.map(|()| Step::Done(completed)))
             }
             Ok(Err(bytes)) => match timeout(limit, transaction.rollback()).await {
@@ -1072,6 +1170,17 @@ impl Node {
                 None => return Err(work.not_found()),
             }
         }
+        if let Work::Job { id, token } = work {
+            match job_rows::hold(transaction, *id, token).await? {
+                Some(true) => {}
+                Some(false) => return Err(CommandError::LeaseLost(*id)),
+                // Somebody is setting its retries right now, which is short.
+                None if rows::find(transaction, target).await?.is_some() => {
+                    return Ok(Err(Step::Locked(instance.id)));
+                }
+                None => return Err(work.not_found()),
+            }
+        }
         let id = instance.definition();
         let definition = match known.filter(|known| known.id == id) {
             Some(known) => known.definition,
@@ -1084,7 +1193,6 @@ impl Node {
             let work = None;
             return Ok(Ok(Ready { instance, work }));
         };
-        // Feature 10 locks the job before this, as the external task.
         let loaded = if work.is_cancel() {
             Loaded::Cancel(load_to_cancel(transaction, &instance, &definition).await?)
         } else {
@@ -1105,10 +1213,15 @@ impl Node {
         Ok(Ok(Ready { instance, work }))
     }
 
-    /// Wakes who waits for the new external tasks, if they are or may be stored.
-    fn announce(&self, stored: &Result<(), CommandError>, topics: HashSet<String>) {
+    /// Wakes who waits for the new external tasks and jobs, if they are or may be
+    /// stored.
+    fn announce(&self, stored: &Result<(), CommandError>, created: &Created) {
         if matches!(stored, Ok(()) | Err(CommandError::UnknownResult)) {
-            self.wakes.created(topics.iter().map(String::as_str));
+            self.wakes
+                .created(created.topics.iter().map(String::as_str));
+            if created.jobs {
+                self.wakes.jobs_created();
+            }
         }
     }
 
@@ -1120,7 +1233,7 @@ impl Node {
         work: &Arc<Guarded>,
         ready: Ready,
         held: &mut Held,
-    ) -> Result<Result<(Completed, HashSet<String>), usize>, CommandError> {
+    ) -> Result<Result<(Completed, Created), usize>, CommandError> {
         let Ready { instance, work: go } = ready;
         let Some((definition, loaded)) = go else {
             let limit = self.options.max_store;
@@ -1131,7 +1244,7 @@ impl Node {
                 ended: true,
                 stuck: false,
             };
-            return Ok(Ok((completed, HashSet::new())));
+            return Ok(Ok((completed, Created::default())));
         };
         let before = match loaded {
             Loaded::Go(_) => instance.loading_memory()?,
@@ -1154,7 +1267,7 @@ impl Node {
         let id = instance.definition();
         self.store(transaction, id, &definition, &outcome, sizes)
             .await?;
-        Ok(Ok((completed(&outcome), new_topics(&outcome))))
+        Ok(Ok((completed(&outcome), created(&outcome))))
     }
 
     /// An attempt to start an instance. It has no row to lock, so it takes its
@@ -1179,7 +1292,7 @@ impl Node {
         }
         held.slot = None;
         let inserted = self.insert(id, &definition, &outcome, sizes).await;
-        self.announce(&inserted, new_topics(&outcome));
+        self.announce(&inserted, &created(&outcome));
         inserted?;
         Ok(Step::Done(completed(&outcome)))
     }
@@ -1283,6 +1396,14 @@ impl Node {
     }
 }
 
+/// Spreads attempts that would otherwise come at the same time.
+pub(super) fn random_between(least: Duration, most: Duration) -> Duration {
+    // Its keys are random, which is good enough for this.
+    let random = RandomState::new().build_hasher().finish() % 1_000;
+    let part = f64::from(u32::try_from(random).unwrap_or(0)) / 1_000.0;
+    least + most.saturating_sub(least).mul_f64(part)
+}
+
 async fn timeout_of<T>(
     limit: Duration,
     future: impl Future<Output = T>,
@@ -1300,15 +1421,18 @@ fn completed(outcome: &Outcome) -> Completed {
     }
 }
 
-/// The topics of the external tasks that a command has created.
-/// Each topic once, however many tasks it has.
-fn new_topics(outcome: &Outcome) -> HashSet<String> {
+/// What a command has created for workers and for the job executor.
+fn created(outcome: &Outcome) -> Created {
+    let mut jobs = outcome.changes.jobs.values();
     let tasks = outcome.changes.external_tasks.values();
     let new = tasks.filter_map(|change| match change {
         RowChange::Insert(task) => Some(task.topic.clone()),
         RowChange::Update(_) | RowChange::Delete => None,
     });
-    new.collect()
+    Created {
+        topics: new.collect(),
+        jobs: jobs.any(|change| matches!(change, RowChange::Insert(_))),
+    }
 }
 
 /// Somebody else has completed the task before the instance was locked.

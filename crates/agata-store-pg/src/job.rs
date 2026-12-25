@@ -1,0 +1,431 @@
+//! Jobs: acquiring them for a node, and what happens to them when they do not succeed
+//! (ADR-0066).
+//!
+//! **Acquiring waits for no lock.** The other statements change one row that the node
+//! has a lease on, so they wait at most for a statement as short as themselves. A command
+//! locks its instance, and then its job ([`hold`]).
+//!
+//! Due times and leases are set and compared with the clock of the database.
+
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
+use sqlx::postgres::{PgConnection, PgRow};
+use sqlx::types::Uuid;
+use sqlx::{FromRow, Row};
+
+/// The condition of a job that waits for a node, besides its due time and its lost
+/// leases. The indexes `job_due` and `job_suspect` have it, too.
+macro_rules! waiting {
+    () => {
+        "lock_expires_at IS NULL AND NOT suspended AND retries > 0"
+    };
+}
+
+/// How many due jobs one statement reads at once, from the oldest one on, and again
+/// from where the last one has stopped. So an instance or a definition with many more
+/// jobs than this does not hide the others.
+macro_rules! window {
+    () => {
+        "200"
+    };
+}
+
+/// How many jobs a node can have a look at with one [`acquire`].
+pub const WINDOW: i64 = 200;
+
+/// After so many lost leases, a job is not handed out again: the first one next to
+/// other jobs, and three alone.
+macro_rules! most_lost {
+    () => {
+        "4"
+    };
+}
+
+/// The code of the error of a job that has lost too many leases.
+pub const LEASE_LOST: &str = "lease-lost";
+
+/// The statement of [`acquire`]; public only for tests of its plan.
+///
+/// It reads two windows of due jobs, takes the oldest one of each instance, and goes
+/// through the definitions in turns. What others are acquiring is skipped. The second
+/// check of each job is in `coalesce`, so that no index of due jobs can serve it:
+/// otherwise a plan can compare all of them with the list.
+#[doc(hidden)]
+pub const ACQUIRE: &str = concat!(
+    "WITH oldest AS MATERIALIZED (
+         SELECT id, due_at, process_instance_id, definition_id, kind, compiled_format FROM job
+         WHERE due_at <= now() AND lost_leases = 0 AND ",
+    waiting!(),
+    "    ORDER BY due_at, id LIMIT ",
+    window!(),
+    "), further AS MATERIALIZED (
+         SELECT id, due_at, process_instance_id, definition_id, kind, compiled_format FROM job
+         WHERE (due_at, id) > ($6, $7) AND due_at <= now() AND lost_leases = 0 AND ",
+    waiting!(),
+    "    ORDER BY due_at, id LIMIT ",
+    window!(),
+    "), runnable AS (
+         SELECT DISTINCT ON (process_instance_id) id, due_at, definition_id
+         FROM (SELECT * FROM oldest UNION ALL SELECT * FROM further) seen
+         WHERE kind = ANY($4) AND compiled_format <= $5 AND process_instance_id IS NOT NULL
+             AND NOT process_instance_id = ANY($8)
+         ORDER BY process_instance_id, due_at, id
+     ), ordered AS MATERIALIZED (
+         SELECT id, due_at,
+                row_number() OVER (PARTITION BY definition_id ORDER BY due_at, id) AS turn
+         FROM runnable
+     ), free AS MATERIALIZED (
+         SELECT j.id FROM ordered o JOIN job j ON j.id = o.id
+         WHERE coalesce(j.due_at <= now() AND j.lost_leases = 0 AND j.lock_expires_at IS NULL
+             AND NOT j.suspended AND j.retries > 0, false)
+         ORDER BY o.turn, o.due_at, o.id LIMIT $3
+         FOR UPDATE OF j SKIP LOCKED
+     ), acquired AS (
+         UPDATE job j SET lock_owner = $1,
+             lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
+         FROM free WHERE j.id = free.id
+         RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy
+     ), last AS (
+         SELECT due_at, id FROM further ORDER BY due_at DESC, id DESC LIMIT 1
+     )
+     SELECT a.*, last.due_at AS last_at, last.id AS last_id,
+            (SELECT count(*) FROM further) AS further,
+            (SELECT count(*) FROM ordered) AS runnable,
+            EXISTS (SELECT FROM job WHERE due_at <= now() AND lost_leases > 0
+                AND kind = ANY($4) AND compiled_format <= $5
+                AND process_instance_id IS NOT NULL AND ",
+    waiting!(),
+    "    ) AS suspects,
+            (SELECT (extract(epoch FROM due_at - now()) * 1000)::bigint FROM job
+             WHERE due_at > now() AND lost_leases = 0 AND ",
+    waiting!(),
+    "        ORDER BY due_at LIMIT 1) AS next_ms
+     FROM (SELECT) one LEFT JOIN last ON true LEFT JOIN acquired a ON true"
+);
+
+/// Which jobs a node can run, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Terms<'a> {
+    /// Names the lease. Every acquisition has another one, so a node never takes a new
+    /// lease for its old one.
+    pub token: &'a str,
+    pub lease_ms: i64,
+    pub kinds: &'a [&'a str],
+    /// The highest format of definitions that the node reads.
+    pub format: i16,
+}
+
+/// A job that this node has a lease on.
+///
+/// No `Debug`: the retry cycle can come from a variable.
+#[derive(Clone, FromRow)]
+pub struct Acquired {
+    pub id: Uuid,
+    #[sqlx(rename = "process_instance_id")]
+    pub instance: Uuid,
+    #[sqlx(rename = "definition_id")]
+    pub definition: Option<Uuid>,
+    /// With the attempt that begins now.
+    pub retries: i32,
+    pub retry_policy: Option<String>,
+}
+
+/// Where the next [`acquire`] goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub due_at: Timestamp,
+    pub id: Uuid,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            due_at: Timestamp::UNIX_EPOCH,
+            id: Uuid::nil(),
+        }
+    }
+}
+
+/// What [`acquire`] has found.
+pub struct Found {
+    pub jobs: Vec<Acquired>,
+    pub cursor: Cursor,
+    /// Whether other jobs may be due that this node could run now.
+    pub is_more: bool,
+    /// Whether a job is due that has to run alone.
+    pub suspects: bool,
+    /// When the next job is due, in milliseconds from now.
+    pub next_ms: Option<i64>,
+}
+
+/// Leases at most `limit` jobs, at most one of each instance and none of the `busy`
+/// instances.
+pub async fn acquire(
+    connection: &mut PgConnection,
+    terms: Terms<'_>,
+    limit: i64,
+    busy: &[Uuid],
+    cursor: Cursor,
+) -> Result<Found, sqlx::Error> {
+    let rows = sqlx::query(ACQUIRE)
+        .bind(terms.token)
+        .bind(terms.lease_ms)
+        .bind(limit)
+        .bind(terms.kinds)
+        .bind(terms.format)
+        .bind(cursor.due_at.to_sqlx())
+        .bind(cursor.id)
+        .bind(busy)
+        .fetch_all(connection)
+        .await?;
+    let mut found = Found {
+        jobs: Vec::new(),
+        cursor: Cursor::default(),
+        is_more: false,
+        suspects: false,
+        next_ms: None,
+    };
+    for row in &rows {
+        // Without any job, there is still one row.
+        if row.try_get::<Option<Uuid>, _>("id")?.is_some() {
+            found.jobs.push(Acquired::from_row(row)?);
+        }
+        read_rest(row, &mut found)?;
+    }
+    Ok(found)
+}
+
+/// What every row of [`ACQUIRE`] says about the jobs that were not acquired.
+fn read_rest(row: &PgRow, found: &mut Found) -> Result<(), sqlx::Error> {
+    let further: i64 = row.try_get("further")?;
+    let runnable: i64 = row.try_get("runnable")?;
+    let is_last = further < WINDOW;
+    let last_at: Option<jiff_sqlx::Timestamp> = row.try_get("last_at")?;
+    let last_id: Option<Uuid> = row.try_get("last_id")?;
+    // Behind the last job, it begins again with the first one.
+    found.cursor = match (last_at, last_id) {
+        (Some(due_at), Some(id)) if !is_last => Cursor {
+            due_at: due_at.to_jiff(),
+            id,
+        },
+        _ => Cursor::default(),
+    };
+    let acquired = i64::try_from(found.jobs.len()).unwrap_or(i64::MAX);
+    found.is_more = !is_last || runnable > acquired;
+    found.suspects = row.try_get("suspects")?;
+    found.next_ms = row.try_get("next_ms")?;
+    Ok(())
+}
+
+/// The statement of [`acquire_suspect`]; public only for tests of its plan.
+#[doc(hidden)]
+pub const ACQUIRE_SUSPECT: &str = concat!(
+    "UPDATE job j SET lock_owner = $1,
+         lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
+     FROM (SELECT id FROM job
+           WHERE due_at <= now() AND lost_leases > 0 AND kind = ANY($3) AND compiled_format <= $4
+               AND process_instance_id IS NOT NULL AND ",
+    waiting!(),
+    "      ORDER BY due_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) s
+     WHERE j.id = s.id
+     RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy"
+);
+
+/// Leases one job that has lost a lease before. The node must run nothing else.
+pub async fn acquire_suspect(
+    connection: &mut PgConnection,
+    terms: Terms<'_>,
+) -> Result<Option<Acquired>, sqlx::Error> {
+    sqlx::query_as(ACQUIRE_SUSPECT)
+        .bind(terms.token)
+        .bind(terms.lease_ms)
+        .bind(terms.kinds)
+        .bind(terms.format)
+        .fetch_optional(connection)
+        .await
+}
+
+/// The statement of [`reclaim`]; public only for tests of its plan.
+#[doc(hidden)]
+pub const RECLAIM: &str = concat!(
+    "UPDATE job j SET lock_owner = NULL, lock_expires_at = NULL,
+         lost_leases = j.lost_leases + 1,
+         retries = CASE WHEN j.lost_leases + 1 >= ",
+    most_lost!(),
+    " THEN 0 ELSE j.retries END,
+         error_code = CASE WHEN j.lost_leases + 1 >= ",
+    most_lost!(),
+    " THEN $3 ELSE j.error_code END,
+         last_error = CASE WHEN j.lost_leases + 1 >= ",
+    most_lost!(),
+    " THEN $4 ELSE j.last_error END
+     FROM (SELECT id FROM job
+           WHERE lock_expires_at <= now() AND kind = ANY($1) AND compiled_format <= $2
+           ORDER BY lock_expires_at LIMIT 100 FOR UPDATE SKIP LOCKED) e
+     WHERE j.id = e.id
+     RETURNING j.id, j.retries = 0 AS stopped"
+);
+
+/// A job whose lease has expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
+pub struct Reclaimed {
+    pub id: Uuid,
+    /// It has lost too many leases, and nobody runs it any more.
+    pub stopped: bool,
+}
+
+/// Ends the leases that have expired, and counts them. `error` is the text for jobs
+/// that have lost too many.
+pub async fn reclaim(
+    connection: &mut PgConnection,
+    kinds: &[&str],
+    format: i16,
+    error: &str,
+) -> Result<Vec<Reclaimed>, sqlx::Error> {
+    sqlx::query_as(RECLAIM)
+        .bind(kinds)
+        .bind(format)
+        .bind(LEASE_LOST)
+        .bind(error)
+        .fetch_all(connection)
+        .await
+}
+
+/// Locks the row of a job until the end of the transaction, after its instance. Returns
+/// whether it still has the lease `token`. `None` if there is no such job, or if another
+/// transaction has locked the row.
+pub async fn hold(
+    connection: &mut PgConnection,
+    job: Uuid,
+    token: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(lock_owner = $2, false) FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(job)
+    .bind(token)
+    .fetch_optional(connection)
+    .await
+}
+
+/// Why a job did not succeed.
+///
+/// No `Debug`: the text is only for those who may read the instance.
+#[derive(Clone, Copy)]
+pub struct Failure<'a> {
+    pub code: &'a str,
+    pub message: &'a str,
+}
+
+/// Ends the lease `token` after a failed attempt, which is then used up. Returns how many
+/// are left, or `None` if the lease is lost.
+pub async fn fail(
+    connection: &mut PgConnection,
+    job: Uuid,
+    token: &str,
+    failure: Failure<'_>,
+    pause_ms: i64,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE job SET lock_owner = NULL, lock_expires_at = NULL, lost_leases = 0,
+             unusable_since = NULL, retries = greatest(retries - 1, 0),
+             due_at = clock_timestamp() + $5 * interval '1 millisecond',
+             error_code = $3, last_error = $4
+         WHERE id = $1 AND lock_owner = $2 RETURNING retries",
+    )
+    .bind(job)
+    .bind(token)
+    .bind(failure.code)
+    .bind(failure.message)
+    .bind(pause_ms)
+    .fetch_optional(connection)
+    .await
+}
+
+/// Ends the lease `token` without using up an attempt. Returns whether the job still had
+/// it.
+pub async fn put_back(
+    connection: &mut PgConnection,
+    job: Uuid,
+    token: &str,
+    pause_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE job SET lock_owner = NULL, lock_expires_at = NULL,
+             due_at = CASE WHEN $3 > 0
+                 THEN clock_timestamp() + $3 * interval '1 millisecond' ELSE due_at END
+         WHERE id = $1 AND lock_owner = $2",
+    )
+    .bind(job)
+    .bind(token)
+    .bind(pause_ms)
+    .execute(connection)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// As [`put_back`], for a job that this node cannot run, but maybe another one. The pause
+/// is as long as this has been so, from 1 s to 1 min. After a day, the job has no
+/// attempts left. Returns how many there are, or `None` if the lease is lost.
+pub async fn put_back_unusable(
+    connection: &mut PgConnection,
+    job: Uuid,
+    token: &str,
+    failure: Failure<'_>,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE job SET lock_owner = NULL, lock_expires_at = NULL,
+             unusable_since = coalesce(unusable_since, now()),
+             due_at = clock_timestamp() + least(greatest(now() - coalesce(unusable_since, now()),
+                 interval '1 second'), interval '1 minute'),
+             retries = CASE WHEN unusable_since < now() - interval '1 day' THEN 0
+                 ELSE retries END,
+             error_code = $3, last_error = $4
+         WHERE id = $1 AND lock_owner = $2 RETURNING retries",
+    )
+    .bind(job)
+    .bind(token)
+    .bind(failure.code)
+    .bind(failure.message)
+    .fetch_optional(connection)
+    .await
+}
+
+/// What [`set_retries`] has found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetRetries {
+    /// With the instance of the job.
+    Done(Option<Uuid>),
+    NoSuchJob,
+    /// Another transaction is working on the job.
+    Busy,
+}
+
+/// Gives a job so many attempts, and makes it due now. It is like a new job then, but
+/// keeps its last error. A lease goes on.
+pub async fn set_retries(
+    connection: &mut PgConnection,
+    job: Uuid,
+    retries: i32,
+) -> Result<SetRetries, sqlx::Error> {
+    let (exists, is_done, instance): (bool, bool, Option<Uuid>) = sqlx::query_as(
+        "WITH free AS MATERIALIZED (
+             SELECT id FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED
+         ), changed AS (
+             UPDATE job j SET retries = $2, due_at = least(due_at, now()), lost_leases = 0,
+                 unusable_since = NULL
+             FROM free WHERE j.id = free.id RETURNING j.process_instance_id
+         )
+         SELECT EXISTS (SELECT FROM job WHERE id = $1), EXISTS (SELECT FROM changed),
+                (SELECT process_instance_id FROM changed)",
+    )
+    .bind(job)
+    .bind(retries)
+    .fetch_one(connection)
+    .await?;
+    Ok(match (is_done, exists) {
+        (true, _) => SetRetries::Done(instance),
+        (false, true) => SetRetries::Busy,
+        (false, false) => SetRetries::NoSuchJob,
+    })
+}

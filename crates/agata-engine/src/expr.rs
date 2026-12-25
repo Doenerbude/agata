@@ -26,6 +26,7 @@ use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
 use crate::Clock;
+use crate::retry::{RetryCycle, RetryCycleError};
 
 /// How to compile and evaluate the expressions of a process.
 ///
@@ -211,6 +212,12 @@ pub enum ExprError {
     #[error("{problem}")]
     InvalidDate {
         problem: TemporalError,
+        warnings: Vec<Warning>,
+    },
+    /// A text that is not a [`RetryCycle`].
+    #[error("the retry cycle is not valid: {problem}")]
+    InvalidRetryCycle {
+        problem: RetryCycleError,
         warnings: Vec<Warning>,
     },
     /// JUEL without a translation to FEEL (ADR-0039).
@@ -682,6 +689,36 @@ impl CompiledExpressions {
         })
     }
 
+    /// Evaluates the retry cycle of a job (ADR-0066). `null` is `None` (ADR-0061).
+    ///
+    /// # Errors
+    ///
+    /// [`ExprError::WrongType`] for any other result but a string,
+    /// [`ExprError::InvalidRetryCycle`] for a string that is none; the other variants
+    /// if there is no result at all. `null` with a warning is an error as for
+    /// [`optional_identifier`](Self::optional_identifier).
+    pub fn retry_cycle(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<Option<RetryCycle>>, ExprError> {
+        let evaluated = self.evaluate(id, variables, evaluation)?;
+        unless_null(evaluated, |evaluated| {
+            let Evaluated {
+                value, warnings, ..
+            } = evaluated;
+            let Value::String(text) = &value else {
+                return Err(wrong_type("string", &value, warnings));
+            };
+            evaluation.budget.pay_text(text)?;
+            match text.parse() {
+                Ok(value) => Ok(Typed { value, warnings }),
+                Err(problem) => Err(ExprError::InvalidRetryCycle { problem, warnings }),
+            }
+        })
+    }
+
     fn to_timestamp(
         &self,
         Evaluated {
@@ -993,9 +1030,35 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile(&mut self, process: &CompiledProcess) -> CompiledExpressions {
+        self.check_retry_cycles(process);
         self.table(process, |compiler, _, expression| {
             compiler.juel(process, expression)
         })
+    }
+
+    /// Reports literal retry cycles that no job could have (JOB-3). Without an async
+    /// boundary, an element has no job, and nobody would notice the mistake.
+    fn check_retry_cycles(&mut self, process: &CompiledProcess) {
+        for element in &process.elements {
+            let id = element.retry_time_cycle;
+            let Some(expression) = id.and_then(|id| process.get_expression(id)) else {
+                continue;
+            };
+            if expression.dialect != Dialect::Literal {
+                continue;
+            }
+            let Err(problem) = expression.source.parse::<RetryCycle>() else {
+                continue;
+            };
+            let severity = if element.asynchrony.before || element.asynchrony.after {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            let kind = (severity, Code::InvalidAttribute);
+            let message = format!("failedJobRetryTimeCycle is not valid: {problem}");
+            self.report.add(process, expression, kind, &message, 0);
+        }
     }
 
     /// One entry for each expression. `juel` makes those from JUEL.

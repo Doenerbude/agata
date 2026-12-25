@@ -5,7 +5,7 @@
 //! row in `process_instance`: the history can have gaps (ADR-0070).
 
 use jiff::Timestamp;
-use sqlx::postgres::PgConnection;
+use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::types::Uuid;
 use sqlx::{Connection, FromRow, PgTransaction, Row};
 
@@ -38,6 +38,33 @@ pub struct Waiting {
     /// list is damaged, and for everything else.
     #[sqlx(skip)]
     pub arrivals: Option<Vec<String>>,
+    /// Only of an async boundary.
+    #[sqlx(skip)]
+    pub job: Option<Job>,
+}
+
+/// The job of an async boundary.
+pub struct Job {
+    pub retries: i32,
+    pub due_at: Timestamp,
+    pub is_leased: bool,
+    /// Of the last attempt that has failed.
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `None` if there is none.
+fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
+    let Some(retries) = row.try_get("retries")? else {
+        return Ok(None);
+    };
+    Ok(Some(Job {
+        retries,
+        due_at: time(row.try_get("due_at")?),
+        is_leased: row.try_get("is_leased")?,
+        error_code: row.try_get("error_code")?,
+        error: row.try_get("last_error")?,
+    }))
 }
 
 /// A transaction in which every statement sees the same moment.
@@ -81,10 +108,13 @@ pub async fn instance(
         "SELECT e.id, e.element_id, e.element_type, e.kind, t.topic,
                 CASE WHEN sum(octet_length(array_to_string(e.join_arrivals, ''))
                               + 64 * cardinality(e.join_arrivals)) OVER (ORDER BY e.id) <= $3
-                     THEN e.join_arrivals END AS join_arrivals
+                     THEN e.join_arrivals END AS join_arrivals,
+                j.retries, j.due_at, j.lock_expires_at IS NOT NULL AS is_leased, j.error_code,
+                j.last_error
          FROM (SELECT * FROM element_instance WHERE process_instance_id = $1
                ORDER BY id LIMIT $2) e
          LEFT JOIN external_task t ON t.id = e.id
+         LEFT JOIN job j ON j.id = e.id AND e.kind IN ('async_before', 'async_after')
          ORDER BY e.id",
     )
     .bind(id)
@@ -97,6 +127,7 @@ pub async fn instance(
         waiting.push(Waiting {
             // A list that is damaged cannot be read as one of texts.
             arrivals: row.try_get("join_arrivals").unwrap_or_default(),
+            job: job(&row)?,
             ..Waiting::from_row(&row)?
         });
     }

@@ -1,4 +1,5 @@
-//! Who waits for external tasks on this node, and waking them (ADR-0067 point 6).
+//! Who waits for external tasks on this node, and waking them (ADR-0067 point 6). It
+//! also wakes the job executor of the node, which looks for jobs itself (ADR-0066).
 //!
 //! A new task wakes only one waiting request for its topic, the one that waits
 //! longest. **Whoever is woken owes a look**: if it ends without one, because its client
@@ -44,6 +45,11 @@ struct Inner {
     has_news: Notify,
     /// There is something in [`State::to_check`].
     has_checks: Notify,
+    /// There can be new jobs.
+    has_jobs: Notify,
+    /// Of them, this node has created some. It has not told the others yet, because
+    /// most of the time it runs them itself.
+    own_jobs: AtomicBool,
     /// Whether other nodes are heard; only for tests.
     listening: AtomicBool,
 }
@@ -84,6 +90,8 @@ pub(crate) struct News {
     pub topics: HashSet<Topic>,
     /// There were too many.
     pub all: bool,
+    /// There can be new jobs that this node cannot run at once.
+    pub jobs: bool,
 }
 
 /// For which topics somebody has to look for tasks.
@@ -121,6 +129,8 @@ impl Wakes {
             closing: watch::Sender::new(false),
             has_news: Notify::new(),
             has_checks: Notify::new(),
+            has_jobs: Notify::new(),
+            own_jobs: AtomicBool::new(false),
             listening: AtomicBool::new(false),
         }))
     }
@@ -178,10 +188,8 @@ impl Wakes {
             if !state.news.all {
                 state.news.topics.insert(topic);
                 if state.news.topics.len() > MAX_NEWS {
-                    state.news = News {
-                        topics: HashSet::new(),
-                        all: true,
-                    };
+                    state.news.topics = HashSet::new();
+                    state.news.all = true;
                 }
             }
         }
@@ -221,10 +229,36 @@ impl Wakes {
         }
     }
 
-    /// As [`check`](Self::check), for everything that somebody waits for.
+    /// As [`check`](Self::check), for everything that somebody waits for, and for jobs.
     pub fn check_all(&self) {
         self.state().to_check.all = true;
         self.0.has_checks.notify_one();
+        self.heard_of_jobs();
+    }
+
+    /// This node has stored jobs, or made some due.
+    pub fn jobs_created(&self) {
+        self.0.own_jobs.store(true, Ordering::Release);
+        self.0.has_jobs.notify_one();
+    }
+
+    /// There can be jobs of other nodes.
+    pub fn heard_of_jobs(&self) {
+        self.0.has_jobs.notify_one();
+    }
+
+    /// Waits until there can be new jobs.
+    pub async fn next_jobs(&self) {
+        self.0.has_jobs.notified().await;
+    }
+
+    /// The node has looked for jobs. If it has left some, or could not look, the others
+    /// hear of those that it has created since the last call.
+    pub fn looked_for_jobs(&self, has_left_some: bool) {
+        if self.0.own_jobs.swap(false, Ordering::AcqRel) && has_left_some {
+            self.state().news.jobs = true;
+            self.0.has_news.notify_one();
+        }
     }
 
     /// The topics of all requests that wait.

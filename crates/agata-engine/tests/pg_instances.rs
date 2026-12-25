@@ -247,6 +247,7 @@ impl Told {
         let field = |field: &Field| match field {
             Field::Priority => "priority".to_owned(),
             Field::Assignee => "assignee".to_owned(),
+            Field::RetryCycle => "retry_cycle".to_owned(),
             other => panic!("no model has a warning for {other}"),
         };
         let mut started = Vec::new();
@@ -286,9 +287,14 @@ impl Told {
                     id,
                     field: of,
                     warnings,
+                    ..
                 } => (id, "field", field(of), warnings),
-                HistoryEvent::FieldNotSet { id, field: of } => {
-                    let element = self.elements[id].0.clone();
+                HistoryEvent::FieldNotSet {
+                    id,
+                    element,
+                    field: of,
+                } => {
+                    let element = process.element(*element).id.clone();
                     let source = "field_not_set".to_owned();
                     self.warnings.push((*id, element, source, field(of), None));
                     continue;
@@ -465,7 +471,7 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
     transaction.rollback().await.expect("a rollback");
 }
 
-/// What is not loaded: each task has its row, and the instance has the sums of
+/// What is not loaded: each task and each boundary has its row, and the instance has the sums of
 /// its variables.
 async fn check_other_rows(connection: &mut PgConnection) {
     let wrong: Vec<String> = sqlx::query_scalar(
@@ -475,6 +481,13 @@ async fn check_other_rows(connection: &mut PgConnection) {
          UNION ALL SELECT 'user tasks' WHERE
             (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind = 'user_task')
             IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM user_task)
+         UNION ALL SELECT 'jobs' WHERE
+            (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind LIKE 'async%')
+            IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM job
+                WHERE element_instance_id = id AND kind = 'async' AND retries = 3
+                    AND retry_policy = 'PT10S,PT1M' AND compiled_format = 1
+                    AND definition_id = (SELECT definition_id FROM process_instance)
+                    AND lock_owner IS NULL AND due_at <= now())
          UNION ALL SELECT 'sums' WHERE
             (SELECT (variables_size, variables_json_size) FROM process_instance) IS DISTINCT FROM
             (SELECT (coalesce(sum(size), 0)::bigint, coalesce(sum(octet_length(value::text)), 0)::bigint)
@@ -1212,6 +1225,11 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         size: 64,
         json_size: 1,
     };
+    let job = |id| instance::Job {
+        id,
+        retries: 5,
+        retry_policy: "R5/PT1M",
+    };
     let step = |id, state| Step {
         id,
         parent: None,
@@ -1241,6 +1259,8 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         deleted_external_tasks: vec![old(2, 1)],
         new_user_tasks: vec![user_task(id(3, 1)), user_task(id(3, 2))],
         deleted_user_tasks: vec![old(3, 1)],
+        new_jobs: vec![job(id(6, 1)), job(id(6, 2))],
+        deleted_jobs: vec![old(6, 1)],
         new_variables: vec![
             (id(4, 1), variable(names[0], "1")),
             (id(4, 2), variable(names[1], "2")),
@@ -1288,6 +1308,12 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
     if left_out(9) {
         write.deleted_variables.clear();
     }
+    if left_out(10) {
+        write.new_jobs.clear();
+    }
+    if left_out(11) {
+        write.deleted_jobs.clear();
+    }
     // The others are written by every shape, too.
     if left_out(0) {
         write.history.started.clear();
@@ -1302,15 +1328,15 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
 }
 
 /// How many lists `some_rows` has, and those with new rows.
-const LISTS: u32 = 10;
-const NEW_ROWS: u32 = 0b00_1010_1001;
+const LISTS: u32 = 12;
+const NEW_ROWS: u32 = 0b0100_1010_1001;
 
 /// Every row of every table that a command writes, with all columns.
 async fn all_rows(connection: &mut PgConnection) -> Vec<Vec<Row>> {
     let mut tables = Vec::new();
     for table in RUNTIME.into_iter().chain(HISTORY) {
         let rows = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT to_jsonb(t) FROM {table} t ORDER BY id"
+            "SELECT to_jsonb(t) - 'due_at' FROM {table} t ORDER BY id"
         )));
         tables.push(rows.fetch_all(&mut *connection).await.expect("the rows"));
     }
@@ -1348,6 +1374,11 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                 if is_new && lists & !NEW_ROWS != 0 {
                     continue;
                 }
+                // Jobs have a part of the statement for themselves, so some of the
+                // combinations with them are enough. All shapes are among them.
+                if !is_new && lists >> 10 != 0 && lists % (1 << 10) % 7 != 0 {
+                    continue;
+                }
                 let changes = some_rows(is_new, lists);
                 let shape = Shape::of(&changes);
                 if !shapes.contains(&shape) {
@@ -1378,7 +1409,7 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                     i64::from(is_new),
                     2 * list(0) - list(2),
                     2 * list(7) - list(9),
-                    0,
+                    2 * list(10) - list(11),
                     2 * list(3) - list(4),
                     2 * list(5) - list(6),
                     0,
@@ -1419,14 +1450,14 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                 assert_eq!(changed(&written[2], "value", 3.into()), list(8));
             }
         }
-        assert_eq!(shapes.len(), 16);
+        assert_eq!(shapes.len(), 32);
         let prepared: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'WITH instance%'",
         )
         .fetch_one(&mut *connection)
         .await
         .expect("a count");
-        assert_eq!(prepared, 16, "each shape is prepared once");
+        assert_eq!(prepared, 32, "each shape is prepared once");
     })
     .await;
 }
@@ -1447,7 +1478,7 @@ async fn a_new_instance_with_rows_to_change_or_delete_is_an_error() {
             );
             tried += 1;
         }
-        assert_eq!(tried, 6);
+        assert_eq!(tried, 7);
     })
     .await;
 }
@@ -1640,6 +1671,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
             is_new: false,
             external_tasks: true,
             user_tasks: true,
+            jobs: true,
             variables: true,
         };
         // As in `each_list_of_changes_is_read_once_in_a_large_instance`.
@@ -1659,7 +1691,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 65];
+        let mut going_on = vec!["NULL".to_owned(); 69];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -1862,6 +1894,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
                 is_new: false,
                 external_tasks: true,
                 user_tasks: true,
+                jobs: true,
                 variables: true,
             };
             // No shape reads $2 and only a new instance reads $6, so their types cannot be
@@ -1887,7 +1920,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 65];
+            let mut values = vec!["NULL".to_owned(); 69];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

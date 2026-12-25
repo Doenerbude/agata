@@ -150,29 +150,33 @@ fn apply(mut state: InstanceState, changes: &Changes) -> InstanceState {
     state
 }
 
-/// The rows of the tasks come and go with their elements.
+/// The rows of the tasks and jobs come and go with their elements.
 fn check_tasks(before: &InstanceState, changes: &Changes) {
-    let of_kind = |kind: Kind| -> Vec<(Uuid, bool)> {
+    let of_kind = |is_kind: &dyn Fn(&Kind) -> bool| -> Vec<(Uuid, bool)> {
         let changed = |(id, change): (&Uuid, &RowChange<ElementInstance>)| {
             let (instance, new) = match change {
                 RowChange::Insert(instance) => (instance, true),
                 RowChange::Update(_) => return None,
                 RowChange::Delete => (&before.elements[id], false),
             };
-            (instance.kind == kind).then_some((*id, new))
+            is_kind(&instance.kind).then_some((*id, new))
         };
         changes.elements.iter().filter_map(changed).collect()
     };
     fn rows<T>(rows: &BTreeMap<Uuid, RowChange<T>>) -> Vec<(Uuid, bool)> {
         let new = |change: &RowChange<T>| match change {
             RowChange::Insert(_) => true,
-            RowChange::Update(_) => panic!("the core changes no task"),
+            RowChange::Update(_) => panic!("the core changes no task or job"),
             RowChange::Delete => false,
         };
         rows.iter().map(|(id, change)| (*id, new(change))).collect()
     }
-    assert_eq!(rows(&changes.external_tasks), of_kind(Kind::ExternalTask));
-    assert_eq!(rows(&changes.user_tasks), of_kind(Kind::UserTask));
+    let external = of_kind(&|kind| *kind == Kind::ExternalTask);
+    assert_eq!(rows(&changes.external_tasks), external);
+    let user = of_kind(&|kind| *kind == Kind::UserTask);
+    assert_eq!(rows(&changes.user_tasks), user);
+    let boundary = |kind: &_| matches!(kind, Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. });
+    assert_eq!(rows(&changes.jobs), of_kind(&boundary));
 }
 
 fn apply_rows<K: Ord + Clone, T: Clone>(
