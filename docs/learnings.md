@@ -8,6 +8,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`cargo` is not found in Git Bash on Windows:** `export PATH="$HOME/.cargo/bin:$PATH"`.
 - **The image `camunda/camunda-bpm-platform` is gone from Docker Hub** (404, December 2026), but `downloads.camunda.cloud` still has the distributions. `scripts/compare-camunda/Dockerfile` builds an image from "Camunda 7 Run"; Camunda publishes no SHA-256 for it (#125).
 - **Camunda 7 cannot cancel an instance if an output parameter of a waiting task reads a variable that was never set.** Canceling evaluates the outputs. Use `DELETE /process-instance/{id}?skipIoMappings=true` to clean up (#125).
+- **Killing a node in a test:** start the test binary itself again (`std::env::current_exe()`, `--ignored --exact <name>`) and hold the child with a lock on a table, taken by the test or by a trigger. So it dies at an exact step and not after some time. Its sessions stay in PostgreSQL until they notice, so the test ends them with `pg_terminate_backend`. See `pg_jobs.rs` of the server.
 
 ## PostgreSQL
 

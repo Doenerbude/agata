@@ -4,7 +4,7 @@
 mod common;
 
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agata_engine::runtime::JobOptions;
 use agata_engine::{Engine, EngineConfig};
@@ -145,12 +145,12 @@ impl Test {
         holder
     }
 
-    /// Sessions that wait for a table of the test.
-    async fn blocked(&self) -> i64 {
-        self.number(
-            "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
-             WHERE NOT l.granted AND c.relnamespace = current_schema()::regnamespace",
-        )
+    /// Sessions that wait for this table, which [`hold`](Self::hold) has locked.
+    async fn blocked(&self, table: &str) -> i64 {
+        self.number(&format!(
+            "SELECT count(*) FROM pg_locks
+             WHERE NOT granted AND locktype = 'relation' AND relation = '{table}'::regclass"
+        ))
         .await
     }
 
@@ -219,13 +219,19 @@ async fn cancel_deletes_the_jobs_also_while_one_runs() {
         let id = api.start(json!({})).await;
         let holder = api.hold("process_instance").await;
         let node = worker(config).await;
-        until("the command waits", async || api.blocked().await > 0).await;
+        until("the command waits", async || {
+            api.blocked("process_instance").await > 0
+        })
+        .await;
         let address = api.address;
         let cancel = tokio::spawn(async move {
             let path = format!("/api/v1/process-instances/{id}/cancel");
             raw(address, request("POST", &path, "", "").as_bytes()).await
         });
-        until("both wait", async || api.blocked().await > 1).await;
+        until("both wait", async || {
+            api.blocked("process_instance").await > 1
+        })
+        .await;
         free(holder).await;
         cancel.await.expect("an answer").ok(200);
         api.until_jobs(0, "true").await;
@@ -376,7 +382,14 @@ async fn two_nodes_do_a_thousand_jobs_once() {
         start_many(&api, 1_000).await;
         assert_eq!(api.jobs("true").await, 1_000);
         let (one, two) = tokio::join!(worker(config), worker(config));
-        api.until_jobs(0, "true").await;
+        let mut left = 1_000;
+        while left > 0 {
+            until("another job is done", async || {
+                api.jobs("true").await < left
+            })
+            .await;
+            left = api.jobs("true").await;
+        }
         let once = "SELECT count(DISTINCT process_instance_id) FROM user_task";
         assert_eq!(api.number(once).await, 1_000);
         assert_eq!(api.number("SELECT count(*) FROM user_task").await, 1_000);
@@ -414,7 +427,15 @@ async fn a_thousand_jobs_of_one_instance_do_not_stop_others() {
         api.until_at(&small, "U").await;
         let left = api.jobs("true").await;
         assert!(left > 0, "the other instance had to wait for all jobs");
-        api.until_jobs(0, "true").await;
+        // As long as there are fewer and fewer, they go on.
+        let mut left = left;
+        while left > 0 {
+            until("another job is done", async || {
+                api.jobs("true").await < left
+            })
+            .await;
+            left = api.jobs("true").await;
+        }
         assert_eq!(api.number("SELECT count(*) FROM user_task").await, 1_001);
         assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
         stop(one).await;
@@ -442,8 +463,12 @@ async fn a_node_that_hears_nothing_finds_jobs_by_looking() {
         let api = settings(&config, Some(0));
         run(config.clone(), api, Limits::default(), async |api| {
             api.deploy(TASK).await;
+            let begin = Instant::now();
             let id = api.start(json!({})).await;
             api.until_at(&id, "U").await;
+            // After a minute, a node that hears nothing asks whether its connection still
+            // works, and looks for jobs then, too.
+            assert!(begin.elapsed() < Duration::from_secs(50));
         })
         .await;
         stop(node).await;
@@ -494,11 +519,6 @@ async fn shutting_down_finishes_running_jobs_and_gives_back_the_others() {
         api.deploy(TASK).await;
         api.note_attempts().await;
         let first = api.start(json!({})).await;
-        // It waits for its commit, so it is running.
-        api.gate("DELETE ON job FOR EACH ROW").await;
-        let gate = api.hold("gate").await;
-        let node = worker(config).await;
-        until("the first one runs", async || api.blocked().await == 1).await;
         // This one waits for its instance, which somebody else has.
         let second = api.start(json!({})).await;
         let mut holder = plain_connection().await;
@@ -510,6 +530,14 @@ async fn shutting_down_finishes_running_jobs_and_gives_back_the_others() {
             .execute(&mut holder)
             .await
             .expect("locked");
+        // The other one waits for its commit, so it is running.
+        api.gate("DELETE ON job FOR EACH ROW").await;
+        let gate = api.hold("gate").await;
+        let node = worker(config).await;
+        until("the first one runs", async || {
+            api.blocked("gate").await == 1
+        })
+        .await;
         api.until_jobs(2, "lock_owner IS NOT NULL").await;
 
         let stopping = tokio::spawn(stop(node));
@@ -518,7 +546,8 @@ async fn shutting_down_finishes_running_jobs_and_gives_back_the_others() {
         free(gate).await;
         stopping.await.expect("stopped");
         assert_eq!(api.jobs("lock_owner IS NOT NULL").await, 0);
-        assert_eq!(api.waiting(&first).await["elementId"], "A");
+        let first = api.waiting(&first).await;
+        assert_eq!(first["elementId"], "A", "{first}");
         assert_eq!(api.waiting(&second).await["elementId"], "S");
         assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
         assert_eq!(api.jobs("lost_leases > 0").await, 0);
@@ -545,6 +574,8 @@ async fn an_outage_of_the_database_takes_no_attempts() {
             .database_url
             .replace(host, &format!("127.0.0.1:{port}"));
         settings.poll_interval = Duration::from_millis(200);
+        // If the answer to leasing a job is lost, nobody runs it until the lease has expired.
+        settings.jobs.lease = Duration::from_secs(5);
         let node = Engine::start(settings).await.expect("a node");
         api.until_jobs(0, "true").await;
         assert_eq!(api.number("SELECT count(*) FROM user_task").await, 200);
@@ -656,7 +687,7 @@ impl Test {
         self.sql(
             "SELECT pg_terminate_backend(l.pid, 10000) FROM pg_locks l
              JOIN pg_class c ON c.oid = l.relation
-             WHERE NOT l.granted AND c.relnamespace = current_schema()::regnamespace",
+             WHERE NOT l.granted AND l.locktype = 'relation' AND c.relnamespace = current_schema()::regnamespace",
         )
         .await;
         free(holder).await;
@@ -688,7 +719,7 @@ async fn the_effect_is_there_once_whenever_a_node_dies() {
             if moment == "after" {
                 api.until_jobs(0, "true").await;
             } else {
-                until("the node waits", async || api.blocked().await == 1).await;
+                until("the node waits", async || api.blocked(table).await == 1).await;
                 assert_eq!(api.jobs("lock_owner IS NOT NULL").await, 1);
             }
             api.kill(node, holder).await;
@@ -742,13 +773,16 @@ async fn a_job_that_kills_its_nodes_is_stopped_and_seven_others_finish() {
         let all = api.hold("process_instance").await;
         let node = Node::start(config);
         api.until_jobs(8, "lock_owner IS NOT NULL").await;
-        until("they wait", async || api.blocked().await > 0).await;
+        until("they wait", async || {
+            api.blocked("process_instance").await > 0
+        })
+        .await;
         api.kill(node, all).await;
         // The next ones run it alone, and die again.
         for lost in 1..4 {
             let gate = api.hold("gate").await;
             let node = Node::start(config);
-            until("the job runs", async || api.blocked().await == 1).await;
+            until("the job runs", async || api.blocked("gate").await == 1).await;
             let alone = "lock_owner IS NOT NULL";
             assert_eq!(api.jobs(alone).await, 1, "after {lost}");
             api.kill(node, gate).await;
@@ -772,6 +806,87 @@ async fn a_job_that_kills_its_nodes_is_stopped_and_seven_others_finish() {
             "no other one has lost an attempt"
         );
         stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_that_has_lost_a_lease_runs_without_others() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        let mut all = Vec::new();
+        for _ in 0..8 {
+            all.push(api.start(json!({})).await);
+        }
+        api.sql(&format!(
+            "CREATE TABLE company (others bigint);
+             CREATE FUNCTION count_company() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO company SELECT count(*) FROM job
+                 WHERE lock_owner IS NOT NULL AND id <> NEW.id
+                     AND (lost_leases > 0 OR NEW.lost_leases > 0);
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER count_company BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.lock_owner IS NOT NULL) EXECUTE FUNCTION count_company();
+             UPDATE job SET lost_leases = 1 WHERE process_instance_id = '{}'",
+            all[4]
+        ))
+        .await;
+        // One of the others takes longer, and the node has a second place.
+        let first = &all[0];
+        api.gate(&format!(
+            "DELETE ON job FOR EACH ROW WHEN (OLD.process_instance_id = '{first}')"
+        ))
+        .await;
+        let gate = api.hold("gate").await;
+        let mut settings = settings(config, None);
+        settings.poll_interval = Duration::from_millis(20);
+        let node = Engine::start(settings).await.expect("a node");
+        until("the first one runs", async || {
+            api.blocked("gate").await == 1
+        })
+        .await;
+        // Nothing should happen, so there is nothing to wait for. The node could look at
+        // the jobs many times now.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        api.until_jobs(1, "lock_owner IS NOT NULL").await;
+        assert_eq!(api.jobs("lost_leases = 1 AND lock_owner IS NULL").await, 1);
+        free(gate).await;
+        for instance in &all {
+            api.until_at(instance, "U").await;
+        }
+        let company = "SELECT sum(others)::bigint FROM company";
+        assert_eq!(api.number(company).await, 0);
+        stop(node).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_that_was_too_slow_changes_nothing() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.note_attempts().await;
+        let id = api.start(json!({})).await;
+        let holder = api.hold("process_instance").await;
+        let node = worker(config).await;
+        until("the command waits", async || {
+            api.blocked("process_instance").await == 1
+        })
+        .await;
+        // Meanwhile another node has the job.
+        api.sql("UPDATE job SET lock_owner = 'other', lock_expires_at = now() + interval '1 h'")
+            .await;
+        free(holder).await;
+        // The node has gone on when it has done something else.
+        let other = api.start(json!({})).await;
+        api.until_at(&other, "U").await;
+        stop(node).await;
+        assert_eq!(api.waiting(&id).await["elementId"], "S");
+        assert_eq!(api.jobs("lock_owner = 'other' AND retries = 3").await, 1);
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
     })
     .await;
 }
