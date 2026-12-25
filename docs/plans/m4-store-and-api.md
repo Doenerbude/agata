@@ -86,7 +86,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 - The core counts the length of the ID of the flow for each token at a join, and at least 64 bytes, because the row has these IDs.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
 - **Migrations** run on a connection of their own without `statement_timeout`. Creating the schema happens under the same lock.
-- Before the first migration that changes a table with data: a short `lock_timeout` for its DDL, with repetition, so that waiting for the table does not block others.
+- A migration waits at most a second for a table that others use, and tries again after a pause, for a few minutes (#117). So waiting for the table does not block others. Each migration locks one table only.
 - `jiff-sqlx` maps `timestamptz`. PostgreSQL keeps microseconds; nanoseconds are cut off.
 
 ### 2.5 Jobs (ADR-0066)
@@ -113,7 +113,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 |---|---|---|
 | Database connections | 20, and one for `LISTEN` | – |
 | Database slots for commands | 12, of these 8 for jobs | wait, within the deadline |
-| The other 8 connections | 2 for `Cancel`; 2 for reads, deployments and loading definitions; one each for fetching external tasks, changing their locks and the retries of jobs, messages, looking for tasks and acquiring jobs, and the health check. Acquiring has one of its own if commands leave at least 9 | wait, within the deadline |
+| The other 8 connections | 2 for `Cancel`; 2 for reads, deployments and loading definitions; one each for fetching external tasks, changing their locks and the retries of tasks and jobs, messages, looking for tasks and acquiring jobs, and the health check. Acquiring has one of its own if commands leave at least 9 | wait, within the deadline |
 | Computing slots | number of cores, at least 2; jobs leave one free | wait, within the deadline |
 | Commands that run or wait | 1,000, and 100 for one locked instance; `Cancel` has 100 more, and 3 for one instance | `503 busy` at once |
 | Definitions that are being loaded | 32, of these 2 at once | `503 busy` at once |
@@ -124,7 +124,8 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Cached definitions, by estimated memory | 64 MiB | others are dropped and loaded again when needed |
 | Waiting long polls: half of the connections, because each one has a connection | 256, one client 128 | `503 too-many-long-polls` with `Retry-After: 5` |
 | Fetches of external tasks at once; one of them works, or more with more connections | 32, one client 8 | wait 10 s, then `503 busy` |
-| Changes of locks at once; one of them works | 512, one client 4 | wait 10 s, then `503 busy` |
+| Changes of locks and retries at once; one of them works | 512, one client 4 | wait 10 s, then `503 busy` |
+| Lists at once; they share the places for reads | 512, one client 1 | wait 10 s, then `503 busy` |
 
 | Other limit | Default | Exceeded |
 |---|---|---|
@@ -140,7 +141,9 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Waiting for a task; lock and pause after a failure | 60 s; 365 days | `400` |
 | Error message, error details | 1 KiB, 64 KiB | cut, with a mark |
 | Retry cycle; its attempts; one pause | 1,024 bytes; 10,000; 1 s to 365 days | an error at the deployment or when the job is created |
-| Retries of a job | 10,000 | `400` |
+| Retries of a job or an external task | 10,000 | `400` |
+| Candidates of all user tasks on a page | 1 MiB, but always one task | fewer entries |
+| Text of a filter | as the field itself, at most 1,024 bytes by default | `400` |
 
 - The size of a variable (ADR-0059) is not the length of its JSON: a control character counts 1 byte and is written as 6. Answers therefore count what they write (features 8 and 9). For loading, the row of the instance has both sizes, and `LockedInstance::loading_memory` makes the memory from them with measured factors (feature 4).
 - **The places for connections** are in `runtime/places.rs`: together they are never more than the connections. With other settings, a quarter of what is left after the single ones is for fetching and the rest for reads. If commands leave fewer than 7, some share a place; the table is there. The limits of commands, the computing slots and the size of the cache can be set in `EngineConfig`; more slots than connections is an error at startup.
@@ -158,7 +161,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `GET /process-instances/{id}/variables` | names, types and sizes, values only on request; after the end, the final ones |
 | `GET /user-tasks`, `/{id}`, `POST /{id}/complete` | also `unassigned=true`: no assignee and no candidates |
 | `POST /external-tasks/fetch-and-lock`, `POST /{id}/complete`, `/failure`, `/extend-lock`, `/unlock` | section 2.6 |
-| `GET /external-tasks`, `/jobs`, `PUT /{id}/retries` | with `failed=true`: what needs help. For jobs, setting the retries is there (feature 10) |
+| `GET /external-tasks`, `/jobs`, `PUT /{id}/retries` | with `failed=true`: what needs help |
 | `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, one, its XML |
 
 - **What does it wait for?** Each waiting element is listed with its reason: a worker or user, a job with its last error and next attempt, or a join with the flows that are missing. `stuck` is true if only joins wait. The missing flows are computed, not stored. `failed=true` lists instances with failed jobs or tasks, and `stuck=true` stuck ones.
@@ -369,7 +372,7 @@ Done in #114. The decisions of the implementation are notes in ADR-0064, ADR-006
 
 Done in #115. The decisions of the implementation are notes in ADR-0066 and ADR-0067; `docs/api.md` has a worker as a script. For later features:
 - **Feature 10:** a node has one task that sends messages, one that listens and one that looks for tasks (`runtime/background.rs`). Jobs can add fields to the message; nodes ignore those that they do not know. `poll_interval` in `EngineConfig` is 5 s.
-- **Feature 11:** `PUT /external-tasks/{id}/retries` has to wake waiting requests, like `unlock` (`Wakes::created`). Until then, a task with 0 retries goes on only if its worker sends `/failure` again with more.
+- **Feature 11 (done in #117):** `PUT /external-tasks/{id}/retries` wakes waiting requests, like `unlock` (`Wakes::created`).
 - **M5:** a fetch reads the variables of the task and of the instance. Subprocesses add scopes in between.
 - **M7:** `/engine-rest` can use the same services. Its `asyncResponseTimeout` may be longer than 60 s there. The filters of a topic that Camunda 7 has (such as the business key, the process definition and variables) are missing.
 
@@ -400,7 +403,7 @@ Async boundaries can be deployed from here on.
 
 Done in #116. The decisions of the implementation are notes in ADR-0066. The executor is in `runtime/jobs.rs`, its statements in `agata_store_pg::job`, and `tests/pg_jobs.rs` of the server kills nodes in processes of their own. For later features:
 - **Definitions with an async boundary have format 2** (ADR-0063 point 2), the others stay at 1. The stored form looks the same, but older nodes would not create the jobs.
-- **Feature 11:** the list of failed jobs needs an index for `retries = 0`. Setting retries is in `services/jobs.rs`.
+- **Feature 11 (done in #117):** the list of failed jobs has indexes for `retries <= 0`. Setting retries is in `services/jobs.rs`.
 - **Feature 12:** nodes that are killed at random, and the `fillfactor` of `job` in long runs.
 - **Feature 15:** the priority has to go into `job_due` and into the order of a round.
 - **M5, timers:** a job that is due later needs no message; a node sleeps until the next one that it has seen, and at most for `poll_interval`. Kinds that a node runs are in `KINDS` in `runtime/jobs.rs`.
@@ -439,6 +442,39 @@ Instances, user tasks, external tasks and jobs, with their filters.
 - pages in both orders while entries come and go: none twice, none lost that was there all the time
 - running, ended, canceled, stuck and failed instances; tasks without anybody; what each kind of element waits for
 - each filter with a plan on 100,000 instances
+
+Done in #117. The decisions are notes in ADR-0068 (order, cursor, filters) and ADR-0067 (retries). The statements and the rules for them are in `agata_store_pg::list`; `docs/api.md` lists the filters and says how to find what has failed.
+
+**Rows read** for a page of 100 (101 entries, because one more tells whether there is a next page), on 100,000 running and 100,000 ended instances, and 100,000 of each kind of task and job. This is the most of the first and a late page, both orders, and plans made while the tables had 0, 1, 5, 100 and all of them (`tests/pg_list_plans.rs`, 276 statements):
+
+| List and filter | Rows | Pages of 8 KiB |
+|---|---|---|
+| instances: all / `active` / `completed` / `terminated` | 357 / 303 / 202 / 6 | 836 / 614 / 1,018 / 36 |
+| instances of a `definitionId`, or of a `businessKey` that nearly all have | 405 | 994 |
+| instances of a `definitionKey` with 50 versions: all / one state | 10,402 / 5,352 | 9,840 / 5,340 |
+| instances: `failed` / `stuck` | 404 / 9 | 1,220 / 21 |
+| user tasks, external tasks: every filter | 202 | 230 |
+| jobs: every filter | 202 | 432 |
+| filters that match nothing or a few entries | at most 14 | at most 76 |
+
+**What the indexes cost** (2 cores shared with PostgreSQL, 32 callers, four turns of 10 s for each phase, business keys on all instances; mean and range):
+
+| | Indexes before | New indexes |
+|---|---|---|
+| starts per second | 557 (488 to 605) | 573 (527 to 609) |
+| tasks completed per second, one / ten per fetch | 112 (109 to 114) / 265 (249 to 288) | 109 (103 to 118) / 266 (231 to 284) |
+| jobs per second | 198 (194 to 200) | 200 (195 to 206) |
+
+- So the difference is smaller than the spread. Inside PostgreSQL alone, creating a user task takes 0.10 ms instead of 0.08 ms, and ending an instance in the history 0.08 ms instead of 0.06 ms. A commit takes about 0.6 ms.
+- The migrations take 1.2 to 6.5 s for each table with a million rows. During this time, nobody can write to this table.
+
+For later features:
+- **Feature 14:** use the cursor and the page of `api/lists.rs` in the server, and `Services::page` in the engine.
+- **Suspended instances:** `state=active` finds everything in `process_instance`. If suspending comes, it needs its own state in this filter.
+- **A new way to end an instance** needs its state in `ENDED` in `agata_store_pg::list`, or lists leave it out.
+- **M6:** the Tasks UI needs user tasks by candidate, which needs another form of storage. Incidents can start from the partial indexes for `retries <= 0`.
+- **M7:** `Services::page` is the one place where a list gets the caller. The filter for permissions must keep the number of rows bounded.
+- **A new index that begins with another column than the ID** and ends with the ID must be partial, as in the migrations of #117, or old plans can take it for the primary key (`docs/learnings.md`).
 
 ### Feature 12: crash tests and measurements (NFR-1, NFR-2, NFR-3)
 - nodes are killed at random moments under load: every instance ends, no step is lost, every effect is there once

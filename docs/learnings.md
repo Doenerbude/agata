@@ -32,6 +32,9 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **All parts of a statement with `WITH` see the rows as they were before it.** So one part can copy rows that a foreign key of another part deletes.
 - **Compare two versions only in turns.** The same measurement had 65 fetches per second at one time and 154 at another, because the machine is shared. Runs of one version after those of the other could therefore not tell which is faster. Four rounds in turns had a spread of about 10 % (#115).
 - **A sequence is not rolled back.** A trigger that counts with `nextval` can therefore fail the first three times and then work, which tests repeating a transaction.
+- **An index on `(a, id)` can take the place of the primary key.** While a table is empty, both cost the same for `id = $1`, and PostgreSQL takes the newer one. A connection that keeps this plan later reads the whole index for each lookup. Make the index partial with `WHERE a IS NOT NULL`, also if `a` cannot be null: then only statements that compare `a` can use it (#117).
+- **`(a, b, id) < ($1, $2, $3) AND (a, b) >= ($1, $2)` reads all entries with this `a`** (PostgreSQL 17): a row comparison ends a search only by its first column. Write `a = $1 AND (b, id) < ($2, $3) AND b >= $2` with `ORDER BY a DESC, b DESC, id DESC` (#117).
+- **A test of old plans needs `autovacuum_enabled = off` for every table of its statements,** also for small ones that never change: an automatic `ANALYZE` after 50 new rows makes all sessions forget these plans, and `with_old_plans` begins again (#117).
 
 ## Libraries
 

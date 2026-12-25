@@ -17,6 +17,9 @@
 //! - PostgreSQL ends a search early only by its first column that is no equality. So the
 //!   columns before the last filter are compared with `=`.
 //! - Other rows are looked up by their ID, each in a `LATERAL` with `LIMIT 1`.
+//! - An index that begins with another column than the ID is partial, if only with
+//!   `WHERE topic IS NOT NULL`. Otherwise it costs the same as the primary key for
+//!   `id = $1` while the table is empty, and a plan could look up every ID in it.
 //!
 //! The transaction has to begin with
 //! [`limit_statements`](crate::external_task::limit_statements).
