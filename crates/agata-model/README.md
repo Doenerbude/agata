@@ -46,7 +46,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `unsupported-expression-language` | The `language` of a condition or performer is not FEEL or JUEL, or does not fit the text of the performer. |
 | `conflicting-extension` | The same attribute is set in two vendor namespaces, or `failedJobRetryTimeCycle` is set twice. |
 | `unknown-extension` | W: an unknown vendor attribute or extension element is ignored. |
-| `ignored-extension` | W: a known extension that is not executed (listeners, `jobPriority`, `formData`, `resultVariable` on delegates) or that has no effect where it is (such as `inputOutput` in a process) is ignored. Also everything of the older namespace `activiti:`, which Camunda 7 still reads: use `camunda:`. |
+| `ignored-extension` | W: a known extension that is not executed (listeners, `jobPriority`, `formData`, `resultVariable` on delegates) or that has no effect where it is (such as `inputOutput` in a process) is ignored. Also everything of the older namespace `activiti:`, which Camunda 7 still reads, and `fox:failedJobRetryTimeCycle`: use `camunda:`. |
 | `data-association-ignored` | W: data associations are ignored; use `camunda:inputOutput`. |
 | `invalid-attribute` | An attribute has an invalid value, or is not allowed here (W on processes and flow nodes if BPMN does not know it). |
 | `missing-attribute` | A required attribute is missing. |
