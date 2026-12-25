@@ -6,6 +6,7 @@
 //! tell what a killed one has left behind. Nothing else is ever dropped.
 #![allow(dead_code)] // Not every test file uses everything.
 
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
 use std::str::FromStr;
@@ -282,48 +283,160 @@ impl Done {
     }
 }
 
-/// What each statement does on a connection that has made its plans when the `tables` had
-/// only what `small` adds, and before `large` has filled them. Nothing in the tables tells
-/// the server to make new plans.
-///
-/// But each schema that another test creates or drops makes all sessions of the database
-/// forget their plans. A new plan has other costs. Then it starts again.
-pub async fn with_old_plans(
+/// What tables have when a connection makes its plans.
+pub struct Small {
+    pub name: String,
+    /// Fills the empty tables.
+    pub rows: String,
+    /// Fills them further, after the plans are made.
+    pub large: String,
+    /// Whether they get a VACUUM, or only an ANALYZE. Without the first, PostgreSQL thinks
+    /// that reading from an index alone is not possible.
+    pub is_vacuumed: bool,
+}
+
+impl Small {
+    /// Leaves only these rows, and lets the server look at them.
+    async fn fill(&self, pool: &Pool, tables: &[&str]) {
+        for table in tables {
+            sql(pool, &format!("TRUNCATE {table} CASCADE")).await;
+        }
+        sql(pool, &self.rows).await;
+        look_at(pool, tables, self.is_vacuumed).await;
+    }
+}
+
+async fn look_at(pool: &Pool, tables: &[&str], vacuum: bool) {
+    let vacuum = if vacuum { "VACUUM " } else { "" };
+    for table in tables {
+        sql(pool, &format!("{vacuum}ANALYZE {table}")).await;
+    }
+}
+
+/// Otherwise the server could forget the plans, or make other ones.
+async fn stop_autovacuum(pool: &Pool, tables: &[&str]) {
+    for table in tables {
+        let stop = format!("ALTER TABLE {table} SET (autovacuum_enabled = off)");
+        sql(pool, &stop).await;
+    }
+}
+
+impl Prepared<'_> {
+    fn prepare(&self, n: usize) -> String {
+        format!("PREPARE s{n} ({}) AS {}", self.types, self.statement)
+    }
+
+    fn explain(&self, n: usize, options: &str) -> String {
+        format!("EXPLAIN {options} EXECUTE s{n} ({})", self.values)
+    }
+}
+
+const RUN: &str = "(ANALYZE, BUFFERS, TIMING OFF)";
+
+/// What each statement does with plans for each of the `small` tables, once they are large.
+/// The same plan reads the same rows. So the tables, which take long to fill, become large
+/// only for as many of the small ones as it needs to try every different plan of every
+/// statement.
+pub async fn with_old_plans<'a>(
     pool: &Pool,
     statements: &[Prepared<'_>],
     tables: &[&str],
-    small: &str,
-    large: &str,
+    small: &'a [Small],
+) -> Vec<(&'a str, Vec<Done>)> {
+    let mut found = Vec::new();
+    for small in with_different_plans(pool, statements, tables, small).await {
+        let done = with_plans_for(pool, statements, tables, small).await;
+        found.push((&*small.name, done));
+    }
+    found
+}
+
+/// Those of the `small` tables that together lead to every different plan of every
+/// statement.
+async fn with_different_plans<'a>(
+    pool: &Pool,
+    statements: &[Prepared<'_>],
+    tables: &[&str],
+    small: &'a [Small],
+) -> Vec<&'a Small> {
+    stop_autovacuum(pool, tables).await;
+    let mut connection = pool.acquire().await.expect("a connection");
+    let mut texts = HashSet::new();
+    let different = statements.iter().enumerate();
+    let different: Vec<_> = different
+        .filter(|(_, prepared)| texts.insert(prepared.statement))
+        .collect();
+    for (n, prepared) in &different {
+        sql_on(&mut connection, &prepared.prepare(*n)).await;
+    }
+    let mut plans = Vec::new();
+    for small in small {
+        small.fill(pool, tables).await;
+        let mut of_small = HashSet::new();
+        for (n, prepared) in &different {
+            let plan = explained(&mut connection, &prepared.explain(*n, "(COSTS OFF)")).await;
+            of_small.insert((*n, plan));
+        }
+        plans.push((small, of_small));
+    }
+    connection.close().await.expect("closed");
+    let mut missing: HashSet<_> = plans.iter().flat_map(|(_, plans)| plans).cloned().collect();
+    let mut chosen = Vec::new();
+    while !missing.is_empty() {
+        let next = plans
+            .iter()
+            .max_by_key(|(_, plans)| plans.intersection(&missing).count());
+        let (small, plans) = next.expect("somebody has the plan");
+        missing.retain(|plan| !plans.contains(plan));
+        chosen.push(*small);
+    }
+    chosen
+}
+
+/// What each statement does now, with new plans.
+pub async fn with_new_plans(
+    pool: &Pool,
+    statements: &[Prepared<'_>],
+    tables: &[&str],
+) -> Vec<Done> {
+    look_at(pool, tables, true).await;
+    let mut connection = pool.acquire().await.expect("a connection");
+    let mut done = Vec::new();
+    for (n, prepared) in statements.iter().enumerate() {
+        sql_on(&mut connection, &prepared.prepare(n)).await;
+        done.push(Done::of(
+            &explained(&mut connection, &prepared.explain(n, RUN)).await,
+        ));
+    }
+    connection.close().await.expect("closed");
+    done
+}
+
+/// What each statement does on a connection that has made its plans when the `tables` had
+/// only what is `small`, and before they became large. Nothing in the tables tells the
+/// server to make new plans.
+///
+/// But each schema that another test creates or drops makes all sessions of the database
+/// forget their plans. A new plan has other costs. Then it starts again.
+async fn with_plans_for(
+    pool: &Pool,
+    statements: &[Prepared<'_>],
+    tables: &[&str],
+    small: &Small,
 ) -> Vec<Done> {
     for _ in 0..50 {
-        for table in tables {
-            let empty = format!("ALTER TABLE {table} SET (autovacuum_enabled = off)");
-            sql(pool, &empty).await;
-            sql(pool, &format!("TRUNCATE {table} CASCADE")).await;
-        }
-        sql(pool, small).await;
-        for table in tables {
-            sql(pool, &format!("VACUUM ANALYZE {table}")).await;
-        }
+        small.fill(pool, tables).await;
         // It has no plans yet.
         let mut connection = pool.acquire().await.expect("a connection");
         let mut old = Vec::new();
         for (n, prepared) in statements.iter().enumerate() {
-            let Prepared {
-                types,
-                statement,
-                values,
-            } = prepared;
-            let explain =
-                format!("PREPARE s{n} ({types}) AS {statement}; EXPLAIN EXECUTE s{n} ({values})");
-            old.push(explained(&mut connection, &explain).await);
+            sql_on(&mut connection, &prepared.prepare(n)).await;
+            old.push(explained(&mut connection, &prepared.explain(n, "")).await);
         }
-        sql(pool, large).await;
+        sql(pool, &small.large).await;
         let mut found = Vec::new();
         for (n, prepared) in statements.iter().enumerate() {
-            let values = &prepared.values;
-            let explain = format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) EXECUTE s{n} ({values})");
-            let plan = explained(&mut connection, &explain).await;
+            let plan = explained(&mut connection, &prepared.explain(n, RUN)).await;
             let cost = |plan: &[String]| {
                 let (_, cost) = plan[0].split_once("(cost=").expect("costs");
                 cost.split_once(')').expect("an end").0.to_owned()
@@ -338,6 +451,13 @@ pub async fn with_old_plans(
         }
     }
     panic!("the server has made new plans again and again");
+}
+
+async fn sql_on(connection: &mut PgConnection, statement: &str) {
+    sqlx::raw_sql(AssertSqlSafe(statement.to_owned()))
+        .execute(connection)
+        .await
+        .expect("SQL");
 }
 
 async fn sql(pool: &Pool, statement: &str) {
