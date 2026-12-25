@@ -43,13 +43,18 @@ use crate::variable::Variable;
 
 mod external_tasks;
 mod jobs;
+mod lists;
 mod variables;
 
 pub use external_tasks::{
     ChangedLock, Completion, FetchQuery, LockChange, LockedTask, MAX_ERROR_DETAILS,
-    MAX_ERROR_MESSAGE, TopicQuery,
+    MAX_ERROR_MESSAGE, MAX_TASK_RETRIES, TopicQuery,
 };
 pub use jobs::{ChangedJob, MAX_JOB_RETRIES};
+pub use lists::{
+    ExternalTaskFilter, InstanceFilter, JobFilter, ListedExternalTask, ListedInstance, ListedJob,
+    MAX_PAGE, Order, Page, Range, States, UserTaskFilter,
+};
 pub use variables::{VariablePage, VariableQuery};
 
 /// How long a read waits for a connection and the database together.
@@ -61,8 +66,8 @@ pub const MAX_WAITING_SHOWN: usize = 100;
 /// How many missing flows a join shows.
 pub const MAX_FLOWS_SHOWN: usize = 20;
 
-/// The most memory that [`Services::instance`] and [`Services::user_task`] take with
-/// the result and its JSON, if the texts have the usual limits.
+/// The most memory that [`Services::instance`], [`Services::user_task`] and the lists take
+/// with the result and its JSON, if the texts have the usual limits.
 pub const READ_MEMORY: usize = 4 * 1024 * 1024;
 
 /// The most memory for the flows that have arrived at joins. The others are not known
@@ -500,12 +505,7 @@ impl Services {
         let (row, guard) = row.await?;
         let row = row.ok_or(ServiceError::NoSuchTask(id))?;
         let name = match self.usable_definition(row.definition).await? {
-            Some(definition) => {
-                let process = definition.process();
-                let element = process.by_id.get(&row.element);
-                let element = element.and_then(|idx| process.get_element(*idx));
-                element.and_then(|element| element.name.clone())
-            }
+            Some(definition) => element_name(&definition, &row.element),
             None => None,
         };
         let view = UserTaskView {
@@ -589,6 +589,12 @@ impl Services {
             error
         })
     }
+}
+
+fn element_name(definition: &Definition, element: &str) -> Option<String> {
+    let process = definition.process();
+    let element = process.get_element(*process.by_id.get(element)?)?;
+    element.name.clone()
 }
 
 fn job_state(row: rows::Job) -> JobState {

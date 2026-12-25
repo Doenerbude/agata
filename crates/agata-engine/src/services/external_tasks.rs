@@ -39,6 +39,9 @@ pub const MAX_ERROR_MESSAGE: usize = 1024;
 /// The longest details of an error of a worker, in bytes. Longer ones are cut.
 pub const MAX_ERROR_DETAILS: usize = 64 * 1024;
 
+/// The most retries that somebody can give to a task. A worker is free to send more.
+pub const MAX_TASK_RETRIES: i32 = super::MAX_JOB_RETRIES;
+
 /// How long the last look of a request can go on after the request has waited long
 /// enough. Without waiting, that is all of its time.
 const RESERVE: Duration = READ_LIMIT;
@@ -144,6 +147,9 @@ pub enum LockChange {
     },
     /// Everybody can have the task now.
     Unlock,
+    /// It can be tried so often from now on, from 0 to [`MAX_TASK_RETRIES`]. A lock and a
+    /// pause go on.
+    SetRetries(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +362,7 @@ impl Services {
                 LockChange::Extend { .. } => false,
                 LockChange::Fail { retries, pause, .. } => *retries > 0 && pause.is_zero(),
                 LockChange::Unlock => true,
+                LockChange::SetRetries(retries) => *retries > 0,
             };
             let changed = self.transaction(
                 &self.lock_changes,
@@ -484,6 +491,7 @@ impl LockChange {
                 details: details.as_deref(),
             },
             Self::Unlock => Change::Unlock,
+            Self::SetRetries(retries) => Change::SetRetries(*retries),
         }
     }
 }

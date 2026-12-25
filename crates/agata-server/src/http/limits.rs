@@ -47,8 +47,12 @@ pub struct Limits {
     /// after another in the order in which they came, so a few of each client keep the
     /// queue short for others. The others of a client wait before the queue.
     pub lock_changes: (usize, usize),
-    /// How long an answer waits for room, and a request for its look for tasks or for its
-    /// change of a lock.
+    /// Lists that are read at once, for all clients and for one. A node reads two things at
+    /// once by default, so one client never has all of the places. Its other lists wait
+    /// before the queue.
+    pub lists: (usize, usize),
+    /// How long an answer waits for room, and a request for its look for tasks, for its
+    /// change of a lock or for its list.
     pub wait: Duration,
     /// The longest JSON of variables in one answer.
     pub max_variables: usize,
@@ -70,6 +74,7 @@ impl Default for Limits {
             long_polls: (256, 128),
             fetches: (32, 8),
             lock_changes: (512, 4),
+            lists: (512, 1),
             wait: Duration::from_secs(10),
             max_variables: 16 * MIB,
         }
