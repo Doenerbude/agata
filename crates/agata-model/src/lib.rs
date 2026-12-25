@@ -75,4 +75,7 @@ pub mod ns {
     /// The older name of [`CAMUNDA`], which Camunda 7 still reads. Agata only
     /// warns about it.
     pub const ACTIVITI: &str = "http://activiti.org/bpmn";
+    /// An even older one, of which Camunda 7 reads only `failedJobRetryTimeCycle`. Agata
+    /// only warns about it.
+    pub const FOX: &str = "http://www.camunda.com/fox";
 }
