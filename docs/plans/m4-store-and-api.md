@@ -407,7 +407,19 @@ Done in #116. The decisions of the implementation are notes in ADR-0066. The exe
 - **M6:** a job with `retries = 0` becomes an incident where `job::fail`, `reclaim` and `put_back_unusable` stop it.
 - **JOB-7:** how many jobs a node runs at once is `JobOptions::max_running`. There is no limit for the jobs of one process or in a period of time.
 
-@@MEASURED@@
+**Measured** like feature 9, on the same kind of machine (2 shared cores, PostgreSQL 17 on the same machine, release build, 32 callers, 10 s for each number). Four runs of each version in turns, mean (lowest to highest):
+
+| | before | with jobs | with `fillfactor` 70 for `job` |
+|---|---|---|---|
+| only starts, per second | 550 (514 to 603) | 555 (538 to 582) | 548 (508 to 572) |
+| tasks completed per second, one per fetch | 107 (102 to 110) | 109 (102 to 114) | 107 (102 to 112) |
+| tasks completed per second, ten per fetch | 260 (245 to 278) | 264 (246 to 283) | 267 (261 to 280) |
+| jobs per second, 2,976 instances with three jobs each that start within 6 to 7 s | – | 185 (172 to 204) | 184 (168 to 193) |
+| one instance with three jobs alone, median from the start to the end | – | 28 to 30 ms | 27 to 34 ms |
+
+- So `job` keeps the default `fillfactor`. Leasing a job changes columns that its indexes use, so the new version of the row can never stay on its page without new entries in the indexes.
+- With many jobs waiting, a look at them took 4 to 35 ms and brought about three jobs. The two cores were busy all the time.
+- Acquiring reads a bounded number of rows, also behind many jobs that are leased, failed or due later; `tests/pg_jobs.rs` of `agata-store-pg` checks the plan.
 
 ### Feature 11: lists (API-2)
 Instances, user tasks, external tasks and jobs, with their filters.
