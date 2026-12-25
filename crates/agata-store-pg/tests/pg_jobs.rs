@@ -762,13 +762,14 @@ async fn jobs_that_cannot_run_are_not_read() {
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn plans_for_a_small_table_do_not_read_a_large_one() {
-    /// Jobs that are due; a tenth are suspects, and a tenth have a lease that has expired.
-    fn more(count: u32) -> String {
+    /// Jobs that are due. A tenth have a lease that has expired, and another tenth have
+    /// lost `lost` leases.
+    fn more(count: u32, lost: u32) -> String {
         format!(
             "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
                  due_at, lost_leases, lock_expires_at)
              SELECT gen_random_uuid(), 'async', gen_random_uuid(), gen_random_uuid(), 1,
-                 now() - interval '1 hour', CASE WHEN n % 10 = 0 THEN 1 ELSE 0 END,
+                 now() - interval '1 hour', CASE WHEN n % 10 = 0 THEN {lost} ELSE 0 END,
                  CASE WHEN n % 10 = 1 THEN now() - interval '1 minute' END
              FROM generate_series(1, {count}) n"
         )
@@ -813,10 +814,12 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
     ];
     // A table is small after all jobs are done, too.
     let mut wrong = Vec::new();
-    for before in [0, 1, 2, 5, 20, 50, 100, 1_000] {
+    let sizes = [0, 1, 2, 5, 20, 50, 100, 1_000].map(|before| (before, 1));
+    // Without a suspect, nothing ends the search for one early.
+    for (before, lost) in sizes.into_iter().chain([(0, 0), (1, 0)]) {
         with_jobs(async |pool| {
-            let found =
-                with_old_plans(&pool, &statements, &["job"], &more(before), &more(40_000)).await;
+            let (small, large) = (more(before, lost), more(40_000, lost));
+            let found = with_old_plans(&pool, &statements, &["job"], &small, &large).await;
             for (most, done) in limits.iter().zip(found) {
                 let Done {
                     plan,
@@ -825,7 +828,7 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
                 } = done;
                 if buffers >= most.0 || rows >= most.1 {
                     wrong.push(format!(
-                        "after {before}: {buffers} buffers, {rows} rows\n{plan}"
+                        "after {before}, {lost} lost: {buffers} buffers, {rows} rows\n{plan}"
                     ));
                 }
             }

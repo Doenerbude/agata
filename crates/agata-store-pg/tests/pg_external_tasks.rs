@@ -538,12 +538,13 @@ async fn a_fetch_reads_only_some_of_many_expired_locks() {
 #[ignore = "needs PostgreSQL"]
 async fn plans_for_small_tables_do_not_read_large_ones() {
     /// Tasks with a variable each. A fifth of them has a lock that has expired, and
-    /// another one a lock of `w` that has not.
+    /// another one a lock of `w` that has not. The newest ones have a topic of their own.
     fn more(first: u32, last: u32) -> String {
         format!(
             "INSERT INTO external_task (id, topic, process_instance_id, element_id,
                  definition_id, definition_key, priority, not_set, lock_expires_at, worker_id)
-             SELECT ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid, 't' || n % 20,
+             SELECT ('00000000-0000-0000-0002-' || lpad(n::text, 12, '0'))::uuid,
+                 CASE WHEN n > 39000 THEN 'new' ELSE 't' || n % 20 END,
                  '{INSTANCE}', 'A', '{INSTANCE}', 'P', n % 7, '{{}}',
                  CASE n % 5 WHEN 0 THEN now() - n * interval '1 second'
                      WHEN 4 THEN now() + interval '1 hour' END,
@@ -570,6 +571,11 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
             "text[], bigint[], bigint, bigint",
             CHOOSE,
             format!("{topics}, '{{1,1,1,1}}', 5, 25"),
+        ),
+        (
+            "text[], bigint[], bigint, bigint",
+            CHOOSE,
+            "'{new}', '{1}', 100, 200".to_owned(),
         ),
         ("text[]", TOPICS_WITH_TASKS, topics.to_owned()),
         (
@@ -603,7 +609,8 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
     // Buffers, and rows from indexes or thrown away.
     let small = (100.0, 10.0);
     let limits = [
-        (2_000.0, 3_000.0),
+        (300.0, 200.0),
+        (2_000.0, 1_000.0),
         small,
         small,
         small,

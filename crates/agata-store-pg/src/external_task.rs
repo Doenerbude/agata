@@ -46,6 +46,8 @@ const IN_WORK: [i64; 3] = [100, 1_000, 5_000];
 /// order and stops when it has locked enough. So nothing else is locked, also with many
 /// topics, and what others are fetching is skipped.
 ///
+/// Each candidate is looked up by its ID, so no plan can read the whole table for them.
+///
 /// The limit for expired locks is never less than the one for candidates. So fewer
 /// candidates than that are all that there are.
 #[doc(hidden)]
@@ -68,11 +70,16 @@ pub const CHOOSE: &str = concat!(
               ORDER BY e.priority DESC, e.created_at LIMIT $4)) f
          ORDER BY f.priority DESC, f.created_at LIMIT $4
      ), locked AS MATERIALIZED (
-         SELECT t.*, c.lock_ms FROM candidates c JOIN external_task t ON t.id = c.id
-         WHERE (t.lock_expires_at IS NULL OR t.lock_expires_at <= now()) AND ",
+         SELECT t.*, c.lock_ms
+         FROM (SELECT * FROM candidates ORDER BY priority DESC, created_at) c
+         CROSS JOIN LATERAL (
+             SELECT * FROM external_task t
+             WHERE t.id = c.id
+                 AND coalesce((t.lock_expires_at IS NULL OR t.lock_expires_at <= now()) AND ",
     ready!(),
-    "    ORDER BY c.priority DESC, c.created_at LIMIT $3
-         FOR UPDATE OF t SKIP LOCKED
+    "            , false)
+             LIMIT 1 FOR UPDATE SKIP LOCKED) t
+         LIMIT $3
      )
      SELECT all_candidates.count AS candidates, l.id, l.process_instance_id, l.topic,
             l.element_id, l.business_key, l.priority, l.retries, l.error_message, l.not_set,
