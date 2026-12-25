@@ -267,7 +267,7 @@ async fn no_executable_process_is_an_error_behind_many_warnings() {
 #[tokio::test]
 async fn the_diagnostics_of_a_deployment_are_capped() {
     let tasks: String = (0..150)
-        .map(|n| format!(r#"<bpmn:inclusiveGateway id="A{n}"/>"#))
+        .map(|n| format!(r#"<bpmn:businessRuleTask id="A{n}" camunda:decisionRef="d"/>"#))
         .collect();
     let bad = |key: &str| {
         let body = format!(r#"<bpmn:startEvent id="S"/>{tasks}"#);
