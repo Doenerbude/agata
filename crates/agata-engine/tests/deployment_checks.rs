@@ -171,7 +171,7 @@ async fn async_boundaries_can_be_deployed() {
     assert_accepted(&deploy(deployment(files)).await);
 }
 
-/// JOB-3. Without an async boundary, there is no job that needs the cycle.
+/// JOB-5. Without an async boundary, there is no job that needs the cycle.
 #[tokio::test]
 async fn a_literal_retry_cycle_with_a_mistake_is_found_at_the_deployment() {
     let with = |attributes: &str, cycle: &str| {

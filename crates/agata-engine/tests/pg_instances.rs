@@ -69,7 +69,7 @@ async fn with_store(test: impl AsyncFnOnce(Pool)) {
              SELECT gen_random_uuid(), id, 'r', '', '' FROM deployment;
              INSERT INTO process_definition
                  (id, key, version, deployment_id, resource_id, compiled, compiled_format)
-             SELECT '00000000-0000-0000-0000-000000000007', 'P', 1, deployment_id, id, '', 1
+             SELECT '00000000-0000-0000-0000-000000000007', 'P', 1, deployment_id, id, '', 2
              FROM resource;",
         )
         .execute(&pool)
@@ -485,7 +485,7 @@ async fn check_other_rows(connection: &mut PgConnection) {
             (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind LIKE 'async%')
             IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM job
                 WHERE element_instance_id = id AND kind = 'async' AND retries = 3
-                    AND retry_policy = 'PT10S,PT1M' AND compiled_format = 1
+                    AND retry_policy = 'PT10S,PT1M' AND compiled_format = 2
                     AND definition_id = (SELECT definition_id FROM process_instance)
                     AND lock_owner IS NULL AND due_at <= now())
          UNION ALL SELECT 'sums' WHERE

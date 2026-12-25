@@ -796,7 +796,7 @@ async fn a_definition_that_cannot_be_loaded_stops_no_other() {
         change(&pool, broken[1], "\"line\"", "\"secret_field\"").await;
         change(&pool, broken[2], "\"key\":\"P\"", "\"key\":\"Q\"").await;
         for (id, assignment) in [
-            (broken[3], "compiled_format = 2"),
+            (broken[3], "compiled_format = 3"),
             (broken[4], "tenant_id = 't'"),
             // One byte more than the limit.
             (
@@ -825,7 +825,7 @@ async fn a_definition_that_cannot_be_loaded_stops_no_other() {
             assert!(matches!(cause(0), DecodeError::TimeZone(_)));
             assert!(matches!(cause(1), DecodeError::Json { .. }));
             assert!(matches!(cause(2), DecodeError::Damaged(_)));
-            assert!(matches!(cause(3), DecodeError::Format { format: 2 }));
+            assert!(matches!(cause(3), DecodeError::Format { format: 3 }));
             assert!(matches!(results[4], LoadError::Tenant(id) if id == broken[4]));
             assert!(matches!(
                 cause(5),
