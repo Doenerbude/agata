@@ -28,6 +28,7 @@ The runtime tables only have what waits. Without any history, an ended instance 
    - If the row of a waiting element is gone, nothing knows that it was waiting. Its entry stays `active` after the end of the instance.
    - A warning keeps the first 1,024 bytes of its expression, and none if a field has several.
    - One command stores at most 1,000 warnings, and fields without a value count, too. If there are more, one more row has the source `more` and names the element of the first one that was dropped.
+   **Note on point 1 (2026-12-25, #125; decided during the implementation, reported to the owner on 2026-12-25):** a parallel join has one entry for each time that it continues, and one more for each path that waits for the next round. Camunda 7 writes one for each path that arrives.
 5. `removal_time` stays `NULL`, and updates name `removal_time IS NULL`, so that they touch only the open partition. M6 computes it from the end of the instance, also for instances that ended before.
 
 ## Consequences
