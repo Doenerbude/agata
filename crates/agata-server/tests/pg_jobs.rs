@@ -171,6 +171,21 @@ impl Test {
         .await;
     }
 
+    /// Keeps every new lease of a job in the table `leased`, in their order.
+    async fn note_leases(&self) {
+        self.sql(
+            "CREATE TABLE leased (n serial, definition uuid, instance uuid);
+             CREATE FUNCTION note_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO leased (definition, instance)
+                 VALUES (NEW.definition_id, NEW.process_instance_id);
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER note_lease BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.lock_owner IS NOT NULL) EXECUTE FUNCTION note_lease()",
+        )
+        .await;
+    }
+
     /// Keeps every change of the retries of a job in the table `tried`.
     async fn note_attempts(&self) {
         self.sql(
@@ -762,45 +777,71 @@ async fn a_job_whose_instance_is_busy_for_long_says_so_and_goes_on_afterwards() 
     .await;
 }
 
-/// The settings of a node whose commands give up after two seconds.
+/// Variables of an instance that takes much of the memory of an [`impatient`] node.
+fn large() -> Value {
+    json!({"x": {"value": 1}, "text": {"value": "a".repeat(200_000)}})
+}
+
+/// The settings of a node whose commands give up after two seconds, and which has little
+/// memory.
 fn impatient(config: &StoreConfig) -> EngineConfig {
     let mut settings = settings(config, None);
     settings.commands.max_wait = Duration::from_secs(2);
+    settings.commands.memory = 4 * 1024 * 1024;
     settings
 }
 
+/// A locked table looks like an instance that loads slowly. Only a large one can be the
+/// reason.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn an_instance_that_takes_too_long_to_load_takes_an_attempt() {
-    with_api(async |config, api| {
-        api.deploy(TASK).await;
-        let id = api.start(number(1)).await;
-        let variables = api.hold("variable").await;
-        let node = Engine::start(impatient(config)).await.expect("a node");
-        // The command has given up, but its session goes on and keeps the job locked.
-        until("the end of the lease waits for the session", async || {
-            api.number(
-                "SELECT count(*) FROM pg_stat_activity a, pg_locks l
-                 WHERE l.pid = ANY(pg_blocking_pids(a.pid)) AND NOT l.granted
-                     AND l.locktype = 'relation' AND l.relation = 'variable'::regclass",
+async fn only_a_large_instance_that_takes_too_long_to_load_takes_an_attempt() {
+    for (variables, retries, error) in [
+        (number(1), 3, Value::Null),
+        (large(), 2, json!("instance-too-slow")),
+    ] {
+        with_api(async |config, api| {
+            api.deploy(TASK).await;
+            let id = api.start(variables).await;
+            let variables = api.hold("variable").await;
+            let node = Engine::start(impatient(config)).await.expect("a node");
+            // The command has given up, but its session goes on and keeps the job locked.
+            until("the end of the lease waits for the session", async || {
+                api.number(
+                    "SELECT count(*) FROM pg_stat_activity a, pg_locks l
+                     WHERE l.pid = ANY(pg_blocking_pids(a.pid)) AND NOT l.granted
+                         AND l.locktype = 'relation' AND l.relation = 'variable'::regclass",
+                )
+                .await
+                    > 0
+            })
+            .await;
+            // It stays as it is then.
+            api.sql(
+                "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                     NEW.suspended = true; RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER wait BEFORE UPDATE ON job FOR EACH ROW
+                     WHEN (NEW.lock_owner IS NULL) EXECUTE FUNCTION wait()",
             )
-            .await
-                > 0
+            .await;
+            free(variables).await;
+            api.until_jobs(1, "lock_owner IS NULL").await;
+            let job = &api.waiting(&id).await["job"];
+            assert_eq!(job["retries"], retries);
+            assert_eq!(job["error"]["code"], error);
+            let put_backs = format!("put_backs = {}", retries - 2);
+            assert_eq!(api.jobs(&put_backs).await, 1);
+            api.sql("DROP TRIGGER wait ON job; UPDATE job SET suspended = false")
+                .await;
+            api.set_retries(&text(&api.waiting(&id).await["id"]), r#"{"retries": 1}"#)
+                .await
+                .ok(200);
+            api.until_at(&id, "U").await;
+            stop(node).await;
         })
         .await;
-        free(variables).await;
-        api.until_jobs(1, "retries = 2 AND lock_owner IS NULL")
-            .await;
-        let job = &api.waiting(&id).await["job"];
-        assert_eq!(job["error"]["code"], "instance-too-slow");
-        assert_eq!(api.jobs("put_backs = 0").await, 1);
-        api.set_retries(&text(&api.waiting(&id).await["id"]), r#"{"retries": 1}"#)
-            .await
-            .ok(200);
-        api.until_at(&id, "U").await;
-        stop(node).await;
-    })
-    .await;
+    }
 }
 
 /// Passes connections on while `works`, and otherwise keeps them open in silence.
@@ -834,10 +875,12 @@ async fn go_silent(listener: TcpListener, works: watch::Receiver<bool>) {
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn a_database_that_answers_nothing_takes_no_attempt() {
+    let log = Log::default();
+    let _guard = log.keep(tracing::Level::DEBUG);
     with_api(async |config, api| {
         api.deploy(TASK).await;
         api.note_attempts().await;
-        let id = api.start(number(1)).await;
+        let id = api.start(large()).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let port = listener.local_addr().expect("an address").port();
         let (works, is_working) = watch::channel(true);
@@ -850,8 +893,10 @@ async fn a_database_that_answers_nothing_takes_no_attempt() {
         let node = Engine::start(settings).await.expect("a node");
         until("it loads", async || api.blocked("variable").await == 1).await;
         works.send_replace(false);
-        // The command gives up after 2 s, and the end of the lease after 10 s more.
-        tokio::time::sleep(Duration::from_secs(14)).await;
+        until("the end of the lease fails, too", async || {
+            log.text().contains("a job was not given back")
+        })
+        .await;
         free(variables).await;
         works.send_replace(true);
         api.until_at(&id, "U").await;
@@ -903,17 +948,10 @@ async fn a_node_counts_the_jobs_that_it_runs_as_turns_of_their_definitions() {
                  NEW.suspended = EXISTS (SELECT FROM waits); RETURN NEW;
              END $$;
              CREATE TRIGGER wait_for_all BEFORE INSERT ON job FOR EACH ROW
-                 EXECUTE FUNCTION wait_for_all();
-             CREATE TABLE leased (n serial, definition uuid, instance uuid);
-             CREATE FUNCTION note_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-                 INSERT INTO leased (definition, instance)
-                 VALUES (NEW.definition_id, NEW.process_instance_id);
-                 RETURN NEW;
-             END $$;
-             CREATE TRIGGER note_lease BEFORE UPDATE ON job FOR EACH ROW
-                 WHEN (NEW.lock_owner IS NOT NULL) EXECUTE FUNCTION note_lease()",
+                 EXECUTE FUNCTION wait_for_all()",
         )
         .await;
+        api.note_leases().await;
         api.gate(&format!(
             "DELETE ON job FOR EACH ROW WHEN (OLD.process_instance_id = '{running}')"
         ))
@@ -942,6 +980,44 @@ async fn a_node_counts_the_jobs_that_it_runs_as_turns_of_their_definitions() {
         stop(node).await;
     })
     .await;
+}
+
+/// Each of three definitions has a backlog, and the fourth has only one job, the last.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_definition_waits_for_one_turn_of_each_other_one() {
+    for max_running in [1, 2] {
+        with_api(async |config, api| {
+            for (definition, jobs) in [6, 6, 6, 1].into_iter().enumerate() {
+                api.deploy(&format!(
+                    r#"<bpmn:startEvent id="S"/><bpmn:userTask id="U{definition}" camunda:asyncBefore="true"/>
+                    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="U{definition}"/>"#
+                ))
+                .await;
+                for _ in 0..jobs {
+                    api.start(json!({})).await;
+                }
+            }
+            api.note_leases().await;
+            let node = Engine::start(settings(config, Some(max_running))).await;
+            let node = node.expect("a node");
+            api.until_jobs(0, "true").await;
+            // With two places, a definition whose job still runs can miss its second turn.
+            let rounds = if max_running == 1 { 2 } else { 1 };
+            for round in 0..rounds {
+                let first = 4 * round;
+                let different = format!(
+                    "SELECT count(DISTINCT definition) FROM leased
+                     WHERE n > {first} AND n <= {first} + {}",
+                    4 - round
+                );
+                let found = api.number(&different).await;
+                assert_eq!(found, 4 - round, "{max_running}: round {round}");
+            }
+            stop(node).await;
+        })
+        .await;
+    }
 }
 
 /// The mistake is found when the job behind the first boundary creates the next one.
@@ -996,26 +1072,40 @@ impl std::io::Write for Log {
     }
 }
 
+impl Log {
+    /// Keeps what is logged from now on, until the result is dropped.
+    fn keep(&self, level: tracing::Level) -> tracing::subscriber::DefaultGuard {
+        let to = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_writer(move || to.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("the log").clone()).expect("UTF-8")
+    }
+}
+
+/// What only the log explains, it names for each instance.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn the_log_names_a_problem_once_for_all_jobs_of_a_definition() {
     let log = Log::default();
-    let to = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .with_writer(move || to.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = log.keep(tracing::Level::WARN);
+    let mut damaged = Vec::new();
     with_api(async |config, api| {
-        api.deploy(&choice("R1/PT1S")).await;
+        api.deploy(&choice("R2/PT1S")).await;
         for _ in 0..10 {
-            api.start(number(1)).await;
+            damaged.push(api.start(number(1)).await);
         }
+        damaged.truncate(5);
         // Five are damaged, and the leases of all have expired.
         api.sql(
             "UPDATE variable SET type = 'newer' WHERE name = 'x' AND process_instance_id IN
-                 (SELECT process_instance_id FROM job ORDER BY id LIMIT 5);
+                 (SELECT process_instance_id FROM job ORDER BY process_instance_id LIMIT 5);
              UPDATE job SET lock_owner = 'x', lock_expires_at = now()",
         )
         .await;
@@ -1029,13 +1119,17 @@ async fn the_log_names_a_problem_once_for_all_jobs_of_a_definition() {
         stop(node).await;
     })
     .await;
-    let log = String::from_utf8(log.0.lock().expect("the log").clone()).expect("UTF-8");
+    let log = log.text();
     let about_jobs = log
         .lines()
         .filter(|line| line.to_lowercase().contains("job"));
     let about_jobs: Vec<_> = about_jobs.collect();
-    // The lost leases, and a line for each kind of error.
-    assert_eq!(about_jobs.len(), 3, "{log}");
+    // The lost leases, a first and a last attempt, and a line for each damaged instance.
+    assert_eq!(about_jobs.len(), 8, "{log}");
+    for instance in damaged {
+        let lines = about_jobs.iter().filter(|line| line.contains(&instance));
+        assert_eq!(lines.count(), 1, "{instance}: {log}");
+    }
     assert!(!log.contains(SECRET));
 }
 

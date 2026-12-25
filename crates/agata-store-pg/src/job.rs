@@ -50,8 +50,8 @@ pub const LEASE_LOST: &str = "lease-lost";
 ///
 /// It reads two windows of due jobs, the oldest ones and those behind the cursor, takes
 /// the oldest one of each instance, and goes through the definitions in turns. The jobs
-/// that the node runs already count as turns of their definitions. What others are
-/// acquiring is skipped.
+/// that the node runs already count as turns of their definitions, and among equals comes
+/// first whose last turn was longest ago. What others are acquiring is skipped.
 ///
 /// A connection can keep a plan from when the table was empty. So the statement leaves
 /// only one way to read: it looks up each job of the list by its ID (`LATERAL`, `ANY`),
@@ -85,13 +85,23 @@ pub const ACQUIRE: &str = concat!(
              AND NOT process_instance_id = ANY($8)
          ORDER BY process_instance_id, due_at, id
      ), ordered AS MATERIALIZED (
-         SELECT r.id, r.due_at, coalesce(n.jobs, 0)
-                + row_number() OVER (PARTITION BY r.definition_id ORDER BY r.due_at, r.id) AS turn
-         FROM runnable r
-         LEFT JOIN unnest($9::uuid[], $10::bigint[]) AS n (definition_id, jobs)
-             ON n.definition_id = r.definition_id
+         SELECT * FROM (
+             SELECT id, due_at, max(last) OVER of_definition AS last,
+                    max(running) OVER of_definition
+                    + count(id) OVER (of_definition ORDER BY due_at, id) AS turn
+             FROM (
+                 SELECT id, due_at, definition_id, 0::bigint AS running, 0::bigint AS last
+                 FROM runnable
+                 UNION ALL
+                 SELECT NULL, NULL, definition_id, running, last
+                 FROM unnest($9::uuid[], $10::bigint[], $11::bigint[])
+                     AS t (definition_id, running, last)
+             ) r
+             WINDOW of_definition AS (PARTITION BY definition_id)
+         ) counted
+         WHERE id IS NOT NULL
      ), free AS MATERIALIZED (
-         SELECT j.id FROM (SELECT id FROM ordered ORDER BY turn, due_at, id) o
+         SELECT j.id FROM (SELECT id FROM ordered ORDER BY turn, last, due_at, id) o
          CROSS JOIN LATERAL (
              SELECT id FROM job
              WHERE id = o.id AND coalesce(due_at <= now() AND lost_leases = 0
@@ -129,8 +139,19 @@ pub const ACQUIRE: &str = concat!(
 pub struct Taken<'a> {
     /// It takes no jobs of these instances.
     pub instances: &'a [Uuid],
-    /// How many jobs of these definitions it runs. Each one is a turn that they had.
-    pub definitions: &'a [(Uuid, i64)],
+    /// At most one for each definition.
+    pub turns: &'a [Turns],
+}
+
+/// The turns that a definition had at a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turns {
+    pub definition: Uuid,
+    /// How many jobs of it run. Each one is a turn.
+    pub running: i64,
+    /// When it had its last turn, as a number that grows with each turn of the node. It is
+    /// more than 0, which stands for a definition that the node does not know.
+    pub last: i64,
 }
 
 /// Which jobs a node can run, and how.
@@ -196,6 +217,10 @@ pub async fn acquire(
     taken: Taken<'_>,
     cursor: Cursor,
 ) -> Result<Found, sqlx::Error> {
+    fn column<T>(all: &[Turns], of: impl Fn(&Turns) -> T) -> Vec<T> {
+        all.iter().map(of).collect()
+    }
+    let all = taken.turns;
     let rows = sqlx::query(ACQUIRE)
         .bind(terms.token)
         .bind(terms.lease_ms)
@@ -205,20 +230,9 @@ pub async fn acquire(
         .bind(cursor.due_at.to_sqlx())
         .bind(cursor.id)
         .bind(taken.instances)
-        .bind(
-            taken
-                .definitions
-                .iter()
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            taken
-                .definitions
-                .iter()
-                .map(|(_, jobs)| *jobs)
-                .collect::<Vec<_>>(),
-        )
+        .bind(column(all, |turns| turns.definition))
+        .bind(column(all, |turns| turns.running))
+        .bind(column(all, |turns| turns.last))
         .fetch_all(connection)
         .await?;
     let mut found = Found {
