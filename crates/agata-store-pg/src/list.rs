@@ -4,11 +4,12 @@
 //! creation. An ID never changes and exists once, so a page that begins after one neither
 //! repeats nor skips an entry, whatever comes and goes meanwhile.
 //!
-//! **Every statement reads only as many rows as a page has**, times a small number: it goes
+//! **What a statement reads depends on the page and not on the size of the tables**: it goes
 //! through one index that begins with the filters and ends with the ID, and stops when the
 //! page is full. So there is a statement for each filter, and none for what no index can
-//! answer. This has to be true for every plan, also for one that a connection has made
-//! while the tables were empty:
+//! answer. Only [`InstanceFilter::Key`] also looks at each version of the process, so it
+//! reads more the more versions there are. This has to be true for every plan, also for one
+//! that a connection has made while the tables were empty:
 //!
 //! - The comparisons and the order name the columns of the filter, too, although the filter
 //!   fixes them: `(topic, id) < ($3, $1) AND topic >= $3 ORDER BY topic DESC, id DESC`. Only
@@ -305,9 +306,9 @@ macro_rules! by_business_key {
 
 /// As [`by_state`], for the definitions that `$versions` finds with `$5`.
 ///
-/// A process can have very many versions. So the statement first looks at the next instance
-/// of each one, and then reads only the versions that come first with it: a page cannot
-/// have instances of others.
+/// The statement first looks at the next instance of each version, which takes longer the more
+/// there are. Then it reads only the versions that come first with it: a page cannot have
+/// instances of others.
 macro_rules! by_definition {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $versions:literal) => {
         concat!(
