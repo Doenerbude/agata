@@ -11,6 +11,8 @@ interface Options {
   signal?: AbortSignal
 }
 
+const unknownResult = (status: number) => new ApiError({ status, code: 'unknown-result', detail: `Status ${status}` })
+
 async function send(path: string, { method = 'GET', body, signal }: Options = {}): Promise<string> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -26,9 +28,14 @@ async function send(path: string, { method = 'GET', body, signal }: Options = {}
   } catch (error) {
     if (signal?.aborted) throw error
     // A change may have reached the server before the connection broke.
-    throw new ApiError({ status: 0, code: method === 'GET' ? 'unreachable' : 'unknown-result', detail: 'No answer' })
+    throw method === 'GET' ? new ApiError({ status: 0, code: 'unreachable', detail: 'No answer' }) : unknownResult(0)
   }
-  if (!ok) throw readProblem(status, retryAfter, text)
+  if (!ok) {
+    const problem = readProblem(status, retryAfter, text)
+    // A proxy gave up, but the server may have gone on.
+    if (method === 'POST' && status >= 500 && problem.code === 'unexpected-answer') throw unknownResult(status)
+    throw problem
+  }
   return text
 }
 
@@ -45,7 +52,12 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
 }
 
 export async function postJson<T>(path: string, body = '{}'): Promise<T> {
-  return read(await send(path, { method: 'POST', body }), (text) => JSON.parse(text) as T)
+  const text = await send(path, { method: 'POST', body })
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw unknownResult(200)
+  }
 }
 
 /** The path of one object. IDs come from the URL of the page, so they are escaped. */

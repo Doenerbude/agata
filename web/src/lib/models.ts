@@ -9,6 +9,9 @@ export function decodeModel(bytes: Uint8Array): string | undefined {
   }
 }
 
+/** Whether the server has reported everything. After its limit, a file without diagnostics can have errors too. */
+export const allReported = (diagnostics: ModelDiagnostic[]) => diagnostics.every((d) => d.code !== 'too-many-diagnostics')
+
 export interface FileReport {
   file: string
   items: ModelDiagnostic[]

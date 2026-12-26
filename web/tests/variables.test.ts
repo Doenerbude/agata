@@ -70,12 +70,42 @@ test('a JSON value whose decimals came as texts cannot be sent back without a ch
   expect(draftOf(variable!, 1)).toBeUndefined()
 })
 
-test('a variable can be changed in its own type', () => {
-  const [big, doc, later, gone, exact] = readVariables(parseExact(`{"variables":{"big":{"type":"number","value":9007199254740993},
-    "doc":{"type":"json","value":[1.0]},"later":{"type":"color","value":"red"},"gone":{"type":"json","omitted":"too-large"},"exact":{"type":"decimal","value":"1.10"}}}`)).items
-  expect(draftOf(big!, 1)).toEqual({ id: 1, name: 'big', kind: 'number', text: '9007199254740993' })
-  expect(draftOf(doc!, 1)?.kind).toBe('json')
-  expect(draftOf(exact!, 1)).toEqual({ id: 1, name: 'exact', kind: 'number', text: '1.10' })
-  expect(draftOf(later!, 1)).toBeUndefined()
-  expect(draftOf(gone!, 1)).toBeUndefined()
+/** What is sent if somebody opens a variable of the API, changes its text or not, and saves it. */
+function sent(answer: string, text?: string): unknown {
+  const [variable] = readVariables(parseExact(`{"variables":{"v":${answer}}}`)).items
+  const opened = draftOf(variable!, 1)
+  if (!opened) return undefined
+  const result = encodeVariables([text === undefined ? opened : { ...opened, text }])
+  return result.ok ? result.json : [...result.errors.values()].map((e) => e.message)
+}
+
+test('a variable keeps its type, unchanged and changed', () => {
+  const cases: [answer: string, text: string, changed: string][] = [
+    ['{"type":"string","value":"12"}', '13', '{"type":"string","value":"13"}'],
+    ['{"type":"bool","value":true}', 'false', '{"type":"bool","value":false}'],
+    ['{"type":"decimal","value":"1.10"}', '1.20', '{"type":"decimal","value":"1.20"}'],
+    ['{"type":"decimal","value":"12345678901234567890.10"}', '1', '{"type":"decimal","value":"1"}'],
+    ['{"type":"date","value":"2026-12-24"}', '2026-12-25', '{"type":"date","value":"2026-12-25"}'],
+    ['{"type":"datetime","value":"2026-12-24T18:00:00+01:00"}', '2026-12-24T19:00:00Z', '{"type":"datetime","value":"2026-12-24T19:00:00Z"}'],
+  ]
+  for (const [answer, text, changed] of cases) {
+    expect(sent(answer), answer).toBe(`{"v":${answer}}`)
+    expect(sent(answer, text), answer).toBe(`{"v":${changed}}`)
+  }
+  expect(sent('{"type":"null","value":null}')).toBe('{"v":{"type":"null","value":null}}')
+  // The server gives a number without a type the same type again.
+  expect(sent('{"type":"number","value":9007199254740993}')).toBe('{"v":{"value":9007199254740993}}')
+  expect(sent('{"type":"number","value":1.5}', '2')).toBe('{"v":{"value":2}}')
+  expect(sent('{"type":"json","value":{"a":[1.0,"x"]}}')).toBe('{"v":{"type":"json","value":{\n  "a": [\n    1.0,\n    "x"\n  ]\n}}}')
+  expect(sent('{"type":"json","value":[]}', '[2]')).toBe('{"v":{"type":"json","value":[2]}}')
+  expect(sent('{"type":"color","value":"red"}')).toBeUndefined()
+  expect(sent('{"type":"json","omitted":"too-large"}')).toBeUndefined()
+  expect(sent('{"type":"decimal","value":"1.10"}', '1,20')).toEqual(['"1,20" is not a number. Use a point: 1.20.'])
+})
+
+test('JSON is only for lists and objects', () => {
+  for (const text of ['5', '"x"', 'null', 'true']) {
+    const result = encode(draft('a', 'json', text))
+    expect(result.ok ? '' : result.errors.get(0)?.message, text).toMatch(/other type/)
+  }
 })

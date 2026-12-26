@@ -5,7 +5,7 @@ import { List } from '../components/list.tsx'
 import { Button, linkClass, PageTitle, Plain, Problem, Section, Short, Time } from '../components/ui.tsx'
 import { postJson } from '../lib/api.ts'
 import type { Deployment, DeploymentRequest, ModelDiagnostic, ProcessDefinition } from '../lib/api-types.ts'
-import { byFile, decodeModel, placeOf } from '../lib/models.ts'
+import { allReported, byFile, decodeModel, placeOf } from '../lib/models.ts'
 import { ApiError } from '../lib/problems.ts'
 import { useList } from '../lib/queries.ts'
 
@@ -87,6 +87,8 @@ function Deploy() {
           type="file"
           multiple
           accept=".bpmn,.xml"
+          // Other files would hide the result of this deployment.
+          disabled={deploy.isPending}
           aria-label="BPMN files"
           className="max-w-full rounded-md text-ink-muted file:mr-3 file:min-h-control file:cursor-pointer file:rounded-md file:border file:border-solid file:border-line-strong file:bg-surface file:px-3 file:text-body-strong file:text-ink hover:file:bg-hover"
           onChange={(event) => {
@@ -122,7 +124,7 @@ function Reports({ files, diagnostics }: { files: string[]; diagnostics: ModelDi
       {byFile(files, diagnostics).map(({ file, items }) => (
         <div key={file}>
           <h3 className="text-body-strong"><Plain>{file}</Plain></h3>
-          {items.length === 0 && <p className="text-ink-muted">No problems found.</p>}
+          {items.length === 0 && <p className="text-ink-muted">{allReported(diagnostics) ? 'No problems found.' : 'Not reported, because there are too many problems. Fix the others first.'}</p>}
           <ul>
             {items.map((item, index) => (
               <li key={index} className="border-t border-line py-1.5">

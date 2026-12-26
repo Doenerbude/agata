@@ -5,6 +5,7 @@ import { Button, Dialog, Fact, Facts, linkClass, Loading, PageTitle, Plain, Prob
 import { VariableTable } from '../components/variables.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
 import type { CanceledInstance, ExternalTaskItem, ExternalTaskPage, Instance, Waiting } from '../lib/api-types.ts'
+import { ApiError } from '../lib/problems.ts'
 import { useVariables } from '../lib/queries.ts'
 import { instanceStatus, waitingStatus } from '../lib/states.ts'
 
@@ -16,10 +17,20 @@ export function InstancePage({ id }: { id: string }) {
   const workers = instance?.waiting.some((w) => w.waitsFor === 'worker') ?? false
   const external = useQuery({
     queryKey: ['external-tasks', id],
-    queryFn: ({ signal }) => getJson<ExternalTaskPage>(`/external-tasks?${new URLSearchParams({ processInstanceId: id, limit: '100' })}`, signal),
+    queryFn: async ({ signal }) => {
+      const load = (failed: object) => getJson<ExternalTaskPage>(`/external-tasks?${new URLSearchParams({ processInstanceId: id, limit: '100', ...failed })}`, signal)
+      const { items, next } = await load({})
+      // With more tasks than one page, those that have failed must not look as if they only waited.
+      return next === undefined ? items : [...items, ...(await load({ failed: 'true' })).items]
+    },
     enabled: workers,
   })
   const variables = useVariables(id)
+  const close = () => {
+    setCanceling(false)
+    // The button that opened the dialog goes away when the instance ends.
+    if (instance?.endedAt != null) focusTitle()
+  }
   const refresh = () => {
     void client.invalidateQueries({ queryKey: ['instance', id] })
     void client.invalidateQueries({ queryKey: ['external-tasks', id] })
@@ -31,7 +42,7 @@ export function InstancePage({ id }: { id: string }) {
       ? <><PageTitle title="Instance" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
       : <Loading what="the instance" />
   }
-  const tasks = new Map(external.data?.items.map((task) => [task.id, task]))
+  const tasks = new Map(external.data?.map((task) => [task.id, task]))
   const failed = instance.waiting.some((w) => waitingStatus(w, tasks.get(w.id)).icon === 'job-failed')
   const name = instance.businessKey || instance.id
   return (
@@ -57,15 +68,17 @@ export function InstancePage({ id }: { id: string }) {
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="p-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
           <ul>{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)} />)}</ul>
-          {instance.moreWaiting && <p className="border-t border-line px-4 py-2 text-ink-muted">More elements wait than these {instance.waiting.length}. The oldest come first.</p>}
+          {instance.moreWaiting && <p className="border-t border-line px-4 py-2 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first.</p>}
           {external.error && <Problem error={external.error} onRetry={() => void external.refetch()} />}
         </Section>
       )}
       <Section title="Variables"><VariableTable pages={variables} /></Section>
-      {canceling && <Cancel id={id} name={name} onClose={() => setCanceling(false)} />}
+      {canceling && <Cancel id={id} name={name} onClose={close} />}
     </>
   )
 }
+
+const focusTitle = () => requestAnimationFrame(() => document.querySelector('h1')?.focus())
 
 const failedNext = 'Nobody tries it again by itself. Fix the cause, then give it new retries with the API.'
 
@@ -101,8 +114,7 @@ function Cancel({ id, name, onClose }: { id: string; name: string; onClose: () =
     mutationFn: () => postJson<CanceledInstance>(pathOf('process-instances', id, '/cancel')),
     onSuccess: () => {
       onClose()
-      // The button that opened the dialog goes away with the running instance.
-      requestAnimationFrame(() => document.querySelector('h1')?.focus())
+      focusTitle()
     },
     // Also after an error: somebody else may have been faster.
     onSettled: () => {
@@ -110,13 +122,15 @@ function Cancel({ id, name, onClose }: { id: string; name: string; onClose: () =
       void client.invalidateQueries({ queryKey: ['list'], refetchType: 'none' })
     },
   })
+  // The page has shown the instance, so it is not unknown: it has ended in the meantime.
+  const ended = cancel.error instanceof ApiError && cancel.error.code === 'no-such-instance'
   return (
-    <Dialog title={<>Cancel instance <Plain>{name}</Plain></>} onClose={onClose}>
+    <Dialog title={<>Cancel instance <Plain>{name}</Plain></>} onClose={onClose} busy={cancel.isPending}>
       <p>The process stops, and its open tasks are gone. This cannot be undone. Its variables stay readable.</p>
-      {cancel.error && <Problem error={cancel.error} />}
+      {ended ? <p role="alert" className="font-semibold">This instance has already ended, so there is nothing to cancel.</p> : cancel.error && <Problem error={cancel.error} />}
       <div className="flex flex-wrap justify-end gap-2">
-        <Button autoFocus onClick={onClose}>Keep it running</Button>
-        <Button variant="danger" aria-disabled={cancel.isPending} onClick={() => !cancel.isPending && cancel.mutate()}>{cancel.isPending ? 'Canceling…' : 'Cancel instance'}</Button>
+        <Button autoFocus aria-disabled={cancel.isPending} onClick={() => !cancel.isPending && onClose()}>{ended ? 'Close' : 'Keep it running'}</Button>
+        {!ended && <Button variant="danger" aria-disabled={cancel.isPending} onClick={() => !cancel.isPending && cancel.mutate()}>{cancel.isPending ? 'Canceling…' : 'Cancel instance'}</Button>}
       </div>
     </Dialog>
   )

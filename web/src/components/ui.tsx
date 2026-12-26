@@ -125,8 +125,9 @@ export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => vo
   )
 }
 
-/** One decision. The browser keeps the focus inside, closes it with Escape and gives the focus back. */
-export function Dialog({ title, children, onClose }: { title: ReactNode; children: ReactNode; onClose: () => void }) {
+/** One decision. The browser keeps the focus inside and gives it back. Escape closes it, but not
+ * while it is `busy`, so that an error is always seen. */
+export function Dialog({ title, children, onClose, busy = false }: { title: ReactNode; children: ReactNode; onClose: () => void; busy?: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const id = useId()
   // A layout effect ends before the element is gone, so that the focus can go back.
@@ -141,8 +142,10 @@ export function Dialog({ title, children, onClose }: { title: ReactNode; childre
       aria-labelledby={id}
       onCancel={(event) => {
         event.preventDefault()
-        onClose()
+        if (!busy) onClose()
       }}
+      // Browsers do not let a page refuse Escape twice in a row.
+      onClose={() => (busy ? dialog.current?.showModal() : onClose())}
       className="m-auto w-[min(30rem,calc(100vw-2rem))] space-y-4 rounded-lg bg-raised p-4 text-ink shadow-dialog backdrop:bg-scrim"
     >
       <h2 id={id} className="text-heading">{title}</h2>

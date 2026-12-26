@@ -10,12 +10,13 @@ import { encodeVariables, type Draft, type DraftError } from '../lib/variables.t
 /** One version of a process, and the form that starts it. */
 export function ProcessPage({ id }: { id: string }) {
   const query = useQuery({ queryKey: ['definition', id], queryFn: ({ signal }) => getJson<ProcessDefinition>(pathOf('process-definitions', id), signal) })
-  if (query.error) return <><PageTitle title="Process" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
+  if (query.error && !query.data) return <><PageTitle title="Process" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
   if (!query.data) return <Loading what="the process" />
   const definition = query.data
   return (
     <>
       <PageTitle title="Process"><Plain>{definition.name || definition.key}</Plain></PageTitle>
+      {query.error && <Problem error={query.error} />}
       <Section title="Details">
         <Facts>
           <Fact label="Key"><Plain mono>{definition.key}</Plain></Fact>
