@@ -17,6 +17,7 @@ pub mod body;
 pub mod limits;
 pub mod origin;
 pub mod problem;
+pub mod ui;
 
 use std::io;
 use std::pin::Pin;

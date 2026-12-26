@@ -11,11 +11,12 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY migrations migrations
+# The server embeds the UI (ADR-0008).
+COPY --from=web /web/dist web/dist
 RUN cargo build --release --bin agata
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/agata /usr/local/bin/agata
-COPY --from=web /web/dist /usr/share/agata/web
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/agata"]
 CMD ["serve"]
