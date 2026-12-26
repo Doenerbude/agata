@@ -206,3 +206,61 @@ pub async fn load(
     .fetch_optional(connection)
     .await
 }
+
+/// The file of a definition, without its content.
+#[derive(FromRow)]
+pub struct FileInfo {
+    pub name: String,
+    /// The size of the content in bytes.
+    pub len: i32,
+    /// Whether the definition belongs to a tenant.
+    pub has_tenant: bool,
+}
+
+/// A column of the file `r` of the definition `$1`.
+macro_rules! file {
+    ($columns:literal, $condition:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM process_definition d CROSS JOIN LATERAL (
+                 SELECT * FROM resource r WHERE r.id = d.resource_id LIMIT 1) r
+             WHERE d.id = $1",
+            $condition
+        )
+    };
+}
+
+/// The statements of [`file`] and [`content`]; public only for tests of their plans.
+#[doc(hidden)]
+pub const FILE: &str = file!(
+    "r.name, octet_length(r.content) AS len, d.tenant_id IS NOT NULL AS has_tenant",
+    ""
+);
+#[doc(hidden)]
+pub const CONTENT: &str = file!("r.content", " AND octet_length(r.content) <= $2");
+
+/// The file from which a definition was deployed.
+pub async fn file(
+    connection: &mut PgConnection,
+    definition: Uuid,
+) -> Result<Option<FileInfo>, sqlx::Error> {
+    sqlx::query_as(FILE)
+        .bind(definition)
+        .fetch_optional(connection)
+        .await
+}
+
+/// The content of the file, byte for byte. `None` also if it is longer than `max_len`
+/// bytes.
+pub async fn content(
+    connection: &mut PgConnection,
+    definition: Uuid,
+    max_len: i32,
+) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar(CONTENT)
+        .bind(definition)
+        .bind(max_len)
+        .fetch_optional(connection)
+        .await
+}
