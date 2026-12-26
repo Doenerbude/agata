@@ -15,6 +15,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 - **P5 – Operability first**: observability, safe upgrades, history retention and horizontal scaling are core features.
 - **P6 – Modern UX**: one web app for operations, tasks and admin.
 - **P7 – Easy to adopt anywhere**: runs on every major OS, CPU architecture and platform (bare metal, Docker, Kubernetes, PaaS). Any tech stack can integrate it in minutes: REST from any language, official SDKs, framework starters and an embeddable library. A first process runs within 5 minutes of download.
+- **P8 – Better, not a copy**: Agata keeps the behavior of Camunda 7 that existing models and external-task workers depend on. Everywhere else it looks for the better, more modern solution, and documents each deliberate difference with its reason.
 
 ## 2. Scope
 
@@ -29,12 +30,12 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.1 Modeling & deployment
 | ID | Req | Prio |
 |---|---|---|
-| DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI | M |
-| DEP-2 | Version definitions automatically per key. Running instances stay on their version | M |
-| DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements *(M1a: parser part)* | M |
+| DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI *(M4: BPMN in the engine library; API and UI are open)* | M |
+| DEP-2 | Version definitions automatically per key. Running instances stay on their version *(M4: versions)* | M |
+| DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements *(M1a: parser part; M4: deployment)* | M |
 | DEP-4 | Detect duplicates (unchanged resources do not create a new version) | S |
 | DEP-5 | Accept the `camunda:` and `operaton:` extension namespaces and map them to Agata's own (`agata:`) *(M1a: parser part)* | M |
-| DEP-6 | Keep an in-memory definition cache that is invalidated across nodes | M |
+| DEP-6 | Keep an in-memory definition cache that is invalidated across nodes *(M4: cache; nothing has to be invalidated until definitions can be suspended or deleted)* | M |
 | DEP-7 | Delete deployments, with a cascade option | S |
 | DEP-8 | Embed a BPMN/DMN modeler (bpmn-js/dmn-js) in the web UI with Agata-specific property panels | C |
 
@@ -43,18 +44,18 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 |---|---|---|
 | ENG-1 | Token-based execution model with transactional state in PG and an ACID wait state per step | M |
 | ENG-2 | Start events: none, message, timer, signal | M (none/message/timer), S (signal) |
-| ENG-3 | End events: none, terminate, error, message, escalation, signal | M (none/terminate/error), S (rest) |
-| ENG-4 | Gateways: exclusive, parallel, inclusive, event-based | M (excl/par), S (incl/event) |
-| ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none | M (service/user/receive/none/BR), S (script/send) |
+| ENG-3 | End events: none, terminate, error, message, escalation, signal *(M3: none and terminate in the engine core, in memory)* | M (none/terminate/error), S (rest) |
+| ENG-4 | Gateways: exclusive, parallel, inclusive, event-based *(M3: exclusive and parallel in the engine core, in memory)* | M (excl/par), S (incl/event) |
+| ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory)* | M (service/user/receive/none/BR), S (script/send) |
 | ENG-6 | Intermediate catch/throw events: timer, message, signal, link, error, escalation, conditional, compensation | M (timer/message), S (signal/link/escalation/compensation), C (conditional) |
 | ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
-| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(M1a: model only)* | M |
+| ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(done in M4 for all elements that the engine executes)* | M |
 | ENG-11 | Compensation and cancel semantics | C |
-| ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2 feature 1: FEEL core)* | M (FEEL), S (JS), C (WASM) |
+| ENG-12 | Expression language: **FEEL** (shared with DMN) for conditions, mappings and timers. Script tasks: embedded **JavaScript** (rquickjs, sandboxed: no I/O, time and memory limits). WASM scripts later *(M1a: expression tagging; M2: FEEL and the translation of JUEL)* | M (FEEL), S (JS), C (WASM) |
 | ENG-21 | Camunda JUEL compatibility: translate the common JUEL patterns (`${var}`, comparisons, boolean logic, method-free expressions) to FEEL at deploy time, warn on the rest | S |
-| ENG-13 | Input/output variable mappings per activity *(M1a: model only)* | M |
+| ENG-13 | Input/output variable mappings per activity *(M1a: model; M3: applied in the engine core, in memory)* | M |
 | ENG-14 | Execution listeners and task listeners, modeled as hooks that emit events or webhooks rather than running code | S |
 | ENG-15 | Suspend and activate definitions and instances | M |
 | ENG-16 | Business key and business-key correlation | M |
@@ -84,13 +85,13 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.5 Jobs, timers & scheduler
 | ID | Req | Prio |
 |---|---|---|
-| JOB-1 | Persistent job table: timers, async continuations, event handling | M |
-| JOB-2 | Acquire jobs with `FOR UPDATE SKIP LOCKED`. Wake up with `LISTEN/NOTIFY` instead of pure polling | M |
-| JOB-3 | Lock jobs with a lease (owner and expiry) and recover them automatically when a node fails | M |
-| JOB-4 | Run jobs exclusively per process instance, so no concurrent mutation of one instance happens | M |
-| JOB-5 | Retries with configurable backoff (per element and global). Create an incident when retries run out | M |
+| JOB-1 | Persistent job table: timers, async continuations, event handling *(M4: async continuations)* | M |
+| JOB-2 | Acquire jobs with `FOR UPDATE SKIP LOCKED`. Wake up with `LISTEN/NOTIFY` instead of pure polling *(done in M4)* | M |
+| JOB-3 | Lock jobs with a lease (owner and expiry) and recover them automatically when a node fails *(done in M4)* | M |
+| JOB-4 | Run jobs exclusively per process instance, so no concurrent mutation of one instance happens *(done in M4)* | M |
+| JOB-5 | Retries with configurable backoff (per element and global). Create an incident when retries run out *(M4: retries; incidents: M6)* | M |
 | JOB-6 | Job priorities and due-date ordering | S |
-| JOB-7 | Configurable concurrency (Tokio-based worker pool), backpressure and rate limits | M |
+| JOB-7 | Configurable concurrency (Tokio-based worker pool), backpressure and rate limits *(M4: concurrency and backpressure)* | M |
 
 ### 3.6 External tasks (primary integration model)
 | ID | Req | Prio |
@@ -115,7 +116,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ID | Req | Prio |
 |---|---|---|
 | DMN-1 | Decision tables with all standard hit policies (UNIQUE, FIRST, PRIORITY, ANY, COLLECT + aggregators, RULE ORDER, OUTPUT ORDER) | M |
-| DMN-2 | FEEL (DMN 1.3 level), as a standalone Rust crate *(M2 feature 1: core language; see `docs/plans/m2-feel.md`)* | M |
+| DMN-2 | FEEL (DMN 1.3 level), as a standalone Rust crate *(M2: `agata-feel`; see `docs/plans/m2-feel.md`)* | M |
 | DMN-3 | DRG / required decisions, literal expressions | S |
 | DMN-4 | Evaluate decisions standalone through the API | M |
 | DMN-5 | Decision history (inputs, outputs, matched rules) | S |
@@ -131,7 +132,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ID | Req | Prio |
 |---|---|---|
 | HIS-1 | Configurable history levels: none, activity, audit, full | M |
-| HIS-2 | Historic process instances, activity instances, tasks, variable updates, incidents, job logs, decisions | M |
+| HIS-2 | Historic process instances, activity instances, tasks, variable updates, incidents, job logs, decisions *(M4: instances with their final variables, elements and warnings are stored; reading them and the rest are open)* | M |
 | HIS-3 | User operation log (who did what, when) for all mutating API calls | M |
 | HIS-4 | Retention via time-to-live per definition, implemented with **time-partitioned tables** so partitions can be dropped | M |
 | HIS-5 | Async history export / outbox (Kafka, webhook, OpenTelemetry events) to an external data warehouse | S |
@@ -163,15 +164,16 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.14 API
 | ID | Req | Prio |
 |---|---|---|
-| API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code | M |
-| API-2 | Consistent pagination (cursor-based), filtering and sorting on all list endpoints | M |
+| API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code *(M4: the first routes are done, see `api.md`)* | M |
+| API-2 | Consistent pagination (cursor-based), filtering and sorting on all list endpoints *(M4: instances, user tasks, external tasks and jobs, sorted by creation)* | M |
 | API-3 | Problem+JSON errors (RFC 9457) with stable error codes. Optimistic-locking conflicts return 409 | M |
 | API-4 | Idempotency keys for start instance, correlate message and complete task | S |
 | API-5 | Event stream (SSE/WebSocket) for live UI updates and integrations | S |
 | API-6 | gRPC API for high-throughput workers | S |
 | API-7 | **Camunda 7 REST compatibility layer** (`/engine-rest`) for the most important endpoints (process-definition/start, message, task, external-task, deployment), so existing clients and external task workers keep working | M (external-task, start, message), S (rest) |
 | API-8 | Embeddable Rust library crate (`agata-engine`) besides the server: same engine, a public Rust API, in-process Rust handlers for service tasks | S |
-| API-9 | CLI (`agata`) for deploy, start, query and admin | S |
+| API-9 | CLI (`agata`) to check models and expressions, deploy, start, query and admin, with JSON output for programs *(`check` and `feel` are done)* | S |
+| API-10 | **MCP endpoint** (Model Context Protocol) for AI assistants: read-only tools first, actions only with the rights of the signed-in user | S |
 
 ### 3.15 Web frontend
 | ID | Req | Prio |
@@ -219,12 +221,12 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | NFR-7 | **Security**: TLS, no secrets in logs, OWASP ASVS L2 for the web app, SBOM per release, `cargo audit`/`cargo deny` in CI | M |
 | NFR-8 | **Deployment**: single binary, Docker image, Helm chart, docker-compose for local dev | M (binary/docker), S (Helm) |
 | NFR-9 | **Configuration**: TOML file plus env vars (12-factor) | M |
-| NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports | S |
+| NFR-10 | **Testability**: a test harness to run processes deterministically with a controllable clock and BPMN coverage reports *(M3: the engine core runs with a given clock and given IDs; no public harness yet)* | S |
 | NFR-11 | **Quality**: engine test coverage ≥ 80 %. A BPMN conformance test suite (e.g. based on the BPMN MIWG models) | S |
 | NFR-12 | **Documentation**: user guide, API reference (OpenAPI), migration guide from Camunda 7 / Operaton | M |
 | NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions *(M1a: the parser reports unsupported elements, Java delegates and JUEL as diagnostics; the command is not built yet)* | S |
-| NFR-13 | **License**: Apache 2.0 | M |
-| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 feature 1 (FEEL)* | M |
+| NFR-13 | **License**: AGPL 3.0 (ADR-0071) | M |
+| NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 (FEEL), M4 (HTTP requests)* | M |
 
 ---
 
@@ -257,7 +259,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | D3 | Embedded or server | **Both**: the `agata-engine` library crate, with `agata-server` as a thin layer on top (API-8) |
 | D4 | Script tasks | Sandboxed **JavaScript** via rquickjs first: it is small, fast to start, and JS is what most Camunda scripts use. WASM later if there is demand |
 | D5 | Frontend | **React** + TypeScript + Vite |
-| D6 | License | **Apache 2.0** |
+| D6 | License | **AGPL 3.0** (ADR-0071; until 2026-12-26 Apache 2.0) |
 
 ## 8. Remaining open points
 

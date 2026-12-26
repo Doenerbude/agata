@@ -2,37 +2,44 @@
 
 use std::sync::Mutex;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 pub trait Clock: Send + Sync {
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+/// A time that stands still, such as that of one command (ADR-0056 point 5).
+impl Clock for Timestamp {
+    fn now(&self) -> Timestamp {
+        *self
     }
 }
 
 /// A clock that only moves when told to.
 #[derive(Debug)]
-pub struct ManualClock(Mutex<DateTime<Utc>>);
+pub struct ManualClock(Mutex<Timestamp>);
 
 impl ManualClock {
-    pub fn new(start: DateTime<Utc>) -> Self {
+    pub fn new(start: Timestamp) -> Self {
         Self(Mutex::new(start))
     }
 
-    pub fn advance(&self, by: Duration) {
+    pub fn advance(&self, by: SignedDuration) {
         *self.0.lock().unwrap() += by;
     }
 }
 
 impl Clock for ManualClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         *self.0.lock().unwrap()
     }
 }
@@ -43,9 +50,9 @@ mod tests {
 
     #[test]
     fn manual_clock_advances() {
-        let start = DateTime::from_timestamp(0, 0).unwrap();
+        let start = Timestamp::UNIX_EPOCH;
         let clock = ManualClock::new(start);
-        clock.advance(Duration::minutes(5));
-        assert_eq!(clock.now(), start + Duration::minutes(5));
+        clock.advance(SignedDuration::from_mins(5));
+        assert_eq!(clock.now(), start + SignedDuration::from_mins(5));
     }
 }

@@ -11,12 +11,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use agata_feel::{
-    CompileErrorKind, Context, EvalContext, Limits, List, Names, Number, Value, compile,
+    CompileErrorKind, Context, Date, DateTime, DaysTimeDuration, DefaultZone, EvalContext, Limits,
+    List, Names, Now, Number, Time, Value, YearsMonthsDuration, compile,
 };
 use roxmltree::{Document, Node};
+
+/// A fixed time: the start of 1970 UTC.
+fn epoch() -> Now {
+    Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap()
+}
 
 type Failures = BTreeMap<String, BTreeSet<String>>;
 
@@ -233,6 +240,7 @@ impl Run<'_, '_> {
                 let cx = EvalContext {
                     variables: &Context::new(variables),
                     limits: &limits,
+                    now: &epoch(),
                 };
                 expr.evaluate(&cx)
                     .map_err(|e| format!("{source}: {e}"))?
@@ -287,8 +295,22 @@ fn value(node: Node<'_, '_>) -> Result<Value, String> {
                 .map_err(|_| format!("bad number {text}"))?;
             Ok(number.into())
         }
+        "date" => temporal::<Date>(text),
+        "time" => temporal::<Time>(text),
+        "dateTime" => temporal::<DateTime>(text),
+        "duration" => {
+            temporal::<DaysTimeDuration>(text).or_else(|_| temporal::<YearsMonthsDuration>(text))
+        }
         other => Err(format!("type {other} is not supported")),
     }
+}
+
+fn temporal<T: FromStr + Into<Value>>(text: &str) -> Result<Value, String> {
+    let value: T = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad temporal value {text}"))?;
+    Ok(value.into())
 }
 
 /// Equal, with numbers compared to 8 decimal places: the TCK writes

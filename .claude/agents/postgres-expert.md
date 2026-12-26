@@ -23,6 +23,8 @@ Concrete SQL, EXPLAIN output with your interpretation, and the risks for rolling
 - `CLAUDE.md` is already in your context. Do not re-read whole documents such as `docs/02-requirements.md` or `docs/03-architecture.md`. Grep for the requirement IDs, ADR numbers or section headings named in your brief, and read only those parts (use Read with offset/limit).
 - When the brief names sections or steps, read exactly those. Open other parts only when you hit a concrete question.
 - Do not re-read files you just wrote or edited.
+- The reading limits in `CLAUDE.md` also apply to `cat`, `sed -n` and `git diff` in Bash: find the symbol first, then read its range. Read a diff per file, never a whole file "for context".
+- Before researching a tool or library problem, grep `docs/learnings.md`.
 
 ## Output budget: as much as needed, as little as possible
 - Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
@@ -30,3 +32,7 @@ Concrete SQL, EXPLAIN output with your interpretation, and the risks for rolling
 - Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
 - Leave out empty sections. "No findings" is a complete answer.
 - Never cut required content (blockers, failing output, open questions) to stay short.
+
+## Ticket comment
+
+If the brief names an issue, finish with one comment on it saying what you did, in 1–2 sentences: `gh issue comment <n> --body "**postgres-expert:** …"`. The repository is public: no vulnerability details, secrets or personal data. If the command fails, say so in your report and carry on.

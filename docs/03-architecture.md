@@ -38,9 +38,9 @@ agata/
 │  ├─ agata-script/           sandboxed JavaScript (rquickjs) [ENG-12]
 │  ├─ agata-engine/           execution core, job executor, ext-task broker, services [ENG-*, JOB-*, EXT-*]
 │  ├─ agata-store-pg/         PostgreSQL persistence + embedded migrations [NFR-5]
-│  ├─ agata-server/           binary: config, HTTP/gRPC, auth, UI hosting
+│  ├─ agata-server/           `agata` binary: config, HTTP/gRPC, auth, UI hosting; `check` and `feel` (docs/cli.md) [API-9]
 │  ├─ agata-client/           Rust worker SDK [EXT-5]
-│  └─ agata-cli/              `agata` CLI incl. `migrate check` [API-9, NFR-14]
+│  └─ agata-cli/              CLI commands for a running engine, `migrate check` [API-9, NFR-14]
 ├─ migrations/                SQL migrations (embedded into agata-store-pg)
 ├─ web/                       React + TypeScript + Vite SPA [UI-*]
 ├─ clients/typescript/        TS worker SDK [EXT-5]
@@ -58,14 +58,14 @@ The engine core is a **deterministic function**:
 
 ```rust
 fn execute(state: InstanceState, cmd: Command, ctx: &Ctx /* clock, ids, defs */)
-    -> Result<(InstanceState, Vec<Effect>), EngineError>
+    -> Result<Outcome, ExecutionError> // state, changes, history (ADR-0056)
 ```
 
 - `InstanceState` holds the process instance row, its active element instances (the token/scope tree) and its variables.
 - `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, …
-- `Effect` is a list of persistence and side-effect instructions. Examples: create a job, external task, user task or subscription; record a history event; send an outbox event; start a child instance.
+- `Outcome` holds the new state, the changes (rows to write, for example a job, an external task, a user task or a subscription; an outbox event; the start of a child instance) and the history events in order.
 
-The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then applies state and effects in **one PostgreSQL transaction**.
+The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then writes changes and history in **one PostgreSQL transaction**.
 
 Benefits:
 - **Testability**: the core runs without a database, using a fake clock and fixed IDs [NFR-10].
@@ -74,7 +74,7 @@ Benefits:
 
 ### 3.2 Concurrency rule: one transaction mutates one process instance
 
-1. A command first takes `SELECT … FROM process_instance WHERE id = $1 FOR UPDATE`. Commands on the same instance therefore run one after another (exclusive jobs, [JOB-4]). Different instances run in parallel without coordination.
+1. A command first takes `SELECT … FROM process_instance WHERE id = $1 FOR UPDATE` *(ADR-0064: with `SKIP LOCKED`, and repeated for a few seconds without holding a connection)*. Commands on the same instance therefore run one after another (exclusive jobs, [JOB-4]). Different instances run in parallel without coordination.
 2. Anything that affects **another** instance is not applied directly. Instead, a **job** is written in the same transaction. Examples: a child completes and the parent continues; a call activity starts its child; a signal goes to many instances. This prevents deadlocks and keeps lock scopes small, and the transactional outbox keeps it atomic.
 3. `revision` on `process_instance` adds optimistic locking for API paths that do not hold a lock. A conflict returns HTTP 409 [API-3].
 
@@ -82,12 +82,13 @@ Benefits:
 
 `element_instance` contains **only active** entries. Each has a `parent_id`, which is its scope: a process, subprocess or multi-instance body. Completed elements are removed from the runtime and kept in history. The runtime tables therefore stay small and fast, no matter how much history accumulates.
 
-Parallel joins use a counter on the join's scope (`element_instance` of type `join_waiting` with `arrived_flows`). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
+A waiting parallel join has one `element_instance` for each round that is not complete. It stores the flows that have arrived (`join_arrivals`, ADR-0057). Inclusive gateways use the reachability analysis that the model crate computes ahead of time.
 
 ### 3.4 Variables
 
-- Values are stored as `jsonb` with a type tag (`string`, `number`, `decimal`, `bool`, `date`, `datetime`, `json`, `bytes-ref`) [VAR-1]. Precision is kept: `decimal` is stored as a string.
+- Values are stored as `jsonb` with a type tag (`null`, `string`, `number`, `decimal`, `bool`, `date`, `datetime`, `json`, `bytes-ref`) [VAR-1]. Precision is kept: `decimal` is stored as a string. The entries of a `json` value keep their own tags; a date and time is stored with an offset instead of a zone name (ADR-0048). `agata_engine::variable` converts between these values and FEEL, with the depth limit of ADR-0037 and the size limit of ADR-0048 for stored values.
 - The scope is either the instance or an element instance. Lookup goes up the scope chain [VAR-2].
+- *(ADR-0065)* The `jsonb` form has tags only where JSON has no type of its own, and all variables of an instance together have a limit.
 - Binary data goes into `blob` (or S3 later). The variable only holds a reference [VAR-3].
 - Sensitive variables are encrypted with AES-GCM using a key from the configuration, and masked in history [VAR-5].
 - Expressions are FEEL. All visible variables form the FEEL context. FEEL results are stored as `number` if that loses nothing, otherwise as `decimal`; times and durations are stored as ISO 8601 strings (ADR-0034).
@@ -95,9 +96,9 @@ Parallel joins use a counter on the join's scope (`element_instance` of type `jo
 
 ### 3.5 Model compilation
 
-At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023; `agata-engine` compiles it into a parallel table and reports errors at deployment, ADR-0036), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (a versioned binary format; the byte format is decided in M4, see ADR-0022) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
+At deployment, `agata-model` parses the XML once into a `CompiledProcess`: an index from element ID to node, a flow graph, an expression table (tagged source per ADR-0023; `agata-engine` compiles it into a parallel table and reports errors at deployment, ADR-0036), timer definitions and inclusive-gateway reachability. The result is stored as `process_definition.compiled` (*ADR-0063: versioned JSON that is authoritative over the XML, with the translations of JUEL and the time zone; lookups and the flow lists of the elements are made again when it is loaded*) and cached in memory per node [DEP-6]. Definitions never change after deployment. Only their suspension state and deletion do, and those changes reach other nodes through `NOTIFY agata_definition`.
 
-Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL source text where a difference in behavior cannot go unnoticed (ADR-0039). In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when strict mode is on.
+Camunda compatibility [D1, DEP-5, ENG-21]: the parser treats the `camunda:`, `operaton:` and `agata:` namespaces as the same. JUEL expressions (`${amount > 1000}`) are translated to FEEL source text where a difference in behavior cannot go unnoticed (ADR-0039). In value fields, FEEL starts with a leading `=` (ADR-0023). Whatever cannot be translated causes a warning at deployment, or an error when `strict_expressions` is on; a syntax error (`juel-syntax`) is always an error (ADR-0054). `agata_engine::expr` keeps the FEEL text of each translation for `migrate check`.
 
 ### 3.6 Java delegates in migrated models
 
@@ -120,28 +121,30 @@ UPDATE job SET lock_owner = $node, lock_expires_at = now() + $lease
 WHERE id IN (
   SELECT id FROM job
   WHERE due_at <= now() AND retries > 0 AND NOT suspended
-    AND (lock_expires_at IS NULL OR lock_expires_at < now())
+    AND lock_expires_at IS NULL
   ORDER BY priority DESC, due_at
   LIMIT $n
   FOR UPDATE SKIP LOCKED)
 RETURNING *;
 ```
 
+*(ADR-0066, simplified here: at most one job of each instance and as many as the node can run at once; process definitions take turns; priorities follow with JOB-6. A statement of its own frees leases that have expired.)*
+
 **Wake-up.**
-- An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`.
+- An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*
 - The loop also sleeps until the next known `due_at`, with a maximum poll interval of 5 s as a safety net.
 - This gives latency in milliseconds instead of Camunda's backoff polling.
 
 **Execution.**
 - A Tokio task pool with a semaphore controls concurrency [JOB-7].
 - Each job runs `execute(...)` in its own transaction and deletes the job when it succeeds.
-- A job for a locked instance (`FOR UPDATE NOWAIT` fails) is released and acquired again after a short delay. No worker thread is blocked while it waits.
+- A job for a locked instance (`FOR UPDATE NOWAIT` fails; *ADR-0064: `SKIP LOCKED`*) is released and acquired again after a short delay. No worker thread is blocked while it waits.
 
 **Failure.**
 - In a separate transaction, `retries` is decremented, the error is stored and `due_at` is pushed out by the retry policy (ISO `R3/PT5M` or exponential).
 - At `retries = 0`, the job creates an incident [JOB-5, INC-1].
 
-**Node crash.** The lease expires and another node takes over the job [JOB-3]. Delivery is therefore at-least-once, so the shell makes every handler idempotent: the instance revision and the job ID are checked.
+**Node crash.** The lease expires and another node takes over the job [JOB-3]. *(ADR-0066: lost leases are counted apart from failed attempts, and such a job then runs alone.)* Delivery is therefore at-least-once, so the shell makes every handler idempotent: the instance revision and the job ID are checked.
 
 **Singleton tasks** (partition maintenance, history cleanup, metrics roll-up) are guarded by `pg_try_advisory_lock`, so only one node runs each of them.
 
@@ -149,7 +152,7 @@ RETURNING *;
 
 - The `external_task` table is filled with `topic`, `priority`, `lock_owner`/`worker_id` and `lock_expires_at`.
 - **fetch-and-lock** uses the same `SKIP LOCKED` pattern, filtered by `topic = ANY($topics)` and the tenant.
-- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). On insert, `pg_notify('agata_ext_task', topic)` is sent. Every node listens, wakes its waiters for that topic, and they try to acquire again. Timeouts follow the client's `asyncResponseTimeout`.
+- **Long polling**: a request without results is parked in memory on the node (`topic → Vec<waiter>`). After the commit, `pg_notify('agata', …)` is sent with a hash of the topic. Every node listens, wakes a waiter for that topic, and it tries to acquire again. *(ADR-0066 and ADR-0067: one waiter wakes at a time.)* Timeouts follow the client's `asyncResponseTimeout`; in the native API it is `waitTimeout`.
 - **complete / failure / bpmnError / extendLock / unlock** check `worker_id` and the lock. Then they run the matching `Command` on the instance.
 - **In-process Rust handlers** (library mode, D3) use the same mechanism through a local worker. The semantics stay identical whether embedded or remote, durability included.
 - **gRPC streaming** (S): the server pushes activated tasks over the stream, using the same broker underneath.
@@ -167,8 +170,8 @@ RETURNING *;
 
 ## 7. History and retention [HIS-*]
 
-- History is written synchronously in the same transaction as the runtime change. Each history level filters which effects are recorded [HIS-1].
-- Tables: `hist_process_instance`, `hist_element_instance`, `hist_variable_update`, `hist_user_task`, `hist_incident`, `hist_job_log`, `hist_external_task_log`, `hist_decision`, `user_operation_log`.
+- History is written synchronously in the same transaction as the runtime change. Each history level filters which effects are recorded [HIS-1]. *(ADR-0070: M4 writes instances, their final variables, elements and warnings, M6 the rest.)*
+- Tables: `hist_process_instance`, `hist_element_instance`, `hist_variable`, `hist_warning`, `hist_variable_update`, `hist_user_task`, `hist_incident`, `hist_job_log`, `hist_external_task_log`, `hist_decision`, `user_operation_log`.
 - **Partitioning by `removal_time`** (monthly range partitions) [HIS-4]:
   - While the root instance runs, `removal_time` is `NULL`, so the rows sit in the **DEFAULT partition**. A `CHECK (removal_time IS NULL)` constraint on it means creating new partitions needs no scan.
   - When the root ends, `removal_time = end + TTL(definition)` is set, and a cleanup job updates every row of the tree. This moves the rows into the monthly partition.
@@ -179,10 +182,12 @@ RETURNING *;
 ## 8. API layer
 
 - **Native `/api/v1`**: Axum with OpenAPI generated by `utoipa` [API-1].
-  - Cursor pagination (`?after=<uuidv7>&limit=`), because the IDs are UUIDv7 and sort by time [API-2].
+  - Cursor pagination (`?after=<next>&limit=`) in the order of the IDs, because they are UUIDv7 and sort by time [API-2]. The cursor is opaque and belongs to its filters; every filter has an index (ADR-0068).
   - Problem+JSON errors [API-3].
   - An `Idempotency-Key` header is stored in `idempotency_key` with a 24 h TTL [API-4].
 - **Compat `/engine-rest`** [API-7]: thin adapters onto the same services. Camunda's field names and DTOs (`variables: {x: {value, type}}`), its error format and its paging (`firstResult`/`maxResults`) are replicated. It is built by priority: external-task → process-definition start → message → task → deployment → rest.
+- **MCP** [API-10]: an endpoint for AI assistants on the same services and checks as `/api/v1`. Off by default, read-only until M7 (ADR-0051).
+- **Without sign-in** (until M7) *(ADR-0069)*: the server only listens on `127.0.0.1`, unless `allow_unauthenticated` is set.
 - **Auth** [IAM-*]:
   - OIDC JWT is checked against a cached JWKS. Group and tenant claims are mapped through the configuration.
   - API keys are stored as Argon2 hashes in `api_key` for workers.
@@ -217,6 +222,8 @@ RETURNING *;
   - `tracing` + OpenTelemetry OTLP, with the trace context passed through jobs and external tasks (`traceparent` stored on the job).
   - `/metrics` in Prometheus format, plus `/health/live` and `/health/ready`.
 - **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock), or explicitly with `agata db migrate`.
+  - They run on a connection of their own without limits for statements and locks. A node that stops in between loses it after 60 s, and with it the lock. A node that waits for another one logs a warning.
+  - **Poolers:** Agata sets `search_path`, the isolation level and its time limits with the startup parameter `options`, and the lock belongs to the session. So a pooler needs session mode and must pass `options` on. Agata stops with an error at startup if `search_path` is lost. No pooler has been tested yet.
   - Migrations only move forward.
   - Schema changes are expand → contract across two minor versions, so rolling upgrades work.
 - **Artifacts**: a static musl binary and a distroless image [NFR-4, NFR-8].
@@ -235,7 +242,7 @@ Integration surfaces, from loosest to tightest coupling:
 Platform and packaging decisions:
 - **Pure Rust and portable dependencies**: use `rustls`, not OpenSSL, and no C libraries other than the optional QuickJS. Cross-compiling for every target in ADO-1 then works with `cargo-zigbuild`/`cross` in CI.
 - **`agata dev`** [ADO-2] uses `postgresql_embedded`. It downloads a PostgreSQL binary once into `~/.agata/pg`, starts it on a free port, and enables auto-deploy from a watched `./processes` folder.
-- **Separate schema `agata`**: every table lives in its own PostgreSQL schema, so Agata can share an existing application database [ADO-9]. The schema name is configurable, which also allows one engine per schema for tenant isolation.
+- **Separate schema `agata`**: every table lives in its own PostgreSQL schema, so Agata can share an existing application database [ADO-9]. The schema name is configurable, which also allows one engine per schema for tenant isolation. A database of its own is still the better choice: advisory locks, which Agata uses for migrations and deployments, are shared by all users of a database.
 - **Config defaults**: the only setting required is `database_url`. Every other option has a production-ready default.
 
 ## 11. IDs, time, numbers
@@ -251,9 +258,11 @@ Platform and packaging decisions:
 | M0 | Workspace, schema, server skeleton, health, migrations, Docker Compose, UI skeleton ← **this step** |
 | M1a | `agata-model`: BPMN parser and validation for the MVP subset (start/end, none throw, exclusive/parallel gateways, tasks), with the camunda: namespace. **Done** |
 | M1b | `agata-model`: events, boundary events, sub-processes, call activities, multi-instance. Planned together with M5 |
-| M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Designed: `docs/plans/m2-feel.md` (five features) |
-| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks |
-| M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API |
+| M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Built as designed in `docs/plans/m2-feel.md` (five features). **Done** |
+| M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks. Built as designed in `docs/plans/m3-engine-core.md` (eight features). **Done** |
+| M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API. Planned in `docs/plans/m4-store-and-api.md` |
 | M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |
 | M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
 | M7 | OIDC/API keys, authorizations, the `/engine-rest` external-task and start shim |
+
+The CLI and MCP follow the order in ADR-0051: `agata check` and `agata feel` after the FEEL functions of M2, further commands and read-only MCP tools after M4, MCP tools that change something after M7.
