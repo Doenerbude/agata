@@ -1,0 +1,238 @@
+# Moving from Camunda 7
+
+Agata runs process models and external-task workers in the way of Camunda 7. This page lists where a model that works in Camunda 7.24.0 behaves differently in Agata, why, and what you can do. It grows with Agata.
+
+> **State of this page.** A comparison that runs the same processes in Camunda 7.24.0 and in Agata has confirmed at least one case of every section below. Statements about Camunda 7 that it has not confirmed are marked with *not compared*. It covers only what its small processes do, so there can be other differences, see [below](#how-the-list-is-checked).
+
+`agata check` finds elements and expressions of a model that Agata does not support yet, see [cli.md](cli.md). Agata does not have the REST API of Camunda 7 yet, so workers use [its own](api.md).
+
+## Differences
+
+### A parallel join waits for every path
+
+**Camunda 7** counts: a join with three incoming flows continues after three tokens, also if two of them came over the same flow. **Agata** waits until each flow has delivered one, as BPMN defines it.
+
+*Why:* otherwise the process can continue while a parallel path, such as an approval, is not finished.
+
+*What to do:* look for joins behind a loop, or behind paths that come together without a join of their own. If the process relied on the count, it now waits at the join; the instance shows which flows are missing. Join the paths with a parallel gateway first. ([ADR-0057](adr/0057-parallel-join-per-path.md))
+
+### A parallel join is one entry in the history
+
+**Camunda 7** writes one entry into the history for each path that arrives at a parallel join. **Agata** writes one for each time that the join continues. If a flow delivers twice, the second path has an entry of its own, because it waits for the next round.
+
+*Why:* the history shows how often the process went on there, not how many paths came in, which the model already says.
+
+*What to do:* nothing, unless a report counts the entries of joins. ([ADR-0070](adr/0070-history-before-m6.md))
+
+### A canceled task does not set its output parameters
+
+If an instance is canceled, or a terminate end event ends it while a task still waits, **Camunda 7** evaluates the output parameters of that task and sets the variables. If such an output reads a variable that the worker would have set, the instance cannot be canceled in this way. **Agata** does not evaluate the outputs, and cancels the instance.
+
+This is the default of Camunda 7. Its REST API can skip the outputs for one instance (`skipIoMappings`), and then both engines do the same. The setting `skipOutputMappingOnCanceledActivities` does so for the whole engine (*not compared*).
+
+*Why:* this is not final and will be decided together with subprocesses. The task has not been done, so its outputs have no result to work with.
+
+*What to do:* do not rely on variables that only such an output sets. ([ADR-0058](adr/0058-variable-scopes-and-mappings.md))
+
+### A task field must not be blank or missing
+
+In both engines, an assignee, priority, date or form key that is `null` is not set. They differ in two cases:
+
+- **A missing key or position**, such as `${order.assignee}` or `${people[0]}`: **Camunda 7** treats it as `null`, also for the priority, the dates and the form key. In **Agata**, it is an error, and the process does not go on.
+- **A blank text**: **Camunda 7** keeps it as the assignee, the form key or the name of a candidate user or group. In **Agata**, it is an error. A blank priority or date is an error in both. An empty list of candidates in the model, such as `camunda:candidateGroups=""`, names nobody in both. **Agata** treats the other attributes in the same way if they are empty in the model, while Camunda 7 reads them as a blank text (*not compared*).
+
+*Why:* a task with an empty or misspelled assignee is easily missed by everybody.
+
+*What to do:* send `null` instead of a blank text, and set optional keys to `null` instead of leaving them out. Candidates must not be `null` in either engine. ([ADR-0061](adr/0061-null-in-task-fields.md))
+
+### An external task needs a topic
+
+If the topic of an external task is an expression that gives `null`, **Camunda 7** creates a task without a topic. **Agata** reports an error.
+
+*Why:* no worker could fetch such a task by its topic, so the process would wait without a sign.
+
+*What to do:* make sure that the variable of the topic is set. ([ADR-0061](adr/0061-null-in-task-fields.md))
+
+### Text is not converted in conditions and calculations
+
+**Camunda 7** converts text: `${amount > 1}` works if `amount` is the text `"5"`, `${ok == true}` if `ok` is the text `"true"`, and `${price * 2}` in an input parameter if `price` is the text `"21"`. In **Agata** this is an error, and the process does not go on.
+
+This also concerns constants in the model. The value of `<camunda:inputParameter name="limit">100</camunda:inputParameter>` is a text in both engines, so `${amount > limit}` and `${limit == 100}` work only in Camunda 7.
+
+*Why:* the conversion hides a wrong type until a text cannot be converted. An error at the condition says where it is.
+
+*What to do:* send numbers and booleans with their type. Write a constant number as an expression: `${100}` instead of `100`. Both work in both engines. ([ADR-0053](adr/0053-juel-mode-for-null.md))
+
+### Dividing by zero is an error
+
+**Camunda 7** calculates with infinity, so `${amount / 0 > 1}` is true for a positive amount and false for a negative one. In **Agata** it is an error. A divisor that is `null` counts as 0 in both.
+
+*Why:* a path that depends on a division by zero is hardly ever meant.
+
+*What to do:* check the divisor first: `${count > 0 && amount / count > 1}`. This also works in both engines if `count` is `null`, but it is only right for a divisor that is never negative. `count != 0` is not enough, because it is true for `null`. ([ADR-0053](adr/0053-juel-mode-for-null.md))
+
+### Java methods in expressions
+
+**Camunda 7** can call methods and beans, such as `${name.startsWith('x')}`. **Agata** has no Java. Deployment warns with `juel-untranslatable`, and evaluating the expression is an error.
+
+*Why:* Agata runs without Java, and does not guess what a method does.
+
+*What to do:* write the expression in FEEL, with a leading `=`: `=starts with(name, "x")`. This works only in Agata: Camunda 7 reads it as a text. For a bean, use an external task. ([ADR-0039](adr/0039-juel-to-feel-translation.md))
+
+### Expressions that Agata does not translate
+
+Agata translates the expressions of Camunda 7 to FEEL. Some work in **Camunda 7**, but not in **Agata**, where deployment warns with `juel-untranslatable` and evaluating them is an error:
+
+| Expression | Example | What to write instead |
+|---|---|---|
+| sum of variables without a number | `${net + tax > 100}` | `${0 + net + tax > 100}`, works in both |
+| remainder | `${a % 2 == 1}` | `=modulo(a, 2) = 1`, if `a` is never negative |
+| position in a variable | `${list[i] == 'y'}` | `=list[i + 1] = "y"`, because FEEL counts from 1 |
+| the execution | `${execution.processBusinessKey == null}` | a variable that has the value |
+| functions other than `now()` | `${dateTime() != null}` | `now()`, works in both |
+
+*Why:* the meaning would not be certain. In FEEL, `+` also joins texts, and a remainder has another sign for negative numbers.
+
+*What to do:* see the table. The entries with a leading `=` are FEEL and work only in Agata. When you move an expression to FEEL, think of `null`: `${a > 5}` is false if `a` is `null`, in both engines, but the condition `=a > 5` is an error in Agata. `=a != null and a > 5` is false. ([ADR-0039](adr/0039-juel-to-feel-translation.md), [ADR-0053](adr/0053-juel-mode-for-null.md))
+
+### Reading JSON variables
+
+For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON library, such as `${order.prop('amount').numberValue() > 100}`; `${order.amount > 100}` is an error. In **Agata**, it is the other way round.
+
+*Why:* Agata has one kind of structured value, and reads all of them with the same short form.
+
+*What to do:* write `${order.amount}`. In Camunda 7, this works with a Java object, such as a map that is sent as JSON, so expressions for those need no change. ([ADR-0065](adr/0065-variables-in-the-database-and-in-json.md))
+
+### Calculations use decimal numbers
+
+**Camunda 7** calculates with binary floating-point numbers: `${0.1 + 0.2 == 0.3}` is false, and `${price * 1.1 > 110}` is true for a price of 100. **Agata** uses decimal numbers with 34 digits, so the first is true and the second is false.
+
+*Why:* these are the results that people expect, above all for money.
+
+*What to do:* check conditions that compare a calculated number with a limit. A result that has no end in decimals is still rounded: `1 / 3 * 3` is not 1. ([ADR-0034](adr/0034-feel-numbers-decimal128.md), [ADR-0053](adr/0053-juel-mode-for-null.md))
+
+### Whole numbers in text have no decimal point
+
+`Order ${number}` with a `Double` of 5 is `Order 5.0` in **Camunda 7** and `Order 5` in **Agata**. Deployment warns with `juel-text-format`.
+
+*Why:* Agata has one kind of number, in which 5 and 5.0 are equal.
+
+*What to do:* check texts that other systems read, such as keys built from numbers. ([ADR-0039](adr/0039-juel-to-feel-translation.md))
+
+### Dates in text have another form
+
+`On ${date}` is `On Thu Dec 24 11:00:00 CET 2026` in **Camunda 7**, if its Java runs in the time zone of Berlin, and `On 2026-12-24T10:00:00Z` in **Agata**. Deployment warns with `juel-text-format`.
+
+*Why:* the ISO form does not depend on the settings of a server, and other programs can read it.
+
+*What to do:* check texts that other systems or people read. ([ADR-0039](adr/0039-juel-to-feel-translation.md))
+
+### Dates of user tasks
+
+- **Without an offset:** `2026-12-24T10:00:00` or `2026-12-24` as the due or follow-up date is in the time zone of the Java that runs **Camunda 7**. In **Agata**, it is in UTC, and the server has no setting for it yet.
+- **Durations and offsets without a colon:** `P3D` means "in three days" in **Camunda 7**, and it accepts `+0100`. In **Agata**, both are errors when the task starts, and deployment does not warn yet.
+
+*Why:* a date should not change its meaning with the server that runs the process. Durations and the other form of offsets are not supported yet.
+
+*What to do:* write the offset with a colon, `2026-12-24T10:00:00+01:00`, or `Z` for UTC; this is the same in both engines. Replace a duration with a variable that has the date, or in Agata with `=now() + duration("P3D")`. ([ADR-0047](adr/0047-typed-targets.md))
+
+### Names of user tasks are plain text
+
+**Camunda 7** evaluates expressions in the name of a user task. **Agata** shows `Approve ${orderId}` as it is written in the model.
+
+*Why:* this is not final. Evaluating names needs rules for errors and limits first, so that a name cannot stop a process.
+
+*What to do:* use a fixed name, and show the variable next to it. ([ADR-0062](adr/0062-process-task-priority-and-names.md))
+
+### The documentation of a user task is not shown
+
+**Camunda 7** gives the `documentation` of a user task to the people who work on it, as its description, and evaluates expressions in it. **Agata** does not show it.
+
+*Why:* this is not final. It will be decided together with the names.
+
+*What to do:* put what people need to know into a variable or into the form. ([ADR-0062](adr/0062-process-task-priority-and-names.md))
+
+### Java delegates become external tasks
+
+**Camunda 7** runs a service task with `camunda:expression`, `camunda:delegateExpression` or `camunda:class` itself. **Agata** makes an external task of it that waits for a worker. The topic is the name of the class or of the bean, or the whole expression, such as `${a + 1}`. Deployment warns with `java-delegate-as-external-task`. `camunda:resultVariable` is ignored with the warning `ignored-extension`. The comparison covers only `camunda:expression`, because the other two need Java classes (*not compared*).
+
+*Why:* Agata runs without Java. As an external task, the work can be done in any language.
+
+*What to do:* write a worker for the topic that sends the result as a variable with the name of the `resultVariable`. For a simple expression, an output parameter such as `<camunda:outputParameter name="b">${a + 1}</camunda:outputParameter>` on another task is enough. ([ADR-0025](adr/0025-java-delegate-topic-derivation.md))
+
+### Listeners, form fields and error definitions are ignored
+
+**Agata** deploys models with the following, but ignores it. Deployment warns with `ignored-extension`.
+
+- **Listeners** of executions and tasks. In **Camunda 7**, an execution listener with `${execution.setVariable('seen', true)}` sets the variable; in Agata, nobody does. Task listeners are *not compared*.
+- **Form fields** (`camunda:formData`). People can complete the task in both engines. The fields themselves, with default values and checks, are *not compared*.
+- **Error definitions of external tasks** (`camunda:errorEventDefinition`). In **Camunda 7**, a BPMN error occurs if the expression is true when the worker completes the task, or reports a failure (*not compared*). If nothing catches it, this path ends there. In Agata, **the process goes on as if there was no error**.
+
+*Why:* Agata runs neither Java nor scripts. BPMN errors and forms are not supported yet.
+
+*What to do:* look for the warning before you move a model. Replace a listener that sets variables with an output parameter, or with an input parameter if only this element needs the value. Let the worker send a variable instead of an error, and decide with an exclusive gateway. ([ADR-0024](adr/0024-unsupported-elements-and-extensions.md))
+
+### An external task can have no priority
+
+If the priority of an external task is an expression that gives `null`, **Camunda 7** reports an error. **Agata** uses the priority of the process. If that one is `null` too, Camunda 7 reports an error as well, and Agata uses 0.
+
+*Why:* user tasks treat a priority that is `null` as "not set" in both engines, so both kinds of tasks follow one rule.
+
+*What to do:* nothing. ([ADR-0061](adr/0061-null-in-task-fields.md), [ADR-0062](adr/0062-process-task-priority-and-names.md))
+
+### A failed job pauses before the next attempt
+
+Behind an async boundary, both engines try a job three times if the model does not say anything else. **Camunda 7** does so without a pause between the attempts. **Agata** waits 10 seconds and then a minute. The same applies if the expression of a retry cycle gives `null`.
+
+*Why:* a short problem, such as a restart of another system, must not use up all attempts at once.
+
+*What to do:* nothing, or set `camunda:failedJobRetryTimeCycle`. Cycles such as `R5/PT1H`, lists such as `PT1H,PT2H` and expressions mean the same in both engines. So far, only the model can say something else than the default: the server has no setting for it yet, only the library (`CommandLimits::default_retry_cycle`). ([ADR-0066](adr/0066-job-execution.md), [REST API](api.md#jobs))
+
+Also good to know about jobs:
+
+- **When an expression counts.** Agata evaluates the cycle once, when the job is created. Camunda 7 does so for the number of attempts, but evaluates the pause again after each failure, and after the first one also the number of attempts (*not compared*). If a variable changes in between, Agata keeps the first cycle.
+- **After the last attempt,** the job waits until somebody sets its retries, as in Camunda 7. Agata does not create an incident yet; that comes with milestone M6. Until then, `GET /api/v1/jobs?failed=true` lists the failed jobs and `GET /api/v1/external-tasks?failed=true` the failed external tasks, a process instance shows its failed jobs under `waiting`, with `retries: 0` and the error, and the log of the server names the first one of each process and kind of error. A failed job has no due date in Agata.
+- **Setting the retries** makes the job due at once in Agata. In Camunda 7, a failed job has a due date that is one pause ahead, also after its last attempt, and keeps it: with `R1/PT1H`, new retries start the job only after the rest of the hour, unless the request has a `dueDate` (*not compared*).
+- **`camunda:exclusive="false"`** has no effect: Agata runs the jobs of one process instance one after another.
+
+### A mistake in a retry cycle is an error
+
+If `camunda:failedJobRetryTimeCycle` cannot be read, such as `R3/often`, **Camunda 7** ignores it and tries the job three times without a pause. In a list, it notices a mistake only when it gets there: with `PT1M,often`, it pauses for a minute first, and falls back to its default at the second failure (*not compared*). **Agata** refuses to deploy the model if the element has an async boundary. Without one, the cycle has no effect, and the mistake is only a warning. If the cycle is an expression, the process does not go on to the async boundary, and the error names the element.
+
+An expression that reads a variable that does not exist, or any bean, is a mistake, too: Agata has no beans. So is one that gives an empty text (*not compared*). Only `null` stands for the default.
+
+Agata reads two forms: `R<attempts>/<duration>`, and a list of durations with commas. It refuses these, also if Camunda 7 reads them (*not compared*):
+
+| Refused | Write instead |
+|---|---|
+| `R/PT5M`, without a number | the number of attempts, such as `R10/PT5M` |
+| `R0/PT5M` | `R1/PT5M` for a single attempt |
+| a pause under a second, such as `PT0S`, or over 365 days | a pause from 1 second to 365 days; Agata does not change it by itself |
+| more than 10,000 attempts | at most `R10000/…` |
+| more than 1,024 bytes | a shorter cycle |
+| a comma at the end, such as `PT5M,` | `PT5M` |
+| a repetition in a list, such as `PT1M,R3/PT5M` | the pauses alone: `PT1M,PT5M`, which means 3 attempts. Camunda 7 ignores the number of such a repetition when it counts the attempts |
+| a start or end date, such as `R3/2026-01-01T00:00:00Z/PT5M` | `R3/PT5M` |
+
+*Why:* otherwise nobody notices the mistake until a job fails and is not tried again as planned.
+
+*What to do:* correct the cycle; `agata check` finds it if it is no expression. `failedJobRetryTimeCycle` in the older namespace `fox:` (`http://www.camunda.com/fox`) is not read, and is only a warning: write it with `camunda:`. ([ADR-0066](adr/0066-job-execution.md))
+
+## How the list is checked
+
+`scripts/compare-camunda.sh` runs the same small processes in Camunda 7.24.0 and in Agata, with the same variables and the same work, over their REST APIs. It compares which elements ran and how they ended, the variables, the state of the instance, what users and workers get, and which requests are refused. It fails if there is a difference that this page does not explain, and also if an explained one no longer occurs.
+
+If only one engine refuses the start, the comparison checks what the other one does. Each failure that the cases are about is in a list, so a failure that both engines have by mistake counts as a problem.
+
+Whole numbers, `Long` and `Double` count as the same if their value is the same, because Agata has one kind of number. JSON is compared as data, without the order of its keys. Camunda 7 runs in the time zone of Berlin, so that the comparison shows where it uses the one of its server.
+
+It needs Docker and a PostgreSQL database only for tests:
+
+```sh
+export AGATA_TEST_DATABASE_URL=postgres://agata:agata@localhost:5432/agata_test
+scripts/compare-camunda.sh
+```
+
+The first run downloads "Camunda 7 Run" from Camunda and builds an image from it, about 230 MB of downloads. The image, its base image `eclipse-temurin:17.0.21.1_2-jre-noble` and the build cache of Docker stay for the next run; `docker image rm` with the names removes the images. With `AGATA_COMPARE_IMAGE`, the script uses another image that serves `/engine-rest` of 7.24.0 on port 8080.
+
+"Camunda" belongs to its owner. Agata is an independent project.

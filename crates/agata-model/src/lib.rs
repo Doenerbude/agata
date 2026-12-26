@@ -31,6 +31,7 @@ mod compile;
 pub mod diagnostics;
 pub mod expr;
 mod ext;
+pub mod identifier;
 pub mod model;
 pub mod options;
 mod xml;
@@ -71,4 +72,10 @@ pub mod ns {
     pub const AGATA: &str = "http://agata.dev/schema/1.0/bpmn";
     pub const CAMUNDA: &str = "http://camunda.org/schema/1.0/bpmn";
     pub const OPERATON: &str = "http://operaton.org/schema/1.0/bpmn";
+    /// The older name of [`CAMUNDA`], which Camunda 7 still reads. Agata only
+    /// warns about it.
+    pub const ACTIVITI: &str = "http://activiti.org/bpmn";
+    /// An even older one, of which Camunda 7 reads only `failedJobRetryTimeCycle`. Agata
+    /// only warns about it.
+    pub const FOX: &str = "http://www.camunda.com/fox";
 }

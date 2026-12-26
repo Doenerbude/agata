@@ -84,6 +84,17 @@ codes! {
     ConflictingFormDefinition => "conflicting-form-definition",
     ConflictingAssignment => "conflicting-assignment",
     InvalidIoMapping => "invalid-io-mapping",
+    DuplicateMapKey => "duplicate-map-key",
+    // FEEL, reported when a process is compiled (ADR-0036)
+    FeelSyntax => "feel-syntax",
+    FeelUnknownFunction => "feel-unknown-function",
+    FeelWrongArguments => "feel-wrong-arguments",
+    FeelUnsupported => "feel-unsupported",
+    FeelLimit => "feel-limit",
+    // JUEL, reported at the same time (ADR-0039)
+    JuelSyntax => "juel-syntax",
+    JuelUntranslatable => "juel-untranslatable",
+    JuelTextFormat => "juel-text-format",
 }
 
 impl fmt::Display for Code {
@@ -175,7 +186,7 @@ pub(crate) const MAX_QUOTE: usize = 120;
 ///
 /// The table is the union of those two properties in Unicode 18.0.0. It must be
 /// regenerated on Unicode upgrades.
-pub(crate) fn is_unsafe_char(c: char) -> bool {
+pub fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -211,9 +222,9 @@ pub(crate) fn is_unsafe_char(c: char) -> bool {
 }
 
 /// Input echoed in a diagnostic: at most [`MAX_QUOTE`] characters, with
-/// unsafe characters ([`is_unsafe_char`]) escaped as `\u{XXXX}`. This is the only way
-/// input gets into a message.
-pub(crate) fn quote(s: &str) -> String {
+/// unsafe characters (control, invisible and bidirectional formatting ones)
+/// escaped as `\u{XXXX}`. This is the only way input gets into a message.
+pub fn quote(s: &str) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i == MAX_QUOTE {
@@ -353,6 +364,15 @@ mod tests {
             ),
             (Code::ConflictingAssignment, "conflicting-assignment"),
             (Code::InvalidIoMapping, "invalid-io-mapping"),
+            (Code::DuplicateMapKey, "duplicate-map-key"),
+            (Code::FeelSyntax, "feel-syntax"),
+            (Code::FeelUnknownFunction, "feel-unknown-function"),
+            (Code::FeelWrongArguments, "feel-wrong-arguments"),
+            (Code::FeelUnsupported, "feel-unsupported"),
+            (Code::FeelLimit, "feel-limit"),
+            (Code::JuelSyntax, "juel-syntax"),
+            (Code::JuelUntranslatable, "juel-untranslatable"),
+            (Code::JuelTextFormat, "juel-text-format"),
         ];
         assert_eq!(expected.len(), Code::ALL.len(), "every code is pinned");
         for (code, s) in expected {

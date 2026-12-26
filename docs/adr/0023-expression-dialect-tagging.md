@@ -10,9 +10,9 @@ FEEL is the only executed language (ADR-0011). Camunda 7 models use JUEL (`${…
 
 ## Decision
 
-Every expression-capable value becomes an `Expression { dialect: Literal | Feel | Juel, source, owner, offset, line }` in the expression table (ADR-0022). `offset` is the byte offset in the document where `source` starts, after any `=`. For values that contain XML entity escapes, this offset is approximate. M1 neither evaluates nor translates expressions.
+Every expression-capable value becomes an `Expression { dialect: Literal | Feel | Juel, source, owner, offset, line, column }` in the expression table (ADR-0022). `offset` is the byte offset in the document where `source` starts, after any `=`. For values that contain XML entity escapes, this offset is approximate. M1 neither evaluates nor translates expressions.
 
-**Value fields.** These may be literal or expression: assignee, each candidate user and group item, due and follow-up date, priority, `formKey`, `formRef`, `formRefVersion`, `camunda:topic`, `taskPriority`, `decisionRef` with its version and tenant, `failedJobRetryTimeCycle`. M1b adds timers, `calledElement` with its version, versionTag and tenant, `in businessKey`, `sourceExpression`, message `name`, `errorMessage` and `camunda:collection`. The rules are checked in this order:
+**Value fields.** These may be literal or expression: assignee, each candidate user and group item, due and follow-up date, priority, `formKey`, `formRef`, `formRefVersion`, `camunda:topic`, `taskPriority`, `decisionRef` with its version and tenant, `failedJobRetryTimeCycle`, and the `key` of a map entry, whose surrounding white space is kept (#77). M1b adds timers, `calledElement` with its version, versionTag and tenant, `in businessKey`, `sourceExpression`, message `name`, `errorMessage` and `camunda:collection`. The rules are checked in this order:
 
 1. A leading `=` (after trimming) → `Feel`, with the source after the `=`. This is checked first, so FEEL that contains `${` inside a string literal stays FEEL. If the attribute is in the `camunda:` or `operaton:` namespace, a **warning** `ambiguous-feel-prefix` says "FEEL in Agata, literal in Camunda 7".
 2. Contains `${` or `#{` → `Juel` (including composite text). `\${` is a JUEL escape, and M2's translator must honor it.
@@ -26,7 +26,12 @@ Every expression-capable value becomes an `Expression { dialect: Literal | Feel 
 
 **Literal-only fields** are never classified: `errorCode`, `escalationCode`, `elementVariable`, `resultVariable`, all `*Variable` attributes, `in`/`out` `source` and `target`, `class`, `versionTag`, and every enum attribute (bindings, `mapDecisionResult`).
 
-**Lists.** `candidateUsers` and `candidateGroups` are split on commas outside `${…}`/`#{…}` (at most `max_list_items` = 256). Each item is classified on its own.
+**Lists.** `candidateUsers`, `candidateGroups` and the text of `potentialOwner` are split on commas (at most `max_list_items` = 256 candidate users and 256 candidate groups per task, over all sources, ADR-0049). Each item is classified on its own. Where an item ends depends on how it starts (#29):
+
+- With `=` (after whitespace), it is FEEL: commas inside parentheses, brackets, braces, strings, backquoted names and comments do not split. In `potentialOwner`, the same applies to `user(=…)` and `group(=…)`. Unclosed input takes the rest of the value into the item, which FEEL then rejects at deployment.
+- Otherwise, commas inside `${…}`/`#{…}` do not split.
+
+The splitter only counts brackets: `(`, `[` and `{` open, `)`, `]` and `}` close. A FEEL range with reversed brackets (`]1..5[`) inside a list item must therefore be written with parentheses (`(1..5)`). Otherwise the item may be cut at the wrong comma or take in the following items. Such an item is rejected at deployment: by FEEL or, for a `user(=…)` or `group(=…)` item that no longer ends in `)`, by the parser (`invalid-attribute`).
 
 The `expressionLanguage` attribute on `<definitions>` is ignored, as in Camunda.
 

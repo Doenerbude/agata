@@ -14,6 +14,12 @@ pub struct Limits {
     /// Logical size in bytes of a string, list or context that the
     /// expression builds. Shared parts count every time.
     pub max_value_weight: u64,
+    /// Work to resolve names with spaces or operator characters while
+    /// compiling, in bytes of the known names that are looked at (ADR-0046).
+    pub max_name_work: u64,
+    /// Size in bytes of a compiled regular expression, and of its source. Its
+    /// groups and classes may not be nested too deeply either.
+    pub max_regex_size: usize,
 }
 
 impl Default for Limits {
@@ -24,6 +30,8 @@ impl Default for Limits {
             max_steps: 1_000_000,
             max_value_depth: 128,
             max_value_weight: 4 * 1024 * 1024,
+            max_name_work: 4 * 1024 * 1024,
+            max_regex_size: 10 * 1024 * 1024,
         }
     }
 }
@@ -34,8 +42,13 @@ impl Default for Limits {
 pub enum LimitExceeded {
     #[error("the expression needs too many evaluation steps")]
     Steps,
+    /// A [`StepBudget`](crate::StepBudget) is used up.
+    #[error("the expressions need too many evaluation steps in total")]
+    Budget,
     #[error("a value is nested too deeply")]
     ValueDepth,
     #[error("the expression builds a value that is too large")]
     ValueWeight,
+    #[error("a regular expression is too large or nested too deeply")]
+    RegexSize,
 }
