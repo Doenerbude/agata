@@ -1,4 +1,4 @@
-//! The web UI through real connections (ADR-0072), with a few files instead of the
+//! The web UI through real connections (ADR-0008), with a few files instead of the
 //! built UI, so that these tests need neither Node.js nor PostgreSQL.
 
 use std::net::SocketAddr;
@@ -8,7 +8,7 @@ use agata_server::http::limits::Limits;
 use agata_server::http::origin::{Allowed, guard};
 use agata_server::http::{self, ui};
 use axum::Router;
-use axum::http::{Method, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::middleware;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -53,6 +53,7 @@ impl Answer {
         assert_eq!(self.header("x-frame-options"), "DENY");
         assert_eq!(self.header("referrer-policy"), "same-origin");
         assert_eq!(self.header("cross-origin-resource-policy"), "same-origin");
+        assert_eq!(self.header("cross-origin-opener-policy"), "same-origin");
     }
 
     #[track_caller]
@@ -73,7 +74,7 @@ impl Answer {
             "{}",
             self.body
         );
-        assert_eq!(self.header("cache-control"), "");
+        assert_eq!(self.header("cache-control"), "no-store");
         self.is_secured();
     }
 }
@@ -82,7 +83,11 @@ impl Answer {
 async fn server(files: ui::Files) -> SocketAddr {
     let allowed = Allowed::new(&["agata.internal".to_owned()], &[]).expect("valid");
     let app = Router::new()
-        .fallback(move |method: Method, uri: Uri| ui::answer(files, method, uri))
+        .fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap| async move {
+                ui::answer(files, &method, &uri, &headers)
+            },
+        )
         .layer(middleware::from_fn_with_state(Arc::new(allowed), guard))
         .layer(middleware::map_response(ui::secure));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
@@ -111,6 +116,12 @@ async fn get(address: SocketAddr, path: &str) -> Answer {
     send(address, &format!("GET {path}"), "localhost").await
 }
 
+/// As a browser that opens a page.
+async fn open(address: SocketAddr, path: &str) -> Answer {
+    let host = "localhost\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8";
+    send(address, &format!("GET {path}"), host).await
+}
+
 #[tokio::test]
 async fn the_root_and_unknown_paths_of_the_ui_are_the_index() {
     let server = server(FILES).await;
@@ -124,7 +135,27 @@ async fn the_root_and_unknown_paths_of_the_ui_are_the_index() {
         "/engine-rest-x",
         "/assets",
     ] {
-        get(server, path).await.is_index();
+        open(server, path).await.is_index();
+    }
+    get(server, "/").await.is_index();
+}
+
+/// A probe or a worker with a wrong address has to notice it.
+#[tokio::test]
+async fn programs_get_no_page_for_a_wrong_address() {
+    let server = server(FILES).await;
+    for path in [
+        "/healthz",
+        "/readyz",
+        "//health/ready",
+        "//api/v1/info",
+        "/tasks",
+        "/assets",
+    ] {
+        get(server, path).await.is_problem(404, "no-such-route");
+    }
+    for path in ["/API/v1/info", "/Health/ready", "/Engine-Rest/engine"] {
+        open(server, path).await.is_problem(404, "no-such-route");
     }
 }
 
@@ -243,7 +274,8 @@ async fn encoded_paths_and_dots_reach_no_other_file() {
         "/%00",
         "/%ff",
     ] {
-        get(server, path).await.is_index();
+        open(server, path).await.is_index();
+        get(server, path).await.is_problem(404, "no-such-route");
     }
     for path in [
         "/assets/../index.html",
@@ -272,7 +304,7 @@ async fn a_foreign_host_gets_nothing() {
 async fn without_a_built_ui_the_start_page_says_how_to_get_one() {
     let server = server(&[]).await;
     for path in ["/", "/tasks"] {
-        let answer = get(server, path).await;
+        let answer = open(server, path).await;
         assert_eq!(answer.status, 200);
         assert_eq!(answer.header("content-type"), "text/html; charset=utf-8");
         assert_eq!(answer.header("cache-control"), "no-cache");
@@ -291,4 +323,20 @@ async fn without_a_built_ui_the_start_page_says_how_to_get_one() {
 fn the_icon_needs_no_inline_style() {
     let icon = include_str!("../../../web/public/favicon.svg");
     assert!(!icon.contains("style=") && !icon.contains("<style"));
+}
+
+/// The build script finds the files of `web/dist`. CI builds with a small one
+/// (`AGATA_TEST_UI`), because it has no Node.js there.
+#[test]
+fn the_binary_has_the_files_that_were_built() {
+    let names: Vec<_> = ui::EMBEDDED.iter().map(|(name, _)| *name).collect();
+    if std::env::var_os("AGATA_TEST_UI").is_some() {
+        assert_eq!(names, ["assets/test-1.js", "index.html"]);
+        assert_eq!(ui::EMBEDDED[0].1.trim_ascii(), b"test");
+    } else {
+        assert!(
+            names.is_empty() || names.contains(&"index.html"),
+            "{names:?}"
+        );
+    }
 }

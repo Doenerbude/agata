@@ -495,7 +495,7 @@ async fn an_unknown_result_says_so() {
     .await;
 }
 
-/// The UI and the API in the server that runs (ADR-0072). `tests/ui.rs` has the
+/// The UI and the API in the server that runs (ADR-0008). `tests/ui.rs` has the
 /// cases of the UI.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
