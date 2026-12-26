@@ -55,7 +55,7 @@ One problem = one issue = one pull request. Create the issue first, unless it ex
    cargo test --workspace --locked
    scripts/test-pg.sh                       # if SQL, migrations or locking changed, see below
    cargo deny check && cargo audit          # if dependencies changed
-   cd web && npm run lint && npm run build  # if web/ changed
+   cd web && npm run lint && npm test && npm run build  # if web/ changed
    ```
 
    The server embeds the UI of `web/dist` when it is built (ADR-0008). To try it, run `npm ci && npm run build` in `web/` before `cargo build`. Rust builds and tests need neither Node.js nor the UI. In development, `npm run dev` is faster; the policy of the server (`Content-Security-Policy`) does not apply there, so try changes to styles and libraries also with the built UI.
