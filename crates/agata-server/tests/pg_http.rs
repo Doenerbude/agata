@@ -495,6 +495,38 @@ async fn an_unknown_result_says_so() {
     .await;
 }
 
+/// The UI and the API in the server that runs (ADR-0072). `tests/ui.rs` has the
+/// cases of the UI.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_ui_is_next_to_the_api() {
+    with_server(async |test| {
+        let ask = async |path: &str, host: &str| {
+            let request =
+                format!("GET {path} HTTP/1.1\r\nConnection: close\r\nHost: {host}\r\n\r\n");
+            raw(test.address, request.as_bytes()).await
+        };
+        let policy = "content-security-policy: default-src 'none';";
+        // Built or not, there is a page.
+        let start = ask("/", "localhost").await;
+        assert_eq!(start.status, 200, "{start:?}");
+        assert!(start.head.contains("content-type: text/html"), "{start:?}");
+        assert!(start.head.contains(policy), "{start:?}");
+        ask("/", "evil.example")
+            .await
+            .problem(403, "host-not-allowed");
+        for path in ["/api/v1/none", "/engine-rest/engine", "/health/none"] {
+            ask(path, "localhost").await.problem(404, "no-such-route");
+        }
+        for path in ["/api/v1/info", "/health/live"] {
+            let answer = ask(path, "localhost").await;
+            assert_eq!(answer.status, 200, "{answer:?}");
+            assert!(answer.head.contains(policy), "{answer:?}");
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn other_websites_and_names_are_refused() {
