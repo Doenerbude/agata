@@ -1,6 +1,7 @@
 //! Configuration: defaults ← `agata.toml` ← `AGATA_*` environment variables (NFR-9).
 //! Only `database_url` normally needs to be set.
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -8,16 +9,54 @@ use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use crate::http::origin::{Allowed, AllowedError};
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub database_url: String,
     pub schema: String,
     pub max_connections: u32,
     pub auto_migrate: bool,
     pub bind: SocketAddr,
+    /// Listen on an address that others can reach, although nobody has to sign in
+    /// (ADR-0069).
+    pub allow_unauthenticated: bool,
+    /// Names of this server in the `Host` header, besides `localhost` and addresses.
+    pub allowed_hosts: Vec<String>,
+    /// Other websites that can use the API, such as `https://app.example.com`.
+    pub allowed_origins: Vec<String>,
     pub node_id: Option<String>,
     /// `pretty` or `json`
     pub log_format: String,
+}
+
+/// Leaves out the database URL.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            database_url: _,
+            schema,
+            max_connections,
+            auto_migrate,
+            bind,
+            allow_unauthenticated,
+            allowed_hosts,
+            allowed_origins,
+            node_id,
+            log_format,
+        } = self;
+        f.debug_struct("Config")
+            .field("schema", schema)
+            .field("max_connections", max_connections)
+            .field("auto_migrate", auto_migrate)
+            .field("bind", bind)
+            .field("allow_unauthenticated", allow_unauthenticated)
+            .field("allowed_hosts", allowed_hosts)
+            .field("allowed_origins", allowed_origins)
+            .field("node_id", node_id)
+            .field("log_format", log_format)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Config {
@@ -28,11 +67,36 @@ impl Default for Config {
             schema: engine.schema,
             max_connections: engine.max_connections,
             auto_migrate: engine.auto_migrate,
-            bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            allow_unauthenticated: false,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
             node_id: None,
             log_format: "pretty".into(),
         }
     }
+}
+
+/// Why the server does not start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AccessError {
+    #[error(
+        "the address {0} can be reached from other computers, and Agata has no sign-in yet: \
+         everybody who reaches it could deploy, start and cancel processes. Use 127.0.0.1, or \
+         set allow_unauthenticated = true (AGATA_ALLOW_UNAUTHENTICATED=true) if only people \
+         you trust can reach this address"
+    )]
+    Unauthenticated(SocketAddr),
+    #[error(transparent)]
+    Allowed(#[from] AllowedError),
+}
+
+/// Who can use the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    pub allowed: Allowed,
+    /// Whether other computers can reach it, so that the log has to warn.
+    pub is_open: bool,
 }
 
 impl Config {
@@ -45,6 +109,20 @@ impl Config {
             .map_err(Box::new)
     }
 
+    /// Checks who can use the server, before it does anything (ADR-0069).
+    ///
+    /// # Errors
+    ///
+    /// If others could reach it and nobody has allowed that, or a setting is wrong.
+    pub fn access(&self) -> Result<Access, AccessError> {
+        let is_open = !self.bind.ip().to_canonical().is_loopback();
+        if is_open && !self.allow_unauthenticated {
+            return Err(AccessError::Unauthenticated(self.bind));
+        }
+        let allowed = Allowed::new(&self.allowed_hosts, &self.allowed_origins)?;
+        Ok(Access { allowed, is_open })
+    }
+
     pub fn engine(&self) -> agata_engine::EngineConfig {
         agata_engine::EngineConfig {
             database_url: self.database_url.clone(),
@@ -52,6 +130,62 @@ impl Config {
             max_connections: self.max_connections,
             auto_migrate: self.auto_migrate,
             node_id: self.node_id.clone(),
+            ..agata_engine::EngineConfig::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccessError, Config};
+
+    fn at(bind: &str, allow_unauthenticated: bool) -> Config {
+        Config {
+            bind: bind.parse().expect("an address"),
+            allow_unauthenticated,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_database_url() {
+        let text = format!("{:?}", Config::default());
+        assert!(
+            text.contains("schema") && !text.contains("postgres:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_this_computer_can_reach_the_server_without_a_permission() {
+        assert_eq!(Config::default().bind.to_string(), "127.0.0.1:8080");
+        for own in [
+            "127.0.0.1:1",
+            "127.0.0.2:1",
+            "[::1]:1",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            for permission in [false, true] {
+                let access = at(own, permission).access().expect("it starts");
+                assert!(!access.is_open, "{own}");
+            }
+        }
+        for open in ["0.0.0.0:1", "[::]:1", "192.168.1.5:1", "[::ffff:0.0.0.0]:1"] {
+            let refused = at(open, false).access();
+            assert!(
+                matches!(refused, Err(AccessError::Unauthenticated(_))),
+                "{open}"
+            );
+            assert!(at(open, true).access().expect("allowed").is_open, "{open}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_name_is_an_error() {
+        let config = Config {
+            allowed_hosts: vec!["http://a".into()],
+            ..Config::default()
+        };
+        assert!(matches!(config.access(), Err(AccessError::Allowed(_))));
     }
 }

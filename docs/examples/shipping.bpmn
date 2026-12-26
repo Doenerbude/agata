@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" id="shipping-model" targetNamespace="http://example.com/shipping">
+  <bpmn:process id="shipping" isExecutable="true">
+    <bpmn:startEvent id="Ordered"/>
+    <bpmn:sequenceFlow id="ToReserve" sourceRef="Ordered" targetRef="Reserve"/>
+    <bpmn:serviceTask id="Reserve" name="Reserve the goods" camunda:type="external" camunda:topic="reserve"/>
+    <bpmn:sequenceFlow id="ToPack" sourceRef="Reserve" targetRef="Pack"/>
+    <bpmn:serviceTask id="Pack" name="Pack them" camunda:type="external" camunda:topic="pack"/>
+    <bpmn:sequenceFlow id="ToSend" sourceRef="Pack" targetRef="Send"/>
+    <bpmn:serviceTask id="Send" name="Send them" camunda:type="external" camunda:topic="send"/>
+    <bpmn:sequenceFlow id="Sent" sourceRef="Send" targetRef="Done"/>
+    <bpmn:endEvent id="Done"/>
+  </bpmn:process>
+</bpmn:definitions>

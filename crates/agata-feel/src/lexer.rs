@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use crate::ast::Span;
+use crate::builtins::functions;
 use crate::names::{Names, identifier_len};
+use crate::types;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Token {
@@ -24,21 +26,58 @@ const SYMBOLS: &[&str] = &[
     ",", ":", ".", "@",
 ];
 
+/// The built-in names with spaces (ADR-0038 point 1), and whether each is only
+/// a name when `(` follows. Function names are: otherwise their words keep
+/// their meaning, so that `date and time` can be a conjunction of two
+/// variables.
+fn spaced_names() -> impl Iterator<Item = (&'static str, bool)> {
+    functions()
+        .map(|f| (f.name, true))
+        .filter(|(name, _)| name.contains(' '))
+        .chain([("time offset", false)])
+}
+
 #[derive(Debug)]
 pub(crate) struct LexError {
     pub(crate) span: Span,
     pub(crate) message: &'static str,
+    /// A limit was exceeded; the source may be well formed.
+    pub(crate) limit: bool,
 }
 
 pub(crate) struct Lexer<'s> {
     source: &'s str,
     pos: usize,
+    /// What is left of `Limits::max_name_work`.
+    name_work: u64,
 }
 
 impl<'s> Lexer<'s> {
+    /// What is left of the work that [`Self::new`] allowed.
+    pub(crate) fn name_work_left(&self) -> u64 {
+        self.name_work
+    }
+
     /// `source` must be shorter than 4 GiB.
-    pub(crate) fn new(source: &'s str) -> Self {
-        Self { source, pos: 0 }
+    pub(crate) fn new(source: &'s str, name_work: u64) -> Self {
+        Self {
+            source,
+            pos: 0,
+            name_work,
+        }
+    }
+
+    /// Takes `work` from the budget for resolving names.
+    pub(crate) fn charge(&mut self, work: u64) -> Result<(), LexError> {
+        let Some(left) = self.name_work.checked_sub(work) else {
+            return Err(LexError {
+                span: self.span_from(self.pos),
+                message: "the expression needs too much work to resolve its names",
+                limit: true,
+            });
+        };
+        self.name_work = left;
+        Ok(())
     }
 
     fn rest(&self) -> &'s str {
@@ -53,6 +92,7 @@ impl<'s> Lexer<'s> {
         Err(LexError {
             span: self.span_from(start),
             message,
+            limit: false,
         })
     }
 
@@ -77,6 +117,31 @@ impl<'s> Lexer<'s> {
                 return Ok(());
             }
         }
+    }
+
+    /// The built-in name with spaces at `pos`, whose first identifier is
+    /// `first`, and the number of source bytes it covers.
+    ///
+    /// A gap between words is read once for each name that reaches it, so the
+    /// time stays linear in the length of the source.
+    fn built_in(&self, first: &str) -> Option<(&'static str, usize)> {
+        spaced_names().find_map(|(name, only_call)| {
+            let (_, words) = name.split_once(' ').filter(|(word, _)| *word == first)?;
+            let mut ahead = Lexer {
+                source: self.source,
+                pos: self.pos + first.len(),
+                name_work: 0,
+            };
+            ahead.pos = ahead.words_follow(words)?;
+            let len = ahead.pos - self.pos;
+            if only_call {
+                ahead.skip_blank().ok()?;
+                if !ahead.rest().starts_with('(') {
+                    return None;
+                }
+            }
+            Some((name, len))
+        })
     }
 
     pub(crate) fn next(&mut self, names: &Names) -> Result<(Token, Span), LexError> {
@@ -108,8 +173,12 @@ impl<'s> Lexer<'s> {
             }
         } else if let len @ 1.. = identifier_len(rest) {
             let identifier = &rest[..len];
+            self.charge(names.match_work(identifier))?;
             let (name, len) = names
                 .longest_match(identifier, rest)
+                .into_iter()
+                .chain(self.built_in(identifier))
+                .max_by_key(|&(_, len)| len)
                 .unwrap_or((identifier, len));
             self.pos += len;
             Token::Name(name.into())
@@ -214,6 +283,103 @@ impl<'s> Lexer<'s> {
         }
         self.pos += len;
         u32::from_str_radix(digits, 16).ok()
+    }
+
+    /// The words from `from` on, joined by one space, and the offset after the
+    /// last one, if `symbol` follows them. A word that `ends` accepts ends them.
+    pub(crate) fn words_before(
+        &self,
+        from: usize,
+        symbol: char,
+        ends: fn(&str) -> bool,
+    ) -> Option<(String, usize)> {
+        let mut ahead = Lexer {
+            source: self.source,
+            pos: from,
+            name_work: 0,
+        };
+        let mut words = Vec::new();
+        let mut end = from;
+        loop {
+            // An unclosed comment is reported when the lexer gets there.
+            ahead.skip_blank().ok()?;
+            let rest = ahead.rest();
+            let word = &rest[..identifier_len(rest)];
+            if word.is_empty() || ends(word) {
+                break;
+            }
+            words.push(word);
+            ahead.pos += word.len();
+            end = ahead.pos;
+        }
+        (!words.is_empty() && ahead.rest().starts_with(symbol)).then(|| (words.join(" "), end))
+    }
+
+    /// Reads the name of a named argument, up to its `:`. It may have several
+    /// words, such as `start position`. Reads nothing if there is none.
+    pub(crate) fn parameter_name(&mut self) -> Option<String> {
+        let (name, end) = self.words_before(self.pos, ':', |_| false)?;
+        self.pos = end;
+        Some(name)
+    }
+
+    /// The offset after the last token.
+    pub(crate) fn position(&self) -> u32 {
+        self.pos as u32
+    }
+
+    /// Skips `symbol` if it comes next. Types are read without tokens: in
+    /// `list<number>= x`, the `>` is no part of `>=`.
+    pub(crate) fn eat(&mut self, symbol: &str) -> Result<bool, LexError> {
+        self.skip_blank()?;
+        let found = self.rest().starts_with(symbol);
+        if found {
+            self.pos += symbol.len();
+        }
+        Ok(found)
+    }
+
+    /// Reads the name of a type: the longest built-in name, which may have
+    /// spaces, or else an identifier or several with dots. Empty if there is
+    /// none.
+    pub(crate) fn type_name(&mut self) -> Result<(&'s str, Span), LexError> {
+        self.skip_blank()?;
+        let start = self.pos;
+        let len = identifier_len(self.rest());
+        self.pos += len;
+        for name in types::SIMPLE {
+            if let Some((first, words)) = name.split_once(' ')
+                && first == &self.source[start..self.pos]
+                && let Some(end) = self.words_follow(words)
+            {
+                self.pos = end;
+                return Ok((name, self.span_from(start)));
+            }
+        }
+        while len > 0 && self.rest().starts_with('.') {
+            self.pos += 1;
+            self.pos += identifier_len(self.rest());
+        }
+        Ok((&self.source[start..self.pos], self.span_from(start)))
+    }
+
+    /// The offset after `words`, if they come next.
+    fn words_follow(&self, words: &str) -> Option<usize> {
+        let mut ahead = Lexer {
+            source: self.source,
+            pos: self.pos,
+            name_work: 0,
+        };
+        for word in words.split(' ') {
+            // An unclosed comment is reported when the lexer gets there.
+            ahead.skip_blank().ok()?;
+            let rest = ahead.rest();
+            if &rest[..identifier_len(rest)] != word {
+                return None;
+            }
+            ahead.pos += word.len();
+        }
+        Some(ahead.pos)
     }
 
     /// Reads a context key that is not a string: everything up to the `:`.

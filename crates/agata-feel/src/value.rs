@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::number::Number;
+use crate::temporal::{Date, DateTime, DaysTimeDuration, Time, YearsMonthsDuration};
 
 /// A FEEL value. Cloning is cheap: large values are shared.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,11 @@ pub enum Value {
     Boolean(bool),
     Number(Number),
     String(Arc<str>),
+    Date(Date),
+    Time(Time),
+    DateTime(DateTime),
+    DaysTimeDuration(DaysTimeDuration),
+    YearsMonthsDuration(YearsMonthsDuration),
     List(List),
     Context(Context),
     Range(Arc<Range>),
@@ -26,6 +32,11 @@ impl Value {
             Self::Boolean(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
+            Self::Date(_) => "date",
+            Self::Time(_) => "time",
+            Self::DateTime(_) => "date and time",
+            Self::DaysTimeDuration(_) => "days and time duration",
+            Self::YearsMonthsDuration(_) => "years and months duration",
             Self::List(_) => "list",
             Self::Context(_) => "context",
             Self::Range(_) => "range",
@@ -54,7 +65,8 @@ impl Value {
     }
 }
 
-const BASE_WEIGHT: u64 = 16;
+/// The weight of a value without its contents.
+pub(crate) const BASE_WEIGHT: u64 = 16;
 
 /// Depth and weight, computed once when a value is built (ADR-0037).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,6 +114,36 @@ impl From<&str> for Value {
     }
 }
 
+impl From<Date> for Value {
+    fn from(value: Date) -> Self {
+        Self::Date(value)
+    }
+}
+
+impl From<Time> for Value {
+    fn from(value: Time) -> Self {
+        Self::Time(value)
+    }
+}
+
+impl From<DateTime> for Value {
+    fn from(value: DateTime) -> Self {
+        Self::DateTime(value)
+    }
+}
+
+impl From<DaysTimeDuration> for Value {
+    fn from(value: DaysTimeDuration) -> Self {
+        Self::DaysTimeDuration(value)
+    }
+}
+
+impl From<YearsMonthsDuration> for Value {
+    fn from(value: YearsMonthsDuration) -> Self {
+        Self::YearsMonthsDuration(value)
+    }
+}
+
 impl From<List> for Value {
     fn from(value: List) -> Self {
         Self::List(value)
@@ -118,7 +160,7 @@ impl From<Context> for Value {
 #[derive(Clone, PartialEq)]
 pub struct List(Arc<ListInner>);
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ListInner {
     items: Vec<Value>,
     size: Size,
@@ -133,6 +175,19 @@ impl List {
 
     pub fn items(&self) -> &[Value] {
         &self.0.items
+    }
+
+    /// Appends in place if nothing else holds the list, and copies it first
+    /// otherwise; [`Self::is_shared`] tells which.
+    pub(crate) fn push(&mut self, item: Value) {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.size.depth = inner.size.depth.max(item.depth().saturating_add(1));
+        inner.size.weight = inner.size.weight.saturating_add(item.weight());
+        inner.items.push(item);
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
     }
 }
 
@@ -156,7 +211,9 @@ struct ContextInner {
 impl Context {
     /// If a key appears twice, its last value wins at its first position.
     pub fn new(entries: impl IntoIterator<Item = (Arc<str>, Value)>) -> Self {
-        let mut unique: Vec<(Arc<str>, Value)> = Vec::new();
+        let entries = entries.into_iter();
+        // Exact in most cases: many small contexts would waste much otherwise.
+        let mut unique: Vec<(Arc<str>, Value)> = Vec::with_capacity(entries.size_hint().0);
         let mut position = std::collections::HashMap::<Arc<str>, usize>::new();
         for (key, value) in entries {
             match position.get(&key) {

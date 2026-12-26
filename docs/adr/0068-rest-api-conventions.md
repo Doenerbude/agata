@@ -1,0 +1,68 @@
+# ADR-0068: Conventions of the REST API
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Source:** Plan `docs/plans/m4-store-and-api.md` (issue #103); API-1 to API-4, NFR-15; ADR-0024, ADR-0050
+
+## Context
+
+`/api/v1` is a public interface from its first endpoint on. The CLI (#55), MCP (#56), the UI and the SDKs depend on it.
+
+## Decision
+
+1. **JSON only**, also for deployments: the XML is a text in the request. Requests with a body need `Content-Type: application/json`. Field names are in `camelCase`, times in UTC with `Z`.
+2. **Errors** are problem details (RFC 9457) with a stable `code` that is never renamed. Where they exist, they name `elementId`, `cause` and, for models, the `diagnostics` of ADR-0024. They never contain values of variables.
+
+| Status | Meaning |
+|---|---|
+| 400 | the request is malformed |
+| 401, 403 | not signed in (from M7 on); not allowed, also a foreign `Host` or `Origin` (ADR-0069) |
+| 404 | no such object, or it has ended |
+| 409 | it exists, but not in the needed state, such as a lock of another worker |
+| 413, 415 | too large; not JSON |
+| 422 | the model or its execution has an error; nothing has changed |
+| 500 | a mistake in Agata; the details are only in the log |
+| 503 | busy or not reachable; try again (`Retry-After`). The code `unknown-result` says that the change may have happened |
+
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** there are two more statuses for errors of HTTP itself, `405 method-not-allowed` and `408 request-timeout`. Creating something answers 201, and every other change 200. The codes are in `docs/api.md`. Texts of the database and of damaged rows are never sent, only written to the log. `unknown-result` has no `Retry-After`, because the client has to look before it tries again. After a change is stored, its answer never fails with `busy`.
+
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24), IDs in answers:** `id` is the object that the path names or that the request has created. Every other object is named, so completing a task returns `processInstanceId`. This also holds for lists, external tasks and jobs. Fields that name other fields, such as `notSet`, use the names of the API.
+3. **Lists** return `{"items": […], "next": "…"}`, sorted by creation, newest first or with `order=asc`. `next` is an opaque text for `after`; it is missing on the last page. `limit` is 50 by default and at most 100. There are no total counts.
+   **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** the variables of an instance are not such a list. They are an object by name, as in requests, sorted by name, with `next` and `after`; `limit` is 100. An answer with values ends before 16 MiB of written bytes, and a value that does not fit even alone is replaced by `"omitted": "too-large"`.
+   **Note (2026-12-25, #117; decided during the implementation, reported to the owner on 2026-12-25), order and cursor:**
+   - The order is that of the IDs. They are UUIDv7, so this is the order of creation, to the millisecond and as exact as the clocks of the nodes. So an entry that was created after the first page can still come on a later one. An ID exists once and never changes, so pages neither repeat nor lose an entry, also if many have the same time, and the primary keys already have this order.
+   - A cursor has a version, a hash of the list, the order and the filters, and the last ID. It never expires. One that does not fit is `400 invalid-cursor`, whatever is wrong with it. The hash finds mistakes and protects nothing: with a cursor of their own, clients only begin at another place of the same list.
+   - A page can have fewer entries than `limit`, although there are more: only a missing `next` means the end. Rows that are damaged are left out and named in the log, and the candidates of the tasks of a page have a limit together. Names of user tasks come from the model: a list cuts them after 1 KiB, waits at most 2 seconds for the models that are not in memory, and shows `null` for the others.
+
+   **Note (2026-12-25, #117; decided during the implementation, reported to the owner on 2026-12-25), filters:**
+   - A list offers only filters that an index answers, so what a page reads does not grow with the tables, however few entries fit. Every other combination is `400 filters-not-supported`, which names those that work. A filter can come later, but hardly go again.
+   - `failed`, `stuck` and `unassigned` can only be `true`: no index finds what is *not* so.
+   - Not offered, although a UI may want them: external tasks of a topic that have not failed, and user tasks by definition. Each needs one more index that every new task has to fill, and the first one also every lock. User tasks by candidate need another form of storage, because an index on a list has no order; they come with the Tasks UI (M6).
+   - Process instances of a `definitionKey` are read for each version. The statement first looks at the next instance of each version, and then only at those versions that can be on the page. So this filter alone reads more for a process with more versions. A column for the key would avoid this, but nodes of the version before would write rows without it during an upgrade.
+
+   **Note (2026-12-25, #117; decided during the implementation, reported to the owner on 2026-12-25), running and ended instances:** one list has both. They are in two tables (ADR-0070), so one statement reads each of them up to `limit` and merges both. The row in `process_instance` decides whether an instance runs. An instance that ends between two pages keeps its place.
+4. **Open enumerations:** states, kinds, types, causes and codes can get new values at any time, and so can objects get new fields (ADR-0050). Clients must accept what they do not know. Removing something needs `/api/v2`.
+5. **Idempotency:** `POST` for deployments, starting an instance and completing a task accept `Idempotency-Key`, 1 to 255 visible ASCII characters.
+   - A key belongs to a principal, before M7 always `anonymous`, and is valid for 24 h.
+   - Compared is the SHA-256 of the method, the path with its query, and the exact bytes of the body. The same key with another hash is `422 idempotency-key-reused`.
+   - The key is read before the command. Key, status and answer are written as the last statement of its transaction, with `ON CONFLICT (principal, key) DO UPDATE … WHERE expires_at < now()`. If that changes no row, another request was faster: roll back and return its answer.
+   - If a task is gone, the key is read again before `404`.
+   - Failed requests are not stored. After `unknown-result`, a client sends the same request with the same key. Without a key, it has to look before it repeats, or a deployment can create a second version.
+   - Until this is built, a request with the header is refused, not carried out without protection.
+   - **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** it is refused with `400 idempotency-key-not-supported`, on every route.
+6. **OpenAPI** is generated from the code with `utoipa`. The file is committed, and a test compares them, so every change of the API is visible in review.
+
+## Consequences
+
+- A browser asks for permission before another website can send such requests, because they are JSON (ADR-0069).
+- Two JSON bodies that mean the same but are written differently count as different requests.
+- Deploying with `curl` needs the XML as a JSON text; the CLI makes this easy.
+- `/engine-rest` keeps the formats of Camunda and does not follow these rules.
+- `utoipa` is a new dependency that the architecture already names.
+
+## Alternatives considered
+
+- **File upload with `multipart/form-data`:** convenient in `curl`, but a second format with its own limits, and other websites can send it without asking.
+- **Pages by number:** entries appear twice or get lost while others are added.
+- **Store the key first:** the second request would wait or fail while the first one runs, and a crash could leave a key without an answer.
+- **Total counts and sorting by any field:** expensive for large tables. They can come with the UI that needs them.

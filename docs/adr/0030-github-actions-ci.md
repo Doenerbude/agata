@@ -1,6 +1,6 @@
 # ADR-0030: GitHub Actions as the CI gate
 
-- **Status:** Accepted
+- **Status:** Accepted. Note 2026-12-23, confirmed by the project owner with the M4 plan: the job `Rust (ubuntu-latest)` also runs the tests with PostgreSQL 15 and 17 (`scripts/test-pg.sh`)
 - **Date:** 2026-12-21
 - **Source:** Repository published on GitHub by the project owner; NFR-7, ADR-0018, ADR-0028
 
@@ -22,7 +22,7 @@ Agata uses GitHub Actions (`.github/workflows/ci.yml`) on pushes to `main`, on p
 - Every pull request gets the same checks as a local run.
 - Rust uses the current stable toolchain, so a new clippy release can fail CI without a code change.
 - Pinned actions need manual (or Dependabot) updates.
-- Follow-up: macOS and ARM builds, a check of the declared `rust-version`, and a PostgreSQL service once store tests need one (M4). Branch rules: ADR-0031.
+- Follow-up: macOS and ARM builds, a check of the declared `rust-version`, and a PostgreSQL service once store tests need one (M4). Branch rules: ADR-0040.
 
 ## Alternatives considered
 

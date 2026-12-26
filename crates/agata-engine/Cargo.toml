@@ -8,9 +8,18 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+agata-feel.workspace = true
+agata-model.workspace = true
 agata-store-pg.workspace = true
-chrono.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+tracing-subscriber.workspace = true

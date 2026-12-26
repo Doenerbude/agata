@@ -14,6 +14,5 @@
 
 ## Open items
 
-- A misspelled or missing built-in name with a space, such as `string length(x)`, gives a general syntax error: feature 3.
 - `(=10)` as a range value (DMN 1.4) is not supported.
 - `**` with a fractional exponent gives `null`: feature 3.
