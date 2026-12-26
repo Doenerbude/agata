@@ -64,6 +64,12 @@ test('a name can come only once', () => {
   expect(result.ok ? [] : [...result.errors.keys()]).toEqual([1])
 })
 
+test('a JSON value whose decimals came as texts cannot be sent back without a change of types', () => {
+  const [variable] = readVariables(parseExact('{"variables":{"doc":{"type":"json","value":{"n":"1.10"},"converted":true}}}')).items
+  expect(variable?.converted).toBe(true)
+  expect(draftOf(variable!, 1)).toBeUndefined()
+})
+
 test('a variable can be changed in its own type', () => {
   const [big, doc, later, gone, exact] = readVariables(parseExact(`{"variables":{"big":{"type":"number","value":9007199254740993},
     "doc":{"type":"json","value":[1.0]},"later":{"type":"color","value":"red"},"gone":{"type":"json","omitted":"too-large"},"exact":{"type":"decimal","value":"1.10"}}}`)).items

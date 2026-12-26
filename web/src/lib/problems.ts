@@ -60,7 +60,7 @@ const again = 'Nothing has changed. Try again in a few seconds.'
 const list = 'Go back to the list to see what is there now.'
 
 const problems = new Map<string, [what: string, next: string]>([
-  ['malformed-request', ['The server could not read the request.', 'Check what you have entered, then try again.']],
+  ['malformed-request', ['The server could not read the request.', 'Check the address of the page, or what you have entered.']],
   ['invalid-cursor', ['The next page of this list is not available any more.', 'Start again at the first page.']],
   ['filters-not-supported', ['These filters do not work together.', 'Remove one of them.']],
   ['invalid-variable', ['A variable cannot be used as it is.', 'Check its name, type and value, then try again.']],
@@ -122,6 +122,10 @@ export function explain(error: unknown): Explanation {
   if (!known) return { what: error.detail, next: 'Check what you have entered, or try again later.' }
   return { what: known[0], next: known[1], detail: error.detail }
 }
+
+/** Whether a person can get another answer to the same request. */
+export const canRepeat = (error: unknown) =>
+  !(error instanceof ApiError) || error.status < 400 || error.status >= 500 || error.status === 408
 
 /** Whether the same request can work a little later and has surely changed nothing. */
 export const canRetry = (error: unknown) =>
