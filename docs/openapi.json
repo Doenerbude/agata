@@ -754,6 +754,216 @@
         }
       }
     },
+    "/api/v1/process-definitions": {
+      "get": {
+        "tags": [
+          "process definitions"
+        ],
+        "summary": "Lists process definitions: all versions in the order in which they were deployed, those of\none process by version, or the latest version of each process by key.",
+        "operationId": "listProcessDefinitions",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "description": "All versions of the process with this key.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "latest",
+            "in": "query",
+            "description": "Only `true`: the latest version of each process, sorted by key. Not with `key`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "From 1 to 100; 50 by default. A page can have fewer entries, although there are more:\n`next` tells.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the page before, with the same filters and `order`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "`desc` for the newest first, or `asc`. With `latest`, `asc` begins with the first key.\nThe default is `desc`, and `asc` with `latest`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`asc` has the oldest entries first.",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, or its definition is gone, so begin again. `filters-not-supported`: these filters do not go together",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/process-definitions/{id}": {
+      "get": {
+        "tags": [
+          "process definitions"
+        ],
+        "summary": "Reads one process definition.",
+        "operationId": "getProcessDefinition",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The definition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessDefinition"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-definition`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/process-definitions/{id}/xml": {
+      "get": {
+        "tags": [
+          "process definitions"
+        ],
+        "summary": "Downloads the file from which a process definition was deployed, byte for byte. It has all\nprocesses that were in it.",
+        "operationId": "getProcessDefinitionXml",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file, as a download with its name",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The bytes of a file."
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-such-definition`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`busy`, or `node-cannot-run`: this version cannot use the definition",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/process-instances": {
       "get": {
         "tags": [
@@ -1543,6 +1753,25 @@
             "type": "integer",
             "format": "int32",
             "description": "Counts from 1 for each key."
+          }
+        }
+      },
+      "DefinitionPage": {
+        "type": "object",
+        "description": "A part of the list of process definitions.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProcessDefinition"
+            }
+          },
+          "next": {
+            "type": "string",
+            "description": "If there can be more: the value for `after`. The last page has none."
           }
         }
       },
@@ -2509,6 +2738,59 @@
           "title": {
             "type": "string",
             "description": "The meaning of the status."
+          }
+        }
+      },
+      "ProcessDefinition": {
+        "type": "object",
+        "description": "A version of a process.",
+        "required": [
+          "id",
+          "key",
+          "version",
+          "deploymentId",
+          "createdAt",
+          "startable"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deploymentId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "key": {
+            "type": "string",
+            "description": "The ID of the process in the model."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cut after 1 KiB, and then with `…` at the end. The XML has all of it."
+          },
+          "startable": {
+            "type": "boolean",
+            "description": "Whether the server that answers can start it: it is not if a newer version of Agata has\nstored it in a form that this one does not know. Damage is only found at the start."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Counts from 1 for each key."
+          },
+          "versionTag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cut as the name."
           }
         }
       },

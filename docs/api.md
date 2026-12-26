@@ -1,6 +1,6 @@
 # REST API
 
-The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, write workers for external tasks, start a job or an external task again that has failed, and list all of these.
+The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with its fields; the rules behind it are in [ADR-0068](adr/0068-rest-api-conventions.md). So far you can deploy models, start, read and cancel a process instance, read and complete a user task, write workers for external tasks, start a job or an external task again that has failed, list all of these, and read process definitions with their XML.
 
 ## Who can use it
 
@@ -148,6 +148,7 @@ A job runs at once. An external task goes to the next worker that asks for its t
 | `/user-tasks` | one of `processInstanceId`, `assignee` and `unassigned=true`, which means neither an assignee nor candidates |
 | `/external-tasks` | `failed=true`, also with `processInstanceId` or `topic`. Or only `processInstanceId` |
 | `/jobs` | `failed=true` and `processInstanceId`, together or alone |
+| `/process-definitions` | `key`: all versions of one process. Or `latest=true`: the latest version of each process |
 
 ```sh
 # The orders that are running, 20 at a time
@@ -157,14 +158,35 @@ curl -s "$api/process-instances?definitionKey=order&state=active&limit=20" | jq
 curl -s "$api/process-instances?definitionKey=order&state=active&limit=20&after=$next" | jq
 ```
 
-- **Order:** as they were created, the newest first, or the oldest first with `order=asc`. With several servers, this is as exact as their clocks: of two entries that different servers have created at nearly the same time, the later one can come first. But the order is always the same.
+- **Order:** as they were created (process definitions differ, see below), the newest first, or the oldest first with `order=asc`. With several servers, this is as exact as their clocks: of two entries that different servers have created at nearly the same time, the later one can come first. But the order is always the same.
 - **Pages:** `limit` is 50 by default and at most 100. As long as there can be more, the answer has a `next`: send it as `after`, with the same filters and the same `order`. **Only a missing `next` means the end:** a page can have fewer entries than `limit`, for example if its tasks have very many candidates.
 - **Names of user tasks:** a `name` of more than 1 KiB is cut in the list and ends with `…`. It is `null` if the server could not read the model in time, and usually there when you read the page again. The task itself has the whole name.
 - **While you read,** entries come and go. None comes twice, and none is left out that was there and fitted the filter all the time. With the newest first, you usually do not see what is created after your first page.
-- **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata. Begin again with the first page. A cursor does not expire.
+- **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata, or the process definition that it names is gone. Begin again with the first page. A cursor does not expire.
 - **`400 filters-not-supported`:** these filters do not go together. Agata offers only what it can answer quickly, also with millions of process instances. The error names what works. `definitionKey` looks at each version of the process, so it takes longer the more versions there are; `definitionId` looks at one.
 - `businessKey`, `assignee` and `topic` compare the whole text, with upper and lower case.
 - No list has variables. An instance in a list does not say what it waits for; read the instance itself.
+
+## Process definitions
+
+Each deployment of a process creates a definition: the next version of its `key`.
+
+```sh
+# The latest version of every process
+curl -s "$api/process-definitions?latest=true" | jq
+
+# All versions of one process, the newest first
+curl -s "$api/process-definitions?key=order" | jq
+
+# The file from which a version was deployed
+curl -s "$api/process-definitions/$definition/xml" -o order.bpmn
+```
+
+- **Order:** all definitions come as they were deployed, and with `key` by version, the newest first. With `latest=true`, they come by key, from the first to the last; `order=desc` begins with the last. So each process comes once, also if somebody deploys a new version while you read.
+- `startable` says whether the server that answers can start it. It cannot if a newer version of Agata has stored the process in a form that this one does not know. A damaged definition is only found when it is started.
+- A `name` or `versionTag` of more than 1 KiB is cut and ends with `…`. The XML has all of it.
+- `/xml` returns the file byte for byte, with all processes in it. It is a download (`application/octet-stream`) with the name of the file, always ending with `.bpmn` and without special characters, so a browser never shows it as a page. A script reads it as any other answer.
+- One client reads one list or file at a time; others wait for their turn.
 
 ## Variables
 
@@ -239,7 +261,7 @@ They are fixed for now, except for the connections to the database: `max_connect
 | Requests that wait for an external task | 256 | 128 |
 | Requests that look for external tasks at the same moment; others wait | 32 | 8 |
 | Changes of locks (`failure`, `extend-lock`, `unlock`) and of the retries of tasks and jobs at the same moment; others wait | 512 | 4 |
-| Lists that are read at the same moment; others wait | 512 | 1 |
+| Lists and files of definitions that are read at the same moment; others wait | 512 | 1 |
 | Memory for requests and their variables, until their work is done | 32 MiB | 24 MiB |
 | Memory for reading and for answers, until they are received | 64 MiB | 48 MiB |
 
