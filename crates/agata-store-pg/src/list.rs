@@ -1,6 +1,7 @@
-//! Lists for the API (ADR-0068 point 3): instances, user tasks, external tasks and jobs.
+//! Lists for the API (ADR-0068 point 3): instances, user tasks, external tasks, jobs and
+//! process definitions.
 //!
-//! **Every list is in the order of the IDs.** They are UUIDv7, so that is the order of
+//! **Every list is in the order of the IDs**, except for two of definitions. They are UUIDv7, so that is the order of
 //! creation. An ID never changes and exists once, so a page that begins after one neither
 //! repeats nor skips an entry, whatever comes and goes meanwhile.
 //!
@@ -592,6 +593,10 @@ macro_rules! source {
         rows_with!($next, $bound, $dir, $table, $condition, $expression, "true")
     };
 }
+
+mod definitions;
+
+pub use definitions::*;
 
 /// Which user tasks.
 ///

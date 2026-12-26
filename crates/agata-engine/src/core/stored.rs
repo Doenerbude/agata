@@ -158,7 +158,7 @@ impl Definition {
         json: &[u8],
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DecodeError> {
-        if !is_known(format, STORED_FORMAT) {
+        if !is_readable(format) {
             return Err(DecodeError::Format { format });
         }
         let stored = read(json)?;
@@ -177,6 +177,11 @@ impl Definition {
 /// Whether a node whose highest format is `highest` reads this one.
 fn is_known(format: i16, highest: i16) -> bool {
     (1..=highest).contains(&format)
+}
+
+/// Whether this version reads definitions of this format.
+pub fn is_readable(format: i16) -> bool {
+    is_known(format, STORED_FORMAT)
 }
 
 /// What a document holds.

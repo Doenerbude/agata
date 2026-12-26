@@ -125,7 +125,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Waiting long polls: half of the connections, because each one has a connection | 256, one client 128 | `503 too-many-long-polls` with `Retry-After: 5` |
 | Fetches of external tasks at once; one of them works, or more with more connections | 32, one client 8 | wait 10 s, then `503 busy` |
 | Changes of locks and retries at once; one of them works | 512, one client 4 | wait 10 s, then `503 busy` |
-| Lists at once; they share the places for reads | 512, one client 1 | wait 10 s, then `503 busy` |
+| Lists and files of definitions at once; they share the places for reads | 512, one client 1 | wait 10 s, then `503 busy` |
 
 | Other limit | Default | Exceeded |
 |---|---|---|
@@ -143,7 +143,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | Retry cycle; its attempts; one pause | 1,024 bytes; 10,000; 1 s to 365 days | an error at the deployment or when the job is created |
 | Retries of a job or an external task | 10,000 | `400` |
 | Candidates of all user tasks on a page | 1 MiB, but always one task | fewer entries |
-| Name of a user task in a list | 1 KiB | cut, with `…` |
+| Name of a user task in a list, name and version tag of a definition | 1 KiB | cut, with `…` |
 | Models that a page of user tasks loads for the names | 10, and 2 s for all of them | `name: null` |
 | Text of a filter | as the field itself, at most 1,024 bytes by default | `400` |
 
@@ -164,7 +164,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `GET /user-tasks`, `/{id}`, `POST /{id}/complete` | also `unassigned=true`: no assignee and no candidates |
 | `POST /external-tasks/fetch-and-lock`, `POST /{id}/complete`, `/failure`, `/extend-lock`, `/unlock` | section 2.6 |
 | `GET /external-tasks`, `/jobs`, `PUT /{id}/retries` | with `failed=true`: what needs help |
-| `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, one, its XML |
+| `GET /process-definitions`, `/{id}`, `/{id}/xml` | list, also of one `key` or only the `latest`; one; its XML as a download |
 
 - **What does it wait for?** Each waiting element is listed with its reason: a worker or user, a job with its last error and next attempt, or a join with the flows that are missing. `stuck` is true if only joins wait. The missing flows are computed, not stored. `failed=true` lists instances with failed jobs or tasks, and `stuck=true` stuck ones.
 - **Variables in requests:** an unknown field next to `type` and `value` is an error, so a misspelled `type` is not ignored. `converted` is accepted without effect, so an answer with JSON numbers can be sent back. One with `numbers=text` cannot: a text with the type `number` is an error, and a number inside of a `json` value would stay a text. A `decimal` must have the form of a JSON number, so `+.5` and `007` are errors.
@@ -491,6 +491,14 @@ For later features:
 - all versions and only the latest; the XML byte for byte
 - the budget for requests that are being read is held until the deployment has ended, because its files stay in memory
 - a file name is cleaned before it is the name of a download, and the UI escapes all names of files and processes
+
+Done in #120. The decisions are a note in ADR-0068 (order of the latest versions, cursor, `startable`, download). There is no migration: the primary key and the unique index on key and version answer every filter. The budget of a deployment was held until its end since #114. The UI has to escape names when it shows them (#157, #158).
+
+**Rows read** for a page of 100 of 40,000 definitions, half of them versions of one process: 101 for all and for one `key`, and 202 for `latest`, because it looks up each key and then its latest version. This is the same for the first and a late page, both orders, and plans made for 0 to 1,000 definitions, with and without a VACUUM (`tests/pg_definition_plans.rs`). Reading a file takes at most 3.6 times its size in memory, and the answers count four times (`tests/pg_definition_memory.rs`).
+
+For later features:
+- **Tenants (M7):** `latest` and a start by key skip the versions of tenants one by one. With tenants, both need an index that begins with the tenant.
+- **Deleting definitions:** a page that would begin after a deleted one is `invalid-cursor` for `key` and `latest`.
 
 ### Feature 15: `camunda:jobPriority` (JOB-6)
 On activities and processes, by the rules of ADR-0061 and ADR-0062. It changes ADR-0024 point 4, so it brings its own ADR. Until then all jobs have priority 0 and the parser warns.

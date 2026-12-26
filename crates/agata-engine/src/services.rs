@@ -41,11 +41,13 @@ use crate::runtime::{
 };
 use crate::variable::Variable;
 
+mod definitions;
 mod external_tasks;
 mod jobs;
 mod lists;
 mod variables;
 
+pub use definitions::{DefinitionFile, DefinitionFilter, DefinitionView};
 pub use external_tasks::{
     ChangedLock, Completion, FetchQuery, LockChange, LockedTask, MAX_ERROR_DETAILS,
     MAX_ERROR_MESSAGE, MAX_TASK_RETRIES, TopicQuery,
@@ -101,6 +103,9 @@ pub enum ServiceError {
     /// It never existed, or it is done.
     #[error("there is no job {0}")]
     NoSuchJob(Uuid),
+    /// The entry of a list after which a page has to begin.
+    #[error("the page begins after an entry that is not there")]
+    NoSuchPlace,
     /// The external task waits, but this worker does not hold its lock.
     #[error("the task {0} is not locked by this worker")]
     NotLocked(Uuid),

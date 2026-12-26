@@ -133,10 +133,7 @@ fn from_cursor(cursor: &str, belongs_to: u64) -> Result<Uuid, Problem> {
         // So a cursor has exactly one form, and every other one is refused.
         (to_cursor(last, belongs_to) == cursor).then_some(last)
     };
-    last().ok_or_else(|| {
-        let detail = "'after' is not a 'next' of this list with the same filters and order. Begin again with the first page.";
-        Problem::new(StatusCode::BAD_REQUEST, "invalid-cursor", detail)
-    })
+    last().ok_or_else(Problem::invalid_cursor)
 }
 
 /// The filters that a request has must be exactly those of one entry of `allowed`, in
@@ -178,11 +175,17 @@ pub fn check_text(name: &str, text: Option<&str>, max: usize) -> Result<(), Prob
 }
 
 impl Api {
+    /// The turn of a client for reading something large. It waits for its turn, and holds
+    /// nothing meanwhile.
+    pub async fn turn(&self, client: Client) -> Result<Share, Problem> {
+        let turn = self.lists.take(client, 1, self.limits.wait).await;
+        turn.ok_or_else(Problem::busy)
+    }
+
     /// The turn of a client for reading a list, and room for a page. Its other lists wait
     /// for the turn, and hold nothing meanwhile.
     pub async fn turn_for_list(&self, client: Client) -> Result<(Share, Share), Problem> {
-        let turn = self.lists.take(client, 1, self.limits.wait).await;
-        let turn = turn.ok_or_else(Problem::busy)?;
+        let turn = self.turn(client).await?;
         let room = self.room(client, agata_engine::services::READ_MEMORY);
         Ok((turn, room.await?))
     }

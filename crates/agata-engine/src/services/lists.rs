@@ -29,7 +29,7 @@ const MAX_CANDIDATES: i64 = 1024 * 1024;
 
 /// The longest name of an element in a list, in bytes. A longer one is cut: a model can have
 /// names of many kilobytes, and each task of a page would have its own copy.
-const MAX_LISTED_NAME: usize = 1024;
+pub(super) const MAX_LISTED_NAME: usize = 1024;
 
 /// How long a page waits for the definitions of its tasks, for all of them together. Without
 /// them, only the names are missing.
@@ -200,17 +200,33 @@ impl Services {
         Ok((page, guard))
     }
 
-    /// Reads a page of any list, with the time and the plans that such a read may have.
-    /// Every list goes through here, so this is also the place for what a caller may not
-    /// see (M7).
+    /// As [`page_if_any`](Self::page_if_any), for a list that can begin at every place.
     async fn page<T: Send + 'static, G: Send + 'static>(
         &self,
-        _caller: Caller,
+        caller: Caller,
         guard: G,
         statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, rows::Page<T>>
         + Send
         + 'static,
     ) -> Result<(Page<T>, G), ServiceError> {
+        let page = self.page_if_any(caller, guard, move |connection| {
+            Box::pin(async move { statement(connection).await.map(Some) })
+        });
+        let (page, guard) = page.await?;
+        Ok((page.ok_or(ServiceError::Lost)?, guard))
+    }
+
+    /// Reads a page of any list, with the time and the plans that such a read may have.
+    /// Every list goes through here, so this is also the place for what a caller may not
+    /// see (M7).
+    pub(super) async fn page_if_any<T: Send + 'static, G: Send + 'static>(
+        &self,
+        _caller: Caller,
+        guard: G,
+        statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, Option<rows::Page<T>>>
+        + Send
+        + 'static,
+    ) -> Result<(Option<Page<T>>, G), ServiceError> {
         let read = self.transaction(
             &self.reads,
             guard,
@@ -222,6 +238,9 @@ impl Services {
             |_| {},
         );
         let (page, guard) = read.await?;
+        let Some(page) = page else {
+            return Ok((None, guard));
+        };
         for id in page.damaged {
             if self.logged.is_new(format!("damaged {id}")) {
                 tracing::warn!(%id, "a stored row cannot be read, so a list is without it");
@@ -231,12 +250,12 @@ impl Services {
             items: page.entries,
             next: page.next,
         };
-        Ok((page, guard))
+        Ok((Some(page), guard))
     }
 }
 
 /// A page for which there is room.
-fn short(range: Range) -> Range {
+pub(super) fn short(range: Range) -> Range {
     Range {
         limit: range.limit.clamp(1, MAX_PAGE),
         ..range

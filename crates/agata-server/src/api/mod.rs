@@ -1,6 +1,7 @@
 //! The REST API (ADR-0068). Every route is in the list of [`routes`], and a test
 //! compares it with the OpenAPI file.
 
+mod definitions;
 mod deployments;
 mod external_tasks;
 mod instances;
@@ -68,6 +69,9 @@ pub struct Api {
     paths(
         info,
         deployments::deploy,
+        definitions::list,
+        definitions::read,
+        definitions::xml,
         instances::start,
         instances::list,
         instances::read,
@@ -102,6 +106,12 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
     vec![
         ("/api/v1/info", get(info)),
         ("/api/v1/deployments", post(deployments::deploy)),
+        ("/api/v1/process-definitions", get(definitions::list)),
+        ("/api/v1/process-definitions/{id}", get(definitions::read)),
+        (
+            "/api/v1/process-definitions/{id}/xml",
+            get(definitions::xml),
+        ),
         (
             "/api/v1/process-instances",
             get(instances::list).post(instances::start),
