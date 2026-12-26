@@ -6,6 +6,7 @@ use std::time::Duration;
 use agata_engine::services::{MAX_PAGE, Order, Page, Range};
 use axum::http::StatusCode;
 use serde::Deserialize;
+use tokio::time::Instant;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -200,22 +201,25 @@ impl Api {
         mut turn: Share,
         bytes: usize,
     ) -> Result<(Share, Share), Problem> {
-        for _ in 0..ROOM_TRIES {
+        let deadline = Instant::now() + self.limits.wait;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        loop {
             if let Some(room) = self.answers.take(client, bytes, Duration::ZERO).await {
                 return Ok((turn, room));
             }
             drop(turn);
+            if left().is_zero() {
+                return Err(Problem::busy());
+            }
             // Not kept: whoever has room and waits for a turn could stop the one who has the
             // turn and waits for room.
-            drop(self.room(client, bytes).await?);
-            turn = self.turn(client).await?;
+            let room = self.answers.take(client, bytes, left()).await;
+            drop(room.ok_or_else(Problem::busy)?);
+            let next = self.lists.take(client, 1, left()).await;
+            turn = next.ok_or_else(Problem::busy)?;
         }
-        Err(Problem::busy())
     }
 }
-
-/// How often a request looks for room, if others are faster each time.
-const ROOM_TRIES: usize = 5;
 
 #[cfg(test)]
 mod tests {
