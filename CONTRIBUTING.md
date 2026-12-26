@@ -22,7 +22,7 @@ Small corrections, such as typos, need no issue.
 
 **Vulnerabilities** do not belong into an issue or a pull request. See [SECURITY.md](SECURITY.md).
 
-**License:** Agata is licensed under [Apache 2.0](LICENSE.md). By contributing, you agree that your contribution is under the same license, and you confirm that you have the right to submit it.
+**License:** Agata is licensed under the [AGPL 3.0](LICENSE.md) (`AGPL-3.0-only`), with the additional permission in the [README](README.md#license). By contributing, you agree that your contribution is under the same terms, and you confirm that you have the right to submit it.
 
 ## Git workflow
 

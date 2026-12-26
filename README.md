@@ -99,7 +99,13 @@ New contributors are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Rep
 
 ## License
 
-[Apache-2.0](LICENSE.md)
+Copyright (C) 2026 Alexander Weimer
+
+Agata is free software under the [GNU Affero General Public License, version 3 only](LICENSE.md) (`AGPL-3.0-only`). It comes without any warranty.
+
+In short: everyone can use, change and share Agata. If you pass it on, or let others use a version that you have changed over a network, you have to offer them its source code under the same license. We regard your process models, and workers and applications that only talk to the REST API, as your own works with your own license. The license text decides, not this summary.
+
+**Additional permission** under section 7 of the AGPL: you may combine Agata with the bpmn.io libraries (bpmn-js, dmn-js and form-js) and pass on the result, although their license requires that the bpmn.io logo stays visible.
 
 ## Trademarks
 
