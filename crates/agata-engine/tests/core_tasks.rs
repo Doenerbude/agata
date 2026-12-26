@@ -628,8 +628,8 @@ fn a_missing_key_inside_a_juel_calculation_is_null() {
     assert_eq!(user_row(&outcome).priority, 1);
 }
 
-/// A second mistake next to a missing key is still a mistake, and too many
-/// warnings may hide one.
+/// A second mistake next to a missing key is still a mistake: JUEL fails there by
+/// itself. Only `many` reaches the rule for warnings, as too many may hide a mistake.
 #[test]
 fn a_missing_key_does_not_excuse_another_mistake() {
     let many = format!("${{{} ? n : order.x}}", vec!["order.x"; 101].join(" || "));
