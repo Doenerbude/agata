@@ -9,6 +9,7 @@ import { Button, Loading, Plain, Problem, Section } from './ui.tsx'
 
 const kinds = {
   waiting: { state: 'active', label: 'Waiting' },
+  unknown: { state: 'unknown', label: 'Unknown' },
   failed: { state: 'incident', label: 'Failed' },
   stuck: { state: 'incident', label: 'Stuck' },
 } as const
@@ -56,8 +57,8 @@ export function Diagram({ definition, marks = noMarks, selected, onSelect, onDra
       if (ended) return
       const viewer = createViewer(element)
       destroy = viewer.destroy
-      const label = `Diagram of the process ${definition.key}. ${list ?? 'The page has its details.'}`
-      show(await viewer.draw({ xml: text, processKey: definition.key, label, onSelect: (id) => events.current.onSelect?.(id) }))
+      const result = await viewer.draw({ xml: text, processKey: definition.key, onSelect: (id) => events.current.onSelect?.(id) })
+      if (result) show(result)
     })().catch(() => show({ kind: 'no-viewer' }))
     return () => {
       ended = true
@@ -66,12 +67,16 @@ export function Diagram({ definition, marks = noMarks, selected, onSelect, onDra
       setPlaces(new Map())
       events.current.onDrawn?.(undefined)
     }
-  }, [text, definition.key, list])
+  }, [text, definition.key])
 
   const drawing: Drawing | undefined = drawn?.kind === 'drawn' ? drawn.drawing : undefined
   useEffect(() => {
     drawing?.mark(marks, setPlaces)
   }, [drawing, marks])
+  const label = `Diagram of the process ${definition.key}. ${list ?? 'The page has its details.'}`
+  useEffect(() => {
+    drawing?.describe(label)
+  }, [drawing, label])
   useEffect(() => {
     drawing?.select(selected)
   }, [drawing, selected])
@@ -97,22 +102,25 @@ export function Diagram({ definition, marks = noMarks, selected, onSelect, onDra
       {drawn?.kind === 'no-viewer' && <Sentence>The diagram could not be loaded. Reload the page.</Sentence>}
       {drawn?.kind === 'no-diagram' && <Sentence>This model has no diagram of the process. {list}</Sentence>}
       {drawn?.kind === 'not-drawable' && <Sentence>The diagram of this model cannot be drawn. {list}</Sentence>}
-      {drawn && 'elements' in drawn && list === undefined && <Elements elements={drawn.elements} />}
+      {drawn && 'elements' in drawn && drawn.elements.length > 0 && list === undefined && <Elements elements={drawn.elements} />}
+      {drawn?.kind === 'drawn' && drawn.missing > 0 && <Sentence>The diagram does not have all elements of the process: {drawn.missing} {drawn.missing === 1 ? 'is' : 'are'} missing.</Sentence>}
       {/* It has its size before the drawing begins, because labels and zoom need it. */}
       <div ref={box} data-diagram className={text === undefined || failed ? 'hidden' : `h-[min(28rem,60vh)] overflow-hidden ${drawing ? '' : 'invisible'}`} />
       {present.length > 0 && (
         <ul aria-label="Legend" className="flex flex-wrap gap-4 border-t border-line px-4 py-2 text-label">
-          {present.map((kind) => <li key={kind} className="flex items-center gap-1.5"><span className="ag-marker" data-state={kinds[kind].state}><StateIcon state={kinds[kind].state} size={12} /></span>{kinds[kind].label}</li>)}
+          {present.map((kind) => <li key={kind} className="flex items-center gap-1.5"><span className="ag-marker" data-state={kinds[kind].state}><MarkIcon kind={kind} /></span>{kinds[kind].label}</li>)}
         </ul>
       )}
       {[...marks].map(([id, { kind, count }]) => {
         const place = places.get(id)
         return place && createPortal(
-          <span className="ag-marker" data-state={kinds[kind].state} title={`${kinds[kind].label}: ${count}`}><StateIcon state={kinds[kind].state} size={12} />{count}</span>, place, id)
+          <span className="ag-marker" data-state={kinds[kind].state} title={`${kinds[kind].label}: ${count}`}><MarkIcon kind={kind} />{count}</span>, place, id)
       })}
     </Section>
   )
 }
+
+const MarkIcon = ({ kind }: { kind: Mark['kind'] }) => (kind === 'unknown' ? <span aria-hidden="true">?</span> : <StateIcon state={kinds[kind].state} size={12} />)
 
 const Sentence = ({ children }: { children: ReactNode }) => <p className="p-4">{children}</p>
 

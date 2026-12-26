@@ -8,6 +8,7 @@ import { VariableTable } from '../components/variables.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
 import type { CanceledInstance, ExternalTaskItem, ExternalTaskPage, Instance, Waiting } from '../lib/api-types.ts'
 import { marksOf } from '../lib/diagram.ts'
+import { loadExternalTasks } from '../lib/external-tasks.ts'
 import { focusTitle } from '../lib/focus.ts'
 import { ApiError } from '../lib/problems.ts'
 import { useVariables } from '../lib/queries.ts'
@@ -18,15 +19,10 @@ export function InstancePage({ id }: { id: string }) {
   const [canceling, setCanceling] = useState(false)
   const query = useQuery({ queryKey: ['instance', id], queryFn: ({ signal }) => getJson<Instance>(pathOf('process-instances', id), signal) })
   const instance = query.data
-  const workers = instance?.waiting.some((w) => w.waitsFor === 'worker') ?? false
+  const workers = instance?.waiting.some((w) => w.waitsFor === 'worker' || instance.moreWaiting) ?? false
   const external = useQuery({
     queryKey: ['external-tasks', id],
-    queryFn: async ({ signal }) => {
-      const load = (failed: object) => getJson<ExternalTaskPage>(`/external-tasks?${new URLSearchParams({ processInstanceId: id, limit: '100', ...failed })}`, signal)
-      const { items, next } = await load({})
-      // With more tasks than one page, those that have failed must not look as if they only waited.
-      return next === undefined ? items : [...items, ...(await load({ failed: 'true' })).items]
-    },
+    queryFn: ({ signal }) => loadExternalTasks(id, (path) => getJson<ExternalTaskPage>(path, signal)),
     enabled: workers,
   })
   const variables = useVariables(id)
@@ -52,7 +48,7 @@ export function InstancePage({ id }: { id: string }) {
       ? <><PageTitle title="Instance" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
       : <Loading what="the instance" />
   }
-  const failed = instance.waiting.some((w) => waitingStatus(w, tasks.get(w.id)).icon === 'job-failed')
+  const failed = instance.waiting.some((w) => waitingStatus(w, tasks.get(w.id)).icon === 'job-failed') || (instance.endedAt == null && (external.data?.some((task) => task.retries === 0) ?? false))
   const name = instance.businessKey || instance.id
   return (
     <>
