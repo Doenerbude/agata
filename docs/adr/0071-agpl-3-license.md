@@ -1,6 +1,6 @@
 # ADR-0071: AGPL 3.0 license
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-26
 - **Source:** Decision of the project owner, 2026-12-26; NFR-13, D6. Supersedes ADR-0009
 
