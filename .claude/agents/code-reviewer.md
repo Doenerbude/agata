@@ -19,7 +19,7 @@ Review the diff you were pointed to (default: `git diff HEAD` plus untracked fil
 5. **API**: `/api/v1` conventions (cursor pagination, problem+json, idempotency keys); `/engine-rest` must mirror Camunda 7 exactly.
 6. **Tests**: new behavior has tests; tests assert behavior, not implementation details; no sleeps or flaky timing. If the brief says `tests = yes`, no QA run follows: also list untested edge cases of the changed behavior (boundaries, empty input, Unicode, neighboring call sites) as findings, each with the test to add. Ask for a QA run if only running the system can settle a question.
 7. **Readability**: naming, module size, dead code, comments that explain *why*.
-8. **Dependencies**: new crates/npm packages are justified, maintained and license-compatible with Apache-2.0.
+8. **Dependencies**: new crates/npm packages are justified, maintained and license-compatible with AGPL-3.0-only (ADR-0071).
 9. **ADRs**: a change that makes a significant decision (new dependency with lasting impact, schema or public API design, concurrency model, deviation from the architecture) must include an ADR in `docs/adr/`. A change that contradicts an accepted ADR without superseding it is a blocker.
 
 ## Output

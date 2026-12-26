@@ -225,7 +225,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | NFR-11 | **Quality**: engine test coverage ≥ 80 %. A BPMN conformance test suite (e.g. based on the BPMN MIWG models) | S |
 | NFR-12 | **Documentation**: user guide, API reference (OpenAPI), migration guide from Camunda 7 / Operaton | M |
 | NFR-14 | **Migration tooling**: a `agata migrate check` command that scans Camunda 7 BPMN/DMN files and reports unsupported elements, Java delegates and JUEL expressions *(M1a: the parser reports unsupported elements, Java delegates and JUEL as diagnostics; the command is not built yet)* | S |
-| NFR-13 | **License**: Apache 2.0 | M |
+| NFR-13 | **License**: AGPL 3.0 (ADR-0071) | M |
 | NFR-15 | **Untrusted input**: deployed models and other uploaded resources are untrusted. No DTD or external entities, UTF-8 only. Configurable limits on size, depth, element/attribute/namespace counts, namespace URI length and value lengths. Parsing never panics. *Status: M1a (BPMN), M2 (FEEL), M4 (HTTP requests)* | M |
 
 ---
@@ -259,7 +259,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | D3 | Embedded or server | **Both**: the `agata-engine` library crate, with `agata-server` as a thin layer on top (API-8) |
 | D4 | Script tasks | Sandboxed **JavaScript** via rquickjs first: it is small, fast to start, and JS is what most Camunda scripts use. WASM later if there is demand |
 | D5 | Frontend | **React** + TypeScript + Vite |
-| D6 | License | **Apache 2.0** |
+| D6 | License | **AGPL 3.0** (ADR-0071; until 2026-12-26 Apache 2.0) |
 
 ## 8. Remaining open points
 
