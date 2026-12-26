@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react'
 import type { Pages } from '../lib/queries.ts'
-import { kinds, type Draft, type DraftError, type Kind, type VariableView } from '../lib/variables.ts'
+import { draftOf, kinds, type Draft, type DraftError, type Kind, type VariableView } from '../lib/variables.ts'
 import { More } from './list.tsx'
 import { Button, inputClass, Loading, Plain, Problem } from './ui.tsx'
 
@@ -11,7 +11,7 @@ const missing = new Map([
 
 const cut = 300
 
-function Value({ variable: { name, type, text, missing: reason } }: { variable: VariableView }) {
+function Value({ variable: { name, type, text, missing: reason, converted } }: { variable: VariableView }) {
   const [open, setOpen] = useState(false)
   if (text === undefined) return <span className="text-ink-muted">{missing.get(reason ?? '') ?? 'The server has left out this value.'}</span>
   if (text === '') return <span className="text-ink-muted">Empty text</span>
@@ -21,6 +21,7 @@ function Value({ variable: { name, type, text, missing: reason } }: { variable: 
       <div className={open ? 'max-h-96 overflow-auto' : ''} tabIndex={open ? 0 : undefined}>
         <Plain mono={type !== 'string'}>{long && !open ? `${text.slice(0, cut)}…` : text}</Plain>
       </div>
+      {converted && <p className="text-ink-muted">Decimals and dates in this value are shown as texts.</p>}
       {long && (
         <button type="button" aria-expanded={open} aria-label={`${open ? 'Show less' : 'Show all'} of ${name}`} className="text-action hover:underline" onClick={() => setOpen(!open)}>
           {open ? 'Show less' : `Show all ${text.length.toLocaleString('en')} characters`}
@@ -53,7 +54,7 @@ export function VariableTable({ pages, onEdit }: { pages: Pages<VariableView>; o
                 <td className="px-4 py-1.5"><Value variable={variable} /></td>
                 {onEdit && (
                   <td className="px-4 py-1 text-right">
-                    <Button aria-label={`Change ${variable.name}`} disabled={variable.text === undefined} onClick={() => onEdit(variable)}>Change</Button>
+                    <Button aria-label={`Change ${variable.name}`} disabled={!draftOf(variable, 0)} onClick={() => onEdit(variable)}>Change</Button>
                   </td>
                 )}
               </tr>
@@ -155,7 +156,7 @@ function Row({ number, draft, error, focus, onChange, onRemove }: RowProps) {
       )}
       {draft.kind === 'null' && <span className="self-center text-ink-muted">Sets the variable to null</span>}
       {long && (
-        <textarea {...value} rows={draft.kind === 'json' ? 3 : 1} dir={draft.kind === 'json' ? 'ltr' : 'auto'} spellCheck={false}
+        <textarea {...value} placeholder="Value" rows={draft.kind === 'json' ? 3 : 1} dir={draft.kind === 'json' ? 'ltr' : 'auto'} spellCheck={false}
           className={`${inputClass} max-h-80 field-sizing-content py-1 ${draft.kind === 'json' ? 'font-mono text-code' : ''}`}
           onChange={(e) => onChange({ ...draft, text: e.target.value })} />
       )}

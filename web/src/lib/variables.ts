@@ -8,6 +8,8 @@ export interface VariableView {
   text?: string
   /** Why there is no value, such as `too-large`. */
   missing?: string
+  /** Decimals and dates inside of the JSON came as texts. */
+  converted?: true
 }
 
 export interface VariablePage {
@@ -25,7 +27,8 @@ export function readVariables(answer: ExactJson): VariablePage {
     const type = textOf(variable.get('type')) ?? 'unknown'
     const value = variable.get('value')
     if (value === undefined) return { name, type, missing: textOf(variable.get('omitted')) ?? 'unknown' }
-    return { name, type, text: typeof value === 'string' && type !== 'json' ? value : formatJson(value) }
+    const view: VariableView = { name, type, text: typeof value === 'string' && type !== 'json' ? value : formatJson(value) }
+    return variable.get('converted') === true ? { ...view, converted: true } : view
   })
   return { items, next: textOf(answer.get('next')) }
 }
@@ -50,10 +53,10 @@ export interface Draft {
   text: string
 }
 
-/** A form row for a variable that exists, or nothing if this UI cannot send its type. */
+/** A form row for a variable that exists, or nothing if sending it back would change its type. */
 export function draftOf(variable: VariableView, id: number): Draft | undefined {
   const kind = variable.type === 'decimal' ? 'number' : variable.type
-  if (variable.text === undefined || !Object.hasOwn(kinds, kind)) return undefined
+  if (variable.text === undefined || variable.converted || !Object.hasOwn(kinds, kind)) return undefined
   return { id, name: variable.name, kind: kind as Kind, text: kind === 'null' ? '' : variable.text }
 }
 

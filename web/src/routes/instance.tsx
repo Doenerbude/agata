@@ -99,7 +99,11 @@ function Cancel({ id, name, onClose }: { id: string; name: string; onClose: () =
   const client = useQueryClient()
   const cancel = useMutation({
     mutationFn: () => postJson<CanceledInstance>(pathOf('process-instances', id, '/cancel')),
-    onSuccess: onClose,
+    onSuccess: () => {
+      onClose()
+      // The button that opened the dialog goes away with the running instance.
+      requestAnimationFrame(() => document.querySelector('h1')?.focus())
+    },
     // Also after an error: somebody else may have been faster.
     onSettled: () => {
       void client.invalidateQueries({ queryKey: ['instance', id] })

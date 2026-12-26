@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
-import { ApiError, canRetry, explain, readProblem } from '../src/lib/problems.ts'
+import { ApiError, canRepeat, canRetry, explain, readProblem } from '../src/lib/problems.ts'
 
 const api = readFileSync(new URL('../../docs/api.md', import.meta.url), 'utf8')
 const problem = (code: string, more = {}) => new ApiError({ status: 400, code, detail: 'Text of the API', ...more })
@@ -43,4 +43,8 @@ test('reads problems, and answers that are none', () => {
 test('only what has changed nothing is tried again', () => {
   expect(['busy', 'shutting-down', 'database-unavailable', 'node-cannot-run', 'unknown-result', 'no-such-task', 'internal-error'].map((c) => canRetry(problem(c))))
     .toEqual([true, true, true, false, false, false, false])
+})
+
+test('"Try again" is only there if the same request can have another answer', () => {
+  expect([400, 404, 422, 408, 500, 503, 0].map((status) => canRepeat(problem('x', { status })))).toEqual([false, false, false, true, true, true, true])
 })

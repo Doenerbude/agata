@@ -1,6 +1,6 @@
 // Small building blocks in the style "Agate" (docs/04-design-system.md). Native elements do the rest.
-import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from 'react'
-import { explain } from '../lib/problems.ts'
+import { useEffect, useId, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import { canRepeat, explain } from '../lib/problems.ts'
 import type { Status } from '../lib/states.ts'
 import { formatTime } from '../lib/time.ts'
 import { StateIcon, type AgataState } from './state-icons.tsx'
@@ -59,12 +59,15 @@ export function StatusBadge({ status: { icon, label } }: { status: Status }) {
   )
 }
 
-/** The heading of a page. It takes the focus if the link that led here is gone. */
+let firstPage = true
+
+/** The heading of a page. It takes the focus if the link that led here is gone, but not when the browser opens the UI. */
 export function PageTitle({ title, children, actions }: { title: string; children?: ReactNode; actions?: ReactNode }) {
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
     document.title = `${title} · Agata`
-    if (document.activeElement === document.body) heading.current?.focus({ preventScroll: true })
+    if (!firstPage && document.activeElement === document.body) heading.current?.focus({ preventScroll: true })
+    firstPage = false
   }, [title])
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
@@ -102,7 +105,7 @@ export const Page = ({ children }: { children: ReactNode }) => <div className="m
 
 export const Loading = ({ what }: { what: string }) => <p role="status" className="p-4 text-ink-muted">Loading {what}…</p>
 
-/** Says what happened and what to do next. `onRetry` only if the same request can be repeated safely. */
+/** Says what happened and what to do next. `onRetry` only for requests that change nothing. */
 export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const { what, next, detail } = explain(error)
   const elementId = error instanceof Object && 'elementId' in error && typeof error.elementId === 'string' ? error.elementId : undefined
@@ -117,7 +120,7 @@ export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => vo
           <Plain mono>{detail}</Plain>
         </details>
       )}
-      {onRetry && <Button onClick={onRetry}>Try again</Button>}
+      {onRetry && canRepeat(error) && <Button onClick={onRetry}>Try again</Button>}
     </div>
   )
 }
@@ -126,7 +129,8 @@ export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => vo
 export function Dialog({ title, children, onClose }: { title: ReactNode; children: ReactNode; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const id = useId()
-  useEffect(() => {
+  // A layout effect ends before the element is gone, so that the focus can go back.
+  useLayoutEffect(() => {
     const element = dialog.current
     element?.showModal()
     return () => element?.close()
