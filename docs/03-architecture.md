@@ -212,7 +212,7 @@ RETURNING *;
   ```
 - **Live updates**: an SSE connection invalidates TanStack Query caches.
 - **Hosting**:
-  - In production the server embeds `web/dist` (`rust-embed`) and serves it under `/`, with an SPA fallback.
+  - In production the server embeds `web/dist` (by its build script, ADR-0072) and serves it under `/`, with an SPA fallback, a strict Content-Security-Policy and long caching only for files with a hash in their names.
   - In development Vite runs on :5173 and proxies `/api` to :8080.
 
 ## 10. Deployment and operations

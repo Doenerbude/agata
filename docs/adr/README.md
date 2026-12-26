@@ -74,5 +74,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0069 | [Without sign-in, the server only listens on this computer](0069-server-without-sign-in.md) | Accepted |
 | 0070 | [M4 stores the history of instances, their final variables, elements and warnings](0070-history-before-m6.md) | Accepted |
 | 0071 | [AGPL 3.0 license](0071-agpl-3-license.md) | Accepted |
+| 0072 | [The server hosts the web UI](0072-server-hosts-the-ui.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.
