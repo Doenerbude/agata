@@ -13,7 +13,7 @@ export interface RetryTarget {
   lockExpiresAt?: string | null
 }
 
-export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; onDone: (message: ReactNode) => void; onClose: () => void }) {
+export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; onDone: (message: ReactNode) => void; onClose: (rowIsGone: boolean) => void }) {
   const { kind, id, element, topic } = target
   const client = useQueryClient()
   const [text, setText] = useState('3')
@@ -25,7 +25,7 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
       onDone(kind === 'jobs'
         ? <>The server tries <Plain>{element}</Plain> again now. Refresh the page to see whether it has worked.</>
         : <>A worker can try <Plain>{element}</Plain> again {result.now ? 'now' : <>from <Time value={result.from} />, when its lock or pause ends</>}.</>)
-      onClose()
+      onClose(true)
     },
     // Also after an error: somebody else may have been faster.
     onSettled: () => {
@@ -44,7 +44,7 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
     if (attempts !== undefined) retry.mutate(attempts)
   }
   return (
-    <Dialog title={<>Try <Plain>{element}</Plain> again</>} onClose={onClose} busy={retry.isPending}>
+    <Dialog title={<>Try <Plain>{element}</Plain> again</>} onClose={() => onClose(gone)} busy={retry.isPending}>
       <form onSubmit={submit} className="space-y-4">
         {gone ? (
           <p role="alert" className="font-semibold">Nothing is left to try again: somebody was faster and it is done, or its process was canceled.</p>
@@ -62,7 +62,7 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
           </>
         )}
         <div className="flex flex-wrap justify-end gap-2">
-          <Button aria-disabled={retry.isPending} onClick={() => !retry.isPending && onClose()}>Close</Button>
+          <Button aria-disabled={retry.isPending} onClick={() => !retry.isPending && onClose(gone)}>Close</Button>
           {!gone && <Button type="submit" variant="primary" aria-disabled={retry.isPending}>{retry.isPending ? 'Sending…' : 'Try again'}</Button>}
         </div>
       </form>

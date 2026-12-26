@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useRef, useState, type FormEvent } from 'react'
+import { Diagram } from '../components/diagram.tsx'
 import { Button, Fact, Facts, inputClass, linkClass, Loading, PageTitle, Plain, Problem, Section, Time } from '../components/ui.tsx'
 import { VariableEditor } from '../components/variables.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
@@ -27,6 +28,7 @@ export function ProcessPage({ id }: { id: string }) {
           <Fact label="Model"><a href={`/api/v1${pathOf('process-definitions', id, '/xml')}`} download className={linkClass}>Download the BPMN file</a></Fact>
         </Facts>
       </Section>
+      <Diagram definition={definition} />
       <Section title="Start an instance">
         {definition.startable ? <Start definition={definition} /> : (
           <p className="p-4">This server cannot start this version. A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>

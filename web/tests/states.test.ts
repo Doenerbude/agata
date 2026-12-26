@@ -23,6 +23,8 @@ test('what waits', () => {
   expect(waitingStatus(waiting({ waitsFor: 'worker' }), { retries: 2 }).label).toBe('Retrying')
   expect(waitingStatus(waiting({ waitsFor: 'worker' }), { retries: null }).label).toBe('Waiting')
   expect(waitingStatus(waiting({ waitsFor: 'moon' })).label).toBe('Waiting')
+  expect(waitingStatus(waiting({ waitsFor: 'paths' })).label).toBe('Waiting')
+  expect(waitingStatus(waiting({ waitsFor: 'paths' }), undefined, true)).toEqual({ icon: 'incident', label: 'Stuck' })
 })
 
 test('tasks: overdue before due soon before the assignee', () => {
