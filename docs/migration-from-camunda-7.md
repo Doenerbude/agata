@@ -36,7 +36,7 @@ This is the default of Camunda 7. Its REST API can skip the outputs for one inst
 
 ### A task field must not be blank
 
-In both engines, an assignee, priority, date or form key that is `null` is not set. This includes a missing key or position in JUEL, such as `${order.assignee}` or `${people[0]}`; **Agata** also writes a warning to the history. If you rewrite such an expression in FEEL (`= order.assignee`), a missing key is an error, because there it is often a typo.
+In both engines, an assignee, priority, date or form key that is `null` is not set. This includes a missing key or position in JUEL, such as `${order.assignee}` or `${people[0]}`; **Agata** also lists the field in `notSet` of the task and writes a warning to the history. So look there if a task has no assignee because of a typo in a key. If you rewrite such an expression in FEEL (`= order.assignee`), a missing key is an error, because there it is often a typo.
 
 They differ for **a blank text**: **Camunda 7** keeps it as the assignee, the form key or the name of a candidate user or group. In **Agata**, it is an error. A blank priority or date is an error in both. An empty list of candidates in the model, such as `camunda:candidateGroups=""`, names nobody in both. **Agata** treats the other attributes in the same way if they are empty in the model, while Camunda 7 reads them as a blank text (*not compared*).
 
