@@ -148,6 +148,22 @@ fn null_in_paths_and_positions() {
     gives("\"\"", &["string join([string(none)])"]);
 }
 
+/// The engine tells them apart from other warnings by their kind (ADR-0061).
+#[test]
+fn a_missing_key_or_position_has_a_kind_of_its_own() {
+    for source in [
+        "map.a",
+        "map.a.b",
+        "get value(map, \"a\")",
+        "list[3]",
+        "empty[1]",
+    ] {
+        let warnings = evaluate(source, &Limits::default()).unwrap().warnings;
+        let kinds: Vec<_> = warnings.iter().map(|warning| warning.kind).collect();
+        assert_eq!(kinds, [WarningKind::UnknownKey], "{source}");
+    }
+}
+
 /// They are errors at once and never become `null` first.
 #[test]
 fn operations_without_a_result_are_errors() {

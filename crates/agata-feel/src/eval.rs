@@ -94,7 +94,8 @@ pub struct Warning {
 pub enum WarningKind {
     /// No variable with this name.
     UnknownVariable,
-    /// A path leads to a key that does not exist.
+    /// A path leads to a key that does not exist. In an expression from JUEL
+    /// also a position, which is a key there.
     UnknownKey,
     /// An operation does not accept this type.
     TypeMismatch,
@@ -828,12 +829,18 @@ impl Evaluator<'_> {
                 distance.checked_sub(1)
             }
         });
-        match index.and_then(|index| items.get(index)) {
-            Some(item) => item.clone(),
-            None => self.absent(filter, WarningKind::NoResult, || {
-                "the list has no element at this position".to_owned()
-            }),
+        if let Some(item) = index.and_then(|index| items.get(index)) {
+            return item.clone();
         }
+        // JUEL reads `list[0]` and `map['a']` in the same way.
+        let kind = if self.juel {
+            WarningKind::UnknownKey
+        } else {
+            WarningKind::NoResult
+        };
+        self.absent(filter, kind, || {
+            "the list has no element at this position".to_owned()
+        })
     }
 
     fn bound(&mut self, bound: &BoundNode) -> Eval<Bound> {
