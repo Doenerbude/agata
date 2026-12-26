@@ -22,7 +22,8 @@ export function instanceStatus({ state, stuck }: Pick<InstanceItem, 'state' | 's
 
 const waiting: Status = { icon: 'job-waiting', label: 'Waiting' }
 
-export function waitingStatus({ waitsFor, job }: Waiting, task?: Pick<ExternalTaskItem, 'retries'>): Status {
+export function waitingStatus({ waitsFor, job }: Waiting, task?: Pick<ExternalTaskItem, 'retries'>, stuck = false): Status {
+  if (stuck && waitsFor === 'paths') return { icon: 'incident', label: 'Stuck' }
   const work = waitsFor === 'job' ? job : waitsFor === 'worker' ? task : undefined
   if (work?.retries === 0) return { icon: 'job-failed', label: 'Failed' }
   if (waitsFor === 'worker') return work?.retries == null ? waiting : { icon: 'job-retrying', label: 'Retrying' }
