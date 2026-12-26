@@ -88,19 +88,16 @@ async fn reading_a_file_takes_at_most_the_memory_that_is_known_before() {
                     .execute(engine.pool())
                     .await
                     .expect("changed");
-                let known = Cell::new(0);
                 let before = USED.get();
                 MOST.set(before);
-                let room = async |memory| {
-                    known.set(memory);
-                    Some(())
-                };
-                let read = services.definition_file(caller, id, (), room).await;
+                let read = services.definition_file(caller, id, ()).await;
                 let (file, ()) = read.expect("a file");
+                let content = services.definition_content(&file, ()).await;
+                let (content, ()) = content.expect("its content");
                 let most = usize::try_from(MOST.get() - before).expect("more than before");
-                let known = known.get();
+                let known = file.memory();
                 println!("{length}: known {known}, most {most}");
-                assert_eq!(file.content.len(), length);
+                assert_eq!(content.len(), length);
                 if most > known {
                     wrong.push(length);
                 }

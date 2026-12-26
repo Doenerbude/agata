@@ -58,11 +58,19 @@ impl From<rows::Definition> for DefinitionView {
     }
 }
 
-/// The file from which a definition was deployed.
+/// The file from which a definition was deployed, without its content.
 pub struct DefinitionFile {
+    definition: Uuid,
     /// As it was deployed: not safe as the name of a file on a disk.
     pub name: String,
-    pub content: Vec<u8>,
+    len: i32,
+}
+
+impl DefinitionFile {
+    /// The most memory that [`Services::definition_content`] takes.
+    pub fn memory(&self) -> usize {
+        file_memory(usize::try_from(self.len).unwrap_or_default())
+    }
 }
 
 impl Services {
@@ -112,44 +120,48 @@ impl Services {
         Ok((row.ok_or(ServiceError::NoSuchDefinition)?.into(), guard))
     }
 
-    /// The file of a definition. `room` makes room for so many bytes, or returns `None` if
-    /// there is none in time; it comes with the result. `turn` is for reading, and is free
-    /// again when the file is read.
+    /// The file of a definition, whose content is not read yet.
     ///
     /// # Errors
     ///
-    /// A [`ServiceError`]. [`ServiceError::Busy`] if there is no room.
-    pub async fn definition_file<T, G, R>(
+    /// A [`ServiceError`].
+    pub async fn definition_file<G: Send + 'static>(
         &self,
         _caller: Caller,
         id: Uuid,
-        turn: T,
-        room: impl FnOnce(usize) -> R,
-    ) -> Result<(DefinitionFile, G), ServiceError>
-    where
-        T: Send + 'static,
-        G: Send + 'static,
-        R: Future<Output = Option<G>>,
-    {
-        let info = self.read(turn, move |connection| {
+        guard: G,
+    ) -> Result<(DefinitionFile, G), ServiceError> {
+        let info = self.read(guard, move |connection| {
             Box::pin(files::file(connection, id))
         });
-        let (info, turn) = info.await?;
+        let (info, guard) = info.await?;
         let info = info.ok_or(ServiceError::NoSuchDefinition)?;
         if info.has_tenant {
             return Err(CommandError::Definition(LoadError::Tenant(id)).into());
         }
-        let len = info.len;
-        let guard = room(file_memory(usize::try_from(len).unwrap_or_default())).await;
-        let guard = (turn, guard.ok_or(ServiceError::Busy)?);
+        let file = DefinitionFile {
+            definition: id,
+            name: info.name,
+            len: info.len,
+        };
+        Ok((file, guard))
+    }
+
+    /// The content of a file, byte for byte. `guard` stands for [`DefinitionFile::memory`].
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn definition_content<G: Send + 'static>(
+        &self,
+        file: &DefinitionFile,
+        guard: G,
+    ) -> Result<(Vec<u8>, G), ServiceError> {
+        let (id, len) = (file.definition, file.len);
         let content = self.read(guard, move |connection| {
             Box::pin(files::content(connection, id, len))
         });
-        let (content, (_, guard)) = content.await?;
-        let file = DefinitionFile {
-            name: info.name,
-            content: content.ok_or(ServiceError::NoSuchDefinition)?,
-        };
-        Ok((file, guard))
+        let (content, guard) = content.await?;
+        Ok((content.ok_or(ServiceError::NoSuchDefinition)?, guard))
     }
 }

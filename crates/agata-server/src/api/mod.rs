@@ -17,7 +17,7 @@ use agata_engine::Engine;
 use agata_engine::services::{Caller, Services};
 use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -197,8 +197,8 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
                 .allow_origin(AllowOrigin::list(origins))
                 .allow_methods([Method::GET, Method::POST, Method::PUT])
                 .allow_headers([CONTENT_TYPE])
-                // The only one that a script cannot read otherwise.
-                .expose_headers([RETRY_AFTER]),
+                // A script cannot read them otherwise.
+                .expose_headers([RETRY_AFTER, CONTENT_DISPOSITION]),
         );
     }
     let guarded = guarded.layer(middleware::from_fn_with_state(Arc::new(allowed), guard));

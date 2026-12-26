@@ -162,7 +162,7 @@ curl -s "$api/process-instances?definitionKey=order&state=active&limit=20&after=
 - **Pages:** `limit` is 50 by default and at most 100. As long as there can be more, the answer has a `next`: send it as `after`, with the same filters and the same `order`. **Only a missing `next` means the end:** a page can have fewer entries than `limit`, for example if its tasks have very many candidates.
 - **Names of user tasks:** a `name` of more than 1 KiB is cut in the list and ends with `…`. It is `null` if the server could not read the model in time, and usually there when you read the page again. The task itself has the whole name.
 - **While you read,** entries come and go. None comes twice, and none is left out that was there and fitted the filter all the time. With the newest first, you usually do not see what is created after your first page.
-- **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata, or the process definition that it names is gone. Begin again with the first page. A cursor does not expire.
+- **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata, or the process definition that it names is gone (with `key` or `latest`). Begin again with the first page. A cursor does not expire.
 - **`400 filters-not-supported`:** these filters do not go together. Agata offers only what it can answer quickly, also with millions of process instances. The error names what works. `definitionKey` looks at each version of the process, so it takes longer the more versions there are; `definitionId` looks at one.
 - `businessKey`, `assignee` and `topic` compare the whole text, with upper and lower case.
 - No list has variables. An instance in a list does not say what it waits for; read the instance itself.
@@ -183,7 +183,7 @@ curl -s "$api/process-definitions/$definition/xml" -o order.bpmn
 ```
 
 - **Order:** all definitions come as they were deployed, and with `key` by version, the newest first. With `latest=true`, they come by key, from the first to the last; `order=desc` begins with the last. So each process comes once, also if somebody deploys a new version while you read.
-- `startable` says whether the server that answers can start it. It cannot if a newer version of Agata has stored the process in a form that this one does not know. A damaged definition is only found when it is started.
+- `startable` says whether the server that answers can start it. It cannot if a newer version of Agata has stored the process in a form that this one does not know, or if the process belongs to a tenant, which this version of Agata does not support. A tenant's definition also has no `name` and no `versionTag`, and its XML is `503 node-cannot-run`. A damaged definition is only found when it is started.
 - A `name` or `versionTag` of more than 1 KiB is cut and ends with `…`. The XML has all of it.
 - `/xml` returns the file byte for byte, with all processes in it. It is a download (`application/octet-stream`) with the name of the file, always ending with `.bpmn` and without special characters, so a browser never shows it as a page. A script reads it as any other answer.
 - One client reads one list or file at a time; others wait for their turn.

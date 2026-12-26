@@ -562,3 +562,47 @@ async fn a_slow_reader_only_holds_memory() {
     })
     .await;
 }
+
+/// While a download waits for room, its client can read lists. A client that leaves in the
+/// middle of its download makes room.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_download_that_waits_for_room_does_not_stop_lists() {
+    let limits = Limits {
+        wait: Duration::from_secs(10),
+        answers: (96 * MIB, 96 * MIB),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        let id = test.deploy_as("a").await;
+        let large = 16 * MIB;
+        test.sql(&format!(
+            "UPDATE resource SET content = convert_to(repeat('x', {large}), 'UTF8')"
+        ))
+        .await;
+        let file = request("GET", &format!("/api/v1{LIST}/{id}/xml"), "", "");
+        let send = async || {
+            let mut client = TcpStream::connect(test.address)
+                .await
+                .expect("a connection");
+            client.write_all(file.as_bytes()).await.expect("sent");
+            client
+        };
+        let mut slow = Vec::new();
+        for _ in 0..2 {
+            let mut client = send().await;
+            client.read_exact(&mut [0; 100]).await.expect("a start");
+            slow.push(client);
+        }
+        let mut waiting = send().await;
+        for _ in 0..50 {
+            assert_eq!(test.all(LIST).await.len(), 1);
+        }
+        slow.pop();
+        let mut answer = String::new();
+        waiting.read_to_string(&mut answer).await.expect("a file");
+        let answer = parse(&answer);
+        assert_eq!((answer.status, answer.body.len()), (200, large));
+    })
+    .await;
+}
