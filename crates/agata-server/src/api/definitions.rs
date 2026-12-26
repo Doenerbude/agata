@@ -57,7 +57,9 @@ struct ProcessDefinition {
     #[schema(value_type = String, format = DateTime)]
     created_at: Timestamp,
     /// Whether the server that answers can start it: it is not if a newer version of Agata has
-    /// stored it in a form that this one does not know. Damage is only found at the start.
+    /// stored it in a form that this one does not know, or if it belongs to a tenant. Then its
+    /// name and version tag are `null`, too, and its XML is `node-cannot-run`. Damage is only
+    /// found at the start.
     startable: bool,
 }
 
@@ -93,7 +95,7 @@ struct DefinitionPage {
     params(WantedDefinitions),
     responses(
         (status = 200, description = "A page", body = DefinitionPage),
-        (status = 400, description = "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, or its definition is gone, so begin again. `filters-not-supported`: these filters do not go together", body = Details, content_type = "application/problem+json"),
+        (status = 400, description = "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, or its definition is gone (with `key` or `latest`), so begin again. `filters-not-supported`: these filters do not go together", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]
@@ -175,11 +177,13 @@ pub async fn xml(
     Id(id): Id,
 ) -> Answer {
     let turn = api.turn(client).await?;
-    let room = async |memory| api.room(client, memory).await.ok();
-    let file = api.services().definition_file(api.caller(), id, turn, room);
-    let (file, mut room) = file.await?;
-    room.set(file.content.capacity());
-    let mut answer = held_answer(StatusCode::OK, file.content, room);
+    let file = api.services().definition_file(api.caller(), id, turn);
+    let (file, turn) = file.await?;
+    let places = api.turn_with_room(client, turn, file.memory()).await?;
+    let content = api.services().definition_content(&file, places);
+    let (content, (_, mut room)) = content.await?;
+    room.set(content.capacity());
+    let mut answer = held_answer(StatusCode::OK, content, room);
     // The file is from somebody else, and XML can be a page with scripts. So no browser gets
     // it as something that it shows.
     let headers = answer.headers_mut();

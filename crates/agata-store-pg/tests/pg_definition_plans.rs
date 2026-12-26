@@ -4,7 +4,7 @@
 mod common;
 
 use agata_store_pg::definition::{CONTENT, FILE};
-use agata_store_pg::list::{DEFINITION, DEFINITIONS, LATEST, VERSIONS};
+use agata_store_pg::list::{DEFINITION, DEFINITIONS, LATEST, PLACE, VERSIONS};
 use agata_store_pg::{connect, migrate};
 use common::{Done, Prepared, Small, with_new_plans, with_old_plans, with_schema};
 use sqlx::Executor;
@@ -108,6 +108,8 @@ async fn a_page_of_definitions_reads_few_rows_of_large_tables() {
     add("one".into(), "uuid, integer", DEFINITION, one.clone(), 1.0);
     let types = "uuid, integer";
     add("content".into(), types, CONTENT, one, 2.0);
+    let place = format!("'{}'", id(40));
+    add("place".into(), "uuid", PLACE, place, 1.0);
     add("file".into(), "uuid", FILE, format!("'{}'", id(40)), 2.0);
 
     let mut small = Vec::new();

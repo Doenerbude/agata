@@ -826,7 +826,7 @@
             }
           },
           "400": {
-            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, or its definition is gone, so begin again. `filters-not-supported`: these filters do not go together",
+            "description": "`malformed-request`, `invalid-cursor`: `after` belongs to other filters, another order or another version, or its definition is gone (with `key` or `latest`), so begin again. `filters-not-supported`: these filters do not go together",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2778,7 +2778,7 @@
           },
           "startable": {
             "type": "boolean",
-            "description": "Whether the server that answers can start it: it is not if a newer version of Agata has\nstored it in a form that this one does not know. Damage is only found at the start."
+            "description": "Whether the server that answers can start it: it is not if a newer version of Agata has\nstored it in a form that this one does not know, or if it belongs to a tenant. Then its\nname and version tag are `null`, too, and its XML is `node-cannot-run`. Damage is only\nfound at the start."
           },
           "version": {
             "type": "integer",

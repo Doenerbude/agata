@@ -51,7 +51,6 @@ pub struct Limits {
     /// node reads only a few things at once, two by default. So those of one client run one
     /// after another, and those that wait are not in the queue for the database, where other
     /// reads would have to wait behind them.
-    /// wait behind them.
     pub lists: (usize, usize),
     /// How long an answer waits for room, and a request for its look for tasks, for its
     /// change of a lock or for its list or file.

@@ -110,7 +110,8 @@ macro_rules! versions {
 }
 
 /// `$1` is the last key, or `NULL` for the first page. Each step looks up only the next key,
-/// so it does not matter how many versions there are.
+/// so it does not matter how many versions there are, except for those of tenants, which it
+/// skips one by one.
 macro_rules! latest {
     ($next:literal, $bound:literal, $dir:literal, $first:literal) => {
         concat!(
@@ -159,6 +160,11 @@ pub const DEFINITION: &str = concat!(
     "FROM process_definition t WHERE t.id = $1"
 );
 
+/// Where a page of [`VERSIONS`] or [`LATEST`] begins; public only for tests of its plan.
+#[doc(hidden)]
+pub const PLACE: &str = "SELECT key, version, coalesce(tenant_id, '') FROM process_definition
+    WHERE id = $1";
+
 /// A page of definitions, with at most `max_name` characters of a name. `None` if the page
 /// has to begin after a definition that is not there, or that does not fit the filter.
 pub async fn definitions(
@@ -173,11 +179,11 @@ pub async fn definitions(
     }
     let last: Option<(String, i32, String)> = match range.after {
         Some(id) => {
-            let last = sqlx::query_as(
-                "SELECT key, version, coalesce(tenant_id, '') FROM process_definition
-                 WHERE id = $1",
-            );
-            match last.bind(id).fetch_optional(&mut *connection).await? {
+            match sqlx::query_as(PLACE)
+                .bind(id)
+                .fetch_optional(&mut *connection)
+                .await?
+            {
                 Some(last) => Some(last),
                 None => return Ok(None),
             }

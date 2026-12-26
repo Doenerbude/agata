@@ -1,6 +1,8 @@
 //! What all lists have in common: pages, their order, and which filters go together
 //! (ADR-0068 point 3).
 
+use std::time::Duration;
+
 use agata_engine::services::{MAX_PAGE, Order, Page, Range};
 use axum::http::StatusCode;
 use serde::Deserialize;
@@ -189,7 +191,31 @@ impl Api {
         let room = self.room(client, agata_engine::services::READ_MEMORY);
         Ok((turn, room.await?))
     }
+
+    /// Room for so many bytes, for somebody who has the turn. If there is none now, the
+    /// turn is free while they wait, so that the client can read something smaller.
+    pub async fn turn_with_room(
+        &self,
+        client: Client,
+        mut turn: Share,
+        bytes: usize,
+    ) -> Result<(Share, Share), Problem> {
+        for _ in 0..ROOM_TRIES {
+            if let Some(room) = self.answers.take(client, bytes, Duration::ZERO).await {
+                return Ok((turn, room));
+            }
+            drop(turn);
+            // Not kept: whoever has room and waits for a turn could stop the one who has the
+            // turn and waits for room.
+            drop(self.room(client, bytes).await?);
+            turn = self.turn(client).await?;
+        }
+        Err(Problem::busy())
+    }
 }
+
+/// How often a request looks for room, if others are faster each time.
+const ROOM_TRIES: usize = 5;
 
 #[cfg(test)]
 mod tests {

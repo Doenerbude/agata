@@ -494,7 +494,7 @@ For later features:
 
 Done in #120. The decisions are a note in ADR-0068 (order of the latest versions, cursor, `startable`, download). There is no migration: the primary key and the unique index on key and version answer every filter. The budget of a deployment was held until its end since #114. The UI has to escape names when it shows them (#157, #158).
 
-**Rows read** for a page of 100 of 40,000 definitions, half of them versions of one process: 101 for all and for one `key`, and 202 for `latest`, because it looks up each key and then its latest version. This is the same for the first and a late page, both orders, and plans made for 0 to 1,000 definitions, with and without a VACUUM (`tests/pg_definition_plans.rs`). Reading a file takes at most 3.6 times its size in memory, and the answers count four times (`tests/pg_definition_memory.rs`).
+**Rows read** for a page of 100 of 40,000 definitions, half of them versions of one process: 101 for all and for one `key`, and 202 for `latest`, because it looks up each key and then its latest version. This is the same for the first and a late page, both orders, and plans made for 0 to 1,000 definitions, with and without a VACUUM (`tests/pg_definition_plans.rs`). The memory for reading a file is reserved before it is read (`tests/pg_definition_memory.rs`).
 
 For later features:
 - **Tenants (M7):** `latest` and a start by key skip the versions of tenants one by one. With tenants, both need an index that begins with the tenant.
