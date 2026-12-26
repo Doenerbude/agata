@@ -92,12 +92,15 @@
 .ag-marker[data-state="suspended"] { --marker: var(--state-suspended); }
 .ag-marker[data-state="completed"] { --marker: var(--state-completed); }
 .ag-marker[data-state="canceled"] { --marker: var(--state-canceled); }
-.ag-marker[data-state="heat"] { background: var(--raised); color: var(--ink); border: 1px solid var(--line-strong); }
+.ag-marker:is([data-state="heat"], [data-state="unknown"]) { background: var(--raised); color: var(--ink); border: 1px solid var(--line-strong); }
 
 /* The bpmn.io logo must stay visible and unchanged. It is dark grey, so it always gets a light plate. */
 .bjs-powered-by, .dmn-js-parent .powered-by a, .fjs-powered-by-link {
   background: #fff; display: inline-block; padding: 3px 5px; line-height: 0; border-radius: 0;
 }
+
+/* Its notice is always white. */
+.bjs-powered-by-lightbox { color: #404040; }
 
 /* ---- DMN decision tables ---- */
 .dmn-js-parent { background: var(--surface); font-family: var(--font-sans); font-size: 13px; }

@@ -1,7 +1,6 @@
-// @ts-expect-error: the package has no types that TypeScript finds
-import { BpmnModdle } from 'bpmn-moddle'
+import { BpmnModdle } from './moddle.ts'
 import { expect, test } from 'vitest'
-import { clean, diagramOf, elementsOf, isLarge, marksOf, type Definitions } from '../src/lib/diagram.ts'
+import { clean, diagramOf, elementsOf, isLarge, marksOf, missingIn, type Definitions } from '../src/lib/diagram.ts'
 
 const parse = async (body: string) => {
   const xml = `<d:definitions xmlns:d="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:di="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:dd="http://www.omg.org/spec/DD/20100524/DI" xmlns:bioc="http://bpmn.io/schema/bpmn/biocolor/1.0" xmlns:color="http://www.omg.org/spec/BPMN/non-normative/color/1.0" xmlns:other="http://bpmn.io/schema/bpmn/biocolor/1.0" id="D" targetNamespace="t">${body}</d:definitions>`
@@ -16,8 +15,9 @@ const waiting = (elementId: string, more: object = {}) => ({ id: elementId, elem
 test('marks: failed before waiting, with a count, and joins only if the instance is stuck', () => {
   const list = [waiting('A'), waiting('A', { waitsFor: 'job', job: { retries: 0 } }), waiting('W', { id: 'w', waitsFor: 'worker' }), waiting('J', { waitsFor: 'paths' })]
   const none = new Map()
-  expect([...marksOf(list, none, false)]).toEqual([['A', { kind: 'failed', count: 2 }], ['W', { kind: 'waiting', count: 1 }], ['J', { kind: 'waiting', count: 1 }]])
+  expect([...marksOf(list, none, false)]).toEqual([['A', { kind: 'failed', count: 2 }], ['W', { kind: 'unknown', count: 1 }], ['J', { kind: 'waiting', count: 1 }]])
   expect(marksOf(list, new Map([['w', { retries: 0 }]]), false).get('W')?.kind).toBe('failed')
+  expect(marksOf(list, new Map([['w', { retries: null }]]), false).get('W')?.kind).toBe('waiting')
   expect(marksOf(list, none, true).get('J')?.kind).toBe('stuck')
   expect(marksOf([waiting('constructor')], none, false).get('constructor')?.count).toBe(1)
 })
@@ -65,6 +65,12 @@ test('long texts are cut before they are drawn', async () => {
   expect(b!.bpmnElement!.text).toMatch(/^y{300}…$/)
 })
 
+test('elements of the process that the diagram does not have are counted', async () => {
+  const definitions = await parse('<d:process id="P"><d:startEvent id="S"/><d:sequenceFlow id="f" sourceRef="S" targetRef="T"/><d:task id="T"/><d:dataObject id="O"/></d:process>')
+  expect(missingIn(definitions, 'P', () => true)).toBe(0)
+  expect(missingIn(definitions, 'P', (id) => id === 'S')).toBe(2)
+})
+
 test('a model without a diagram has a list of its elements, but not of its flows', async () => {
   const definitions = await parse('<d:process id="P"><d:startEvent id="S"/><d:sequenceFlow id="f" sourceRef="S" targetRef="B"/><d:subProcess id="B" name="Sub"><d:userTask id="U"/></d:subProcess></d:process><d:process id="Q"><d:task id="X"/></d:process>')
   expect(elementsOf(definitions, 'P')).toEqual([{ id: 'S', type: 'startEvent' }, { id: 'B', type: 'subProcess', name: 'Sub' }, { id: 'U', type: 'userTask' }])
@@ -73,8 +79,18 @@ test('a model without a diagram has a list of its elements, but not of its flows
 
 test('a large model asks first', () => {
   const shapes = (count: number, prefix = 'bpmndi:') => `<${prefix}BPMNShape id="a"/>`.repeat(count)
-  expect(isLarge(shapes(100))).toBe(false)
-  expect(isLarge(shapes(5_000))).toBe(true)
-  expect(isLarge(shapes(5_000, ''))).toBe(true)
-  expect(isLarge('x'.repeat(6_000_000))).toBe(true)
+  expect(isLarge(shapes(1_000))).toBe(false)
+  expect(isLarge(shapes(1_001))).toBe(true)
+  expect(isLarge(shapes(1_001, ''))).toBe(true)
+  expect(isLarge('x'.repeat(2_000_000))).toBe(false)
+  expect(isLarge('x'.repeat(2_000_001))).toBe(true)
+})
+
+test('asks before it draws a model with very many elements', () => {
+  const elements = (count: number) => '<bpmn:incoming>f</bpmn:incoming>\n'.repeat(count)
+  expect(isLarge(elements(15_000))).toBe(false)
+  expect(isLarge(elements(15_001))).toBe(true)
+  // A usual model, with everything that a modeler writes for 1,000 shapes and flows
+  const usual = '<bpmn:task id="a"><bpmn:incoming>f</bpmn:incoming><bpmn:outgoing>g</bpmn:outgoing></bpmn:task><bpmn:sequenceFlow id="f"/><bpmndi:BPMNShape><dc:Bounds/><bpmndi:BPMNLabel/></bpmndi:BPMNShape><bpmndi:BPMNEdge><di:waypoint/><di:waypoint/><bpmndi:BPMNLabel><dc:Bounds/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>'
+  expect(isLarge(usual.repeat(500))).toBe(false)
 })

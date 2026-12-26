@@ -219,6 +219,7 @@ await document.fonts.load('12px Archivo') // before importXML, so labels wrap co
 - Overlays get an empty DOM node, which React fills. Never give them a string with HTML.
 - What the diagram shows is also in a list, for the keyboard, screen readers and models without a diagram.
 - The wheel scrolls the page, not the diagram. Zoom has buttons.
+- An element whose state is not loaded has a neutral mark, "Unknown". It never looks as if it only waited. If the diagram lacks elements of the process, a sentence says how many.
 
 ### Licenses
 

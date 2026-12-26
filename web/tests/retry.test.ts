@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { putJson } from '../src/lib/api.ts'
-import { isGone, parseAttempts, retryRequest, retryResult } from '../src/lib/retry.ts'
+import { isGone, parseAttempts, retryRequest } from '../src/lib/retry.ts'
 import { ApiError } from '../src/lib/problems.ts'
 
 const answer = (status: number, body: string) => vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status })))
@@ -14,14 +14,6 @@ test('attempts are whole numbers from 1 to 10,000', () => {
 test('a retry sends the attempts, and escapes the ID', () => {
   expect(retryRequest('jobs', 'a/b', 3)).toEqual(['/jobs/a%2Fb/retries', '{"retries":3}'])
   expect(retryRequest('external-tasks', '1', 1)).toEqual(['/external-tasks/1/retries', '{"retries":1}'])
-})
-
-test('the result says when it runs', () => {
-  const now = Date.parse('2026-12-26T12:00:00Z')
-  expect(retryResult('jobs', undefined, now)).toEqual({ now: true })
-  expect(retryResult('external-tasks', null, now)).toEqual({ now: true })
-  expect(retryResult('external-tasks', '2026-12-26T11:59:00Z', now)).toEqual({ now: true })
-  expect(retryResult('external-tasks', '2026-12-26T12:01:00Z', now)).toEqual({ now: false, from: '2026-12-26T12:01:00Z' })
 })
 
 test('somebody else was faster: there is nothing left to try again', () => {

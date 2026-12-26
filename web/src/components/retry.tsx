@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { putJson } from '../lib/api.ts'
 import type { ChangedJob, ChangedTask } from '../lib/api-types.ts'
-import { isGone, maxAttempts, parseAttempts, retryRequest, retryResult, type RetryKind } from '../lib/retry.ts'
+import { isGone, maxAttempts, parseAttempts, retryRequest, type RetryKind } from '../lib/retry.ts'
 import { Button, Dialog, inputClass, Plain, Problem, Time } from './ui.tsx'
 
 export interface RetryTarget {
@@ -21,10 +21,9 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
   const retry = useMutation({
     mutationFn: (attempts: number) => putJson<ChangedJob & ChangedTask>(...retryRequest(kind, id, attempts)),
     onSuccess: ({ lockExpiresAt }) => {
-      const result = retryResult(kind, lockExpiresAt)
       onDone(kind === 'jobs'
         ? <>The server tries <Plain>{element}</Plain> again now. Refresh the page to see whether it has worked.</>
-        : <>A worker can try <Plain>{element}</Plain> again {result.now ? 'now' : <>from <Time value={result.from} />, when its lock or pause ends</>}.</>)
+        : <>A worker can try <Plain>{element}</Plain> again{lockExpiresAt && <>, but not before its lock or pause ends: <Time value={lockExpiresAt} /></>}.</>)
       onClose(true)
     },
     // Also after an error: somebody else may have been faster.
@@ -34,7 +33,6 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
       void client.invalidateQueries({ queryKey: ['external-tasks'] })
     },
   })
-  const pause = retryResult(kind, target.lockExpiresAt)
   const gone = isGone(retry.error)
   const submit = (event: FormEvent) => {
     event.preventDefault()
@@ -52,7 +50,7 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
           <>
             {kind === 'jobs'
               ? <p>The server runs it at once. If it fails again, the pauses of the model lie between the attempts.</p>
-              : <p>The next worker that asks for the topic <Plain mono>{topic ?? '?'}</Plain> gets it{!pause.now && <>, but not before <Time value={pause.from} />, when its lock or pause ends</>}.</p>}
+              : <p>The next worker that asks for the topic <Plain mono>{topic ?? '?'}</Plain> gets it{target.lockExpiresAt && <>, but not before its lock or pause ends: <Time value={target.lockExpiresAt} /></>}.</p>}
             <label className="block space-y-1">
               <span className="block text-label">Attempts</span>
               <input autoFocus inputMode="numeric" autoComplete="off" className={inputClass} value={text} aria-invalid={wrong || undefined} aria-describedby="attempts-hint" onChange={(e) => setText(e.target.value)} />

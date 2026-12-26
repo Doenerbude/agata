@@ -28,20 +28,23 @@ export interface ModelDiagram { id?: string; plane?: Plane }
 export interface Definitions extends Node { rootElements?: Node[]; diagrams?: ModelDiagram[] }
 
 export interface Mark {
-  kind: 'waiting' | 'failed' | 'stuck'
+  /** `unknown`: an external task that is not loaded, so it can have failed. */
+  kind: 'waiting' | 'unknown' | 'failed' | 'stuck'
   /** How many tasks, jobs or paths wait at the element. */
   count: number
 }
+
+const urgency = { waiting: 0, unknown: 1, stuck: 2, failed: 3 }
 
 /** One mark for each element, with its most urgent state. */
 export function marksOf(waiting: Waiting[], tasks: ReadonlyMap<string, Pick<ExternalTaskItem, 'retries'>>, stuck: boolean): Map<string, Mark> {
   const marks = new Map<string, Mark>()
   for (const item of waiting) {
     const { icon } = waitingStatus(item, tasks.get(item.id), stuck)
-    const kind = icon === 'job-failed' ? 'failed' : icon === 'incident' ? 'stuck' : 'waiting'
+    const kind = icon === undefined ? 'unknown' : icon === 'job-failed' ? 'failed' : icon === 'incident' ? 'stuck' : 'waiting'
     const mark = marks.get(item.elementId)
     if (!mark) marks.set(item.elementId, { kind, count: 1 })
-    else marks.set(item.elementId, { kind: mark.kind === 'waiting' ? kind : mark.kind, count: mark.count + 1 })
+    else marks.set(item.elementId, { kind: urgency[kind] > urgency[mark.kind] ? kind : mark.kind, count: mark.count + 1 })
   }
   return marks
 }
@@ -84,27 +87,42 @@ export function clean(definitions: Definitions): boolean {
 
 export interface ModelElement { id: string; type: string; name?: string }
 
-/** The elements of a process, for a model without a diagram. */
-export function elementsOf(definitions: Definitions, processKey: string): ModelElement[] {
-  const result: ModelElement[] = []
+/** Everything in a process that a diagram can show, also in its subprocesses. */
+function nodesOf(definitions: Definitions, processKey: string): Node[] {
+  const result: Node[] = []
   const open = definitions.rootElements?.filter((e) => e.$type === 'bpmn:Process' && e.id === processKey) ?? []
   for (let node = open.pop(); node; node = open.pop()) {
-    if (node.$type !== 'bpmn:Process' && node.$type !== 'bpmn:SequenceFlow' && node.id !== undefined) {
-      const type = node.$type.replace(/^bpmn:/, '')
-      result.push({ id: node.id, type: type.charAt(0).toLowerCase() + type.slice(1), ...(node.name && { name: node.name }) })
-    }
+    // A data object itself has no shape, only its references have one.
+    if (node.$type !== 'bpmn:Process' && node.$type !== 'bpmn:DataObject') result.push(node)
     for (const child of (node.flowElements ?? []).toReversed()) open.push(child)
   }
   return result
 }
 
+/** The elements of a process, for a model without a diagram. */
+export function elementsOf(definitions: Definitions, processKey: string): ModelElement[] {
+  return nodesOf(definitions, processKey).flatMap(({ $type, id, name }) => {
+    if ($type === 'bpmn:SequenceFlow' || id === undefined) return []
+    const type = $type.replace(/^bpmn:/, '')
+    return [{ id, type: type.charAt(0).toLowerCase() + type.slice(1), ...(name && { name }) }]
+  })
+}
+
+/** How many elements and flows of the process are not in its diagram. */
+export const missingIn = (definitions: Definitions, processKey: string, has: (id: string) => boolean): number =>
+  nodesOf(definitions, processKey).filter(({ id }) => id === undefined || !has(id)).length
+
 const largeText = 2_000_000
 const largeCount = 1_000
+const largeTags = 15_000
 
 /** Whether drawing can take so long that somebody has to ask for it. Looks only at the text. */
 export function isLarge(xml: string): boolean {
   if (xml.length > largeText) return true
-  let count = 0
-  for (const _ of xml.matchAll(/<(?:[\w.-]+:)?BPMN(?:Shape|Edge)\b/g)) if (++count > largeCount) return true
-  return false
+  const isMore = (tag: RegExp, limit: number) => {
+    let count = 0
+    while (count <= limit && tag.test(xml)) count++
+    return count > limit
+  }
+  return isMore(/<[^/!?]/g, largeTags) || isMore(/<(?:[\w.-]+:)?BPMN(?:Shape|Edge)\b/g, largeCount)
 }
