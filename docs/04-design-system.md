@@ -166,6 +166,8 @@ Exempt or below 3:1 on purpose:
 | `web/src/components/ui.tsx` | Button, state badge, page title, region, error, dialog and texts from models |
 | `web/src/components/list.tsx` | List with one tab stop, J and K, and "Load more" |
 | `web/src/components/variables.tsx` | Variables as a table and as form fields |
+| `web/src/components/diagram.tsx` | The BPMN diagram with marks, legend and zoom. `web/src/lib/viewer.ts` has bpmn-js in a chunk of its own |
+| `web/src/components/use-retry.tsx` | "Try again" for a job or an external task |
 | `web/src/fonts/` | Archivo and Spline Sans Mono, Latin subset |
 | `web/public/licenses/` | Font licenses, shipped with the built UI |
 
@@ -194,11 +196,13 @@ Exempt or below 3:1 on purpose:
 ### Diagrams
 
 ```ts
+// Only in web/src/lib/viewer.ts. Pages use <Diagram>.
 import NavigatedViewer from 'bpmn-js/lib/NavigatedViewer'
 import OutlineModule from 'bpmn-js/lib/features/outline'
 
 const viewer = new NavigatedViewer({
   container,
+  modules, // without DrilldownModule: it builds HTML and links from the model
   additionalModules: [OutlineModule], // needed for the selection ring
   textRenderer: { defaultStyle: { fontFamily: 'Archivo', fontSize: 12 }, externalStyle: { fontSize: 12 } },
   bpmnRenderer: {
@@ -211,7 +215,11 @@ await document.fonts.load('12px Archivo') // before importXML, so labels wrap co
 ```
 
 - Diagrams follow the theme without a new import, because shapes read CSS variables.
-- Colors stored in a BPMN file (`bioc:` attributes) win over the defaults. Ignore them in Operate.
+- Colors stored in a BPMN file (`bioc:` and `color:` attributes) win over the defaults. Operate removes them before it draws (`clean` in `web/src/lib/diagram.ts`), refuses coordinates that no screen can show, and cuts long names.
+- Overlays get an empty DOM node, which React fills. Never give them a string with HTML.
+- What the diagram shows is also in a list, for the keyboard, screen readers and models without a diagram.
+- The wheel scrolls the page, not the diagram. Zoom has buttons.
+- An element whose state is not loaded has a neutral mark, "Unknown". It never looks as if it only waited. If the diagram lacks elements of the process, a sentence says how many.
 
 ### Licenses
 
