@@ -63,7 +63,7 @@ pub struct Api {
         title = "Agata",
         version = "1",
         description = "The REST API of Agata. New fields, codes, states and types can come at any time: ignore what you do not know. Errors are problem details (RFC 9457) with a stable `code`.",
-        license(name = "Apache-2.0", identifier = "Apache-2.0"),
+        license(name = "AGPL-3.0-only", identifier = "AGPL-3.0-only"),
     ),
     paths(
         info,

@@ -1,6 +1,6 @@
 # ADR-0009: Apache 2.0 license
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR-0071
 - **Date:** 2026-12-21
 - **Source:** User decision D6, 2026-12-21
 

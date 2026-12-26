@@ -207,7 +207,7 @@ await document.fonts.load('12px Archivo') // before importXML, so labels wrap co
 | Archivo, Spline Sans Mono | SIL Open Font License 1.1 |
 | Lucide | ISC |
 | bpmn-js, dmn-js, form-js | bpmn.io license: MIT terms plus the visible logo |
-| State icons, tokens, styles | Made for Agata, Apache-2.0 |
+| State icons, tokens, styles | Made for Agata, AGPL-3.0-only |
 
 Nothing loads from a CDN at runtime.
 
