@@ -1,12 +1,16 @@
 import { QueryClient, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { getJson, getVariables } from './api.ts'
+import { itemsOf, loadMore, pagesOptions, type Page } from './pages.ts'
 import { ApiError, canRetry } from './problems.ts'
 
 export const createQueryClient = () =>
   new QueryClient({
     defaultOptions: {
+      // Without "always", a cancel without a connection would wait and run later by itself.
+      mutations: { networkMode: 'always' },
       queries: {
+        networkMode: 'always',
         staleTime: 5_000,
         retry: (count, error) => count < 2 && canRetry(error),
         retryDelay: (_, error) => Math.min((error instanceof ApiError && error.retryAfter) || 2, 30) * 1000,
@@ -14,42 +18,27 @@ export const createQueryClient = () =>
     },
   })
 
-interface Page<T> {
-  items: T[]
-  next?: string
-}
-
-/** Pages behind a cursor. They load only when somebody asks for them, so rows do not move. */
+/** They load only when somebody asks for them, so rows do not move. */
 function usePages<T>(key: unknown[], load: (after: string | undefined, signal: AbortSignal) => Promise<Page<T>>) {
   const client = useQueryClient()
-  const [restarted, setRestarted] = useState(false)
-  const query = useInfiniteQuery({
-    queryKey: key,
-    queryFn: ({ pageParam, signal }) => load(pageParam, signal),
-    initialPageParam: undefined as string | undefined,
-    // Only a missing `next` is the end: a page can be short, or even empty.
-    getNextPageParam: (page) => page.next,
-    refetchOnWindowFocus: false,
-  })
-  const restart = () => client.resetQueries({ queryKey: key, exact: true })
+  // The list that has started again, so that the notice does not stay with other filters.
+  const [restarted, setRestarted] = useState<string>()
+  const name = JSON.stringify(key)
+  const query = useInfiniteQuery(pagesOptions(key, load))
   return {
-    items: query.data?.pages.flatMap((page) => page.items) ?? [],
+    items: itemsOf(query.data),
     loaded: query.data !== undefined,
     error: query.error,
     busy: query.isFetching,
     more: query.hasNextPage,
-    restarted,
+    restarted: restarted === name,
     refresh: () => {
-      setRestarted(false)
-      void restart()
+      setRestarted(undefined)
+      void client.resetQueries({ queryKey: key, exact: true })
     },
     loadMore: async () => {
-      setRestarted(false)
-      const { error } = await query.fetchNextPage()
-      if (error instanceof ApiError && error.code === 'invalid-cursor') {
-        setRestarted(true)
-        await restart()
-      }
+      setRestarted(undefined)
+      if (await loadMore(client, key, query.fetchNextPage)) setRestarted(name)
     },
   }
 }

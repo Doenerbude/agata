@@ -13,8 +13,7 @@ export function InstancesPage({ search }: { search: InstanceSearch }) {
   return (
     <>
       <PageTitle title="Instances" />
-      {/* The key fills the form again when the back button changes the URL. */}
-      <Filters key={JSON.stringify(search)} search={search} />
+      <Filters search={search} />
       <Section title={filtered ? 'Matching instances' : 'All instances'} actions={<Button onClick={pages.refresh}>Refresh</Button>}>
         <List
           label="Instances"
@@ -38,11 +37,22 @@ export function InstancesPage({ search }: { search: InstanceSearch }) {
 
 const fields = { process: 'Process key', businessKey: 'Business key', definition: 'ID of a version' } as const
 
+const fieldOf = (search: InstanceSearch): keyof typeof fields => (search.definition ? 'definition' : search.businessKey ? 'businessKey' : 'process')
+
 function Filters({ search }: { search: InstanceSearch }) {
   const navigate = useNavigate()
   const [show, setShow] = useState<Show | ''>(search.show ?? '')
-  const [field, setField] = useState<keyof typeof fields>(search.definition ? 'definition' : search.businessKey ? 'businessKey' : 'process')
+  const [field, setField] = useState(fieldOf(search))
   const [value, setValue] = useState(search[field] ?? '')
+  // The back button changes the URL, and then the form follows. A new form would lose the focus.
+  const url = JSON.stringify(search)
+  const [shown, setShown] = useState(url)
+  if (url !== shown) {
+    setShown(url)
+    setShow(search.show ?? '')
+    setField(fieldOf(search))
+    setValue(search[fieldOf(search)] ?? '')
+  }
   const alone = standsAlone(show || undefined)
   const noId = field === 'definition' && value !== '' && instanceSearch({ definition: value.trim() }).definition === undefined && !alone
   const submit = (event: FormEvent) => {

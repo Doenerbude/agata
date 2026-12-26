@@ -68,12 +68,13 @@ const processRoute = createRoute({
     return <ProcessPage key={id} id={id} />
   },
 })
+// `useSearch` also has the parameters that `validateSearch` left out, so the pages check them again.
 const instancesRoute = createRoute({
   getParentRoute: () => operateRoute,
   path: '/instances',
   validateSearch: instanceSearch,
   component: function Instances() {
-    return <InstancesPage search={instancesRoute.useSearch()} />
+    return <InstancesPage search={instanceSearch(instancesRoute.useSearch())} />
   },
 })
 const instanceRoute = createRoute({
@@ -89,7 +90,7 @@ const tasksIndex = createRoute({
   path: '/',
   validateSearch: taskSearch,
   component: function Tasks() {
-    return <TasksPage search={tasksIndex.useSearch()} />
+    return <TasksPage search={taskSearch(tasksIndex.useSearch())} />
   },
 })
 const taskRoute = createRoute({

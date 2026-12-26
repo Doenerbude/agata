@@ -13,7 +13,7 @@ export function TasksPage({ search }: { search: TaskSearch }) {
   return (
     <>
       <PageTitle title="Tasks" />
-      <Filters key={JSON.stringify(search)} search={search} />
+      <Filters search={search} />
       <Section title={filtered ? 'Matching tasks' : 'Open tasks'} actions={<Button onClick={pages.refresh}>Refresh</Button>}>
         <List
           label="Tasks"
@@ -36,10 +36,20 @@ export function TasksPage({ search }: { search: TaskSearch }) {
   )
 }
 
+const whoOf = (search: TaskSearch) => (search.assignee ? 'assignee' : search.unassigned ? 'unassigned' : '')
+
 function Filters({ search }: { search: TaskSearch }) {
   const navigate = useNavigate()
-  const [who, setWho] = useState(search.assignee ? 'assignee' : search.unassigned ? 'unassigned' : '')
+  const [who, setWho] = useState(whoOf(search))
   const [assignee, setAssignee] = useState(search.assignee ?? '')
+  // The back button changes the URL, and then the form follows. A new form would lose the focus.
+  const url = JSON.stringify(search)
+  const [shown, setShown] = useState(url)
+  if (url !== shown) {
+    setShown(url)
+    setWho(whoOf(search))
+    setAssignee(search.assignee ?? '')
+  }
   const submit = (event: FormEvent) => {
     event.preventDefault()
     void navigate({ to: '/tasks', search: taskSearch(who === 'assignee' ? { assignee } : who === 'unassigned' ? { unassigned: 'true' } : {}) })

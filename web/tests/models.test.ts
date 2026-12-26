@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { byFile, decodeModel, placeOf } from '../src/lib/models.ts'
+import { allReported, byFile, decodeModel, placeOf } from '../src/lib/models.ts'
 
 const bytes = (...b: number[]) => new Uint8Array(b)
 
@@ -20,4 +20,10 @@ test('the place of a diagnostic', () => {
   expect(placeOf({ line: 3, column: 7 })).toBe('Line 3, column 7')
   expect(placeOf({ line: 3, column: null })).toBe('Line 3')
   expect(placeOf({})).toBeUndefined()
+})
+
+test('after the limit of diagnostics, a file without any is not called correct', () => {
+  const d = (code: string) => ({ file: 'a.bpmn', severity: 'error', code, message: 'm' })
+  expect(allReported([d('xml-malformed')])).toBe(true)
+  expect(allReported([d('xml-malformed'), d('too-many-diagnostics')])).toBe(false)
 })

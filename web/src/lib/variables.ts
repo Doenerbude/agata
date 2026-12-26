@@ -36,6 +36,7 @@ export function readVariables(answer: ExactJson): VariablePage {
 export const kinds = {
   string: 'Text',
   number: 'Number',
+  decimal: 'Exact decimal',
   bool: 'Yes or no',
   date: 'Date',
   datetime: 'Date and time',
@@ -55,7 +56,7 @@ export interface Draft {
 
 /** A form row for a variable that exists, or nothing if sending it back would change its type. */
 export function draftOf(variable: VariableView, id: number): Draft | undefined {
-  const kind = variable.type === 'decimal' ? 'number' : variable.type
+  const kind = variable.type
   if (variable.text === undefined || variable.converted || !Object.hasOwn(kinds, kind)) return undefined
   return { id, name: variable.name, kind: kind as Kind, text: kind === 'null' ? '' : variable.text }
 }
@@ -77,9 +78,10 @@ function encodeValue({ kind, text }: Draft): { json: string } | { error: string 
     case 'string': return typed(JSON.stringify(text))
     case 'bool': return typed(trimmed === 'true' ? 'true' : 'false')
     case 'null': return typed('null')
-    case 'number': {
-      // Without a type, the server keeps every digit.
-      if (isJsonNumber(trimmed)) return { json: `{"value":${trimmed}}` }
+    case 'number':
+    case 'decimal': {
+      // A number without a type keeps its value, and only a decimal also the zeros at its end.
+      if (isJsonNumber(trimmed)) return kind === 'decimal' ? typed(JSON.stringify(trimmed)) : { json: `{"value":${trimmed}}` }
       if (trimmed === '') return { error: 'Enter a number, such as 249.90.' }
       const comma = trimmed.replace(',', '.')
       return { error: isJsonNumber(comma)
@@ -92,8 +94,9 @@ function encodeValue({ kind, text }: Draft): { json: string } | { error: string 
       return /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(trimmed) ? typed(JSON.stringify(trimmed)) : { error: 'Write date and time as 2026-12-24T18:00:00+01:00.' }
     case 'json':
       try {
-        JSON.parse(text)
-        return typed(trimmed)
+        const value: unknown = JSON.parse(text)
+        if (typeof value === 'object' && value !== null) return typed(trimmed)
+        return { error: 'JSON is only for lists and objects. Choose another type for a single value.' }
       } catch {
         return { error: 'This is not valid JSON. Check quotes, commas and brackets, such as {"city": "Berlin"}.' }
       }

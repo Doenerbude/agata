@@ -40,7 +40,7 @@ export function VariableTable({ pages, onEdit }: { pages: Pages<VariableView>; o
           <caption className="sr-only">Variables</caption>
           <thead className="bg-sunk text-label text-ink-muted">
             <tr>
-              <th scope="col" className="w-1/4 px-4 py-1.5">Name</th>
+              <th scope="col" className="w-2/5 px-4 sm:w-1/4 py-1.5">Name</th>
               <th scope="col" className="hidden w-24 px-4 py-1.5 sm:table-cell">Type</th>
               <th scope="col" className="px-4 py-1.5">Value</th>
               {onEdit && <th scope="col" className="w-24 px-4 py-1.5"><span className="sr-only">Actions</span></th>}
@@ -115,7 +115,7 @@ export function VariableEditor({ drafts, onChange, errors, empty }: EditorProps)
   )
 }
 
-const examples = new Map<Kind, string>([['number', '249.90'], ['date', '2026-12-24'], ['datetime', '2026-12-24T18:00:00+01:00']])
+const examples = new Map<Kind, string>([['number', '249.90'], ['decimal', '249.90'], ['date', '2026-12-24'], ['datetime', '2026-12-24T18:00:00+01:00']])
 
 interface RowProps {
   number: number
@@ -161,7 +161,7 @@ function Row({ number, draft, error, focus, onChange, onRemove }: RowProps) {
           onChange={(e) => onChange({ ...draft, text: e.target.value })} />
       )}
       {!long && draft.kind !== 'bool' && draft.kind !== 'null' && (
-        <input {...value} inputMode={draft.kind === 'number' ? 'decimal' : undefined}
+        <input {...value} inputMode={draft.kind === 'number' || draft.kind === 'decimal' ? 'decimal' : undefined}
           placeholder={examples.get(draft.kind)}
           onChange={(e) => onChange({ ...draft, text: e.target.value })} />
       )}
