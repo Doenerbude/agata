@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::{Document, Node};
 
+use super::content::{Open, check_names, is_bpmn, namespace, reject_child};
 use super::flows::compile_flows;
-use super::nodes::compile_nodes;
+use super::nodes::{FLOW_ELEMENTS, compile_nodes};
+use super::tasks::process_priority;
 use super::validate::validate;
-use super::{Compiled, Sink, check_identifier, to_u32};
-use crate::diagnostics::{Code, is_unsafe_char, quote};
+use super::{Compiled, Sink, check_identifier, to_u32, unread};
+use crate::diagnostics::{Code, Severity, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Expression, Owner};
 use crate::ext::{audit_attributes, parse_bool, vendor_attr, vendor_attribute};
 use crate::model::CompiledProcess;
@@ -18,11 +20,14 @@ use crate::options::{JavaDelegatePolicy, Limits, ParseOptions};
 
 const BPMNDI: &str = "http://www.omg.org/spec/BPMN/20100524/DI";
 
-fn is_bpmn(node: Node, local: &str) -> bool {
-    node.is_element()
-        && node.tag_name().namespace() == Some(ns::BPMN)
-        && node.tag_name().name() == local
-}
+const PROCESS_ATTRS: &[&str] = &[
+    "id",
+    "name",
+    "processType",
+    "isClosed",
+    "isExecutable",
+    "definitionalCollaborationRef",
+];
 
 /// `n` or `P<n>D` as days.
 fn parse_ttl_days(value: &str) -> Option<u32> {
@@ -52,7 +57,7 @@ pub(super) fn compile_document(
         );
         return Vec::new();
     }
-    check_unique_ids(doc, sink);
+    let misplaced = check_ids_and_places(doc, sink);
 
     let mut ctx = Context {
         limits,
@@ -89,6 +94,16 @@ pub(super) fn compile_document(
             },
         }
     }
+    for (node, id) in misplaced {
+        // Not again if it was reported, or if it is in an element that was.
+        let reported = node
+            .ancestors()
+            .any(|n| sink.is_unsupported(n.range().start));
+        if !reported {
+            reject_child(sink, id, node);
+        }
+    }
+    unread::report(doc, sink);
     if executable == 0 {
         sink.warning(
             Code::NoExecutableProcess,
@@ -102,14 +117,33 @@ pub(super) fn compile_document(
 
 /// IDs are unique across the whole document, including skipped processes and
 /// the diagram interchange.
-fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
+///
+/// Returns the flow nodes, flows and conditions that do not stand where BPMN
+/// has them, each with the nearest ID. Skipped processes and `extensionElements` are not searched.
+fn check_ids_and_places<'a, 'i>(
+    doc: &'a Document<'i>,
+    sink: &mut Sink,
+) -> Vec<(Node<'a, 'i>, Option<&'a str>)> {
     let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut misplaced = Vec::new();
+    let mut skip_to = 0;
+    let mut open = Open::new();
     for node in doc.descendants().filter(|n| n.is_element()) {
+        let own = node.attribute("id");
+        let id = own.or(open.parent(node).flatten());
+        open.enter(node, id);
+        if node.range().start >= skip_to {
+            if is_bpmn(node, "extensionElements") || is_skipped_process(node) {
+                skip_to = node.range().end;
+            } else if is_misplaced(node) {
+                misplaced.push((node, id));
+            }
+        }
         let namespace = node.tag_name().namespace();
         if namespace != Some(ns::BPMN) && namespace != Some(BPMNDI) {
             continue;
         }
-        let Some(id) = node.attribute("id") else {
+        let Some(id) = own else {
             continue;
         };
         let at = node.range().start;
@@ -125,6 +159,37 @@ fn check_unique_ids(doc: &Document<'_>, sink: &mut Sink) {
             first.insert(id, at);
         }
     }
+    misplaced
+}
+
+pub(super) fn is_skipped_process(node: Node<'_, '_>) -> bool {
+    is_bpmn(node, "process")
+        && node
+            .attribute("isExecutable")
+            .and_then(|v| parse_bool(v, false))
+            != Some(true)
+}
+
+/// Whether `node` is a flow node, flow or condition with a parent that cannot
+/// have one.
+fn is_misplaced(node: Node<'_, '_>) -> bool {
+    const CONTAINERS: &[&str] = &[
+        "process",
+        "subProcess",
+        "transaction",
+        "adHocSubProcess",
+        "choreography",
+        "subChoreography",
+    ];
+    let parents = match node.tag_name().name() {
+        "conditionExpression" => &["sequenceFlow"],
+        name if FLOW_ELEMENTS.contains(&name) => CONTAINERS,
+        _ => return false,
+    };
+    namespace(node).is_none_or(|uri| uri == ns::BPMN)
+        && node
+            .parent_element()
+            .is_none_or(|p| !parents.contains(&p.tag_name().name()))
 }
 
 pub(super) struct Context<'l> {
@@ -160,11 +225,16 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
     let id = required_id(node, ctx, sink);
     let eid = node.attribute("id");
 
+    check_names(sink, eid, node, PROCESS_ATTRS, Severity::Warning);
     audit_attributes(
         node,
-        &["versionTag", "historyTimeToLive", "isStartableInTasklist"],
         &[
+            "versionTag",
+            "historyTimeToLive",
+            "isStartableInTasklist",
             "taskPriority",
+        ],
+        &[
             "jobPriority",
             "candidateStarterUsers",
             "candidateStarterGroups",
@@ -210,6 +280,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         version_tag,
         history_ttl_days,
         startable_in_tasklist,
+        task_priority: None,
         elements: Vec::new(),
         flows: Vec::new(),
         expressions: Vec::new(),
@@ -219,6 +290,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         line: 0,
     };
 
+    process.task_priority = process_priority(node, ctx, sink, &mut process);
     let graph = compile_nodes(node, ctx, sink, &mut process);
     compile_flows(&graph, ctx, sink, &mut process);
     validate(at, &graph, sink, &process);
@@ -356,6 +428,7 @@ pub(super) fn add_expression(
         owner: new.owner,
         offset: to_u32(new.offset),
         line: 0,
+        column: 0,
     });
     Some(id)
 }

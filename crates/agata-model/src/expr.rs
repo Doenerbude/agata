@@ -12,6 +12,7 @@ use crate::model::{ElementIdx, FlowIdx};
 pub struct ExprId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Dialect {
     Literal,
     Feel,
@@ -20,13 +21,15 @@ pub enum Dialect {
 
 /// What an expression belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Owner {
     Process,
     Element(ElementIdx),
     Flow(FlowIdx),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Stored together with its translation, by `agata_engine::core::Definition`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Expression {
     pub dialect: Dialect,
     /// The source without a leading `=`.
@@ -36,6 +39,12 @@ pub struct Expression {
     /// values with XML escapes).
     pub offset: u32,
     pub line: u32,
+    /// 1-based column of `offset` in UTF-16 code units (approximate like
+    /// `offset`). Positions inside `source` are also approximate for line
+    /// breaks and `&#10;` in attributes: a parser turns the former into
+    /// spaces and the latter into a line break the document does not have. With CRLF line breaks, list items on later lines
+    /// of a `potentialOwner` are one byte short per preceding line.
+    pub column: u32,
 }
 
 /// A classified value: `source` starts `skip` bytes into the input text.
@@ -88,6 +97,17 @@ pub(crate) fn classify_value<'a>(
     }))
 }
 
+/// The dialect that a `language` attribute names: FEEL, JUEL or none.
+pub(crate) fn language_dialect(language: &str) -> Option<Dialect> {
+    match language.to_ascii_lowercase().as_str() {
+        "feel"
+        | "https://www.omg.org/spec/feel/20140401"
+        | "http://www.omg.org/spec/feel/20140401" => Some(Dialect::Feel),
+        "juel" => Some(Dialect::Juel),
+        _ => None,
+    }
+}
+
 /// Classifies a `conditionExpression` body: (dialect, source, skip).
 pub(crate) fn classify_condition<'a>(
     text: &'a str,
@@ -108,12 +128,10 @@ pub(crate) fn classify_condition<'a>(
         None => Ok((Dialect::Feel, trimmed, lead)),
     };
     if let Some(language) = language {
-        return match language.to_ascii_lowercase().as_str() {
-            "feel"
-            | "https://www.omg.org/spec/feel/20140401"
-            | "http://www.omg.org/spec/feel/20140401" => feel(trimmed, lead),
-            "juel" => Ok((Dialect::Juel, trimmed, lead)),
-            _ => Err(Code::UnsupportedExpressionLanguage),
+        return match language_dialect(language) {
+            Some(Dialect::Feel) => feel(trimmed, lead),
+            Some(_) => Ok((Dialect::Juel, trimmed, lead)),
+            None => Err(Code::UnsupportedExpressionLanguage),
         };
     }
     let wrapped =
@@ -125,38 +143,100 @@ pub(crate) fn classify_condition<'a>(
     }
 }
 
-/// Splits a candidate list on commas outside `${…}`/`#{…}`: trimmed non-empty
-/// items with their byte offsets.
-pub(crate) fn split_list(text: &str, max_items: usize) -> Result<Vec<(&str, usize)>, Code> {
-    let mut items = Vec::new();
-    let mut depth = 0_usize;
-    let mut start = 0;
+/// Splits a candidate list on commas: trimmed non-empty items with their byte
+/// offsets. An item starting with `=` is split only outside FEEL brackets,
+/// quotes and comments, any other item outside `${…}`/`#{…}` (ADR-0023).
+/// Lazy, so the caller's limit also bounds the work (ADR-0049).
+pub(crate) fn split_list(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    split(text, &[])
+}
+
+/// [`split_list`] for `potentialOwner`, where the FEEL `=` may also follow
+/// `user(` or `group(`. The wrapper's bracket then counts as open.
+pub(crate) fn split_owner_list(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    split(text, &["user(", "group("])
+}
+
+fn split<'t>(
+    text: &'t str,
+    wrappers: &'static [&'static str],
+) -> impl Iterator<Item = (&'t str, usize)> {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        loop {
+            let start: usize = next?;
+            let rest = &text[start..];
+            let head = rest.trim_start();
+            let value = wrappers
+                .iter()
+                .find_map(|w| head.strip_prefix(w))
+                .map_or(head, str::trim_start);
+            let len = if value.starts_with('=') {
+                feel_item_len(rest)
+            } else {
+                item_len(rest)
+            };
+            let raw = &rest[..len];
+            next = (len < rest.len()).then(|| start + len + 1);
+            let item = raw.trim();
+            if !item.is_empty() {
+                return Some((item, start + (raw.len() - raw.trim_start().len())));
+            }
+        }
+    })
+}
+
+/// Bytes before the first comma outside `${…}`/`#{…}`.
+fn item_len(text: &str) -> usize {
     let bytes = text.as_bytes();
-    let mut push = |from: usize, to: usize| -> Result<(), Code> {
-        let raw = &text[from..to];
-        let item = raw.trim();
-        if item.is_empty() {
-            return Ok(());
-        }
-        if items.len() >= max_items {
-            return Err(Code::ValueTooLong);
-        }
-        items.push((item, from + (raw.len() - raw.trim_start().len())));
-        Ok(())
-    };
+    let mut depth = 0_usize;
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'{' if depth > 0 || (i > 0 && matches!(bytes[i - 1], b'$' | b'#')) => depth += 1,
             b'}' if depth > 0 => depth -= 1,
-            b',' if depth == 0 => {
-                push(start, i)?;
-                start = i + 1;
-            }
+            b',' if depth == 0 => return i,
             _ => {}
         }
     }
-    push(start, text.len())?;
-    Ok(items)
+    text.len()
+}
+
+/// Bytes before the first comma that separates FEEL expressions. This only
+/// finds the end of the item; the FEEL compiler reports syntax errors.
+fn feel_item_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0_usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let next = bytes.get(i + 1).copied();
+        match bytes[i] {
+            quote @ (b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if quote == b'"' && bytes[i] == b'\\' {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            b'/' if next == Some(b'/') => {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'/' if next == Some(b'*') => match text[i + 2..].find("*/") {
+                Some(end) => i += end + 3,
+                None => break,
+            },
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
 }
 
 #[cfg(test)]
@@ -294,18 +374,127 @@ mod tests {
 
     /// ADR-0023 lists.
     #[test]
-    fn split_list_respects_braces_and_caps_items() {
-        let items = split_list("a, ${f(x, y)} ,#{g(1,2)},, b ", 10).unwrap();
+    fn split_list_respects_braces() {
+        let items: Vec<_> = split_list("a, ${f(x, y)} ,#{g(1,2)},, b ").collect();
         assert_eq!(
             items,
             [("a", 0), ("${f(x, y)}", 3), ("#{g(1,2)}", 15), ("b", 27)]
         );
         // Nested braces inside an expression.
-        let items = split_list("${ {a:1}.a }, c", 10).unwrap();
+        let items: Vec<_> = split_list("${ {a:1}.a }, c").collect();
         assert_eq!(items, [("${ {a:1}.a }", 0), ("c", 14)]);
-        assert_eq!(split_list("", 10).unwrap(), []);
-        assert_eq!(split_list("a,b,c", 3).unwrap().len(), 3);
-        assert_eq!(split_list("a,b,c,d", 3), Err(Code::ValueTooLong));
+        assert_eq!(split_list("").next(), None);
+    }
+
+    fn split(text: &str) -> Vec<&str> {
+        let items: Vec<_> = split_list(text).collect();
+        for &(item, at) in &items {
+            assert_eq!(&text[at..at + item.len()], item);
+        }
+        items.into_iter().map(|(item, _)| item).collect()
+    }
+
+    /// ADR-0023 lists: commas inside FEEL do not split.
+    #[test]
+    fn split_list_keeps_commas_inside_a_feel_item() {
+        for text in [
+            r#"=["a","b"]"#,
+            r#"=if x then "a" else f(b, c)"#,
+            "={a: 1, b: [2, 3]}.b",
+            r#"="a,b""#,
+            r#"="a\",b""#,
+            r#"="[(" + string join(x, ",")"#,
+            "=`a,b`",
+            "=a /* b, c */",
+            "=a // b, c",
+            r#"= ["ü,", "}"]"#,
+        ] {
+            assert_eq!(split(text), [text], "{text}");
+        }
+        assert_eq!(
+            split(r#" =f(a, b) , c,=[1, 2]"#),
+            ["=f(a, b)", "c", "=[1, 2]"]
+        );
+        assert_eq!(split("=a // b, c\n+ d, e"), ["=a // b, c\n+ d", "e"]);
+    }
+
+    /// Only items starting with `=` are read as FEEL.
+    #[test]
+    fn split_list_splits_other_items_as_before() {
+        assert_eq!(split("=a,=b"), ["=a", "=b"]);
+        assert_eq!(split("a,b"), ["a", "b"]);
+        assert_eq!(split("${f(a, b)},c"), ["${f(a, b)}", "c"]);
+        assert_eq!(split("user(x), group(y)"), ["user(x)", "group(y)"]);
+        assert_eq!(split("f(a, b)"), ["f(a", "b)"]);
+        assert_eq!(split(r#""a,b""#), [r#""a"#, r#"b""#]);
+        assert_eq!(split("a=[1,2]"), ["a=[1", "2]"]);
+    }
+
+    /// Ranges whose brackets pair up need no special rule.
+    #[test]
+    fn split_list_reads_feel_ranges() {
+        let mut items: Vec<String> = ["[1..5]", "(1..5)", "[1..5)", "(1..5]"]
+            .iter()
+            .flat_map(|r| [format!("=x in {r}"), format!("=f([{r}, 2], 3)")])
+            .collect();
+        items.extend(
+            [
+                "={r: (1..2], s: 3}",
+                "={a..b: [1, 2]}",
+                "=[for i in 1..3 return [i, 2]]",
+                "=[[], 1]",
+            ]
+            .map(str::to_owned),
+        );
+        for item in items {
+            assert_eq!(split(&format!("{item}, x")), [item.as_str(), "x"]);
+        }
+    }
+
+    /// Reversed brackets are not read as ranges: a wrong cut leaves a FEEL
+    /// item that the compiler rejects.
+    #[test]
+    fn split_list_never_hides_a_cut_at_reversed_brackets() {
+        let unbalanced = |item: &str| {
+            let count = |set: [char; 3]| item.matches(set).count();
+            count(['(', '[', '{']) != count([')', ']', '}'])
+        };
+        for item in [
+            "=x in ]1..5[",
+            "=x in [1..5[",
+            "=f(]1..5], b)",
+            "=f(]1..5[, b)",
+            "={r: ]1..2], s: 3}",
+        ] {
+            let text = format!("{item}, x");
+            let items = split(&text);
+            assert!(
+                items == [item, "x"]
+                    || items == [text.as_str()]
+                    || items.iter().any(|i| i.starts_with('=') && unbalanced(i)),
+                "{items:?}"
+            );
+        }
+    }
+
+    /// NFR-15: unbalanced input gives one item, or items that FEEL rejects.
+    #[test]
+    fn split_list_survives_unbalanced_feel() {
+        for text in [
+            "=[a, b",
+            "=f(a, b",
+            "={a: 1, b",
+            r#"="a, b"#,
+            r#"="a, b\"#,
+            "=`a, b",
+            "=a /* b, c",
+        ] {
+            assert_eq!(split(text), [text], "{text}");
+        }
+        assert_eq!(split("=a), b"), ["=a)", "b"]);
+        let deep = format!("={}", "[,".repeat(100_000));
+        assert_eq!(split_list(&deep).count(), 1);
+        assert_eq!(split_list(&"=a,".repeat(100_000)).count(), 100_000);
     }
 
     /// ADR-0023: the second line of defense behind the pre-scan.

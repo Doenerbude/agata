@@ -5,26 +5,32 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
-rust-version = "1.85"
+license = "AGPL-3.0-only"
+rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
 agata-store-pg = { path = "crates/agata-store-pg" }
 agata-engine = { path = "crates/agata-engine" }
+agata-model = { path = "crates/agata-model" }
+agata-feel = { path = "crates/agata-feel" }
 
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "json", "migrate", "macros"] }
+jiff-sqlx = { version = "1", default-features = false, features = ["postgres"] }
 axum = "0.8"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
+utoipa = { version = "6", features = ["uuid"] }
 clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["toml", "env"] }
 

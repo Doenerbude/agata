@@ -1,4 +1,4 @@
-// Hand-written until the OpenAPI spec exists (M4); then generated with openapi-typescript.
+// Hand-written until the UI uses more of docs/openapi.json; then generated from it.
 export interface ServerInfo {
   name: string
   version: string

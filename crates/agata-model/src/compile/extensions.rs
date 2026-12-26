@@ -1,16 +1,20 @@
 //! Extensions shared by all flow nodes: async flags, retries, properties and
 //! I/O mappings (plan section 2.8 rule 14, ADR-0023, ADR-0024).
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use roxmltree::{Children, Node};
 
-use super::Sink;
+use super::content::{expression_text, is_foreign, reject_child};
 use super::process::Context;
 use super::tasks::{Content, Tc};
+use super::{Sink, text_of};
 use crate::diagnostics::{Code, quote};
-use crate::expr::ExprId;
+use crate::expr::{Dialect, ExprId, Owner, classify_value};
 use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
 use crate::model::{
-    Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MappingValue,
+    Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MapKey, MappingValue,
 };
 
 /// Vendor attributes read by [`compile`]; `async` is the legacy alias of
@@ -45,7 +49,7 @@ pub(super) fn compile(
     }
     let mut tc = Tc {
         node,
-        idx,
+        owner: Owner::Element(idx),
         ctx,
         sink,
         process,
@@ -58,23 +62,40 @@ pub(super) fn compile(
         properties: Vec::new(),
     };
     let (inputs, outputs) = io_allowed(behavior);
+    let mut retry_seen = false;
     let containers: Vec<_> = node
         .children()
         .filter(|n| n.is_element() && n.tag_name().namespace() == Some(crate::ns::BPMN))
         .filter(|n| n.tag_name().name() == "extensionElements")
         .collect();
+    containers.iter().for_each(|c| tc.sink.set_read(*c));
     for child in containers
         .iter()
         .flat_map(|c| c.children().filter(|n| n.is_element()))
     {
+        let id = tc.node.attribute("id");
         if vendor_of(child).is_none() {
+            if !is_foreign(child, &[]) {
+                reject_child(tc.sink, id, child);
+            }
             continue;
         }
         match child.tag_name().name() {
             "inputOutput" => tc.input_output(child, inputs, outputs, &mut out.io),
             "properties" => tc.properties(child, &mut out.properties),
             "failedJobRetryTimeCycle" => {
-                let (text, base) = text_of(child);
+                // Camunda 7 refuses the model too (`Element.elementNS`).
+                if retry_seen {
+                    tc.error_at(
+                        Code::ConflictingExtension,
+                        "<failedJobRetryTimeCycle> is set more than once".into(),
+                        child.range().start,
+                    );
+                    continue;
+                }
+                retry_seen = true;
+                let (text, base) = expression_text(tc.sink, id, child);
+                let base = base.unwrap_or_else(|| child.range().start);
                 let vendor = vendor_of(child);
                 out.retry_time_cycle = tc.classify(
                     Content::FreeText,
@@ -84,39 +105,70 @@ pub(super) fn compile(
                     vendor,
                 );
             }
-            "connector" | "script" => {
-                let name = child.tag_name().name();
-                let at = child.range().start;
-                tc.error_at(
-                    Code::UnsupportedElement,
-                    format!("<{}> is not supported", quote(name)),
-                    at,
-                );
-            }
-            "formData"
-            | "taskListener"
-            | "executionListener"
-            | "field"
-            | "errorEventDefinition" => {
-                let name = child.tag_name().name();
-                let at = child.range().start;
-                tc.warning(
-                    Code::IgnoredExtension,
-                    format!("<{}> is not executed and is ignored", quote(name)),
-                    at,
-                );
-            }
-            name => {
-                let at = child.range().start;
-                tc.warning(
-                    Code::UnknownExtension,
-                    format!("<{}> is unknown and is ignored", quote(name)),
-                    at,
-                );
-            }
+            _ => report_extension(tc.sink, id, child),
         }
     }
     out
+}
+
+/// Reports what is in the `extensionElements` of a sequence flow or its
+/// condition. The engine reads nothing there; `properties` are data for other
+/// tools.
+pub(super) fn report_unread(sink: &mut Sink, id: Option<&str>, container: Node<'_, '_>) {
+    sink.set_read(container);
+    for child in container.children().filter(|n| n.is_element()) {
+        if vendor_of(child).is_none() {
+            if !is_foreign(child, &[]) {
+                reject_child(sink, id, child);
+            }
+        } else if child.tag_name().name() != "properties" {
+            report_extension(sink, id, child);
+        }
+    }
+}
+
+/// Whether Agata or Camunda 7 knows a vendor element with this name.
+pub(super) fn is_known_extension(name: &str) -> bool {
+    matches!(
+        name,
+        "inputOutput"
+            | "failedJobRetryTimeCycle"
+            | "connector"
+            | "script"
+            | "formData"
+            | "taskListener"
+            | "executionListener"
+            | "field"
+            | "errorEventDefinition"
+    )
+}
+
+/// Reports a vendor extension that is not read (ADR-0024 point 4).
+fn report_extension(sink: &mut Sink, id: Option<&str>, node: Node<'_, '_>) {
+    let name = quote(node.tag_name().name());
+    let at = node.range().start;
+    match node.tag_name().name() {
+        "connector" | "script" => sink.error(
+            Code::UnsupportedElement,
+            format!("<{name}> is not supported"),
+            id,
+            at,
+        ),
+        "formData" | "taskListener" | "executionListener" | "field" | "errorEventDefinition" => {
+            sink.warning(
+                Code::IgnoredExtension,
+                format!("<{name}> is not executed and is ignored"),
+                id,
+                at,
+            );
+        }
+        _ => sink.warning(
+            Code::UnknownExtension,
+            format!("<{name}> is unknown and is ignored"),
+            id,
+            at,
+        ),
+    }
 }
 
 /// Which I/O parameters an element allows: (input, output).
@@ -132,25 +184,16 @@ fn vendor_of(node: Node<'_, '_>) -> Option<VendorNs> {
     node.tag_name().namespace().and_then(VendorNs::from_uri)
 }
 
-/// The text of `node` (merged) and the offset where it starts.
-fn text_of(node: Node<'_, '_>) -> (String, usize) {
-    let mut text = String::new();
-    let mut start = None;
-    for t in node.children().filter(|n| n.is_text()) {
-        start.get_or_insert(t.range().start);
-        text.push_str(t.text().unwrap_or_default());
-    }
-    (text, start.unwrap_or_else(|| node.range().start))
-}
-
 /// An open `list` or `map` while its items are read.
 struct Frame<'a, 'i> {
     children: Children<'a, 'i>,
     list: bool,
     items: Vec<MappingValue>,
-    entries: Vec<(String, MappingValue)>,
-    /// The key of the entry being read.
-    key: Option<String>,
+    entries: Vec<(MapKey, MappingValue)>,
+    /// The key of the entry being read, with its text in the document.
+    key: Option<(&'a str, MapKey)>,
+    /// Where `entries` has the key with a text.
+    positions: HashMap<&'a str, usize>,
     /// Offset of the container, for diagnostics.
     at: usize,
 }
@@ -163,6 +206,7 @@ impl<'a, 'i> Frame<'a, 'i> {
             items: Vec::new(),
             entries: Vec::new(),
             key: None,
+            positions: HashMap::new(),
             at: container.range().start,
         }
     }
@@ -171,8 +215,18 @@ impl<'a, 'i> Frame<'a, 'i> {
         if self.list {
             self.items.push(value);
         } else {
-            self.entries
-                .push((self.key.take().unwrap_or_default(), value));
+            let Some((text, key)) = self.key.take() else {
+                return;
+            };
+            match self.positions.entry(text) {
+                // The last entry wins. The expressions of the earlier one stay
+                // in the table, so their problems are reported.
+                Entry::Occupied(at) => self.entries[*at.get()] = (key, value),
+                Entry::Vacant(at) => {
+                    at.insert(self.entries.len());
+                    self.entries.push((key, value));
+                }
+            }
         }
     }
 
@@ -185,8 +239,7 @@ impl<'a, 'i> Frame<'a, 'i> {
     }
 
     fn next_child(&mut self) -> Option<Node<'a, 'i>> {
-        self.children
-            .find(|n| n.is_element() && vendor_of(*n).is_some())
+        self.children.find(|n| n.is_element())
     }
 }
 
@@ -219,12 +272,29 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         }
     }
 
+    /// Warns about an unknown element in an extension, unless another tool
+    /// wrote it.
+    fn skipped(&mut self, node: Node<'a, 'i>) {
+        if is_foreign(node, &[]) {
+            return;
+        }
+        let name = quote(node.tag_name().name());
+        let message = if vendor_of(node).is_some() {
+            format!("<{name}> is unknown and is ignored")
+        } else {
+            format!("<{name}> lacks the vendor namespace, such as camunda:, and is ignored")
+        };
+        self.warning(Code::UnknownExtension, message, node.range().start);
+    }
+
     /// `camunda:properties`: the properties in document order.
     fn properties(&mut self, node: Node<'a, 'i>, out: &mut Vec<(String, String)>) {
-        for property in node.children().filter(|n| {
-            n.is_element() && n.tag_name().name() == "property" && vendor_of(*n).is_some()
-        }) {
+        for property in node.children().filter(|n| n.is_element()) {
             let at = property.range().start;
+            if vendor_of(property).is_none() || property.tag_name().name() != "property" {
+                self.skipped(property);
+                continue;
+            }
             let name = property
                 .attribute("name")
                 .map(str::trim)
@@ -258,20 +328,15 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         out: &mut IoMapping,
     ) {
         let mut reported = (false, false);
-        for param in node
-            .children()
-            .filter(|n| n.is_element() && vendor_of(*n).is_some())
-        {
+        for param in node.children().filter(|n| n.is_element()) {
+            // Without the vendor namespace, Camunda 7 skips a parameter too.
             let name = param.tag_name().name();
-            let (allowed, reported, kind) = match name {
+            let known = if vendor_of(param).is_some() { name } else { "" };
+            let (allowed, reported, kind) = match known {
                 "inputParameter" => (inputs, &mut reported.0, "input"),
                 "outputParameter" => (outputs, &mut reported.1, "output"),
                 _ => {
-                    self.warning(
-                        Code::UnknownExtension,
-                        format!("<{}> is unknown and is ignored", quote(name)),
-                        param.range().start,
-                    );
+                    self.skipped(param);
                     continue;
                 }
             };
@@ -373,7 +438,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 return Some(self.item(child));
             }
             let name = child.tag_name().name();
-            if name != "entry" {
+            if name != "entry" || vendor_of(child).is_none() {
                 self.error_at(
                     Code::InvalidIoMapping,
                     format!("<{}> is not allowed in a map", quote(name)),
@@ -381,33 +446,69 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 continue;
             }
-            let Some(key) = child.attribute("key").filter(|k| !k.trim().is_empty()) else {
-                self.error_at(
-                    Code::InvalidIoMapping,
-                    "a map entry needs a key".into(),
-                    child.range().start,
-                );
+            let Some(key) = self.map_key(child, &frame.positions) else {
                 continue;
             };
-            let max = self.ctx.limits.max_name_len;
-            if key.len() > max {
-                self.error_at(
-                    Code::ValueTooLong,
-                    format!("a map key is longer than {max} bytes"),
-                    child.range().start,
-                );
-                continue;
-            }
-            self.check_identifier("a map key", key, child.range().start);
-            frame.key = Some(key.to_owned());
+            frame.key = Some(key);
             return Some(self.content(child));
         }
+    }
+
+    /// The key of a map entry, a value field (ADR-0023), with its text. `None`
+    /// if an error was reported. A text that `seen` has is a warning: it gives
+    /// the same key again, also as an expression, and Camunda 7 compares the
+    /// texts too, before it evaluates anything.
+    fn map_key(
+        &mut self,
+        entry: Node<'a, 'i>,
+        seen: &HashMap<&'a str, usize>,
+    ) -> Option<(&'a str, MapKey)> {
+        const FIELD: &str = "a map key";
+
+        let (text, at) = entry
+            .attribute_node("key")
+            .map_or(("", entry.range().start), |attr| {
+                (attr.value(), attr.range_value().start)
+            });
+        let vendor = vendor_of(entry);
+        let key = match classify_value(text, vendor, self.ctx.limits.max_expr_len) {
+            Ok(None) => {
+                self.error_at(Code::InvalidIoMapping, "a map entry needs a key".into(), at);
+                return None;
+            }
+            // Not `classify`, which trims a literal.
+            Ok(Some(c)) if c.dialect == Dialect::Literal => {
+                let max = self.ctx.limits.max_name_len;
+                if text.len() > max {
+                    self.error_at(
+                        Code::ValueTooLong,
+                        format!("{FIELD} is longer than {max} bytes"),
+                        at,
+                    );
+                    return None;
+                }
+                self.check_identifier(FIELD, text, at);
+                MapKey::Literal(text.to_owned())
+            }
+            _ => MapKey::Expr(self.classify(Content::Identifier, FIELD, text, at, vendor)?),
+        };
+        if seen.contains_key(text) {
+            self.warning(
+                Code::DuplicateMapKey,
+                format!(
+                    "a map has the key '{}' twice; the last entry is used",
+                    quote(text)
+                ),
+                at,
+            );
+        }
+        Some((text, key))
     }
 
     /// An item of a list: `value`, or a nested `list`, `map` or `script`.
     fn item(&mut self, item: Node<'a, 'i>) -> Step<'a, 'i> {
         match item.tag_name().name() {
-            "value" => self.content(item),
+            "value" if vendor_of(item).is_some() => self.content(item),
             _ => self.container(item),
         }
     }
@@ -415,11 +516,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     /// The content of a parameter, `value` or `entry`: text, or one nested
     /// `list`, `map` or `script`.
     fn content(&mut self, node: Node<'a, 'i>) -> Step<'a, 'i> {
-        let mut nested = node
-            .children()
-            .filter(|n| n.is_element() && vendor_of(*n).is_some());
+        let mut nested = node.children().filter(|n| n.is_element());
         let Some(first) = nested.next() else {
             let (text, base) = text_of(node);
+            let base = base.unwrap_or_else(|| node.range().start);
             let value = self
                 .classify(
                     Content::FreeText,
@@ -450,7 +550,21 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
 
     /// Opens a `list` or `map`; anything else is an error.
     fn container(&mut self, node: Node<'a, 'i>) -> Step<'a, 'i> {
-        match node.tag_name().name() {
+        let name = node.tag_name().name();
+        // Every other element is an error, also one of another tool.
+        let known = if vendor_of(node).is_some() { name } else { "" };
+        if matches!(known, "list" | "map") {
+            // Camunda 7 reads only the elements.
+            let (text, at) = text_of(node);
+            if !text.is_empty() {
+                self.warning(
+                    Code::InvalidIoMapping,
+                    format!("text in <{name}> is ignored"),
+                    at.unwrap_or_else(|| node.range().start),
+                );
+            }
+        }
+        match known {
             "list" => Step::Open(Frame::new(node, true)),
             "map" => Step::Open(Frame::new(node, false)),
             "script" => {
@@ -461,10 +575,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 );
                 Step::Value(MappingValue::Null)
             }
-            other => {
+            _ => {
                 self.error_at(
                     Code::InvalidIoMapping,
-                    format!("<{}> is not allowed here", quote(other)),
+                    format!("<{}> is not allowed here", quote(name)),
                     node.range().start,
                 );
                 Step::Value(MappingValue::Null)

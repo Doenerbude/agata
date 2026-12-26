@@ -465,6 +465,93 @@ fn human_performer_and_potential_owner_map_to_assignment() {
     );
 }
 
+/// The candidate errors of a task, each with its line.
+fn too_long(res: &Result<ParsedBpmn, ParseError>) -> Vec<(String, Option<u32>)> {
+    let e = res.as_ref().expect_err("parse must fail");
+    e.diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.code, Code::ValueTooLong, "{d:#?}");
+            assert_eq!(d.element_id.as_deref(), Some("T"));
+            (d.message.clone(), d.line)
+        })
+        .collect()
+}
+
+fn items(item: &str, n: usize) -> String {
+    vec![item; n].join(",")
+}
+
+/// A `potentialOwner` without an ID, so that a task can have several.
+fn owner(text: &str) -> String {
+    performer("potentialOwner", text).replace(r#" id="RpotentialOwner""#, "")
+}
+
+/// DEP-3, NFR-15, ADR-0049: one limit per field over all sources.
+#[test]
+fn candidate_limit_counts_all_sources_of_a_field() {
+    let attrs = format!(r#"camunda:candidateUsers="{}""#, items("u", 200));
+    let inner = format!("\n{}", owner(&items("user(x)", 100)));
+    let res = parse_task("userTask", &attrs, "");
+    assert!(res.is_ok());
+    let res = parse_task("userTask", &attrs, &inner);
+    let errors = too_long(&res);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "the task has more than 256 candidate users");
+    // The source over the limit is the potentialOwner on the next line.
+    assert_eq!(errors[0].1, Some(6));
+}
+
+#[test]
+fn exactly_max_list_items_over_several_sources_are_accepted() {
+    let attrs = format!(
+        r#"camunda:candidateUsers="{},," camunda:candidateGroups="{}""#,
+        items("u", 100),
+        items("g", 100)
+    );
+    let mixed = format!("{},{}", items("user(x)", 100), items("group(y)", 156));
+    let inner = [
+        owner(&format!(" , {mixed},, ")),
+        owner(&items("user(z)", 56)),
+    ]
+    .concat();
+    let (p, _) = ok_task("userTask", &attrs, &inner);
+    let d = user(&p);
+    assert_eq!(d.candidate_users.len(), 256);
+    assert_eq!(d.candidate_groups.len(), 256);
+}
+
+#[test]
+fn one_potential_owner_holds_max_users_and_max_groups() {
+    let text = format!("{},{}", items("user(x)", 256), items("group(y)", 256));
+    let (p, _) = ok_task("userTask", "", &owner(&text));
+    let d = user(&p);
+    assert_eq!(d.candidate_users.len(), 256);
+    assert_eq!(d.candidate_groups.len(), 256);
+}
+
+#[test]
+fn candidate_users_and_groups_are_counted_and_reported_separately() {
+    let inner = owner(&items("user(x)", 100)).repeat(10) + &owner(&items("g", 257)).repeat(2);
+    let res = parse_task("userTask", "", &inner);
+    let messages: Vec<String> = too_long(&res).into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        messages,
+        [
+            "the task has more than 256 candidate users",
+            "the task has more than 256 candidate groups"
+        ]
+    );
+}
+
+/// Items that are not compiled still count, so they cannot pile up errors.
+#[test]
+fn incomplete_potential_owner_items_count_towards_the_limit() {
+    let inner = owner(&items("user(x)", 256)) + &owner(&items("user(=a", 1));
+    let res = parse_task("userTask", "", &inner);
+    assert_eq!(too_long(&res).len(), 1);
+}
+
 #[test]
 fn conflicting_assignment() {
     let two = format!(
@@ -882,4 +969,208 @@ fn unsafe_character_beyond_the_quoted_part_is_named() {
         "{}",
         d.message
     );
+}
+
+/// ENG-12, ADR-0023: a FEEL list is one candidate expression.
+#[test]
+fn feel_candidate_list_is_one_expression() {
+    let (p, _) = ok_task(
+        "userTask",
+        r#"camunda:candidateUsers='=["a","b"]' camunda:candidateGroups='=if x then "a" else f(b, c),g'"#,
+        "",
+    );
+    let Behavior::UserTask(d) = behavior(&p, "T") else {
+        panic!("not a user task");
+    };
+    let sources = |ids: &[ExprId]| -> Vec<(Dialect, String)> {
+        ids.iter()
+            .map(|&id| (expr(&p, id).dialect, expr(&p, id).source.clone()))
+            .collect()
+    };
+    assert_eq!(
+        sources(&d.candidate_users),
+        [(Dialect::Feel, r#"["a","b"]"#.to_owned())]
+    );
+    assert_eq!(
+        sources(&d.candidate_groups),
+        [
+            (Dialect::Feel, r#"if x then "a" else f(b, c)"#.to_owned()),
+            (Dialect::Literal, "g".to_owned())
+        ]
+    );
+}
+
+/// ADR-0023: a FEEL expression in `user(…)` or `group(…)` is one item.
+#[test]
+fn potential_owner_keeps_wrapped_feel_together() {
+    let owners = |text: &str| {
+        let (p, _) = ok_task("userTask", "", &performer("potentialOwner", text));
+        let d = user(&p);
+        (
+            sources(&p, &d.candidate_users),
+            sources(&p, &d.candidate_groups),
+        )
+    };
+    let feel = |s: &str| (Dialect::Feel, s.to_owned());
+    let literal = |s: &str| (Dialect::Literal, s.to_owned());
+    for wrapper in ["user(=", "user( = "] {
+        let (users, groups) = owners(&format!(r#"{wrapper}f("a", admins, "b")), group(y)"#));
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert_eq!(users[0].0, Dialect::Feel);
+        assert_eq!(users[0].1.trim(), r#"f("a", admins, "b")"#);
+        assert_eq!(groups, [literal("y")]);
+    }
+    assert_eq!(
+        owners(r#"group(=["a", "b"]), user(x)"#),
+        (vec![literal("x")], vec![feel(r#"["a", "b"]"#)])
+    );
+    assert_eq!(
+        owners("=f(a, b), user(x)"),
+        (vec![literal("x")], vec![feel("f(a, b)")])
+    );
+    assert_eq!(
+        owners("user(x), group(y)"),
+        (vec![literal("x")], vec![literal("y")])
+    );
+}
+
+/// ADR-0023: an unclosed `user(=…` is an error, not a literal group.
+#[test]
+fn potential_owner_rejects_unclosed_feel_wrapper() {
+    for text in [
+        "user(=f(x in ]1..5], admins, y))",
+        "user(=x in ]1..5], admins)",
+        "user(=x in [1..5[), y",
+        "user(=f(a, b), admins",
+        "user(=f(a, b",
+        "group( = f(a, b",
+    ] {
+        let res = parse_task("userTask", "", &performer("potentialOwner", text));
+        let d = assert_diag(&res, Code::InvalidAttribute, Some("T"));
+        assert!(d.line.is_some(), "{d:?}");
+        assert!(d.message.contains("potentialOwner item '"), "{d:?}");
+    }
+    let (p, _) = ok_task("userTask", "", &performer("potentialOwner", "user(x"));
+    let d = user(&p);
+    assert!(d.candidate_users.is_empty());
+    assert_eq!(
+        sources(&p, &d.candidate_groups),
+        [(Dialect::Literal, "user(x".to_owned())]
+    );
+}
+
+/// DEP-3: a performer has one expression, and nothing in it is skipped.
+#[test]
+fn unexpected_content_of_a_performer_is_an_error() {
+    const FE: &str = "<bpmn:formalExpression>a</bpmn:formalExpression>";
+    let rae = |inner: &str| {
+        format!("<bpmn:resourceAssignmentExpression>{inner}</bpmn:resourceAssignmentExpression>")
+    };
+    let second = r#"<bpmn:formalExpression id="FE2">b</bpmn:formalExpression>"#;
+    for tag in ["humanPerformer", "potentialOwner"] {
+        for (inner, at) in [
+            (
+                rae("<bpmn:formalExpression>a<b/></bpmn:formalExpression>"),
+                "<b/>",
+            ),
+            (rae("<formalExpression>a</formalExpression>"), "<formalE"),
+            (
+                rae(r#"<x:formalExpression xmlns:x="urn:x">a</x:formalExpression>"#),
+                "<x:formalE",
+            ),
+            (
+                rae("<bpmn:formalExpresion>a</bpmn:formalExpresion>"),
+                "<bpmn:formalE",
+            ),
+            (
+                rae(&format!("{FE}{second}")),
+                r#"<bpmn:formalExpression id="FE2""#,
+            ),
+            (
+                format!("{}{}", rae(FE), rae(second)),
+                r#"<bpmn:formalExpression id="FE2""#,
+            ),
+            (rae("kermit"), "kermit"),
+            ("kermit".to_owned(), "kermit"),
+            ("<resourceAssignmentExpression/>".to_owned(), "<resourceA"),
+        ] {
+            let xml = process(&format!(
+                r#"<bpmn:startEvent id="S"/>
+<bpmn:userTask id="T"><bpmn:{tag}>{inner}</bpmn:{tag}></bpmn:userTask>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#
+            ));
+            assert_only_error_at(&xml, Code::UnsupportedElement, "T", at);
+        }
+        let (_, warnings) = ok_task(
+            "userTask",
+            "",
+            &format!(
+                r#"<bpmn:{tag}><bpmn:documentation>d</bpmn:documentation><bpmn:extensionElements><m:x xmlns:m="urn:m"/></bpmn:extensionElements>{}</bpmn:{tag}>"#,
+                rae(&format!("<bpmn:documentation>d</bpmn:documentation>{FE}"))
+            ),
+        );
+        assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+}
+
+/// DEP-3: valid BPMN that assigns nobody here, as in Camunda 7.
+#[test]
+fn performers_without_an_effect_warn() {
+    let rae = |inner: &str| {
+        format!("<bpmn:resourceAssignmentExpression>{inner}</bpmn:resourceAssignmentExpression>")
+    };
+    let none = "<bpmn:resourceRef>R</bpmn:resourceRef>";
+    let some = rae("<bpmn:formalExpression>a</bpmn:formalExpression>");
+    let old = rae("<bpmn:expression>a</bpmn:expression>");
+    let empty = rae("<bpmn:formalExpression/>");
+    for (task, tag, inner) in [
+        ("userTask", "humanPerformer", none),
+        ("userTask", "humanPerformer", &old),
+        ("userTask", "potentialOwner", &old),
+        ("userTask", "potentialOwner", &empty),
+        ("userTask", "potentialOwner", ""),
+        ("userTask", "performer", &some),
+        ("userTask", "resourceRole", &some),
+        ("manualTask", "humanPerformer", &some),
+    ] {
+        let (_, warnings) = ok_task(task, "", &format!("<bpmn:{tag}>{inner}</bpmn:{tag}>"));
+        let got: Vec<_> = warnings
+            .iter()
+            .map(|d| (d.code, d.element_id.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [(Code::UnsupportedElement, Some("T"))],
+            "{task} {tag} {inner}"
+        );
+    }
+}
+
+/// ADR-0023: the language of a performer is checked as that of a condition.
+#[test]
+fn the_language_of_a_performer_is_checked() {
+    const FEEL: &str = "https://www.omg.org/spec/FEEL/20140401";
+    let xml = |attribute: &str, text: &str| {
+        process(&format!(
+            r#"<bpmn:startEvent id="S"/>
+<bpmn:userTask id="T"><bpmn:potentialOwner><bpmn:resourceAssignmentExpression><bpmn:formalExpression {attribute}>{text}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></bpmn:potentialOwner></bpmn:userTask>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#
+        ))
+    };
+    let language = |l: &str| format!(r#"language="{l}""#);
+    for (l, text) in [
+        ("juel", "${a}"),
+        ("JUEL", "a"),
+        (FEEL, "=a"),
+        ("feel", "user(=a), b"),
+    ] {
+        assert!(parse(xml(&language(l), text)).is_ok(), "{l} {text}");
+    }
+    for (l, text) in [("groovy", "a"), ("feel", "a"), ("juel", "=a")] {
+        let res = parse(xml(&language(l), text));
+        assert!(res.is_err());
+        assert_diag(&res, Code::UnsupportedExpressionLanguage, Some("T"));
+    }
+    let res = parse(xml(r#"Language="juel""#, "a"));
+    assert_diag(&res, Code::InvalidAttribute, Some("T"));
 }

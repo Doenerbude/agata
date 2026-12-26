@@ -54,6 +54,6 @@ The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-exp
 
 - **Done** (`fix/unsafe-char-default-ignorable`): `is_unsafe_char` rejects the full Default_Ignorable_Code_Point set plus gc=Cf (Unicode 18.0.0) in IDs and derived topics.
 - **S-1 and S-2 done** (`fix/unsafe-literals`): identifier-like literals (topics, decision and form references, tenant, version tags, `initiator`, `resultVariable`, assignees and candidates, I/O parameter names, map keys, property names) are checked too. Expressions, I/O parameter and property values, `failedJobRetryTimeCycle` and `name` are exempt.
-- **Engine, open (M2/M3):** a value with `${`, `#{` or a leading `=` is an expression, so the parser does not check it. The engine must check the *evaluated* topic, assignee, candidates, references, keys and tenant with the same rule, and must never use the source of a failed expression as a literal. **Do this before topics reach the worker API.**
+- **Engine, done (#26):** `CompiledExpressions::identifier` and `identifier_list` apply the rule; M3 must use them. A value with `${`, `#{` or a leading `=` is an expression, so the parser does not check it. The source of a failed expression is never used as a literal.
 - **Output, open:** `name` attributes stay unrestricted (ZWJ and variation selectors are legitimate). Escape or isolate them in logs and the UI.
 - **Optional:** blank characters outside these sets still pass: U+1680 in IDs; U+00A0, U+2800 and U+3000 in derived topics.

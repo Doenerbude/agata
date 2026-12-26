@@ -12,7 +12,7 @@ let parsed = agata_model::parse_bpmn(xml.as_bytes(), &agata_model::ParseOptions:
 
 Start events (none), end events (none, terminate), none intermediate throw events (pass-through), exclusive and parallel gateways, `task`, `manualTask`, `userTask`, `serviceTask` and `businessRuleTask`, sequence flows with conditions and default flows. Extensions in the `camunda:`, `operaton:` and `agata:` namespaces mean the same: async flags, `failedJobRetryTimeCycle`, `inputOutput` (text, `list`, `map`), `properties`, forms, assignment and decision references. Java delegates become external tasks with a warning (ADR-0025). Events, boundary events, sub-processes, call activities and multi-instance are planned for M1b.
 
-Expressions are stored as source text tagged `Literal`, `Feel` or `Juel` (ADR-0023). In value fields a leading `=` means FEEL. M2 compiles them.
+Expressions are stored as source text tagged `Literal`, `Feel` or `Juel` (ADR-0023). In value fields a leading `=` means FEEL. `agata-engine` compiles them; JUEL is translated to FEEL (ADR-0039). White space around the text of an element is removed, as Camunda 7 does for parameters and conditions, so `${x}` on a line of its own keeps its type. In attributes it stays part of the text.
 
 ## Diagnostic codes
 
@@ -41,14 +41,14 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `id-too-long` | An `id` is longer than `max_id_len`. |
 | `value-too-long` | A topic, name, key or literal value is longer than the limit. |
 | `unresolved-reference` | `sourceRef`, `targetRef` or `default` names no element of the same process. |
-| `unsupported-element` | The element is not supported (`planned: M1b` in the message if it is coming). Includes `camunda:connector` and `camunda:script`. |
+| `unsupported-element` | The element is not supported (`planned: M1b` in the message if it is coming). Includes `camunda:connector` and `camunda:script`, and elements or text where BPMN does not allow them, such as a second `conditionExpression`, and `eventDefinitionRef`. W: a performer that assigns nobody, and a `<process>` outside of the namespace of BPMN, which is ignored. |
 | `unsupported-event-definition` | The event definition is not supported on this event. |
-| `unsupported-expression-language` | A condition `language` other than FEEL or JUEL. |
-| `conflicting-extension` | The same attribute is set in two vendor namespaces. |
+| `unsupported-expression-language` | The `language` of a condition or performer is not FEEL or JUEL, or does not fit the text of the performer. |
+| `conflicting-extension` | The same attribute is set in two vendor namespaces, or `failedJobRetryTimeCycle` is set twice. |
 | `unknown-extension` | W: an unknown vendor attribute or extension element is ignored. |
-| `ignored-extension` | W: a known extension that is not executed (listeners, `jobPriority`, `formData`, `resultVariable` on delegates) is ignored. |
+| `ignored-extension` | W: a known extension that is not executed (listeners, `jobPriority`, `formData`, `resultVariable` on delegates) or that has no effect where it is (such as `inputOutput` in a process) is ignored. Also everything of the older namespace `activiti:`, which Camunda 7 still reads, and `fox:failedJobRetryTimeCycle`: use `camunda:`. |
 | `data-association-ignored` | W: data associations are ignored; use `camunda:inputOutput`. |
-| `invalid-attribute` | An attribute has an invalid value, or is not allowed here. |
+| `invalid-attribute` | An attribute has an invalid value, or is not allowed here (W on processes and flow nodes if BPMN does not know it). |
 | `missing-attribute` | A required attribute is missing. |
 | `ambiguous-feel-prefix` | W: a `camunda:` or `operaton:` value starts with `=`: FEEL in Agata, a literal in Camunda 7. |
 | `no-start-event` | The process has no start event. |
@@ -57,7 +57,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `end-event-has-outgoing` | An end event has an outgoing flow. |
 | `gateway-without-outgoing` | A gateway has no outgoing flow. |
 | `invalid-default-flow` | `default` does not name an outgoing flow of the same element. |
-| `exclusive-gateway-flows` | The conditions and default flow of an exclusive gateway are inconsistent (W when one unconditioned flow acts as the default). |
+| `exclusive-gateway-flows` | The conditions and default flow of an exclusive gateway are inconsistent (W when one flow has no condition and is not the default flow: it is taken if no flow before it matches, and the conditions after it are never evaluated). |
 | `condition-ignored` | W: a condition on this flow is ignored. |
 | `unreachable` | W: no start event reaches this element. |
 | `service-task-without-implementation` | A service or business rule task has no implementation. |
@@ -65,7 +65,16 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `java-delegate-rejected` | A Java delegate under the `Reject` policy. |
 | `conflicting-form-definition` | `formKey` and `formRef` are both set. |
 | `conflicting-assignment` | More than one assignee (`humanPerformer`, `camunda:assignee`). |
-| `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter or map entry is malformed. |
+| `invalid-io-mapping` | The element does not allow this I/O mapping, or a parameter, list item or map entry is malformed or has other content than text or one `list` or `map` (W for text directly in a `list` or `map`). |
+| `duplicate-map-key` | W: a map of an I/O parameter has two keys that are written the same. The last entry is used. |
+| `feel-syntax` | A FEEL expression cannot be parsed. Like the other `feel-*` codes, reported by `agata_engine::expr::compile_expressions`, not by the parser. |
+| `feel-unknown-function` | A FEEL expression calls a function that does not exist. |
+| `feel-wrong-arguments` | A FEEL function gets a number of arguments it does not take. |
+| `feel-unsupported` | Valid FEEL that Agata does not support yet. |
+| `feel-limit` | A FEEL or JUEL expression is too long or nested too deeply, or all expressions together are too long; the rest are then not checked. |
+| `juel-syntax` | A JUEL expression cannot be parsed. Like the other `juel-*` codes, reported together with the `feel-*` codes. |
+| `juel-untranslatable` | W: a valid JUEL expression has no safe translation to FEEL, and evaluating it is an error. An error with `strict_expressions` (ADR-0054). |
+| `juel-text-format` | W: a JUEL expression puts values into text. Dates and some numbers can look different than in Camunda 7. |
 
 ## Known limitations
 

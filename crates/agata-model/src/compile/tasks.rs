@@ -6,17 +6,22 @@
 
 use roxmltree::{Attribute, Node};
 
+use super::content::{
+    EXPRESSION_ATTRS, check_attributes, expression_text, is_bpmn, is_foreign, reject_child,
+    reject_text,
+};
 use super::extensions::ASYNC_ATTRS;
 use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, check_identifier};
 use crate::diagnostics::{Code, quote};
-use crate::expr::{Dialect, ExprId, Owner, classify_value, split_list};
+use crate::expr::{
+    Dialect, ExprId, Owner, classify_value, language_dialect, split_list, split_owner_list,
+};
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
     FormDef, MapDecisionResult, StartEventDef, TopicOrigin, UserTaskDef,
 };
-use crate::ns;
 use crate::options::JavaDelegatePolicy;
 
 const SERVICE_ATTRS: &[&str] = &[
@@ -61,10 +66,11 @@ pub(super) enum Content {
     FreeText,
 }
 
-/// Compiles one element; shared with `extensions.rs`.
+/// Compiles one element, or the value fields of a process; shared with
+/// `extensions.rs`.
 pub(super) struct Tc<'a, 'i, 'c, 'l> {
     pub(super) node: Node<'a, 'i>,
-    pub(super) idx: ElementIdx,
+    pub(super) owner: Owner,
     pub(super) ctx: &'c mut Context<'l>,
     pub(super) sink: &'c mut Sink,
     pub(super) process: &'c mut CompiledProcess,
@@ -100,7 +106,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         safe
     }
 
-    /// Adds an expression owned by this element, enforcing `max_expressions`.
+    /// Adds an expression of this element or process, enforcing `max_expressions`.
     fn push_expr(&mut self, dialect: Dialect, source: &str, offset: usize) -> Option<ExprId> {
         let at = self.at();
         let id = add_expression(
@@ -108,7 +114,7 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             self.sink,
             self.process,
             NewExpression {
-                owner: Owner::Element(self.idx),
+                owner: self.owner,
                 element_id: self.node.attribute("id"),
                 at,
                 dialect,
@@ -228,19 +234,19 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                 found.push((name, attr));
             }
         }
-        if let Some(&("type", attr)) = found.first() {
-            if attr.value().trim() != "external" {
-                let value = attr.value().trim().to_owned();
-                self.error_at(
-                    Code::InvalidAttribute,
-                    format!(
-                        "camunda:type '{}' is not supported; only 'external' is",
-                        quote(&value)
-                    ),
-                    attr.range().start,
-                );
-                return None;
-            }
+        if let Some(&("type", attr)) = found.first()
+            && attr.value().trim() != "external"
+        {
+            let value = attr.value().trim().to_owned();
+            self.error_at(
+                Code::InvalidAttribute,
+                format!(
+                    "camunda:type '{}' is not supported; only 'external' is",
+                    quote(&value)
+                ),
+                attr.range().start,
+            );
+            return None;
         }
         if found.len() + others > 1 {
             self.error(
@@ -383,70 +389,125 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         None
     }
 
-    /// Splits `text` into list items and classifies each one.
-    fn list(
-        &mut self,
-        name: &str,
-        text: &str,
-        base: usize,
-        vendor: Option<VendorNs>,
-    ) -> Vec<ExprId> {
-        let items = match split_list(text, self.ctx.limits.max_list_items) {
-            Ok(items) => items,
-            Err(code) => {
-                let max = self.ctx.limits.max_list_items;
-                self.error_at(code, format!("{name} has more than {max} items"), base);
-                return Vec::new();
-            }
-        };
-        items
-            .into_iter()
-            .filter_map(|(item, at)| {
-                self.classify(Content::Identifier, name, item, base + at, vendor)
-            })
-            .collect()
+    /// Counts one more entry of a candidate list and says whether to keep it.
+    /// The entry over `max_list_items` reports the error at `at`, its source.
+    fn admit(&mut self, list: &mut CandidateList, at: usize) -> bool {
+        let max = self.ctx.limits.max_list_items;
+        if list.count > max {
+            return false;
+        }
+        list.count += 1;
+        if list.count > max {
+            let message = format!("the task has more than {max} {}", list.name);
+            self.error_at(Code::ValueTooLong, message, at);
+        }
+        list.count <= max
     }
 
-    fn list_attr(&mut self, name: &str) -> Vec<ExprId> {
+    fn list_attr(&mut self, name: &str, list: &mut CandidateList) {
         let Some((attr, vendor)) = vendor_attribute(self.node, name) else {
-            return Vec::new();
+            return;
         };
-        self.list(
-            &format!("attribute '{name}'"),
-            attr.value(),
-            attr.range_value().start,
-            Some(vendor),
-        )
+        let name = format!("attribute '{name}'");
+        let base = attr.range_value().start;
+        for (item, at) in split_list(attr.value()) {
+            if !self.admit(list, base) {
+                break;
+            }
+            let id = self.classify(Content::Identifier, &name, item, base + at, Some(vendor));
+            list.ids.extend(id);
+        }
     }
 
-    /// The text of the first `formalExpression` below a `humanPerformer` or
-    /// `potentialOwner`, with the offset where it starts.
-    fn performer_text(performer: Node<'a, 'i>) -> (String, usize) {
-        let expression = performer
-            .descendants()
-            .find(|n| n.is_element() && is_bpmn(*n, "formalExpression"));
-        let mut text = String::new();
-        let mut start = None;
-        for t in expression
-            .iter()
-            .flat_map(|e| e.children().filter(|n| n.is_text()))
-        {
-            start.get_or_insert(t.range().start);
-            text.push_str(t.text().unwrap_or_default());
+    /// The text of the `formalExpression` below a `humanPerformer` or
+    /// `potentialOwner`, with the offset where it starts. Other content that
+    /// BPMN does not allow there is an error.
+    fn performer_text(&mut self, performer: Node<'a, 'i>) -> (String, usize) {
+        const SKIPPED: &[&str] = &[
+            "documentation",
+            "extensionElements",
+            "resourceRef",
+            "resourceParameterBinding",
+            "expression",
+        ];
+        const READ: &[&str] = &["resourceAssignmentExpression", "formalExpression"];
+
+        let id = self.node.attribute("id");
+        let mut expression: Option<Node<'a, 'i>> = None;
+        let mut parents = vec![performer];
+        let mut next = 0;
+        while let Some(&node) = parents.get(next) {
+            next += 1;
+            reject_text(self.sink, id, node);
+            for child in node.children().filter(|n| n.is_element()) {
+                if is_bpmn(child, "formalExpression") {
+                    if let Some(first) = expression {
+                        self.sink.error_related(
+                            Code::UnsupportedElement,
+                            "a performer has more than one <formalExpression>".into(),
+                            id,
+                            child.range().start,
+                            first.range().start,
+                        );
+                    }
+                    expression.get_or_insert(child);
+                } else if node == performer && is_bpmn(child, "resourceAssignmentExpression") {
+                    parents.push(child);
+                } else if !SKIPPED.iter().any(|name| is_bpmn(child, name))
+                    && !is_foreign(child, READ)
+                {
+                    reject_child(self.sink, id, child);
+                }
+            }
+        }
+        let (text, start) = expression
+            .map(|node| self.performer_expression(node))
+            .unwrap_or_default();
+        if text.is_empty() {
+            let name = performer.tag_name().name();
+            self.warning(
+                Code::UnsupportedElement,
+                format!("<{name}> has no <formalExpression> with text and is ignored"),
+                performer.range().start,
+            );
         }
         (text, start.unwrap_or_else(|| performer.range().start))
     }
 
+    /// The text of a `formalExpression`. Its `language` must fit the text,
+    /// which marks FEEL with `=` like other value fields.
+    fn performer_expression(&mut self, node: Node<'a, 'i>) -> (String, Option<usize>) {
+        let id = self.node.attribute("id");
+        check_attributes(self.sink, id, node, EXPRESSION_ATTRS, &[]);
+        let (text, start) = expression_text(self.sink, id, node);
+        if let Some(language) = node.attribute("language").filter(|_| !text.is_empty()) {
+            let feel = text.starts_with('=') || text.contains("(=");
+            let message = match language_dialect(language) {
+                Some(Dialect::Feel) if !feel => "FEEL in a performer starts with '='".to_owned(),
+                Some(Dialect::Juel) if feel => "the text is FEEL, but the language is JUEL".into(),
+                Some(_) => return (text, start),
+                None => format!("the language '{}' is not supported", quote(language)),
+            };
+            let at = node.range().start;
+            self.error_at(Code::UnsupportedExpressionLanguage, message, at);
+        }
+        (text, start)
+    }
+
     fn user_task(&mut self) -> UserTaskDef {
+        let mut users = CandidateList::new("candidate users");
+        let mut groups = CandidateList::new("candidate groups");
         let mut def = UserTaskDef {
             assignee: self.value("assignee"),
-            candidate_users: self.list_attr("candidateUsers"),
-            candidate_groups: self.list_attr("candidateGroups"),
+            candidate_users: Vec::new(),
+            candidate_groups: Vec::new(),
             due_date: self.value("dueDate"),
             follow_up_date: self.value("followUpDate"),
             priority: self.value("priority"),
             form: self.form(),
         };
+        self.list_attr("candidateUsers", &mut users);
+        self.list_attr("candidateGroups", &mut groups);
         let mut assignee_set = self.present("assignee").is_some();
         let children: Vec<Node<'a, 'i>> = self.node.children().filter(|n| n.is_element()).collect();
         for child in children {
@@ -461,20 +522,33 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                     continue;
                 }
                 assignee_set = true;
-                let (text, base) = Self::performer_text(child);
+                let (text, base) = self.performer_text(child);
                 def.assignee =
                     self.classify(Content::Identifier, "humanPerformer", &text, base, None);
             } else if is_bpmn(child, "potentialOwner") {
-                let (text, base) = Self::performer_text(child);
-                let items = match split_list(&text, self.ctx.limits.max_list_items) {
-                    Ok(items) => items,
-                    Err(code) => {
-                        self.error_at(code, "potentialOwner has too many items".into(), base);
+                let max = self.ctx.limits.max_list_items;
+                if users.count > max && groups.count > max {
+                    continue;
+                }
+                let (text, base) = self.performer_text(child);
+                for (item, at) in split_owner_list(&text) {
+                    let (is_user, inner) = owner_item(item);
+                    let list = if is_user { &mut users } else { &mut groups };
+                    if !self.admit(list, base) {
+                        // The other list may still have room.
+                        if users.count > max && groups.count > max {
+                            break;
+                        }
                         continue;
                     }
-                };
-                for (item, at) in items {
-                    let (users, inner, shift) = owner_item(item);
+                    let Some((inner, shift)) = inner else {
+                        self.error_at(
+                            Code::InvalidAttribute,
+                            format!("potentialOwner item '{}' does not end in ')'", quote(item)),
+                            base + at,
+                        );
+                        continue;
+                    };
                     if let Some(id) = self.classify(
                         Content::Identifier,
                         "potentialOwner",
@@ -482,15 +556,13 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
                         base + at + shift,
                         None,
                     ) {
-                        if users {
-                            def.candidate_users.push(id);
-                        } else {
-                            def.candidate_groups.push(id);
-                        }
+                        list.ids.push(id);
                     }
                 }
             }
         }
+        def.candidate_users = users.ids;
+        def.candidate_groups = groups.ids;
         def
     }
 
@@ -545,15 +617,41 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     }
 }
 
-/// One `potentialOwner` item: (is a user, the user or group, its offset in the
-/// item). `user(x)` is a user; `group(x)` and a plain item are groups.
-fn owner_item(item: &str) -> (bool, &str, usize) {
-    for (prefix, users) in [("user(", true), ("group(", false)] {
-        if let Some(inner) = item.strip_prefix(prefix).and_then(|i| i.strip_suffix(')')) {
-            return (users, inner, prefix.len());
+/// The candidate users or groups of one user task, over all sources (ADR-0049).
+struct CandidateList {
+    /// Used in messages.
+    name: &'static str,
+    /// Entries seen; stops one above `max_list_items`.
+    count: usize,
+    ids: Vec<ExprId>,
+}
+
+impl CandidateList {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            count: 0,
+            ids: Vec::new(),
         }
     }
-    (false, item, 0)
+}
+
+/// One `potentialOwner` item: is it a user, and the user or group with its
+/// offset in the item. `user(x)` is a user; `group(x)` and a plain item are
+/// groups. The value is `None` for `user(=…` or `group(=…` without the closing
+/// `)`: that FEEL is incomplete.
+fn owner_item(item: &str) -> (bool, Option<(&str, usize)>) {
+    for (prefix, users) in [("user(", true), ("group(", false)] {
+        if let Some(rest) = item.strip_prefix(prefix) {
+            if let Some(inner) = rest.strip_suffix(')') {
+                return (users, Some((inner, prefix.len())));
+            }
+            if rest.trim_start().starts_with('=') {
+                return (users, None);
+            }
+        }
+    }
+    (false, Some((item, 0)))
 }
 
 /// The topic of a Java delegate (ADR-0025).
@@ -577,8 +675,22 @@ fn delegate_topic<'t>(attribute: &str, value: &'t str) -> (TopicOrigin, &'t str)
     }
 }
 
-fn is_bpmn(node: Node<'_, '_>, local: &str) -> bool {
-    node.tag_name().namespace() == Some(ns::BPMN) && node.tag_name().name() == local
+/// `camunda:taskPriority` of a process (ADR-0062).
+pub(super) fn process_priority(
+    node: Node<'_, '_>,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Option<ExprId> {
+    let mut tc = Tc {
+        node,
+        owner: Owner::Process,
+        ctx,
+        sink,
+        process,
+        ok: true,
+    };
+    tc.value("taskPriority")
 }
 
 pub(super) fn compile_start_event(
@@ -590,7 +702,7 @@ pub(super) fn compile_start_event(
 ) -> Behavior {
     let mut tc = Tc {
         node,
-        idx,
+        owner: Owner::Element(idx),
         ctx,
         sink,
         process,
@@ -613,7 +725,7 @@ pub(super) fn compile_task(
 ) -> Behavior {
     let mut tc = Tc {
         node,
-        idx,
+        owner: Owner::Element(idx),
         ctx,
         sink,
         process,

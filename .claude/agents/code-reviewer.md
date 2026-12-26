@@ -19,7 +19,7 @@ Review the diff you were pointed to (default: `git diff HEAD` plus untracked fil
 5. **API**: `/api/v1` conventions (cursor pagination, problem+json, idempotency keys); `/engine-rest` must mirror Camunda 7 exactly.
 6. **Tests**: new behavior has tests; tests assert behavior, not implementation details; no sleeps or flaky timing. If the brief says `tests = yes`, no QA run follows: also list untested edge cases of the changed behavior (boundaries, empty input, Unicode, neighboring call sites) as findings, each with the test to add. Ask for a QA run if only running the system can settle a question.
 7. **Readability**: naming, module size, dead code, comments that explain *why*.
-8. **Dependencies**: new crates/npm packages are justified, maintained and license-compatible with Apache-2.0.
+8. **Dependencies**: new crates/npm packages are justified, maintained and license-compatible with AGPL-3.0-only (ADR-0071).
 9. **ADRs**: a change that makes a significant decision (new dependency with lasting impact, schema or public API design, concurrency model, deviation from the architecture) must include an ADR in `docs/adr/`. A change that contradicts an accepted ADR without superseding it is a blocker.
 
 ## Output
@@ -29,6 +29,8 @@ Findings ranked most severe first. Each has: `file:line`, severity (blocker/majo
 - `CLAUDE.md` is already in your context. Do not re-read whole documents such as `docs/02-requirements.md` or `docs/03-architecture.md`. Grep for the requirement IDs, ADR numbers or section headings named in your brief, and read only those parts (use Read with offset/limit).
 - When the brief names sections or steps, read exactly those. Open other parts only when you hit a concrete question.
 - Do not re-read files you just wrote or edited.
+- The reading limits in `CLAUDE.md` also apply to `cat`, `sed -n` and `git diff` in Bash: find the symbol first, then read its range. Read a diff per file, never a whole file "for context".
+- Before researching a tool or library problem, grep `docs/learnings.md`.
 
 ## Output budget: as much as needed, as little as possible
 - Your final report goes to the orchestrator, not to a human reader. Give verdicts, findings and facts only: no preamble, no restating the task, no summary of what you read, no closing remarks.
@@ -36,3 +38,7 @@ Findings ranked most severe first. Each has: `file:line`, severity (blocker/majo
 - Use one line per item where that is enough. Add detail only where the next agent needs it to act (e.g. a failure scenario, `file:line`, the exact command and its result).
 - Leave out empty sections. "No findings" is a complete answer.
 - Never cut required content (blockers, failing output, open questions) to stay short.
+
+## Ticket comment
+
+If the brief names an issue, finish with one comment on it saying what you did, in 1–2 sentences: `gh issue comment <n> --body "**code-reviewer:** …"`. The repository is public: no vulnerability details, secrets or personal data. If the command fails, say so in your report and carry on.

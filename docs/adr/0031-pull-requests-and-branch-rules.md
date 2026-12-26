@@ -1,6 +1,6 @@
 # ADR-0031: Pull requests into a protected main branch
 
-- **Status:** Accepted
+- **Status:** Superseded by 0040
 - **Date:** 2026-12-21
 - **Source:** Project owner's request for a git workflow and branch rules, 2026-12-21; builds on ADR-0030
 

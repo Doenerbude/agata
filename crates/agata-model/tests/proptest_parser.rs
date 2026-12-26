@@ -5,7 +5,7 @@ mod common;
 use agata_model::expr::{ExprId, Owner};
 use agata_model::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, Element, ElementIdx, ExternalTaskDef,
-    FlowIdx, FormDef, MappingValue,
+    FlowIdx, FormDef, MapKey, MappingValue,
 };
 use agata_model::{Code, Severity};
 use common::*;
@@ -33,7 +33,12 @@ fn element_exprs(e: &Element) -> Vec<ExprId> {
             MappingValue::Null => {}
             MappingValue::Expr(x) => out.push(*x),
             MappingValue::List(items) => items.iter().for_each(|i| value(i, out)),
-            MappingValue::Map(entries) => entries.iter().for_each(|(_, i)| value(i, out)),
+            MappingValue::Map(entries) => entries.iter().for_each(|(key, i)| {
+                if let MapKey::Expr(x) = key {
+                    out.push(*x);
+                }
+                value(i, out);
+            }),
         }
     }
     fn binding(b: &Binding, out: &mut Vec<ExprId>) {
