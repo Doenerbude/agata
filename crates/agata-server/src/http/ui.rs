@@ -1,4 +1,4 @@
-//! The web UI, which the binary carries (ADR-0072), and the headers that protect
+//! The web UI, which the binary carries (ADR-0008), and the headers that protect
 //! browsers.
 //!
 //! A path is compared as it comes with the list of the files: nothing is decoded or
@@ -6,10 +6,10 @@
 
 use axum::body::{Body, Bytes};
 use axum::http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 
 use super::problem::Problem;
@@ -44,13 +44,13 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; f
     frame-ancestors 'none'";
 
 /// Answers every path that no route of the API has.
-pub async fn answer(files: Files, method: Method, uri: Uri) -> Response {
+pub fn answer(files: Files, method: &Method, uri: &Uri, headers: &HeaderMap) -> Response {
     let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
     let first = path.split('/').next().unwrap_or_default();
-    if RESERVED.contains(&first) {
+    if RESERVED.iter().any(|name| first.eq_ignore_ascii_case(name)) {
         return no_such_route();
     }
-    if method != Method::GET && method != Method::HEAD {
+    if *method != Method::GET && *method != Method::HEAD {
         let detail = "This address has no such method.";
         let problem = Problem::new(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed", detail);
         let allow = [(ALLOW, HeaderValue::from_static("GET, HEAD"))];
@@ -58,10 +58,11 @@ pub async fn answer(files: Files, method: Method, uri: Uri) -> Response {
     }
     let find = |name: &str| files.iter().find(|(file, _)| *file == name).copied();
     let is_hashed = path.starts_with(HASHED);
-    // Any other path is a page of the UI. A missing script or style is not: an old
-    // page that asks for one must not get HTML.
-    let file = find(path).or_else(|| if is_hashed { None } else { find(INDEX) });
-    match file {
+    // Any other path is a page of the UI, but only for a browser that opens it: a probe or
+    // a worker with a wrong address must not take a page for a success. A missing script or
+    // style is no page either.
+    let is_page = path.is_empty() || (!is_hashed && wants_page(headers));
+    match find(path).or_else(|| if is_page { find(INDEX) } else { None }) {
         Some((name, bytes)) => {
             let caching = if is_hashed {
                 "public, max-age=31536000, immutable"
@@ -70,9 +71,19 @@ pub async fn answer(files: Files, method: Method, uri: Uri) -> Response {
             };
             file_answer(content_type(name), caching, bytes)
         }
-        None if is_hashed => no_such_route(),
+        None if !is_page => no_such_route(),
         None => file_answer(content_type(INDEX), "no-cache", NO_UI.as_bytes()),
     }
+}
+
+/// A browser that opens a page names HTML, and hardly anybody else does.
+fn wants_page(headers: &HeaderMap) -> bool {
+    let mut accepted = headers.get_all(ACCEPT).iter();
+    accepted.any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|value| value.contains("text/html"))
+    })
 }
 
 fn no_such_route() -> Response {
@@ -104,16 +115,22 @@ fn content_type(name: &str) -> &'static str {
 }
 
 /// The headers of every answer. A browser must not take an answer for something else
-/// than it says, put it into a frame, or let it load anything from elsewhere.
+/// than it says, put it into a frame, or let it load anything from elsewhere. Nobody keeps
+/// an answer that does not allow it.
 pub async fn secure(mut response: Response) -> Response {
     let resource_policy = HeaderName::from_static("cross-origin-resource-policy");
+    let opener_policy = HeaderName::from_static("cross-origin-opener-policy");
     let headers = response.headers_mut();
+    if !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     for (name, value) in [
         (CONTENT_SECURITY_POLICY, POLICY),
         (X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (X_FRAME_OPTIONS, "DENY"),
         (REFERRER_POLICY, "same-origin"),
         (resource_policy, "same-origin"),
+        (opener_policy, "same-origin"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }

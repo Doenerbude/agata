@@ -18,7 +18,7 @@ use agata_engine::services::{Caller, Services};
 use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderName, Method, StatusCode, Uri, request};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post, put};
@@ -161,7 +161,7 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
     ]
 }
 
-/// The API, the health checks and the UI (ADR-0072). The health checks answer
+/// The API, the health checks and the UI (ADR-0008). The health checks answer
 /// everybody, because they tell nothing about processes (ADR-0069).
 pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
     let api = Api {
@@ -185,7 +185,9 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
             Problem::new(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed", detail)
         })
         // The UI, and `no-such-route` below `/api`.
-        .fallback(|method: Method, uri: Uri| ui::answer(ui::EMBEDDED, method, uri))
+        .fallback(async |method: Method, uri: Uri, headers: HeaderMap| {
+            ui::answer(ui::EMBEDDED, &method, &uri, &headers)
+        })
         .layer(middleware::from_fn(refuse_idempotency_key));
     let origins = allowed.origins();
     if !origins.is_empty() {

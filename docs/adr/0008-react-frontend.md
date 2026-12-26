@@ -20,3 +20,14 @@ The frontend uses React + TypeScript + Vite, with TanStack Router and Query, Tai
 ## Alternatives considered
 
 SvelteKit, Solid (leaner, smaller ecosystem). Preact (what Operaton's new webapps use).
+
+## Note: the server hosts the UI (2026-12-26, #156)
+
+Decided during the implementation, reported to the owner on 2026-12-26.
+
+1. `crates/agata-server/build.rs` puts the files of `web/dist` into the binary, or none if it has not been built, so Rust still builds and tests without Node.js. A short build script does this without a new dependency. Without the files, the start page says how to get the UI.
+2. A path without a route of the API is a file, or a page of the UI (`index.html`) if the browser asks for HTML. Programs with a wrong address get `404 no-such-route` instead of a page, and so does everybody below `/api`, `/health` and `/engine-rest` and for a missing file below `/assets/`. Only `GET` and `HEAD` are allowed. Paths are compared as they come: nothing is decoded or resolved, and nothing is read from disk at run time.
+3. Files below `assets/`, which have a hash in their names, may be cached for a year (`immutable`). All other files are `no-cache`, and answers of the API are `no-store`.
+4. Every answer to a request that the server can read has a Content-Security-Policy that allows only files of the server itself, without inline scripts or styles and without frames, and `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and `Cross-Origin-Opener-Policy`. There is no `Strict-Transport-Security`, because the server speaks no TLS; a proxy with TLS adds it. The rules for `Host` and `Origin` (ADR-0069) also apply to the UI.
+5. So the UI must not use inline styles in HTML, `<style>` elements added by scripts, or `data:` URLs. Styles that scripts set through the DOM work, which React and the diagrams of bpmn-js do. The stylesheet of bpmn-js has a `data:` image, and the modeler of bpmn-js has inline styles in some icons: check this before using them.
+6. There is no compression and no `ETag` yet.
