@@ -766,6 +766,11 @@ fn java() -> Vec<Case> {
 fn user_tasks() -> Vec<Case> {
     const FIELDS: &str = r#"name="Approve" camunda:assignee="${who}" camunda:candidateUsers="ann, ${other}" camunda:candidateGroups="${groups}" camunda:priority="${p}" camunda:dueDate="${due}" camunda:followUpDate="2026-12-20T08:00:00Z""#;
     const OPTIONAL: &str = r#"camunda:assignee="${who}" camunda:priority="${who}" camunda:dueDate="${who}" camunda:followUpDate="${who}" camunda:formKey="${who}""#;
+    const NO_KEY: Vars = &[("a", In::Object(r#"{"b":1}"#))];
+    let assignee = |name, value: &str| {
+        let attribute = format!(r#"camunda:assignee="{value}""#);
+        one_user(name, &attribute, NO_KEY, vec![])
+    };
     vec![
         one_user(
             "user-fields",
@@ -806,6 +811,28 @@ fn user_tasks() -> Vec<Case> {
             "user-assignee-missing-position",
             r#"camunda:assignee="${a[0]}""#,
             &[("a", In::Object("[]"))],
+            vec![],
+        ),
+        assignee("user-assignee-missing-index", "${a['who']}"),
+        assignee("user-assignee-missing-deep", "${a.x.y}"),
+        assignee(
+            "user-assignee-missing-checked",
+            "${a.who == null ? 'ann' : a.who}",
+        ),
+        assignee(
+            "user-assignee-missing-condition",
+            "${a.vip ? 'ann' : 'bob'}",
+        ),
+        one_user(
+            "user-priority-missing-calculation",
+            r#"camunda:priority="${a.days + 1}""#,
+            NO_KEY,
+            vec![],
+        ),
+        one_user(
+            "user-assignee-missing-json-key",
+            r#"camunda:assignee="${a.who}""#,
+            &[("a", In::Json(r#"{"b":1}"#))],
             vec![],
         ),
         one_user(
