@@ -39,3 +39,12 @@ Decided during the implementation.
 1. The types of the API are generated from `docs/openapi.json` by a short script (`npm run types`) and committed; a test fails if they are old. The client itself is a few functions. The usual generators need the compiler API of older TypeScript versions.
 2. The first pages use native elements instead of shadcn/ui, because nothing in them needs more. shadcn/ui stays the choice for controls that the browser does not have, such as menus.
 3. Vitest runs the tests of the logic in CI. The main path was tried by hand in a browser; browser tests in CI are open.
+
+## Note: diagrams (2026-12-26, #158)
+
+Decided during the implementation.
+
+1. bpmn-js is in a chunk of its own, which only the pages with a diagram load. The Content-Security-Policy stays as it is.
+2. The module of bpmn-js for the way into subprocesses is left out: it builds HTML and links from names and IDs of the model, and `bpmn-js.css` has a `data:` image for it. Subprocesses need a replacement when the engine can run them.
+3. A model is cleaned after parsing and before drawing: colors are removed, long names are cut, and coordinates that no screen can show are refused. The file itself does not change.
+4. A large model is drawn only when somebody asks for it.
