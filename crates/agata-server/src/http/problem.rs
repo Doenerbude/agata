@@ -161,6 +161,11 @@ impl Problem {
         }
     }
 
+    pub fn invalid_cursor() -> Self {
+        let detail = "'after' is not a 'next' of this list with the same filters and order. Begin again with the first page.";
+        Self::new(StatusCode::BAD_REQUEST, "invalid-cursor", detail)
+    }
+
     fn not_on_this_node() -> Self {
         let detail = "This node cannot run the process, because of its version or its limits. Nothing has changed; another node may be able to.";
         Self::unavailable("node-cannot-run", detail)
@@ -211,6 +216,7 @@ impl From<ServiceError> for Problem {
                 "no-such-definition",
                 "There is no such process definition.".into(),
             ),
+            ServiceError::NoSuchPlace => Self::invalid_cursor(),
             ServiceError::NoSuchInstance(id) => not_found(
                 "no-such-instance",
                 format!("There is no process instance {id}, or it has ended."),

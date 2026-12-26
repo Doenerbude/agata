@@ -529,7 +529,7 @@ async fn other_websites_and_names_are_refused() {
         allowed.ok(200);
         let header = "access-control-allow-origin: https://app.example.com";
         assert!(allowed.head.contains(header), "{allowed:?}");
-        let exposed = "access-control-expose-headers: retry-after";
+        let exposed = "access-control-expose-headers: retry-after,content-disposition";
         assert!(allowed.head.contains(exposed), "{allowed:?}");
 
         // A browser says where a request without an origin comes from.

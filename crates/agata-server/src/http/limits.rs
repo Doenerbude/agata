@@ -47,13 +47,13 @@ pub struct Limits {
     /// after another in the order in which they came, so a few of each client keep the
     /// queue short for others. The others of a client wait before the queue.
     pub lock_changes: (usize, usize),
-    /// Lists that are read at once, for all clients and for one. A node reads only a few
-    /// things at once, two by default. So the lists of one client run one after another, and
-    /// those that wait are not in the queue for the database, where other reads would have to
-    /// wait behind them.
+    /// Lists and files of definitions that are read at once, for all clients and for one. A
+    /// node reads only a few things at once, two by default. So those of one client run one
+    /// after another, and those that wait are not in the queue for the database, where other
+    /// reads would have to wait behind them.
     pub lists: (usize, usize),
     /// How long an answer waits for room, and a request for its look for tasks, for its
-    /// change of a lock or for its list.
+    /// change of a lock or for its list or file.
     pub wait: Duration,
     /// The longest JSON of variables in one answer.
     pub max_variables: usize,
