@@ -7,7 +7,7 @@ use super::result::{By, Engine, Expected, Meant, NOTHING, Pin};
 const JOIN: &str = "A parallel join waits for every path";
 const HISTORY: &str = "A parallel join is one entry in the history";
 const OUTPUTS: &str = "A canceled task does not set its output parameters";
-const FIELDS: &str = "A task field must not be blank or missing";
+const FIELDS: &str = "A task field must not be blank";
 const TOPIC: &str = "An external task needs a topic";
 const TEXT: &str = "Text is not converted in conditions and calculations";
 const ZERO: &str = "Dividing by zero is an error";
@@ -56,20 +56,6 @@ pub const EXPECTED: &[Expected] = &[
         OUTPUTS,
     ),
     entry("user-assignee-blank", "start", "ok", "refused", FIELDS),
-    entry(
-        "user-assignee-missing-key",
-        "start",
-        "ok",
-        "refused",
-        FIELDS,
-    ),
-    entry(
-        "user-assignee-missing-position",
-        "start",
-        "ok",
-        "refused",
-        FIELDS,
-    ),
     entry("external-topic-null", "start", "ok", "refused", TOPIC),
     entry(
         "external-priority-of-process-null",
@@ -160,24 +146,8 @@ pub const EXPECTED: &[Expected] = &[
         "terminated",
         OUTPUTS,
     ),
-    entry("user-due-missing-key", "start", "ok", "refused", FIELDS),
-    entry(
-        "user-follow-up-missing-key",
-        "start",
-        "ok",
-        "refused",
-        FIELDS,
-    ),
     entry("user-form-blank", "start", "ok", "refused", FIELDS),
-    entry("user-form-missing-key", "start", "ok", "refused", FIELDS),
     entry("user-groups-blank", "start", "ok", "refused", FIELDS),
-    entry(
-        "user-priority-missing-key",
-        "start",
-        "ok",
-        "refused",
-        FIELDS,
-    ),
     entry("user-users-blank", "start", "ok", "refused", FIELDS),
     entry("constant-equal", "start", "ok", "refused", TEXT),
     entry("constant-greater", "start", "ok", "refused", TEXT),
@@ -201,6 +171,13 @@ pub const EXPECTED: &[Expected] = &[
     entry("feel-remainder", "start", "refused", "ok", EXPRESSIONS),
     entry("json-method", "start", "ok", "refused", JSON),
     entry("json-path", "start", "refused", "ok", JSON),
+    entry(
+        "user-assignee-missing-json-key",
+        "start",
+        "refused",
+        "ok",
+        JSON,
+    ),
     entry("user-date-duration", "start", "ok", "refused", DATES),
     entry(
         "user-date-offset-without-colon",
@@ -423,6 +400,12 @@ pub const MEANT: &[Meant] = &[
     meant("json-method", "start", "refused", By::Agata("condition G")),
     meant("json-path", "start", "refused", By::Camunda),
     meant(
+        "user-assignee-missing-json-key",
+        "start",
+        "refused",
+        By::Camunda,
+    ),
+    meant(
         "juel-date-time",
         "start",
         "refused",
@@ -497,18 +480,6 @@ pub const MEANT: &[Meant] = &[
         By::Agata("task-field U"),
     ),
     meant(
-        "user-assignee-missing-key",
-        "start",
-        "refused",
-        By::Agata("task-field U"),
-    ),
-    meant(
-        "user-assignee-missing-position",
-        "start",
-        "refused",
-        By::Agata("task-field U"),
-    ),
-    meant(
         "user-assignee-of-task",
         "start",
         "refused",
@@ -551,25 +522,7 @@ pub const MEANT: &[Meant] = &[
         By::Both("task-field U"),
     ),
     meant(
-        "user-due-missing-key",
-        "start",
-        "refused",
-        By::Agata("task-field U"),
-    ),
-    meant(
-        "user-follow-up-missing-key",
-        "start",
-        "refused",
-        By::Agata("task-field U"),
-    ),
-    meant(
         "user-form-blank",
-        "start",
-        "refused",
-        By::Agata("task-field U"),
-    ),
-    meant(
-        "user-form-missing-key",
         "start",
         "refused",
         By::Agata("task-field U"),
@@ -585,12 +538,6 @@ pub const MEANT: &[Meant] = &[
         "start",
         "refused",
         By::Both("task-field U"),
-    ),
-    meant(
-        "user-priority-missing-key",
-        "start",
-        "refused",
-        By::Agata("task-field U"),
     ),
     meant(
         "user-result-refused",
@@ -698,6 +645,12 @@ pub const PINS: &[Pin] = &[
     ),
     pin("json-path", Engine::Agata, "element Yes", "completed"),
     pin(
+        "user-assignee-missing-json-key",
+        Engine::Agata,
+        "task U: assignee",
+        NOTHING,
+    ),
+    pin(
         "constant-equal",
         Engine::Camunda,
         "1 w1 gets X: priority",
@@ -752,18 +705,6 @@ pub const PINS: &[Pin] = &[
         "active",
     ),
     pin(
-        "user-assignee-missing-key",
-        Engine::Camunda,
-        "task U: assignee",
-        NOTHING,
-    ),
-    pin(
-        "user-assignee-missing-position",
-        Engine::Camunda,
-        "task U: assignee",
-        NOTHING,
-    ),
-    pin(
         "user-assignee-blank",
         Engine::Camunda,
         "task U: assignee",
@@ -781,31 +722,7 @@ pub const PINS: &[Pin] = &[
         "task U: due",
         "2026-12-24T09:00:00Z",
     ),
-    pin(
-        "user-due-missing-key",
-        Engine::Camunda,
-        "task U: due",
-        NOTHING,
-    ),
-    pin(
-        "user-follow-up-missing-key",
-        Engine::Camunda,
-        "task U: follow-up",
-        NOTHING,
-    ),
     pin("user-form-blank", Engine::Camunda, "task U: form", ""),
-    pin(
-        "user-form-missing-key",
-        Engine::Camunda,
-        "task U: form",
-        NOTHING,
-    ),
-    pin(
-        "user-priority-missing-key",
-        Engine::Camunda,
-        "task U: priority",
-        "50",
-    ),
     pin(
         "user-groups-blank",
         Engine::Camunda,

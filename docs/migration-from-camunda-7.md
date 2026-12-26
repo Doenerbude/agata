@@ -30,20 +30,19 @@ If an instance is canceled, or a terminate end event ends it while a task still 
 
 This is the default of Camunda 7. Its REST API can skip the outputs for one instance (`skipIoMappings`), and then both engines do the same. The setting `skipOutputMappingOnCanceledActivities` does so for the whole engine (*not compared*).
 
-*Why:* this is not final and will be decided together with subprocesses. The task has not been done, so its outputs have no result to work with.
+*Why:* the task has not been done, so its outputs would work with half of the data. What holds for subprocesses and boundary events is not decided yet.
 
 *What to do:* do not rely on variables that only such an output sets. ([ADR-0058](adr/0058-variable-scopes-and-mappings.md))
 
-### A task field must not be blank or missing
+### A task field must not be blank
 
-In both engines, an assignee, priority, date or form key that is `null` is not set. They differ in two cases:
+In both engines, an assignee, priority, date or form key that is `null` is not set. This includes a missing key or position in JUEL, such as `${order.assignee}` or `${people[0]}`; **Agata** also lists the field in `notSet` of the task and writes a warning to the history. So look there if a task has no assignee because of a typo in a key. If you rewrite such an expression in FEEL (`= order.assignee`), a missing key is an error, because there it is often a typo.
 
-- **A missing key or position**, such as `${order.assignee}` or `${people[0]}`: **Camunda 7** treats it as `null`, also for the priority, the dates and the form key. In **Agata**, it is an error, and the process does not go on.
-- **A blank text**: **Camunda 7** keeps it as the assignee, the form key or the name of a candidate user or group. In **Agata**, it is an error. A blank priority or date is an error in both. An empty list of candidates in the model, such as `camunda:candidateGroups=""`, names nobody in both. **Agata** treats the other attributes in the same way if they are empty in the model, while Camunda 7 reads them as a blank text (*not compared*).
+They differ for **a blank text**: **Camunda 7** keeps it as the assignee, the form key or the name of a candidate user or group. In **Agata**, it is an error. A blank priority or date is an error in both. An empty list of candidates in the model, such as `camunda:candidateGroups=""`, names nobody in both. **Agata** treats the other attributes in the same way if they are empty in the model, while Camunda 7 reads them as a blank text (*not compared*).
 
-*Why:* a task with an empty or misspelled assignee is easily missed by everybody.
+*Why:* a task with an empty assignee is easily missed by everybody.
 
-*What to do:* send `null` instead of a blank text, and set optional keys to `null` instead of leaving them out. Candidates must not be `null` in either engine. ([ADR-0061](adr/0061-null-in-task-fields.md))
+*What to do:* send `null` instead of a blank text. In FEEL, also set optional keys to `null` instead of leaving them out. Candidates must not be `null` in either engine. ([ADR-0061](adr/0061-null-in-task-fields.md))
 
 ### An external task needs a topic
 
