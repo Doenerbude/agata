@@ -1,10 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { Diagram } from '../components/diagram.tsx'
 import { Button, Dialog, Fact, Facts, linkClass, Loading, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { useRetry } from '../components/use-retry.tsx'
 import { VariableTable } from '../components/variables.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
 import type { CanceledInstance, ExternalTaskItem, ExternalTaskPage, Instance, Waiting } from '../lib/api-types.ts'
+import { marksOf } from '../lib/diagram.ts'
+import { loadExternalTasks } from '../lib/external-tasks.ts'
+import { focusTitle } from '../lib/focus.ts'
 import { ApiError } from '../lib/problems.ts'
 import { useVariables } from '../lib/queries.ts'
 import { instanceStatus, waitingStatus } from '../lib/states.ts'
@@ -14,18 +19,19 @@ export function InstancePage({ id }: { id: string }) {
   const [canceling, setCanceling] = useState(false)
   const query = useQuery({ queryKey: ['instance', id], queryFn: ({ signal }) => getJson<Instance>(pathOf('process-instances', id), signal) })
   const instance = query.data
-  const workers = instance?.waiting.some((w) => w.waitsFor === 'worker') ?? false
+  const workers = instance?.waiting.some((w) => w.waitsFor === 'worker' || instance.moreWaiting) ?? false
   const external = useQuery({
     queryKey: ['external-tasks', id],
-    queryFn: async ({ signal }) => {
-      const load = (failed: object) => getJson<ExternalTaskPage>(`/external-tasks?${new URLSearchParams({ processInstanceId: id, limit: '100', ...failed })}`, signal)
-      const { items, next } = await load({})
-      // With more tasks than one page, those that have failed must not look as if they only waited.
-      return next === undefined ? items : [...items, ...(await load({ failed: 'true' })).items]
-    },
+    queryFn: ({ signal }) => loadExternalTasks(id, (path) => getJson<ExternalTaskPage>(path, signal)),
     enabled: workers,
   })
   const variables = useVariables(id)
+  const retry = useRetry()
+  const [selected, setSelected] = useState<string>()
+  const [inDiagram, setInDiagram] = useState<(id: string) => boolean>()
+  const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => setInDiagram(() => has), [])
+  const tasks = useMemo(() => new Map(external.data?.map((task) => [task.id, task])), [external.data])
+  const marks = useMemo(() => marksOf(instance?.waiting ?? [], tasks, instance?.stuck ?? false), [instance, tasks])
   const close = () => {
     setCanceling(false)
     // The button that opened the dialog goes away when the instance ends.
@@ -42,8 +48,7 @@ export function InstancePage({ id }: { id: string }) {
       ? <><PageTitle title="Instance" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
       : <Loading what="the instance" />
   }
-  const tasks = new Map(external.data?.map((task) => [task.id, task]))
-  const failed = instance.waiting.some((w) => waitingStatus(w, tasks.get(w.id)).icon === 'job-failed')
+  const failed = instance.waiting.some((w) => waitingStatus(w, tasks.get(w.id)).icon === 'job-failed') || (instance.endedAt == null && (external.data?.some((task) => task.retries === 0) ?? false))
   const name = instance.businessKey || instance.id
   return (
     <>
@@ -54,6 +59,7 @@ export function InstancePage({ id }: { id: string }) {
         Instance <Plain>{name}</Plain>
       </PageTitle>
       {query.error && <Problem error={query.error} />}
+      {retry.message}
       <Section title="Details">
         <Facts>
           <Fact label="State"><span role="status"><StatusBadge status={instanceStatus(instance, failed)} /></span></Fact>
@@ -64,27 +70,52 @@ export function InstancePage({ id }: { id: string }) {
         </Facts>
         {instance.stuck && <p className="border-t border-line px-4 py-2">This instance can never go on: only parallel joins wait, and no path can reach them. Cancel it, then correct the model.</p>}
       </Section>
+      <Diagram definition={instance.definition} marks={marks} selected={selected} onSelect={setSelected} onDrawn={onDrawn} list={instance.endedAt == null ? waitingList : endedList} />
       {instance.endedAt == null && (
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="p-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
-          <ul>{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)} />)}</ul>
-          {instance.moreWaiting && <p className="border-t border-line px-4 py-2 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first.</p>}
+          <ul>{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)}
+            stuck={instance.stuck}
+            selected={selected === w.elementId}
+            isMissing={inDiagram !== undefined && !inDiagram(w.elementId)}
+            onShow={inDiagram?.(w.elementId) ? () => {
+              setSelected(selected === w.elementId ? undefined : w.elementId)
+              document.querySelector('[data-diagram]')?.scrollIntoView({ block: 'nearest' })
+            } : undefined}
+            onRetry={() => retry.open({
+            kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
+          })} />)}</ul>
+          {instance.moreWaiting && <p className="border-t border-line px-4 py-2 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first, and the diagram marks only these.</p>}
           {external.error && <Problem error={external.error} onRetry={() => void external.refetch()} />}
         </Section>
       )}
       <Section title="Variables"><VariableTable pages={variables} /></Section>
+      {retry.dialog}
       {canceling && <Cancel id={id} name={name} onClose={close} />}
     </>
   )
 }
 
-const focusTitle = () => requestAnimationFrame(() => document.querySelector('h1')?.focus())
+const waitingList = 'The list "Waiting for" shows where the instance is.'
+const endedList = 'The instance has ended, so nothing waits.'
 
-const failedNext = 'Nobody tries it again by itself. Fix the cause, then give it new retries with the API.'
+const failedNext = 'Nobody tries it again by itself. Correct the cause, then try it again.'
 
-function WaitingItem({ waiting, task }: { waiting: Waiting; task?: ExternalTaskItem }) {
+interface WaitingProps {
+  waiting: Waiting
+  task?: ExternalTaskItem
+  stuck: boolean
+  selected: boolean
+  /** There is a diagram, but without this element. */
+  isMissing: boolean
+  /** Only if the element is in the diagram. */
+  onShow?: () => void
+  onRetry: () => void
+}
+
+function WaitingItem({ waiting, task, stuck, selected, isMissing, onShow, onRetry }: WaitingProps) {
   const { elementId, elementType, waitsFor, job, topic, missingFlows } = waiting
-  const status = waitingStatus(waiting, task)
+  const status = waitingStatus(waiting, task, stuck)
   const lines: ReactNode[] = []
   if (waitsFor === 'user') lines.push(<>For a person: <Link to="/tasks/$id" params={{ id: waiting.id }} className={linkClass}>open the task</Link></>)
   else if (waitsFor === 'worker') lines.push(<>For a worker of the topic <Plain mono>{topic ?? '?'}</Plain></>)
@@ -98,12 +129,17 @@ function WaitingItem({ waiting, task }: { waiting: Waiting; task?: ExternalTaskI
   if (task?.workerId && task.lockExpiresAt) lines.push(<>Worker <Plain mono>{task.workerId}</Plain>, until <Time value={task.lockExpiresAt} /></>)
   if (job?.error) lines.push(<><code>{job.error.code}</code> <Plain>{job.error.message}</Plain></>)
   if (task?.errorMessage) lines.push(<>Message of the worker: <Plain>{task.errorMessage}</Plain></>)
+  if (isMissing) lines.push('The diagram does not have this element.')
   if (status.icon === 'job-failed') lines.push(failedNext)
   return (
-    <li className="grid gap-x-4 gap-y-1 border-t border-line px-4 py-2 first:border-t-0 sm:grid-cols-[14rem_1fr_auto]">
+    <li className={`grid gap-x-4 gap-y-1 border-t border-line px-4 py-2 first:border-t-0 sm:grid-cols-[14rem_1fr_auto] ${selected ? 'bg-selection' : ''}`}>
       <div><Plain className="font-semibold">{elementId}</Plain><div className="text-ink-muted"><Plain>{elementType}</Plain></div></div>
       <div>{lines.map((line, index) => <p key={index}>{line}</p>)}</div>
-      <div><StatusBadge status={status} /></div>
+      <div className="flex flex-wrap items-start gap-2">
+        <StatusBadge status={status} />
+        {onShow && <Button aria-pressed={selected} aria-label={`Show in the diagram: ${elementId}`} onClick={onShow}>Show</Button>}
+        {status.icon === 'job-failed' && <Button aria-label={`Try again: ${elementId}`} onClick={onRetry}>Try again</Button>}
+      </div>
     </li>
   )
 }
