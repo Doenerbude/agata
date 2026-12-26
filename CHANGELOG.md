@@ -54,6 +54,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- **Agata is licensed under the GNU AGPL 3.0 (`AGPL-3.0-only`) instead of Apache 2.0**, with an additional permission for the bpmn.io libraries. Versions published before stay available under Apache 2.0 (NFR-13, ADR-0071, #153).
 - A migration that waits for a table which others use gives up after about two seconds and tries again, so that nobody has to wait behind it. It also tries again after a deadlock. The migrations for the lists build indexes; until that is done, nothing can be written to the table in question. Old indexes go afterwards, in steps of their own. Nodes of the version before keep working with the new indexes (ADR-0017, #117).
 - Fetching external tasks and reading a process instance find each row by its ID, also on a connection that has made its plans while the tables were small (#117).
 - **The server listens on `127.0.0.1:8080` instead of all addresses, and refuses any address that other computers can reach unless `allow_unauthenticated` is set**, because there is no sign-in yet. `docker run` needs this setting and `AGATA_BIND=0.0.0.0:8080`; the Compose file has both and publishes the port only on `127.0.0.1`. Requests with a foreign `Host` or `Origin`, and those that a browser marks as `cross-site`, are refused, except for links and health checks; `allowed_hosts` and `allowed_origins` allow more. A reverse proxy or a tunnel on the same computer still opens the server to others: see `docs/api.md` (NFR-7, ADR-0069, #114).
