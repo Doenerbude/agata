@@ -17,8 +17,8 @@ use agata_engine::Engine;
 use agata_engine::services::{Caller, Services};
 use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, request};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, request};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post, put};
@@ -34,7 +34,7 @@ use crate::http::body::Bodies;
 use crate::http::limits::{Client, Limits, Share, Shares};
 use crate::http::origin::{Allowed, guard};
 use crate::http::problem::{Details, Problem};
-use crate::http::{held_answer, small_answer};
+use crate::http::{held_answer, small_answer, ui};
 use types::Reader;
 
 /// How long the database can take for the readiness probe, and how many probes ask it
@@ -161,8 +161,8 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
     ]
 }
 
-/// The API and the health checks. The health checks answer everybody, because they
-/// tell nothing about processes (ADR-0069).
+/// The API, the health checks and the UI (ADR-0008). The health checks answer
+/// everybody, because they tell nothing about processes (ADR-0069).
 pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
     let api = Api {
         engine,
@@ -184,9 +184,9 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
             let detail = "This address has no such method.";
             Problem::new(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed", detail)
         })
-        .fallback(async || {
-            let detail = "The API has no such address.";
-            Problem::new(StatusCode::NOT_FOUND, "no-such-route", detail)
+        // The UI, and `no-such-route` below `/api`.
+        .fallback(async |method: Method, uri: Uri, headers: HeaderMap| {
+            ui::answer(ui::EMBEDDED, &method, &uri, &headers)
         })
         .layer(middleware::from_fn(refuse_idempotency_key));
     let origins = allowed.origins();
@@ -206,15 +206,8 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         .route("/health/live", get(async || StatusCode::OK))
         .route("/health/ready", get(ready))
         .merge(guarded)
-        .layer(middleware::map_response(never_guess))
+        .layer(middleware::map_response(ui::secure))
         .with_state(api)
-}
-
-/// A browser must not take an answer for something else than it says.
-async fn never_guess(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    response
 }
 
 /// Nothing stores the keys yet, so a client that relies on one has to know (ADR-0068

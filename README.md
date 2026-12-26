@@ -55,7 +55,14 @@ You need Rust 1.94 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
 
 3. Open <http://localhost:5173>. The page shows the version and the node of the running engine.
 
-The engine itself has no start page. It answers at `/health/live`, `/health/ready` and under `/api/v1`, for example <http://localhost:8080/api/v1/info>.
+**One binary with the UI:** build the UI first, then the server, and open <http://localhost:8080>:
+
+```sh
+cd web && npm ci && npm run build && cd ..
+cargo run --bin agata
+```
+
+The engine answers at `/health/live`, `/health/ready` and under `/api/v1`, for example <http://localhost:8080/api/v1/info>. Without a built UI, its start page says how to get one.
 
 **Run a first process:** [docs/api.md](docs/api.md#a-first-process) deploys an example, starts it and completes its user task with `curl`.
 
@@ -63,7 +70,7 @@ The engine itself has no start page. It answers at `/health/live`, `/health/read
 
 **Check a model** without PostgreSQL: `cargo run --bin agata -- check model.bpmn`, or an expression with `cargo run --bin agata -- feel '1 + 2'`. Options, exit codes and the JSON output are in [docs/cli.md](docs/cli.md).
 
-**Engine in Docker:** `docker compose -f deploy/docker-compose.yml --profile full up --build` builds and starts the engine and PostgreSQL. The engine does not serve the UI yet, so start the UI as in step 2.
+**Engine in Docker:** `docker compose -f deploy/docker-compose.yml --profile full up --build` builds and starts the engine with its UI and PostgreSQL. Then open <http://localhost:8080>.
 
 **Configuration:** copy `agata.example.toml` to `agata.toml`, or set environment variables such as `AGATA_DATABASE_URL`.
 

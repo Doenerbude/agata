@@ -17,6 +17,10 @@ The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with
 
 In a container, the server has to listen on all addresses, so `docker run` needs `AGATA_BIND=0.0.0.0:8080` and `AGATA_ALLOW_UNAUTHENTICATED=true`. Publish the port only for your computer: `-p 127.0.0.1:8080:8080`. The Compose file does all of this.
 
+## The web UI
+
+The server has the UI at `/`, if it was built before the server ([CONTRIBUTING.md](../CONTRIBUTING.md)); the image from `deploy/Dockerfile` has it. The same rules for `Host` and `Origin` apply, so behind a proxy with TLS, the address of the website belongs into `allowed_origins`. Paths below `/api`, `/health` and `/engine-rest` are never pages of the UI. A program that asks for an address that is not there gets `404 no-such-route`, and only a browser that asks for HTML gets the UI. The answers of the server allow a browser to load only files of the server itself, and no page of another website can show it in a frame (ADR-0008).
+
 ## A first process
 
 [examples/order.bpmn](examples/order.bpmn) asks for an approval if an order has an amount above 1,000. The commands need `curl` and `jq`, and run in the main folder of the repository.
