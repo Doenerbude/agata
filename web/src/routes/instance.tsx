@@ -2,9 +2,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useState, type ReactNode } from 'react'
 import { Button, Dialog, Fact, Facts, linkClass, Loading, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { useRetry } from '../components/use-retry.tsx'
 import { VariableTable } from '../components/variables.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
 import type { CanceledInstance, ExternalTaskItem, ExternalTaskPage, Instance, Waiting } from '../lib/api-types.ts'
+import { focusTitle } from '../lib/focus.ts'
 import { ApiError } from '../lib/problems.ts'
 import { useVariables } from '../lib/queries.ts'
 import { instanceStatus, waitingStatus } from '../lib/states.ts'
@@ -26,6 +28,7 @@ export function InstancePage({ id }: { id: string }) {
     enabled: workers,
   })
   const variables = useVariables(id)
+  const retry = useRetry()
   const close = () => {
     setCanceling(false)
     // The button that opened the dialog goes away when the instance ends.
@@ -54,6 +57,7 @@ export function InstancePage({ id }: { id: string }) {
         Instance <Plain>{name}</Plain>
       </PageTitle>
       {query.error && <Problem error={query.error} />}
+      {retry.message}
       <Section title="Details">
         <Facts>
           <Fact label="State"><span role="status"><StatusBadge status={instanceStatus(instance, failed)} /></span></Fact>
@@ -67,22 +71,23 @@ export function InstancePage({ id }: { id: string }) {
       {instance.endedAt == null && (
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="p-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
-          <ul>{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)} />)}</ul>
+          <ul>{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)} onRetry={() => retry.open({
+            kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
+          })} />)}</ul>
           {instance.moreWaiting && <p className="border-t border-line px-4 py-2 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first.</p>}
           {external.error && <Problem error={external.error} onRetry={() => void external.refetch()} />}
         </Section>
       )}
       <Section title="Variables"><VariableTable pages={variables} /></Section>
+      {retry.dialog}
       {canceling && <Cancel id={id} name={name} onClose={close} />}
     </>
   )
 }
 
-const focusTitle = () => requestAnimationFrame(() => document.querySelector('h1')?.focus())
+const failedNext = 'Nobody tries it again by itself. Correct the cause, then try it again.'
 
-const failedNext = 'Nobody tries it again by itself. Fix the cause, then give it new retries with the API.'
-
-function WaitingItem({ waiting, task }: { waiting: Waiting; task?: ExternalTaskItem }) {
+function WaitingItem({ waiting, task, onRetry }: { waiting: Waiting; task?: ExternalTaskItem; onRetry: () => void }) {
   const { elementId, elementType, waitsFor, job, topic, missingFlows } = waiting
   const status = waitingStatus(waiting, task)
   const lines: ReactNode[] = []
@@ -103,7 +108,10 @@ function WaitingItem({ waiting, task }: { waiting: Waiting; task?: ExternalTaskI
     <li className="grid gap-x-4 gap-y-1 border-t border-line px-4 py-2 first:border-t-0 sm:grid-cols-[14rem_1fr_auto]">
       <div><Plain className="font-semibold">{elementId}</Plain><div className="text-ink-muted"><Plain>{elementType}</Plain></div></div>
       <div>{lines.map((line, index) => <p key={index}>{line}</p>)}</div>
-      <div><StatusBadge status={status} /></div>
+      <div className="flex flex-wrap items-start gap-2">
+        <StatusBadge status={status} />
+        {status.icon === 'job-failed' && <Button aria-label={`Try again: ${elementId}`} onClick={onRetry}>Try again</Button>}
+      </div>
     </li>
   )
 }
