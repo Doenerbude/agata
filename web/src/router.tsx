@@ -4,6 +4,7 @@ import { instanceSearch, parseSearch, stringifySearch, taskSearch } from './lib/
 import { HomePage } from './routes/home.tsx'
 import { InstancePage } from './routes/instance.tsx'
 import { InstancesPage } from './routes/instances.tsx'
+import { ProblemsPage } from './routes/problems.tsx'
 import { ProcessPage } from './routes/process.tsx'
 import { ProcessesPage } from './routes/processes.tsx'
 import { TaskPage } from './routes/task.tsx'
@@ -38,6 +39,7 @@ const operateRoute = createRoute({
       <nav aria-label="Operate" className="flex h-9 gap-4 border-b border-line bg-surface px-4">
         <Link to="/operate/processes" className={tab} activeProps={activeTab}>Processes</Link>
         <Link to="/operate/instances" className={tab} activeProps={activeTab}>Instances</Link>
+        <Link to="/operate/problems" className={tab} activeProps={activeTab}>Problems</Link>
       </nav>
       <Page><Outlet /></Page>
     </div>
@@ -77,6 +79,7 @@ const instancesRoute = createRoute({
     return <InstancesPage search={instanceSearch(instancesRoute.useSearch())} />
   },
 })
+const problemsRoute = createRoute({ getParentRoute: () => operateRoute, path: '/problems', component: ProblemsPage })
 const instanceRoute = createRoute({
   getParentRoute: () => operateRoute,
   path: '/instances/$id',
@@ -105,7 +108,7 @@ const taskRoute = createRoute({
 export const router = createRouter({
   routeTree: rootRoute.addChildren([
     homeRoute,
-    operateRoute.addChildren([operateIndex, processesRoute, processRoute, instancesRoute, instanceRoute]),
+    operateRoute.addChildren([operateIndex, processesRoute, processRoute, instancesRoute, instanceRoute, problemsRoute]),
     tasksRoute.addChildren([tasksIndex, taskRoute]),
   ]),
   parseSearch,

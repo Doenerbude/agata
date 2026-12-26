@@ -19,7 +19,7 @@ export function HomePage() {
   return (
     <>
       <PageTitle title="What needs attention" actions={<Button onClick={refresh}>Refresh</Button>} />
-      <Section title="Failed instances" actions={<Link to="/operate/instances" search={{ show: 'failed' }} className={linkClass}>All failed instances</Link>}>
+      <Section title="Failed instances" actions={<Link to="/operate/problems" className={linkClass}>All problems</Link>}>
         <Few pages={failed} what="failed instances" empty="Nothing has failed.">{(i) => <InstanceRow key={i.id} instance={i} failed />}</Few>
       </Section>
       <Section title="Stuck instances" actions={<Link to="/operate/instances" search={{ show: 'stuck' }} className={linkClass}>All stuck instances</Link>}>

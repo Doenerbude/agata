@@ -5,7 +5,7 @@ import { readVariables, type VariablePage } from './variables.ts'
 const base = '/api/v1'
 
 interface Options {
-  method?: 'GET' | 'POST'
+  method?: 'GET' | 'POST' | 'PUT'
   /** JSON as text, so that no number is rounded on the way. */
   body?: string
   signal?: AbortSignal
@@ -33,7 +33,7 @@ async function send(path: string, { method = 'GET', body, signal }: Options = {}
   if (!ok) {
     const problem = readProblem(status, retryAfter, text)
     // A proxy gave up, but the server may have gone on.
-    if (method === 'POST' && status >= 500 && problem.code === 'unexpected-answer') throw unknownResult(status)
+    if (method !== 'GET' && status >= 500 && problem.code === 'unexpected-answer') throw unknownResult(status)
     throw problem
   }
   return text
@@ -51,14 +51,20 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
   return read(await send(path, { signal }), (text) => JSON.parse(text) as T)
 }
 
-export async function postJson<T>(path: string, body = '{}'): Promise<T> {
-  const text = await send(path, { method: 'POST', body })
+/** A file as text, such as a model. Nothing in it is read. */
+export const getText = (path: string, signal?: AbortSignal) => send(path, { signal })
+
+async function change<T>(method: 'POST' | 'PUT', path: string, body: string): Promise<T> {
+  const text = await send(path, { method, body })
   try {
     return JSON.parse(text) as T
   } catch {
     throw unknownResult(200)
   }
 }
+
+export const postJson = <T>(path: string, body = '{}') => change<T>('POST', path, body)
+export const putJson = <T>(path: string, body: string) => change<T>('PUT', path, body)
 
 /** The path of one object. IDs come from the URL of the page, so they are escaped. */
 export const pathOf = (kind: string, id: string, action = '') => `/${kind}/${encodeURIComponent(id)}${action}`

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { instanceStatus, taskStatus, waitingStatus } from '../src/lib/states.ts'
-import { formatTime } from '../src/lib/time.ts'
+import { formatAge, formatTime } from '../src/lib/time.ts'
 
 const waiting = (more: object) => ({ id: '1', elementId: 'A', elementType: 'task', waitsFor: 'job', ...more })
 const job = (retries: number, more = {}) => waiting({ job: { retries, ...more } })
@@ -38,4 +38,13 @@ test('times are local and in ISO order; what is no time stays as it is', () => {
   expect(formatTime('2026-01-02T03:04:05Z', 'UTC')).toBe('2026-01-02 03:04:05')
   expect(formatTime('2026-07-02T22:04:05.123456Z', 'Europe/Berlin')).toBe('2026-07-03 00:04:05')
   expect(formatTime('soon')).toBe('soon')
+})
+
+test('ages are short, and a clock that is behind shows no negative one', () => {
+  const now = Date.parse('2026-12-26T12:00:00Z')
+  const age = (iso: string) => formatAge(iso, now)
+  expect(['2026-12-26T11:59:30Z', '2026-12-26T12:00:30Z', '2026-12-26T11:58:59Z', '2026-12-26T10:59:00Z', '2026-12-25T12:00:01Z', '2026-12-24T12:00:00Z'].map(age))
+    .toEqual(['just now', 'just now', '1 min ago', '1 h ago', '23 h ago', '2 days ago'])
+  expect(age('2026-12-25T12:00:00Z')).toBe('1 day ago')
+  expect(age('soon')).toBe('soon')
 })
