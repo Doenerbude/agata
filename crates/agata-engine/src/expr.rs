@@ -387,7 +387,9 @@ impl CompiledExpressions {
     ///
     /// As [`identifier`](Self::identifier). For `null`,
     /// [`ExprError::UnknownVariable`] if the expression reads one, and
-    /// [`ExprError::WrongType`] if there is any other warning.
+    /// [`ExprError::WrongType`] if there is any other warning. In JUEL, a
+    /// missing key or position is no error: the result is `None` with its
+    /// warnings.
     pub fn optional_identifier(
         &self,
         id: ExprId,
@@ -395,7 +397,7 @@ impl CompiledExpressions {
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Option<String>>, ExprError> {
         let evaluated = self.evaluate(id, variables, evaluation)?;
-        unless_null(evaluated, |evaluated| {
+        unless_null(evaluated, self.missing_key(id), |evaluated| {
             self.to_identifier(evaluated, &mut evaluation.budget)
         })
     }
@@ -637,12 +639,14 @@ impl CompiledExpressions {
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Option<i32>>, ExprError> {
         let evaluated = self.evaluate(id, variables, evaluation)?;
-        unless_null(evaluated, |evaluated| {
-            match whole_number(evaluated, &mut evaluation.budget)? {
+        unless_null(
+            evaluated,
+            self.missing_key(id),
+            |evaluated| match whole_number(evaluated, &mut evaluation.budget)? {
                 (Some(value), warnings) => Ok(Typed { value, warnings }),
                 (None, warnings) => Err(ExprError::InvalidPriority { warnings }),
-            }
-        })
+            },
+        )
     }
 
     /// Evaluates the version of a form: like a [`priority`](Self::priority), but
@@ -684,7 +688,7 @@ impl CompiledExpressions {
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Option<Timestamp>>, ExprError> {
         let evaluated = self.evaluate(id, variables, evaluation)?;
-        unless_null(evaluated, |evaluated| {
+        unless_null(evaluated, self.missing_key(id), |evaluated| {
             self.to_timestamp(evaluated, &mut evaluation.budget)
         })
     }
@@ -695,8 +699,8 @@ impl CompiledExpressions {
     ///
     /// [`ExprError::WrongType`] for any other result but a string,
     /// [`ExprError::InvalidRetryCycle`] for a string that is none; the other variants
-    /// if there is no result at all. `null` with a warning is an error as for
-    /// [`optional_identifier`](Self::optional_identifier).
+    /// if there is no result at all. `null` with a warning is an error, also for a
+    /// missing key in JUEL.
     pub fn retry_cycle(
         &self,
         id: ExprId,
@@ -704,7 +708,7 @@ impl CompiledExpressions {
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Option<RetryCycle>>, ExprError> {
         let evaluated = self.evaluate(id, variables, evaluation)?;
-        unless_null(evaluated, |evaluated| {
+        unless_null(evaluated, MissingKey::Error, |evaluated| {
             let Evaluated {
                 value, warnings, ..
             } = evaluated;
@@ -748,6 +752,14 @@ impl CompiledExpressions {
         match timestamp {
             Ok(value) => Ok(Typed { value, warnings }),
             Err(problem) => Err(ExprError::InvalidDate { problem, warnings }),
+        }
+    }
+
+    /// What a missing key means in a task field with the expression `id`.
+    fn missing_key(&self, id: ExprId) -> MissingKey {
+        match self.get(id) {
+            Some(CompiledExpression::Juel { .. }) => MissingKey::NotSet,
+            _ => MissingKey::Error,
         }
     }
 
@@ -878,21 +890,35 @@ impl EntryError {
     }
 }
 
+/// What a field is if it is `null` because of a missing key (ADR-0061 point 3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingKey {
+    /// As in Camunda 7.
+    NotSet,
+    /// Probably a typo.
+    Error,
+}
+
 /// The result of a field that may be missing (ADR-0061): `None` for `null`, or
 /// what `convert` makes of it. A `null` that comes from a mistake is an error:
 /// every operation without a result leaves a warning.
 fn unless_null<T>(
     mut evaluated: Evaluated,
+    missing_key: MissingKey,
     convert: impl FnOnce(Evaluated) -> Result<Typed<T>, ExprError>,
 ) -> Result<Typed<Option<T>>, ExprError> {
     if matches!(evaluated.value, Value::Null) {
         if let Some(warning) = evaluated.unknown_variable.take() {
             return Err(ExprError::UnknownVariable(Box::new(warning)));
         }
-        if evaluated.warnings.is_empty() {
+        // Dropped warnings may be about anything, so `Truncated` is a mistake too.
+        let is_mistake = |warning: &Warning| {
+            missing_key == MissingKey::Error || warning.kind != WarningKind::UnknownKey
+        };
+        if !evaluated.warnings.iter().any(is_mistake) {
             return Ok(Typed {
                 value: None,
-                warnings: Vec::new(),
+                warnings: evaluated.warnings,
             });
         }
     }

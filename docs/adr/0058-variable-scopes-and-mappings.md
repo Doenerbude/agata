@@ -27,7 +27,7 @@ The rules of Camunda 7.24.0 apply:
 - Results of a task spread into the process even when it has output parameters. The user guide has to say so.
 - Parallel paths that write the same process variable overwrite each other; the last one wins.
 - An activity without outgoing flows runs its outputs before the async boundary, too. Camunda 7 does it afterwards there (`PvmAtomicOperationActivityEnd`); only the moment differs.
-- M3 does not run the outputs of canceled activities, for example after a terminate end event. Camunda 7 does. The difference shows in the history and, from M5 on, in what a call activity returns; it is decided with M5, together with boundary events.
+- M3 does not run the outputs of canceled activities, for example after a terminate end event. Camunda 7 does. The difference shows in the history and, from M5 on, in what a call activity returns; it is decided with M5, together with boundary events. *(Note of 2026-12-25, confirmed by the project owner, #144: the outputs of canceled tasks stay not set. This is better than to run them with half of the data. What holds for subprocesses and boundary events is decided with M5.)*
 
 ## Alternatives considered
 

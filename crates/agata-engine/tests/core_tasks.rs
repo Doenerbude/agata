@@ -11,6 +11,7 @@ use agata_engine::core::{
 };
 use agata_engine::expr::{ExprError, ExprOptions};
 use agata_engine::variable::{Variable, VariableError, VariableValue};
+use agata_feel::{Warning, WarningKind};
 use common::{INSTANCE, definition, flows, parse, parse_process, run, run_with, steps};
 use uuid::Uuid;
 
@@ -485,25 +486,40 @@ fn nullable(value: &str) -> Vec<(String, Field)> {
     ]
 }
 
-/// Starts a process with the task `A`, the number `n`, the empty `list`, and the
-/// variable `none`, which is `null`.
+/// Starts a process with the task `A`, the number `n`, the empty `list`, the
+/// variable `none`, which is `null`, and `order`, which has only the key `secret`.
 fn start_with_null(process: &str) -> Result<Outcome, ExecutionError> {
     let mut variables = numbers(&[("n", 5)]);
     variables.insert("none".into(), variable(VariableValue::Null));
     variables.insert("list".into(), variable(VariableValue::List(Vec::new())));
+    let secret = ("secret".to_owned(), VariableValue::String("s3cret".into()));
+    variables.insert(
+        "order".into(),
+        variable(VariableValue::Object(vec![secret])),
+    );
     let start = Start {
         variables,
         ..Start::default()
     };
     let definition = definition(process);
-    let outcome = run(
+    run(
         &definition,
         InstanceState::new(INSTANCE),
         Command::Start(start),
-    )?;
-    let warned = |event: &HistoryEvent| matches!(event, HistoryEvent::FieldWarnings { .. });
-    assert!(!outcome.history.iter().any(warned));
-    Ok(outcome)
+    )
+}
+
+/// The fields with warnings in the history, and the warnings.
+fn field_warnings(outcome: &Outcome) -> Vec<(Field, &[Warning])> {
+    let events = outcome.history.iter();
+    events
+        .filter_map(|event| match event {
+            HistoryEvent::FieldWarnings {
+                field, warnings, ..
+            } => Some((*field, &warnings[..])),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The error of the only field of the task that fails, and which one it is.
@@ -554,6 +570,88 @@ fn a_field_that_is_null_is_not_set() {
                 assert_eq!(user_row(&outcome), &nothing(field), "{task}");
             }
             assert_eq!(fields_not_set(&outcome), [field], "{task}");
+            assert_eq!(field_warnings(&outcome), [], "{task}");
+        }
+    }
+}
+
+/// ADR-0061 point 3: in JUEL, a missing key or position is `null` as in Camunda
+/// 7.24.0. The warning is the sign of a typo.
+#[test]
+fn a_juel_field_with_a_missing_key_is_not_set_and_warns() {
+    for value in [
+        "${order.assignee}",
+        "${order[&apos;assignee&apos;]}",
+        "${order.a.b}",
+        "${order.x == null ? order.y : order.x}",
+        "${list[0]}",
+        "${list[0].name}",
+    ] {
+        for (task, field) in nullable(value) {
+            let outcome = start_with_null(&format!("{S}{task}{}", flows("S>A")))
+                .unwrap_or_else(|error| panic!("{task}: {error}"));
+            if task.contains("serviceTask") {
+                let row = external_row(&outcome);
+                assert_eq!((row.priority, &row.not_set[..]), (0, &[field][..]));
+            } else {
+                assert_eq!(user_row(&outcome).not_set, [field], "{task}");
+            }
+            assert_eq!(fields_not_set(&outcome), [field], "{task}");
+            let [(warned, warnings)] = field_warnings(&outcome)[..] else {
+                panic!("{task}: not one event with warnings");
+            };
+            assert_eq!(warned, field, "{task}");
+            assert!(!warnings.is_empty(), "{task}");
+            for warning in warnings {
+                assert_eq!(warning.kind, WarningKind::UnknownKey, "{task}");
+                assert!(!warning.message.contains("s3cret"), "{task}");
+            }
+        }
+    }
+}
+
+/// Only a result that is `null` is "not set".
+#[test]
+fn a_missing_key_inside_a_juel_calculation_is_null() {
+    for (value, expected) in [
+        ("${order.vip ? &apos;a&apos; : &apos;b&apos;}", "b"),
+        ("${order.x == null ? &apos;ann&apos; : order.x}", "ann"),
+    ] {
+        let task = user("A", &format!(r#"camunda:assignee="{value}""#));
+        let outcome = start_with_null(&format!("{S}{task}{}", flows("S>A"))).expect(value);
+        let row = user_row(&outcome);
+        assert_eq!(row.assignee.as_deref(), Some(expected), "{value}");
+        assert_eq!(row.not_set, [], "{value}");
+    }
+    let task = user("A", r#"camunda:priority="${order.days + 1}""#);
+    let outcome = start_with_null(&format!("{S}{task}{}", flows("S>A"))).expect("a priority");
+    assert_eq!(user_row(&outcome).priority, 1);
+}
+
+/// A second mistake next to a missing key is still a mistake, and too many
+/// warnings may hide one.
+#[test]
+fn a_missing_key_does_not_excuse_another_mistake() {
+    let many = format!("${{{} ? n : order.x}}", vec!["order.x"; 101].join(" || "));
+    for value in [
+        "${order.x == null ? missing : n}",
+        "${order.x == null ? n / 0 : n}",
+        "${order.x == null ? n.name : n}",
+        "${order.secret > n ? n : order.x}",
+        many.as_str(),
+    ] {
+        for (task, field) in nullable(value) {
+            let (found, error) = field_error(&format!("{S}{task}{}", flows("S>A")));
+            assert_eq!(found, field, "{task}");
+            assert!(
+                matches!(
+                    &error,
+                    ExprError::UnknownVariable(_)
+                        | ExprError::Failed(_)
+                        | ExprError::WrongType { found: "null", .. }
+                ),
+                "{task}: {error:?}"
+            );
         }
     }
 }
@@ -627,13 +725,15 @@ fn a_failed_calculation_in_a_field_that_may_be_null_is_an_error() {
         "= n + &quot;a&quot;",
         "= date(&quot;soon&quot;)",
         "= {a: 1}.b",
+        "= order.assignee",
+        "= order.a.b",
+        "= list[1]",
         "= none + 1",
         "= none.name",
         // Perhaps a missing key (ADR-0060 point 3), but still a warning.
         "= [{a: 1}][missing = 1][1]",
         "${n / 0}",
         "${n > &apos;a&apos;}",
-        "${list[0]}",
     ] {
         for (task, field) in nullable(value) {
             let (found, error) = field_error(&format!("{S}{task}{}", flows("S>A")));
@@ -688,6 +788,16 @@ fn topics_candidates_and_versions_must_not_be_null() {
             Field::CandidateGroups,
         ),
         (user("A", version), Field::FormVersion),
+        // Also with a missing key in JUEL.
+        (service("A", "${order.x}", &[]), Field::Topic),
+        (
+            user("A", r#"camunda:candidateUsers="${order.x}""#),
+            Field::CandidateUsers,
+        ),
+        (
+            user("A", &version.replace("= none", "${order.x}")),
+            Field::FormVersion,
+        ),
     ] {
         let (found, error) = field_error(&format!("{S}{task}{}", flows("S>A")));
         assert_eq!(found, field, "{task}");

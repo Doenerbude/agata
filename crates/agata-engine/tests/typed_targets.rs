@@ -363,6 +363,18 @@ fn null_is_no_value_unless_it_comes_from_a_mistake() {
     }
 }
 
+/// ADR-0061 point 3 is about task fields only: a retry cycle with a missing key
+/// is a mistake (ADR-0066 point 5).
+#[test]
+fn a_retry_cycle_with_a_missing_key_is_an_error() {
+    let empty = with(Value::from(Context::new([])));
+    let cycle = |source| table(source).retry_cycle(ExprId(0), &empty, &mut on(&clock()));
+    for source in ["${x.cycle}", "=x.cycle"] {
+        assert_eq!(found(cycle(source)), "null", "{source}");
+    }
+    assert!(cycle("=null").unwrap().value.is_none());
+}
+
 #[test]
 fn a_priority_of_the_wrong_type_is_an_error() {
     assert_eq!(found(priority("=x", true)), "boolean");
