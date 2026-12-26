@@ -1,24 +1,62 @@
 import { useQuery } from '@tanstack/react-query'
-import { getJson, type ServerInfo } from '../lib/api.ts'
+import { Link } from '@tanstack/react-router'
+import type { ReactNode } from 'react'
+import { Button, linkClass, Loading, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { getJson } from '../lib/api.ts'
+import type { Info, InstanceItem, UserTask } from '../lib/api-types.ts'
+import { useList, type Pages } from '../lib/queries.ts'
+import { instanceStatus, taskStatus } from '../lib/states.ts'
 
+const few = 5
+
+/** Three short lists. The API has no counts, so there are none here. */
 export function HomePage() {
-  const info = useQuery({ queryKey: ['info'], queryFn: () => getJson<ServerInfo>('/api/v1/info') })
-
+  const failed = useList<InstanceItem>('process-instances', new URLSearchParams({ failed: 'true' }), few)
+  const stuck = useList<InstanceItem>('process-instances', new URLSearchParams({ stuck: 'true' }), few)
+  const tasks = useList<UserTask>('user-tasks', new URLSearchParams(), few)
+  const info = useQuery({ queryKey: ['info'], queryFn: ({ signal }) => getJson<Info>('/info', signal), staleTime: Infinity })
+  const refresh = () => [failed, stuck, tasks].forEach((pages) => pages.refresh())
   return (
-    <section className="max-w-xl space-y-4">
-      <h1 className="text-title">Engine status</h1>
-      <div className="border border-line bg-surface p-4">
-        {info.isPending && <p className="text-ink-muted">Connecting…</p>}
-        {info.isError && <p className="text-danger">The engine did not answer ({info.error.message}). Check that it is running, then reload.</p>}
-        {info.data && (
-          <dl className="grid grid-cols-[8rem_1fr] gap-y-1 text-body">
-            <dt className="text-ink-muted">Version</dt>
-            <dd>{info.data.version}</dd>
-            <dt className="text-ink-muted">Node</dt>
-            <dd className="font-mono text-code">{info.data.node}</dd>
-          </dl>
-        )}
-      </div>
-    </section>
+    <>
+      <PageTitle title="What needs attention" actions={<Button onClick={refresh}>Refresh</Button>} />
+      <Section title="Failed instances" actions={<Link to="/operate/instances" search={{ show: 'failed' }} className={linkClass}>All failed instances</Link>}>
+        <Few pages={failed} what="failed instances" empty="Nothing has failed.">{(i) => <InstanceRow key={i.id} instance={i} failed />}</Few>
+      </Section>
+      <Section title="Stuck instances" actions={<Link to="/operate/instances" search={{ show: 'stuck' }} className={linkClass}>All stuck instances</Link>}>
+        <Few pages={stuck} what="stuck instances" empty="No instance is stuck.">{(i) => <InstanceRow key={i.id} instance={i} />}</Few>
+      </Section>
+      <Section title="Newest tasks" actions={<Link to="/tasks" className={linkClass}>All tasks</Link>}>
+        <Few pages={tasks} what="tasks" empty="No task is open.">
+          {(t) => (
+            <Row key={t.id} time={t.createdAt} badge={<StatusBadge status={taskStatus(t)} />}>
+              <Link to="/tasks/$id" params={{ id: t.id }} className={linkClass}><Plain>{t.name || t.elementId}</Plain></Link>
+            </Row>
+          )}
+        </Few>
+      </Section>
+      {info.data && <p className="text-small text-ink-muted">Agata {info.data.version}, node <Plain mono>{info.data.node}</Plain></p>}
+    </>
   )
 }
+
+function Few<T>({ pages, what, empty, children }: { pages: Pages<T>; what: string; empty: string; children: (item: T) => ReactNode }) {
+  if (!pages.loaded) return pages.error ? <Problem error={pages.error} onRetry={pages.refresh} /> : <Loading what={what} />
+  if (pages.items.length === 0) return <p className="px-4 py-2 text-ink-muted">{empty}</p>
+  return <ul>{pages.items.map(children)}</ul>
+}
+
+function Row({ children, badge, time }: { children: ReactNode; badge: ReactNode; time: string }) {
+  return (
+    <li className="flex min-h-row flex-wrap items-center gap-x-4 border-t border-line px-4 py-1 first:border-t-0">
+      <span className="min-w-0 grow">{children}</span>
+      {badge}
+      <span className="text-ink-muted"><Time value={time} /></span>
+    </li>
+  )
+}
+
+const InstanceRow = ({ instance, failed }: { instance: InstanceItem; failed?: boolean }) => (
+  <Row time={instance.startedAt} badge={<StatusBadge status={instanceStatus(instance, failed)} />}>
+    <Link to="/operate/instances/$id" params={{ id: instance.id }} className={linkClass}><Plain>{instance.businessKey || instance.id}</Plain></Link>
+  </Row>
+)

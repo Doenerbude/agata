@@ -163,6 +163,9 @@ Exempt or below 3:1 on purpose:
 | `web/src/index.css` | Tokens, Tailwind v4 theme, shadcn/ui names, base styles |
 | `web/src/styles/diagram-theme.css` | Theme for bpmn-js, dmn-js and form-js. Import it after their stylesheets, next to the first viewer |
 | `web/src/components/state-icons.tsx` | The fourteen state icons as one React component |
+| `web/src/components/ui.tsx` | Button, state badge, page title, region, error, dialog and texts from models |
+| `web/src/components/list.tsx` | List with one tab stop, J and K, and "Load more" |
+| `web/src/components/variables.tsx` | Variables as a table and as form fields |
 | `web/src/fonts/` | Archivo and Spline Sans Mono, Latin subset |
 | `web/public/licenses/` | Font licenses, shipped with the built UI |
 
@@ -173,8 +176,18 @@ Exempt or below 3:1 on purpose:
 - `text-state-incident`, `bg-surface`, `border-line-strong`, `h-row`, `h-control`, `text-body` and `shadow-popover` work as Tailwind classes.
 - Tailwind's default colors are switched off. `bg-red-500` produces nothing, so only tokens can be used.
 
+### Patterns
+
+- **Texts from models and users** go through `Plain`, or `Short` on one line. Both isolate the direction of the text and never make HTML or a link of it. A shortened text is whole in the tooltip and on the page of its object.
+- **Lists** do not refresh by themselves. They have "Refresh" and "Load more", and their filters are in the URL.
+- **Errors** go through `Problem`. The sentences for the codes of the API are in `web/src/lib/problems.ts`; a test checks that every code of `docs/api.md` has one.
+- **A state that the UI does not know** shows its name without an icon.
+- **Values** never go through a JavaScript number, because it loses digits (`web/src/lib/exact-json.ts`).
+- **Focus:** a dialog gives it back to its button. If that button is gone, the heading of the page gets it.
+
 ### shadcn/ui
 
+- Native elements come first: `<dialog>`, `<select>` and `<details>` need no script of their own. Add a component of shadcn/ui when a native element is not enough, such as for menus.
 - The usual names are mapped: `primary` is `action`, `muted` is `sunk`, `border` is `line`, `input` is `line-strong`, `ring` is `focus`, `accent` is `hover`.
 - After adding a component: replace `bg-black/50` with `bg-scrim`, `h-9` with `h-control`, `shadow-md` with `shadow-popover`, `shadow-lg` with `shadow-dialog`, and replace the soft ring (`ring-ring/50`) with the solid outline from the base styles.
 

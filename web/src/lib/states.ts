@@ -1,0 +1,41 @@
+import type { AgataState } from '../components/state-icons.tsx'
+import type { ExternalTaskItem, InstanceItem, UserTask, Waiting } from './api-types.ts'
+
+/** How a state looks. A state that this UI does not know has no icon and its own name. */
+export interface Status {
+  icon?: AgataState
+  label: string
+}
+
+const instanceStates = new Map<string, Status>([
+  ['active', { icon: 'active', label: 'Active' }],
+  ['completed', { icon: 'completed', label: 'Completed' }],
+  ['terminated', { icon: 'canceled', label: 'Canceled' }],
+])
+
+/** `failed`: whether a job or an external task of it has no retries left. The API does not say this in lists. */
+export function instanceStatus({ state, stuck }: Pick<InstanceItem, 'state' | 'stuck'>, failed = false): Status {
+  if (failed) return { icon: 'incident', label: 'Failed' }
+  if (stuck) return { icon: 'incident', label: 'Stuck' }
+  return instanceStates.get(state) ?? { icon: undefined, label: state }
+}
+
+const waiting: Status = { icon: 'job-waiting', label: 'Waiting' }
+
+export function waitingStatus({ waitsFor, job }: Waiting, task?: Pick<ExternalTaskItem, 'retries'>): Status {
+  const work = waitsFor === 'job' ? job : waitsFor === 'worker' ? task : undefined
+  if (work?.retries === 0) return { icon: 'job-failed', label: 'Failed' }
+  if (waitsFor === 'worker') return work?.retries == null ? waiting : { icon: 'job-retrying', label: 'Retrying' }
+  if (!job) return waiting
+  if (job.error) return { icon: 'job-retrying', label: 'Retrying' }
+  return job.nextAttemptAt ? waiting : { icon: 'job-running', label: 'Running' }
+}
+
+const day = 24 * 60 * 60 * 1000
+
+export function taskStatus({ dueAt, assignee }: Pick<UserTask, 'dueAt' | 'assignee'>, now = Date.now()): Status {
+  const left = dueAt ? Date.parse(dueAt) - now : Number.NaN
+  if (left < 0) return { icon: 'task-overdue', label: 'Overdue' }
+  if (left <= day) return { icon: 'task-due-soon', label: 'Due soon' }
+  return assignee ? { icon: 'task-others', label: 'Assigned' } : { icon: 'task-unassigned', label: 'Unassigned' }
+}

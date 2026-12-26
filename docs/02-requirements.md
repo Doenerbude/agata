@@ -178,11 +178,11 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.15 Web frontend
 | ID | Req | Prio |
 |---|---|---|
-| UI-1 | One SPA with areas for **Operate**, **Tasks**, **Decisions** and **Admin**. Role-based navigation | M |
-| UI-2 | Operate: definitions with instance counts and BPMN diagram overlays (tokens, incidents, heatmap) | M |
-| UI-3 | Instance detail: diagram with active and completed path, variable view and editor, activity timeline, incidents, call hierarchy | M |
+| UI-1 | One SPA with areas for **Operate**, **Tasks**, **Decisions** and **Admin**. Role-based navigation *(started: the areas Operate and Tasks are done; roles are missing)* | M |
+| UI-2 | Operate: definitions with instance counts and BPMN diagram overlays (tokens, incidents, heatmap) *(started: the lists of processes and instances are done; diagram and counts are missing)* | M |
+| UI-3 | Instance detail: diagram with active and completed path, variable view and editor, activity timeline, incidents, call hierarchy *(started: state, what it waits for, variables, errors and cancel are done)* | M |
 | UI-4 | Incident inbox: group by error, bulk retry | M |
-| UI-5 | Tasks: inbox, filters, form rendering, claim/complete, keyboard shortcuts | M |
+| UI-5 | Tasks: inbox, filters, form rendering, claim/complete, keyboard shortcuts *(started: list, simple values and completing are done; claim and forms are missing)* | M |
 | UI-6 | Admin: users, groups, tenants, permissions, deployments, system info, batches | M (basic), S (full) |
 | UI-7 | Migration wizard: visual activity mapping between versions | S |
 | UI-8 | Instance modification UI (move tokens) | S |
