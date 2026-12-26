@@ -31,3 +31,11 @@ Decided during the implementation, reported to the owner on 2026-12-26.
 4. Every answer to a request that the server can read has a Content-Security-Policy that allows only files of the server itself, without inline scripts or styles and without frames, and `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and `Cross-Origin-Opener-Policy`. There is no `Strict-Transport-Security`, because the server speaks no TLS; a proxy with TLS adds it. The rules for `Host` and `Origin` (ADR-0069) also apply to the UI.
 5. So the UI must not use inline styles in HTML, `<style>` elements added by scripts, or `data:` URLs. Styles that scripts set through the DOM work, which React and the diagrams of bpmn-js do. The stylesheet of bpmn-js has a `data:` image, and the modeler of bpmn-js has inline styles in some icons: check this before using them.
 6. There is no compression and no `ETag` yet.
+
+## Note: the first pages (2026-12-26, #157)
+
+Decided during the implementation.
+
+1. The types of the API are generated from `docs/openapi.json` by a short script (`npm run types`) and committed; a test fails if they are old. The client itself is a few functions. The usual generators need the compiler API of older TypeScript versions.
+2. The first pages use native elements instead of shadcn/ui, because nothing in them needs more. shadcn/ui stays the choice for controls that the browser does not have, such as menus.
+3. Vitest runs the tests of the logic in CI. The main path was tried by hand in a browser; browser tests in CI are open.

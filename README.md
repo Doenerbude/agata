@@ -8,9 +8,9 @@ Agata is an open-source workflow engine in Rust, in early development. The goal 
 
 | | |
 |---|---|
-| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks and async boundaries, runs them in PostgreSQL, tries failed jobs again, gives external tasks to workers in any language, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The UI shows the status of the server |
+| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks and async boundaries, runs them in PostgreSQL, tries failed jobs again, gives external tasks to workers in any language, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The [web UI](docs/api.md#the-web-ui) deploys models, starts, finds, reads and cancels process instances, completes user tasks, and shows what has failed |
 | **In progress** | The engine: tests with crashes and under load. Idempotency keys in the REST API |
-| **Planned** | Timers, messages and subprocesses. A UI for operations and tasks. Sign-in and the Camunda 7 API for external tasks |
+| **Planned** | Timers, messages and subprocesses. Diagrams and forms in the UI. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 
 Changes are listed in the [changelog](CHANGELOG.md), and the detailed roadmap is in the [architecture](docs/03-architecture.md) (§12).
@@ -53,7 +53,7 @@ You need Rust 1.94 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
    npm run dev
    ```
 
-3. Open <http://localhost:5173>. The page shows the version and the node of the running engine.
+3. Open <http://localhost:5173>. Under **Operate**, choose [order.bpmn](docs/examples/order.bpmn), deploy it and start it with a variable `amount` of 1500. Its task is then under **Tasks**.
 
 **One binary with the UI:** build the UI first, then the server, and open <http://localhost:8080>:
 
@@ -83,7 +83,7 @@ crates/agata-model     BPMN model and parser (pure, no I/O)
 crates/agata-feel      FEEL expressions (pure, no I/O)
 crates/agata-store-pg  PostgreSQL connection + embedded migrations
 crates/agata-engine    engine library (embeddable)
-crates/agata-server    `agata` binary: HTTP server with the REST API (UI hosting planned), `check` and `feel`
+crates/agata-server    `agata` binary: HTTP server with the REST API and the UI, `check` and `feel`
 migrations/            SQL schema
 web/                   React + TypeScript + Vite UI
 deploy/                Dockerfile, docker-compose
