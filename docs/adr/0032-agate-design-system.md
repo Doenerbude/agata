@@ -1,6 +1,7 @@
 # ADR-0032: Agate as the design system of the web UI
 
 - **Status:** Accepted
+- **Amended by:** ADR-0072
 - **Date:** 2026-12-21
 - **Source:** User decision, 2026-12-21 ("Build Agate"); UI-1 to UI-5, UI-10, UI-11
 
