@@ -200,7 +200,7 @@ RETURNING *;
 ## 9. Frontend [UI-*]
 
 - **Stack**: React 19, TypeScript, Vite, TanStack Router (file-based) and Query, Tailwind CSS v4, shadcn/ui, bpmn-js, dmn-js and form-js.
-- **Design system**: Agate, tokens in `web/src/index.css`; see [04-design-system.md](04-design-system.md) and ADR-0032.
+- **Design system**: Agate, tokens in `web/src/index.css`; see [04-design-system.md](04-design-system.md) ADR-0032 and ADR-0072.
 - **API client**: generated from the OpenAPI spec with `openapi-typescript` and `openapi-fetch`, so it is type-safe end to end.
 - **Structure**:
   ```
