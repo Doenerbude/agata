@@ -525,7 +525,7 @@ fn every_fixture_stays_the_same() {
     }
 }
 
-/// DEP-6, #145: such a model is refused at the deployment now. What is stored
+/// DEP-2, #145: such a model is refused at the deployment now. What is stored
 /// is not parsed again, so it loads and its instances go on.
 #[test]
 fn a_definition_with_an_ignored_error_definition_still_runs() {

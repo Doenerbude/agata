@@ -172,7 +172,7 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 
 ### Error definitions of external tasks are refused
 
-**Camunda 7** raises a BPMN error if the expression of a `camunda:errorEventDefinition` is true when the worker completes the task, or reports a failure (*not compared*). If nothing catches the error, this path ends there. **Agata** does not deploy such a model: deployment and `agata check` report `unsupported-element`. Definitions that an earlier version of Agata has deployed, with a warning, stay and run as before: without the error.
+**Camunda 7** raises a BPMN error if the expression of a `camunda:errorEventDefinition` is true when the worker completes the task, or reports a failure. If nothing catches the error, this path ends there (*not compared*). **Agata** does not deploy such a model: deployment and `agata check` report `unsupported-element`. Definitions that an earlier version of Agata has deployed, with a warning, stay and run as before: without the error.
 
 *Why:* BPMN errors are not supported yet (planned: M5). If Agata ignored the definition, a failure would take another way than the model says.
 
