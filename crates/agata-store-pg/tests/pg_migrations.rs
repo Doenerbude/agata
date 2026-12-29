@@ -335,8 +335,13 @@ fn through(config: StoreConfig, address: SocketAddr) -> StoreConfig {
 
 /// The tables as the last version without lists has left them.
 async fn old_tables(config: &StoreConfig) {
+    tables_of(config, 20261225000001).await;
+}
+
+/// The tables with the migrations up to this one.
+async fn tables_of(config: &StoreConfig, last: i64) {
     let all = migrations();
-    let old = all.iter().filter(|m| m.version <= 20261225000001);
+    let old = all.iter().filter(|m| m.version <= last);
     let mut old = sqlx::migrate::Migrator::with_migrations(old.cloned().collect());
     old.set_locking(false);
     old.create_schema(config.schema.clone());
@@ -555,6 +560,42 @@ async fn a_migration_that_is_ended_by_a_deadlock_tries_again() {
         let (migrated, ()) = tokio::join!(migrate(&config), observe);
         migrated.expect("migrated");
         assert!(has_index(&pool, "hist_process_instance_state").await);
+        pool.close().await;
+    })
+    .await;
+}
+
+/// Nodes of the version before never touch the table, so they can go on while a new one
+/// changes it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_version_without_idempotency_keys_gets_their_columns() {
+    with_schema(async |config| {
+        tables_of(&config, 20261225000011).await;
+        let columns = async |pool: &Pool| -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT attname::text FROM pg_attribute
+                 WHERE attrelid = 'idempotency_key'::regclass AND attnum > 0 AND NOT attisdropped
+                 ORDER BY attname",
+            )
+            .fetch_all(pool)
+            .await
+            .expect("the columns")
+        };
+        let pool = connect(&config).await.expect("a pool");
+        let before = ["expires_at", "key", "principal", "request_hash", "response"];
+        assert_eq!(columns(&pool).await, before);
+        migrate(&config).await.expect("migrated");
+        let after = [
+            "answer",
+            "expires_at",
+            "key",
+            "principal",
+            "request_hash",
+            "status",
+        ];
+        assert_eq!(columns(&pool).await, after);
+        assert!(has_index(&pool, "idempotency_key_expires").await);
         pool.close().await;
     })
     .await;

@@ -5,6 +5,7 @@
 
 pub mod definition;
 pub mod external_task;
+pub mod idempotency;
 pub mod instance;
 pub mod job;
 pub mod list;
