@@ -232,7 +232,7 @@ fn service_task_without_implementation_is_error() {
 }
 
 #[test]
-fn connector_rejected_error_event_definition_and_result_variable_warn() {
+fn connector_rejected_and_result_variable_warns() {
     let connector = r#"<bpmn:extensionElements><camunda:connector><camunda:connectorId>http</camunda:connectorId></camunda:connector></bpmn:extensionElements>"#;
     let res = parse_task(
         "serviceTask",
@@ -241,13 +241,84 @@ fn connector_rejected_error_event_definition_and_result_variable_warn() {
     );
     assert_diag(&res, Code::UnsupportedElement, Some("T"));
 
-    let ext = r#"<bpmn:extensionElements><camunda:errorEventDefinition id="E" errorRef="Err"/></bpmn:extensionElements>"#;
     let (_, w) = ok_task(
         "serviceTask",
         r#"camunda:type="external" camunda:topic="t" camunda:resultVariable="r""#,
-        ext,
+        "",
     );
-    assert_eq!(codes(&w), [Code::IgnoredExtension, Code::IgnoredExtension]);
+    assert_eq!(codes(&w), [Code::IgnoredExtension]);
+}
+
+const ERROR_DEFINITION: &str = r#"<bpmn:extensionElements>
+<camunda:errorEventDefinition id="E" errorRef="Err" expression="${x}"/></bpmn:extensionElements>"#;
+
+/// DEP-3, NFR-11, #145: BPMN errors are missing, so the model is refused.
+#[test]
+fn error_event_definition_on_an_external_task_is_an_error() {
+    for (tag, namespace) in [
+        ("serviceTask", "http://camunda.org/schema/1.0/bpmn"),
+        ("serviceTask", "http://operaton.org/schema/1.0/bpmn"),
+        ("serviceTask", "http://agata.dev/schema/1.0/bpmn"),
+        ("businessRuleTask", "http://camunda.org/schema/1.0/bpmn"),
+    ] {
+        let inner = ERROR_DEFINITION.replace(
+            "<camunda:errorEventDefinition",
+            &format!(r#"<v:errorEventDefinition xmlns:v="{namespace}""#),
+        );
+        let res = parse_task(tag, r#"camunda:type="external" camunda:topic="t""#, &inner);
+        let d = assert_diag(&res, Code::UnsupportedElement, Some("T"));
+        assert_eq!(d.severity, Severity::Error, "{tag} {namespace}");
+        assert_eq!(
+            d.message,
+            "<errorEventDefinition> is not supported (planned: M5)"
+        );
+        let xml = task_xml(tag, r#"camunda:type="external" camunda:topic="t""#, &inner);
+        let (line, text) = xml
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("<v:errorEventDefinition"))
+            .expect("the element");
+        let column = text.find("<v:").expect("its start") + 1;
+        assert_eq!(d.line, u32::try_from(line + 1).ok());
+        assert_eq!(d.column, u32::try_from(column).ok());
+    }
+}
+
+/// Camunda 7 reads the element only on `camunda:type="external"`.
+#[test]
+fn error_event_definition_elsewhere_is_only_ignored() {
+    for (tag, attrs) in [
+        ("serviceTask", r#"camunda:class="a.B""#),
+        ("serviceTask", r#"camunda:expression="${x}""#),
+        ("userTask", ""),
+    ] {
+        let (_, w) = ok_task(tag, attrs, ERROR_DEFINITION);
+        assert!(
+            w.iter()
+                .any(|d| d.code == Code::IgnoredExtension && d.message.contains("errorEvent")),
+            "{tag} {attrs}: {w:#?}"
+        );
+    }
+}
+
+#[test]
+fn error_event_definition_in_a_skipped_process_gives_nothing() {
+    let xml = task_xml(
+        "serviceTask",
+        r#"camunda:type="external" camunda:topic="t""#,
+        ERROR_DEFINITION,
+    )
+    .replace(r#"isExecutable="true""#, r#"isExecutable="false""#);
+    let parsed = parse(xml).expect("the process is skipped");
+    assert!(parsed.processes.is_empty());
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .all(|d| !d.message.contains("errorEvent")),
+        "{:#?}",
+        parsed.warnings
+    );
 }
 
 #[test]
