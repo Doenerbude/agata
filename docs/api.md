@@ -17,6 +17,14 @@ The API is at `/api/v1`. [openapi.json](openapi.json) describes every route with
 
 In a container, the server has to listen on all addresses, so `docker run` needs `AGATA_BIND=0.0.0.0:8080` and `AGATA_ALLOW_UNAUTHENTICATED=true`. Publish the port only for your computer: `-p 127.0.0.1:8080:8080`. The Compose file does all of this.
 
+## Time zone of dates
+
+A due or follow-up date in a model can have no offset, such as `2026-12-24T10:00:00`, or be a duration, such as `P3D`. The setting `time_zone` (`AGATA_TIME_ZONE`) says in which zone these are, and also `now()` and `today()` in expressions: a name such as `Europe/Berlin`, or `UTC`, which is the default. With an unknown name, the server does not start. The zone data is part of the program, so it does not depend on the computer or the image.
+
+**A process definition keeps the zone of its deployment.** A change of the setting applies to what is deployed afterwards: deploy a model again to give it the new zone. Running instances and the dates of existing tasks do not change. The node that takes a deployment decides, so give all nodes the same setting.
+
+The API itself always returns `dueAt` and `followUpAt` in UTC.
+
 ## The web UI
 
 The server has the UI at `/`, if it was built before the server ([CONTRIBUTING.md](../CONTRIBUTING.md)); the image from `deploy/Dockerfile` has it. The same rules for `Host` and `Origin` apply, so behind a proxy with TLS, the address of the website belongs into `allowed_origins`. Paths below `/api`, `/health` and `/engine-rest` are never pages of the UI. A program that asks for an address that is not there gets `404 no-such-route`, and only a browser that asks for HTML gets the UI. The answers of the server allow a browser to load only files of the server itself, and no page of another website can show it in a frame (ADR-0008).

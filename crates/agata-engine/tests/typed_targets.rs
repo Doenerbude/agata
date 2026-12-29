@@ -17,7 +17,12 @@ use agata_model::expr::{Dialect, ExprId};
 use agata_model::identifier::IdentifierError;
 use agata_model::model::MappingValue;
 use agata_model::{ParseOptions, parse_bpmn};
-use jiff::Timestamp;
+use jiff::tz::AmbiguousOffset;
+use jiff::{SignedDuration, Span, Timestamp};
+use proptest::collection::vec;
+use proptest::option;
+use proptest::prelude::*;
+use proptest::sample::select;
 
 fn xml(text: &str) -> String {
     text.chars()
@@ -542,14 +547,351 @@ fn dates_from_year_1_to_the_end_of_timestamp_are_accepted() {
     }
 }
 
-/// ADR-0047: forms that are errors for now.
+/// `text` as a due date in `zone`, evaluated at `now`.
+fn due(text: &str, zone: &str, now: &str) -> Result<Timestamp, ExprError> {
+    let options = ExprOptions {
+        default_zone: zone.parse().unwrap(),
+        ..ExprOptions::default()
+    };
+    let clock = ManualClock::new(at(now));
+    let result = table_with("=x", &options).timestamp(ExprId(0), &with(text), &mut on(&clock));
+    result.map(|typed| typed.value.expect("not null"))
+}
+
+fn date_problem(result: Result<Timestamp, ExprError>) -> TemporalError {
+    match result {
+        Err(ExprError::InvalidDate { problem, .. }) => problem,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// ADR-0047 point 6. Camunda 7.24.0 accepts the same texts.
 #[test]
-fn durations_and_short_forms_are_not_dates() {
-    for text in ["P2D", "2026-02-01T10:00", "2026-02-01T10:00:00+0100"] {
-        assert!(
-            matches!(instant("=x", text), Err(ExprError::InvalidDate { .. })),
-            "{text}"
-        );
+fn a_duration_counts_from_the_clock_of_the_command() {
+    for (text, expected) in [
+        ("P3D", "2026-01-18T12:00:00Z"),
+        (" P3D ", "2026-01-18T12:00:00Z"),
+        ("PT2H", "2026-01-15T14:00:00Z"),
+        ("P1M", "2026-02-15T12:00:00Z"),
+        ("P1W", "2026-01-22T12:00:00Z"),
+        ("P1W2D", "2026-01-24T12:00:00Z"),
+        ("P1Y2M3W4DT5H6M7S", "2027-04-09T17:06:07Z"),
+        ("P1dt2h", "2026-01-16T14:00:00Z"),
+        ("P0D", "2026-01-15T12:00:00Z"),
+        ("P0000000003D", "2026-01-18T12:00:00Z"),
+        // Each number has its own sign.
+        ("P-3D", "2026-01-12T12:00:00Z"),
+        ("P+3D", "2026-01-18T12:00:00Z"),
+        ("P1M-3D", "2026-02-12T12:00:00Z"),
+        ("P-1Y1M", "2025-02-15T12:00:00Z"),
+        ("PT-1M", "2026-01-15T11:59:00Z"),
+        // Only seconds have a fraction.
+        ("PT1.5S", "2026-01-15T12:00:01.5Z"),
+        ("PT1,5S", "2026-01-15T12:00:01.5Z"),
+        ("PT1.S", "2026-01-15T12:00:01Z"),
+        ("PT.5S", "2026-01-15T12:00:00.5Z"),
+        ("PT-0.5S", "2026-01-15T11:59:59.5Z"),
+        ("PT0.1234567899S", "2026-01-15T12:00:00.123456789Z"),
+        ("PT2147483647S", "2094-02-02T15:14:07Z"),
+    ] {
+        assert_eq!(instant("=x", text).unwrap(), at(expected), "{text}");
+        // A literal follows the same rule.
+        assert_eq!(instant(text, 0).unwrap(), at(expected), "{text}");
+    }
+}
+
+/// Years and months are one step, so a leap day is lost only if the month has none.
+#[test]
+fn a_month_ends_at_its_last_day() {
+    for (now, text, expected) in [
+        ("2026-01-31T12:00:00Z", "P1M", "2026-02-28T12:00:00Z"),
+        ("2028-01-31T12:00:00Z", "P1M", "2028-02-29T12:00:00Z"),
+        ("2026-01-31T12:00:00Z", "P2M", "2026-03-31T11:00:00Z"),
+        ("2026-01-31T12:00:00Z", "P1M1D", "2026-03-01T12:00:00Z"),
+        ("2028-02-29T12:00:00Z", "P1Y", "2029-02-28T12:00:00Z"),
+        ("2028-02-29T12:00:00Z", "P1Y1M", "2029-03-29T11:00:00Z"),
+        ("2026-03-31T12:00:00Z", "P-1M", "2026-02-28T13:00:00Z"),
+        // The month is that of the zone: here, it is already February in Berlin.
+        ("2026-01-31T23:30:00Z", "P1M", "2026-02-28T23:30:00Z"),
+    ] {
+        let result = due(text, "Europe/Berlin", now).unwrap();
+        assert_eq!(result, at(expected), "{now} {text}");
+    }
+}
+
+#[test]
+fn days_keep_the_time_of_day_and_hours_do_not() {
+    // Berlin changes on 2026-03-29 and 2026-10-25, each at 01:00 UTC.
+    for (now, text, expected) in [
+        ("2026-03-28T09:00:00Z", "P1D", "2026-03-29T08:00:00Z"),
+        ("2026-03-28T09:00:00Z", "PT24H", "2026-03-29T09:00:00Z"),
+        ("2026-03-28T09:00:00Z", "P1W", "2026-04-04T08:00:00Z"),
+        ("2026-03-28T09:00:00Z", "P1M", "2026-04-28T08:00:00Z"),
+        ("2026-10-24T08:00:00Z", "P1D", "2026-10-25T09:00:00Z"),
+        ("2026-10-24T08:00:00Z", "PT24H", "2026-10-25T08:00:00Z"),
+        // The days come first, then the hours.
+        ("2026-03-28T09:00:00Z", "P1DT24H", "2026-03-30T08:00:00Z"),
+        // 02:30 does not exist on this day, so it is 03:30.
+        ("2026-03-28T01:30:00Z", "P1D", "2026-03-29T01:30:00Z"),
+        // 02:30 comes twice, and the first one has the offset of today.
+        ("2026-10-24T00:30:00Z", "P1D", "2026-10-25T00:30:00Z"),
+        // The second 02:30 is not moved to the first one.
+        ("2026-10-25T01:30:00Z", "P0D", "2026-10-25T01:30:00Z"),
+        ("2026-10-25T01:30:00Z", "PT1H", "2026-10-25T02:30:00Z"),
+    ] {
+        let result = due(text, "Europe/Berlin", now).unwrap();
+        assert_eq!(result, at(expected), "{now} {text}");
+    }
+    let utc = due("P1D", "Z", "2026-03-28T09:00:00Z").unwrap();
+    assert_eq!(utc, at("2026-03-29T09:00:00Z"));
+}
+
+#[test]
+fn a_text_that_is_no_duration_is_an_error() {
+    for text in [
+        "P",
+        "PT",
+        "P1DT",
+        "p3D",
+        "-P3D",
+        "+P3D",
+        "P3",
+        "3D",
+        "P1D2Y",
+        "P1D1D",
+        "P1H",
+        "PT1D",
+        "P1.5D",
+        "PT1.5H",
+        "PT.S",
+        "PT-S",
+        "PT+.S",
+        "P--1D",
+        "P 3D",
+        "P3D x",
+        "P1D/P2D",
+        "R3/P1D",
+        "P٣D",
+        "P3Dé",
+        "Pé",
+        "P0001-02-03T00:00:00",
+    ] {
+        let problem = date_problem(instant("=x", text));
+        assert_eq!(problem, TemporalError::Invalid, "{text}");
+    }
+}
+
+#[test]
+fn a_duration_has_limits() {
+    for text in [
+        "PT2147483648S",
+        "P99999999999999999999999999999999999999999D",
+        "P2147483647Y",
+        "P-2147483648Y-2147483648M",
+        "P2147483647D",
+        "P2147483647W2147483647D",
+        "P10000Y",
+        "P-3000Y",
+        "P-9999Y",
+    ] {
+        let problem = date_problem(instant("=x", text));
+        assert_eq!(problem, TemporalError::OutOfRange, "{text}");
+    }
+    // The number of the days is too large, but the text is wrong, too.
+    let problem = date_problem(instant("=x", "P99999999999D1"));
+    assert_eq!(problem, TemporalError::Invalid);
+    let zeros = |count| format!("P{}3D", "0".repeat(count));
+    assert!(instant("=x", zeros(253).as_str()).is_ok());
+    let problem = date_problem(instant("=x", zeros(254).as_str()));
+    assert_eq!(problem, TemporalError::Invalid);
+}
+
+/// ADR-0047 point 6.
+#[test]
+fn short_offsets_and_times_without_seconds_are_dates() {
+    for (text, expected) in [
+        ("2026-02-01T10:00", "2026-02-01T09:00:00Z"),
+        ("2026-02-01T10:00Z", "2026-02-01T10:00:00Z"),
+        ("2026-02-01T10:00+0200", "2026-02-01T08:00:00Z"),
+        ("2026-02-01T10:00+02:00", "2026-02-01T08:00:00Z"),
+        ("2026-02-01T10:00:00+0200", "2026-02-01T08:00:00Z"),
+        ("2026-02-01T10:00:00+02", "2026-02-01T08:00:00Z"),
+        ("2026-02-01T10:00-02", "2026-02-01T12:00:00Z"),
+        ("2026-02-01T10:00:00.5-0530", "2026-02-01T15:30:00.5Z"),
+        ("2026-02-01T10:00@Asia/Tokyo", "2026-02-01T01:00:00Z"),
+        ("2026-02-01T10:00@Etc/GMT+1", "2026-02-01T11:00:00Z"),
+        ("2026-02-01T24:00", "2026-02-01T23:00:00Z"),
+    ] {
+        let result = due(text, "Europe/Berlin", "2026-01-15T12:00:00Z").unwrap();
+        assert_eq!(result, at(expected), "{text}");
+    }
+    for text in [
+        "2026-02-01T10",
+        "2026-02-01T10+01",
+        "2026-02-01T1:00",
+        "2026-02-01T10:0",
+        "2026-02-01T10:60",
+        "2026-02-01T10:00.5",
+        "2026-02-01T10:00:00+1",
+        "2026-02-01T10:00:00+010",
+        "2026-02-01T10:00:00+01000",
+        "2026-02-01T10:00:00+0160",
+        "2026-02-01T10:00:00+1500",
+        "2026-02-01T10:00:00+0100Z",
+        "2026-02-01T10:00:00+0100@Europe/Berlin",
+        "2026-02-01T10:00[Europe/Berlin]",
+        "2026-02-01T10:00:00[Europe/Berlin]",
+        "2026-02-01+0100",
+        "2026-02-01 10:00",
+        "2026-02T10:00",
+        "10:00",
+        "T10:00",
+        "2026-02-01T１0:00",
+    ] {
+        let problem = date_problem(instant("=x", text));
+        assert_eq!(problem, TemporalError::Invalid, "{text}");
+    }
+}
+
+/// The new forms belong to the text of a due date, not to FEEL.
+#[test]
+fn feel_does_not_read_the_short_forms() {
+    for text in [
+        "2026-02-01T10:00",
+        "2026-02-01T10:00:00+0100",
+        "2026-02-01T10:00:00+01",
+    ] {
+        assert!(text.parse::<DateTime>().is_err(), "{text}");
+        let source = format!("=date and time(\"{text}\")");
+        assert!(instant(&source, 0).is_err(), "{source}");
+        let (_, found) = {
+            let parsed = parse_bpmn(
+                model(&format!("=@\"{text}\"")).as_bytes(),
+                &ParseOptions::default(),
+            )
+            .expect("valid");
+            compile_expressions(&parsed.processes[0], &ExprOptions::default())
+        };
+        assert_eq!(found.len(), 1, "{text}");
+    }
+    // No text, but a value: `now() + x` says from when it counts.
+    let found = found(instant("=@\"P1M\"", 0));
+    assert_eq!(found, "years and months duration");
+}
+
+/// The parts of a duration in their order, most of them missing.
+fn duration() -> impl Strategy<Value = String> {
+    let number = || option::weighted(0.3, select(NUMBERS));
+    vec(number(), 7).prop_map(|numbers| {
+        let part = |(number, unit): (&Option<&str>, &str)| {
+            number
+                .map(|number| format!("{number}{unit}"))
+                .unwrap_or_default()
+        };
+        let date: String = numbers.iter().zip(["Y", "M", "W", "D"]).map(part).collect();
+        let time: String = numbers[4..].iter().zip(["H", "M", "S"]).map(part).collect();
+        let t = if time.is_empty() { "" } else { "T" };
+        format!("P{date}{t}{time}")
+    })
+}
+
+const NUMBERS: &[&str] = &[
+    "0",
+    "1",
+    "-1",
+    "+31",
+    "400",
+    "-2026",
+    "9999",
+    "2147483647",
+    "-2147483647",
+    "2147483648",
+    "1.5",
+    "-0,5",
+    ".5",
+    "",
+    "é",
+];
+
+/// Dates, times and offsets, most of them valid.
+fn date_and_time() -> impl Strategy<Value = String> {
+    (
+        select(
+            &[
+                "2026-02-01",
+                "2026-10-25",
+                "0001-01-01",
+                "9999-12-31",
+                "2026-02-30",
+            ][..],
+        ),
+        select(
+            &[
+                "",
+                "T10:00",
+                "T02:30:00",
+                "T24:00",
+                "T23:59:59.999999999",
+                "T1:00",
+                "T1é:0",
+            ][..],
+        ),
+        select(
+            &[
+                "",
+                "Z",
+                "+0100",
+                "-01",
+                "+14:00",
+                "@Asia/Tokyo",
+                "+é1",
+                "+é01",
+                "+1é0",
+            ][..],
+        ),
+    )
+        .prop_map(|(date, time, zone)| format!("{date}{time}{zone}"))
+}
+
+proptest! {
+    #[test]
+    fn no_text_of_a_date_panics(
+        text in prop_oneof![
+            any::<String>(),
+            any::<String>().prop_map(|rest| format!("P{rest}")),
+            duration(),
+            date_and_time(),
+        ],
+        zone in select(&["Z", "+14:00", "Europe/Berlin", "America/St_Johns"][..]),
+        now in select(&["0001-01-01T00:00:00Z", "2026-10-25T01:30:00Z", "9999-12-30T22:00:00Z"][..]),
+    ) {
+        match due(&text, zone, now) {
+            Ok(at) => prop_assert!(at >= self::at("0001-01-01T00:00:00Z")),
+            Err(ExprError::InvalidDate { .. }) => {}
+            Err(other) => prop_assert!(false, "{text:?}: {other:?}"),
+        }
+    }
+
+    /// The calendar of `jiff` gives the same result.
+    #[test]
+    fn a_duration_is_a_step_on_the_calendar(
+        now in 1_577_836_800_i64..1_893_456_000,
+        (years, months, weeks, days) in (-5_i32..5, -30_i32..30, -10_i32..10, -400_i32..400),
+        (hours, minutes, seconds) in (-100_i32..100, -100_i32..100, -100_i32..100),
+        zone in select(&["Europe/Berlin", "America/New_York", "Australia/Lord_Howe"][..]),
+    ) {
+        let now = Timestamp::from_second(now).unwrap();
+        let text = format!("P{years}Y{months}M{weeks}W{days}DT{hours}H{minutes}M{seconds}S");
+        let zoned = now.in_tz(zone).unwrap();
+        let local = zoned.datetime()
+            .checked_add(Span::new().months(i64::from(years * 12 + months))).unwrap()
+            .checked_add(Span::new().days(i64::from(weeks * 7 + days))).unwrap();
+        let ambiguous = zoned.time_zone().to_ambiguous_zoned_datetime(local);
+        // Which one of two equal times it is, is tested above.
+        prop_assume!(!matches!(ambiguous.offset(), AmbiguousOffset::Fold { .. }));
+        let elapsed = SignedDuration::from_secs(i64::from(hours * 3600 + minutes * 60 + seconds));
+        let expected = ambiguous.compatible().unwrap().timestamp() + elapsed;
+        prop_assert_eq!(due(&text, zone, &now.to_string()).unwrap(), expected, "{} {}", now, text);
     }
 }
 

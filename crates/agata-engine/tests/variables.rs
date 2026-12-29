@@ -231,6 +231,10 @@ fn text_that_is_no_date_is_an_error() {
         V::Date("2026-02-30".to_owned()),
         V::Date("2026-01-01T00:00:00".to_owned()),
         V::DateTime("secret".to_owned()),
+        // Only the text of a due date can be in these forms (ADR-0047).
+        V::DateTime("2026-01-01T00:00".to_owned()),
+        V::DateTime("2026-01-01T00:00:00+0100".to_owned()),
+        V::DateTime("P1D".to_owned()),
         V::List(vec![V::DateTime("secret".to_owned())]),
     ] {
         let error = read(&variable).unwrap_err();

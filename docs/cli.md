@@ -49,7 +49,7 @@ warning[feel-type-mismatch] at 1:1: `*` does not accept a null and a number
 - **Dates** do not exist in JSON. They arrive as strings, so convert them in the expression: `date(due) < today()`.
 - **Names** with spaces need backquotes, as in a model: `` `first name` ``.
 - A key that appears twice in one object is an error. The variables may have up to 16 MiB in total, counted as their JSON text plus 16 bytes for each value.
-- `now()` and `today()` use the system clock and UTC, the default time zone of the engine.
+- `now()` and `today()` use the system clock and UTC. The setting `time_zone` of the server does not apply here.
 
 ## Exit codes
 

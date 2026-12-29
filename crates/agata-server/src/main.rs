@@ -130,6 +130,10 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
             "there is no sign-in yet, and other computers can reach this address: everybody who does can deploy, start and cancel processes"
         );
     }
+    tracing::info!(
+        time_zone = %cfg.time_zone,
+        "definitions deployed by this node read dates without an offset in this time zone"
+    );
     let engine = agata_engine::Engine::start(cfg.engine())
         .await
         .context("starting engine")?;

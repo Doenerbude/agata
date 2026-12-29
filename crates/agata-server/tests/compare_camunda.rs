@@ -33,7 +33,7 @@ async fn camunda_and_agata() {
     show("Camunda 7", &left, &refusals);
     let mut found = unmeant(Engine::Camunda, &refusals, MEANT);
     found.extend(loose(Engine::Camunda, &left, PINS));
-    common::with_server(async |test| {
+    common::with_zone("Europe/Berlin", async |test| {
         let (right, refusals) = run_all(&test, &cases).await;
         show("Agata", &right, &refusals);
         found.extend(unmeant(Engine::Agata, &refusals, MEANT));
@@ -78,7 +78,7 @@ fn show(engine: &str, all: &BTreeMap<&str, Results>, refusals: &Refusals) {
 #[tokio::test]
 #[ignore = "needs PostgreSQL: AGATA_TEST_DATABASE_URL"]
 async fn agata_alone() {
-    common::with_server(async |test| {
+    common::with_zone("Europe/Berlin", async |test| {
         let cases = cases::all();
         let (results, refusals) = run_all(&test, &cases).await;
         show("Agata", &results, &refusals);

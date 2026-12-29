@@ -666,7 +666,33 @@ fn task_fields() -> Vec<Case> {
             r#"camunda:dueDate="2026-12-24T10:00:00+0100""#,
             &[],
         ),
+        one(
+            "user-date-short",
+            r#"camunda:dueDate="2026-12-24T10:00" camunda:followUpDate="2026-07-01T10:00+02""#,
+            &[],
+        ),
+        one("user-date-week", r#"camunda:dueDate="2026-W27""#, &[]),
+        // The clocks go forward at 02:00.
+        one(
+            "user-date-skipped",
+            r#"camunda:dueDate="2026-03-29T02:30:00""#,
+            &[],
+        ),
         one("user-date-duration", r#"camunda:dueDate="P3D""#, &[]),
+        // Only the days are compared; `typed_targets.rs` tests the time parts.
+        one(
+            "user-date-duration-parts",
+            r#"camunda:dueDate="P1Y2M3W4DT5H6M7.5S" camunda:followUpDate="P1M-3Dt1h""#,
+            &[],
+        ),
+        one("user-date-duration-empty", r#"camunda:dueDate="P""#, &[]),
+        one("user-date-duration-no-time", r#"camunda:dueDate="PT""#, &[]),
+        one("user-date-duration-sign", r#"camunda:dueDate="-P3D""#, &[]),
+        one(
+            "user-date-duration-fraction",
+            r#"camunda:dueDate="P1.5D""#,
+            &[],
+        ),
         with(
             "user-documentation",
             "<bpmn:documentation>Check order ${a}</bpmn:documentation>",

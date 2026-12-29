@@ -12,6 +12,7 @@
 
 pub mod clock;
 pub mod core;
+mod due_date;
 pub mod expr;
 pub mod id;
 pub mod retry;

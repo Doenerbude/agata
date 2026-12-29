@@ -5,6 +5,11 @@ max_connections = 20
 auto_migrate = true
 log_format = "pretty"   # or "json"
 
+# The time zone of due and follow-up dates without an offset, and of now() and today() in
+# expressions: a name such as "Europe/Berlin", or "UTC". A process keeps the zone it was
+# deployed with, so set this first, and to the same on every node.
+time_zone = "UTC"
+
 # There is no sign-in yet: everybody who reaches the server can deploy, start and cancel
 # processes, and read all variables. So it listens only for programs on this computer. A
 # reverse proxy or a tunnel (nginx, ngrok, ssh -R) on this computer opens it for everybody

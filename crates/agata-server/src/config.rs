@@ -4,7 +4,11 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::str::FromStr;
 
+use agata_engine::feel::DefaultZone;
+use agata_engine::model::diagnostics::quote;
+use agata_engine::runtime::DeploymentOptions;
 use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
@@ -25,9 +29,62 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// Other websites that can use the API, such as `https://app.example.com`.
     pub allowed_origins: Vec<String>,
+    /// The zone of due and follow-up dates without an offset, and of `now()`, in
+    /// definitions that this node deploys from now on (ADR-0047).
+    pub time_zone: TimeZone,
     pub node_id: Option<String>,
     /// `pretty` or `json`
     pub log_format: String,
+}
+
+/// A name of the time zone database, such as `Europe/Berlin`, or `UTC`. Not an offset,
+/// which does not follow daylight saving time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TimeZone(DefaultZone);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("'{}' is not a known time zone: use UTC or a name such as Europe/Berlin", quote(.0))]
+pub struct UnknownTimeZone(String);
+
+impl FromStr for TimeZone {
+    type Err = UnknownTimeZone;
+
+    fn from_str(text: &str) -> Result<Self, UnknownTimeZone> {
+        // The default is the offset `Z`, which is not the same in FEEL as the name.
+        if text.eq_ignore_ascii_case("UTC") {
+            return Ok(Self::default());
+        }
+        match text.parse() {
+            Ok(zone) if text != "Z" && !text.starts_with(['+', '-']) => Ok(Self(zone)),
+            _ => Err(UnknownTimeZone(text.to_owned())),
+        }
+    }
+}
+
+impl TryFrom<String> for TimeZone {
+    type Error = UnknownTimeZone;
+
+    fn try_from(text: String) -> Result<Self, UnknownTimeZone> {
+        text.parse()
+    }
+}
+
+impl From<TimeZone> for String {
+    fn from(zone: TimeZone) -> Self {
+        zone.to_string()
+    }
+}
+
+/// The text that [`FromStr`] reads.
+impl fmt::Display for TimeZone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::default() {
+            f.write_str("UTC")
+        } else {
+            self.0.fmt(f)
+        }
+    }
 }
 
 /// Leaves out the database URL.
@@ -42,6 +99,7 @@ impl fmt::Debug for Config {
             allow_unauthenticated,
             allowed_hosts,
             allowed_origins,
+            time_zone,
             node_id,
             log_format,
         } = self;
@@ -53,6 +111,7 @@ impl fmt::Debug for Config {
             .field("allow_unauthenticated", allow_unauthenticated)
             .field("allowed_hosts", allowed_hosts)
             .field("allowed_origins", allowed_origins)
+            .field("time_zone", time_zone)
             .field("node_id", node_id)
             .field("log_format", log_format)
             .finish_non_exhaustive()
@@ -71,6 +130,7 @@ impl Default for Config {
             allow_unauthenticated: false,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
+            time_zone: TimeZone::default(),
             node_id: None,
             log_format: "pretty".into(),
         }
@@ -124,12 +184,15 @@ impl Config {
     }
 
     pub fn engine(&self) -> agata_engine::EngineConfig {
+        let mut deployments = DeploymentOptions::default();
+        deployments.expressions.default_zone = self.time_zone.0.clone();
         agata_engine::EngineConfig {
             database_url: self.database_url.clone(),
             schema: self.schema.clone(),
             max_connections: self.max_connections,
             auto_migrate: self.auto_migrate,
             node_id: self.node_id.clone(),
+            deployments,
             ..agata_engine::EngineConfig::default()
         }
     }
@@ -137,6 +200,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use agata_engine::feel::DefaultZone;
+
     use super::{AccessError, Config};
 
     fn at(bind: &str, allow_unauthenticated: bool) -> Config {
@@ -178,6 +243,23 @@ mod tests {
             );
             assert!(at(open, true).access().expect("allowed").is_open, "{open}");
         }
+    }
+
+    #[test]
+    fn the_engine_gets_the_time_zone() {
+        let zone = |config: &Config| config.engine().deployments.expressions.default_zone;
+        assert_eq!(zone(&Config::default()), DefaultZone::default());
+        // As by default: `now()` has the offset `Z`, not the name of a zone.
+        let utc = Config {
+            time_zone: "utc".parse().expect("a zone"),
+            ..Config::default()
+        };
+        assert_eq!(zone(&utc), DefaultZone::default());
+        let berlin = Config {
+            time_zone: "Europe/Berlin".parse().expect("a zone"),
+            ..Config::default()
+        };
+        assert_eq!(zone(&berlin), "Europe/Berlin".parse().expect("a zone"));
     }
 
     #[test]
