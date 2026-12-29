@@ -116,7 +116,7 @@ impl<'a> Parts<'a> {
         }
     }
 
-    /// The text before `unit`, if the next part has this unit.
+    /// The text before `unit`, if the next part has this unit. Otherwise nothing is read.
     fn part(&mut self, unit: char) -> Option<&'a str> {
         let end = self.rest.find(|c: char| c.is_ascii_alphabetic())?;
         let (number, rest) = self.rest.split_at(end);
@@ -126,9 +126,7 @@ impl<'a> Parts<'a> {
 
     /// The number of a part without a fraction; 0 if there is no such part.
     fn whole(&mut self, unit: char) -> Result<i64, TemporalError> {
-        let before = self.rest;
         let Some(number) = self.part(unit) else {
-            self.rest = before;
             return Ok(0);
         };
         let (is_negative, digits) = sign(number);
@@ -140,9 +138,7 @@ impl<'a> Parts<'a> {
 
     /// The seconds and their fraction in nanoseconds, of which more digits are cut off.
     fn seconds(&mut self) -> Result<(i64, i64), TemporalError> {
-        let before = self.rest;
         let Some(number) = self.part('S') else {
-            self.rest = before;
             return Ok((0, 0));
         };
         let (is_negative, digits) = sign(number);

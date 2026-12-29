@@ -129,8 +129,8 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 ### Dates of user tasks
 
 - **Without an offset:** `2026-12-24T10:00:00` or `2026-12-24` as the due or follow-up date is in the time zone of the Java that runs **Camunda 7**. In **Agata**, it is in the zone of the setting `time_zone`, which is UTC by default.
-- **Durations** such as `P3D`, `PT2H` or `P1M-3D` count from the creation of the task in both engines. `P1D` keeps the time of day when the clocks change, and `PT24H` does not. `P` without a number is "now" in **Camunda 7** and an error in **Agata**. From February 29, `P1Y1M` leads to March 28 in **Camunda 7** and to March 29 in **Agata** (*not compared*).
-- **Other forms:** both read offsets such as `+0100` and `+01`, and times without seconds. **Camunda 7** also reads weeks (`2026-W27`), months (`2026-12`) and hours (`2026-12-24T10`). In **Agata**, these are errors when the task starts, and deployment does not warn yet.
+- **Durations** such as `P3D`, `PT2H` or `P1M-3D` count from the creation of the task in both engines. `P1D` keeps the time of day when the clocks change, and `PT24H` does not. `P` without a number is "now" in **Camunda 7** (*not compared*) and an error in **Agata**. From February 29, `P1Y1M` leads to March 28 in **Camunda 7** and to March 29 in **Agata** (*not compared*).
+- **Other forms:** both read offsets such as `+0100` and `+01`, and times without seconds. **Camunda 7** also reads weeks (`2026-W27`), months (`2026-12`) and hours (`2026-12-24T10`); the last two are *not compared*. In **Agata**, these are errors when the task starts, and deployment does not warn yet.
 - **A time that does not exist,** because the clocks go forward, is an error in **Camunda 7**. **Agata** moves it forward, so 02:30 becomes 03:30.
 
 *Why:* a date should not change its meaning with the computer that runs the process, so the zone is a setting. The forms that Agata does not read are rare, and easily a mistake.

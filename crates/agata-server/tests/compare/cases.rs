@@ -679,6 +679,7 @@ fn task_fields() -> Vec<Case> {
             &[],
         ),
         one("user-date-duration", r#"camunda:dueDate="P3D""#, &[]),
+        // Only the days are compared; `typed_targets.rs` tests the time parts.
         one(
             "user-date-duration-parts",
             r#"camunda:dueDate="P1Y2M3W4DT5H6M7.5S" camunda:followUpDate="P1M-3Dt1h""#,
