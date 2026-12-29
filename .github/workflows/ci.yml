@@ -31,16 +31,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Not `services`: they do not work on Windows, which shares this job.
-      - name: Start PostgreSQL 15 and 17
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          start() {
-            docker run -d --name "$1" -p "127.0.0.1:$2:5432" \
-              -e POSTGRES_USER=agata -e POSTGRES_PASSWORD=agata -e POSTGRES_DB=agata_test "$3"
-          }
-          start pg15 5415 postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1
-          start pg17 5417 postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -55,15 +45,6 @@ jobs:
           echo AGATA_TEST_UI=1 >> "$GITHUB_ENV"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Tests with PostgreSQL 15 and 17
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          for version in 15 17; do
-            # Over TCP: the server that only sets up the database has none.
-            timeout 60 sh -c "until docker exec pg$version pg_isready -q -h 127.0.0.1; do sleep 1; done"
-            echo "PostgreSQL $version"
-            AGATA_TEST_DATABASE_URL="postgres://agata:agata@127.0.0.1:54$version/agata_test" scripts/test-pg.sh
-          done
       # FEEL conformance (ADR-0038): the pinned commit in the script is the key.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.os == 'ubuntu-latest'
@@ -75,6 +56,64 @@ jobs:
         run: |
           scripts/fetch-dmn-tck.sh
           cargo test -p agata-feel --test tck --locked -- --ignored --nocapture
+
+  # All tests with PostgreSQL, for each version. They are split, because they take longest.
+  postgres-tests:
+    name: PostgreSQL ${{ matrix.version }}, ${{ matrix.part.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [15, 17]
+        # Together these are the whole workspace, also with new crates.
+        part:
+          - name: engine
+            packages: --package agata-engine
+          - name: all but the engine
+            packages: --workspace --exclude agata-engine
+        include:
+          - version: 15
+            image: postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1
+          - version: 17
+            image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start PostgreSQL
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=agata -e POSTGRES_PASSWORD=agata -e POSTGRES_DB=agata_test "$IMAGE"
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache for the four of them, and only one writes it.
+          shared-key: postgres
+          save-if: ${{ matrix.version == 17 && matrix.part.name != 'engine' }}
+      - name: Tests
+        env:
+          AGATA_TEST_DATABASE_URL: postgres://agata:agata@127.0.0.1:5432/agata_test
+          AGATA_TEST_PACKAGES: ${{ matrix.part.packages }}
+        run: |
+          # Over TCP: the server that only sets up the database has none.
+          timeout 60 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 1; done'
+          scripts/test-pg.sh
+
+  # One name for the branch rules, whatever the parts above are.
+  postgres:
+    name: PostgreSQL
+    if: always()
+    needs: postgres-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.postgres-tests.result }}
+        run: test "$RESULT" = success
 
   supply-chain:
     name: Supply chain
