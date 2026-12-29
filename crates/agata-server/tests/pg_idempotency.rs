@@ -234,6 +234,43 @@ async fn who_loses_the_race_changes_nothing() {
     .await;
 }
 
+/// The same for the other commands: whatever they have written is rolled back.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_deployment_and_a_completion_that_lose_the_race_are_rolled_back() {
+    with_server(async |test| {
+        test.deploy(TASK).await;
+        let instance = test.start(json!({})).await;
+        let task = test.waiting(&instance).await;
+        let complete = format!("/user-tasks/{task}/complete");
+        let deploy = deployment(&document("P", TASK));
+        for (path, body) in [(DEPLOY, &deploy), (&*complete, &json!({}))] {
+            let mut other = test.pool.begin().await.expect("a transaction");
+            sqlx::raw_sql(
+                "INSERT INTO idempotency_key (principal, key, request_hash, status, answer, expires_at)
+                 VALUES ('anonymous', 'k', '', 200, '', now() + interval '1 h')",
+            )
+            .execute(&mut *other)
+            .await
+            .expect("written");
+            let end = async {
+                until("it waits for the key", async || test.keys_wait(1).await).await;
+                other.commit().await.expect("stored");
+            };
+            let (answer, ()) = tokio::join!(test.with_key(path, "k", body), end);
+            answer.problem(422, "idempotency-key-reused");
+            test.sql("DELETE FROM idempotency_key").await;
+        }
+        assert_eq!(test.count("deployment").await, 1);
+        assert_eq!(test.count("process_definition").await, 1);
+        assert_eq!(test.waiting(&instance).await, task);
+        // Nothing is left behind, not even a lock.
+        test.with_key(&complete, "k", &json!({})).await.ok(200);
+        test.with_key(DEPLOY, "k2", &deploy).await.ok(201);
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn a_key_is_only_for_the_same_request() {

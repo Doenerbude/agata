@@ -59,6 +59,18 @@
    - Failed requests are not stored. After `unknown-result`, a client sends the same request with the same key. Without a key, it has to look before it repeats, or a deployment can create a second version.
    - Until this is built, a request with the header is refused, not carried out without protection.
    - **Note (2026-12-24, #114; decided during the implementation, reported to the owner on 2026-12-24):** it is refused with `400 idempotency-key-not-supported`, on every route.
+   - **Note (2026-12-29, #119; decided during the implementation, reported to the owner on 2026-12-30):**
+     - "Completing a task" is both: a user task and an external task. Every other request still refuses the header with `400 idempotency-key-not-supported`, also a `GET`, because a client that sends a key relies on it.
+     - A key of another form, or two of them, is `400 invalid-idempotency-key`. Quotation marks belong to the key.
+     - An answer is stored as text, byte for byte. A repeated answer has the same status and body, and nothing says that it is a repeated one.
+     - The body is read before the key is looked up. So a request that is malformed is `400`, also with a key that was used.
+     - Requests with the same key at the same moment all do the work, but only the first one stores it. The others wait for its end at their last statement, or at the lock of the instance, and return its answer. They can also be `503 busy`, as every request.
+     - If the faster request has expired when its answer is read, the answer is `503 busy`, and trying again starts anew.
+     - Keys expire by the clock of the database, as leases do.
+     - The key is stored as it is, and of the request only the hash. The form of the hash cannot change without refusing repeated requests for 24 hours.
+     - Expired keys are deleted by every node, once a minute and 1,000 at a time.
+     - **Rolling upgrade:** nodes of the version before refuse the header and change nothing, so a client can get `400 idempotency-key-not-supported` until the last node is new. They never use the table, whose columns change.
+     - **With a sign-in (M7),** the principal comes from the caller, and nobody can have the name `anonymous`.
 6. **OpenAPI** is generated from the code with `utoipa`. The file is committed, and a test compares them, so every change of the API is visible in review.
 
 ## Consequences

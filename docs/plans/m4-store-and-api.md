@@ -77,7 +77,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
 | `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
 | `job` | new `compiled_format`, `lost_leases`, `error_code`, `unusable_since`, `put_backs`; an index each for jobs that wait, for suspects and for leases, in place of `job_acquire` |
-| `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at` |
+| `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at`; since #119 `status` and `answer` (text) instead of `response` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
 
@@ -486,6 +486,11 @@ For later features:
 ### Feature 13: idempotency keys (API-4, contract in ADR-0068)
 - the same key again, at once and later: the same answer, one instance; also if the task is already gone
 - another body: `422`; a failed request does not use up its key; an expired key can be used again; deletion in batches
+
+Done in #119. The decisions are a note in ADR-0068. A request with a key needs two more statements: one read before the command, with a place for reads, and one at the end of the transaction. Requests without a key have none. For later features:
+- **New commands** get `once` in their service and `Api::once` in their handler. The key has to stay the last statement of the transaction, because another transaction can wait for it.
+- **M5, messages:** correlating a message accepts a key, too (API-4).
+- **M7:** `Caller::principal` says who owns a key.
 
 ### Feature 14: definitions over HTTP
 - all versions and only the latest; the XML byte for byte
