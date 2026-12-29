@@ -1,4 +1,4 @@
-import { Link, type LinkProps } from '@tanstack/react-router'
+import { Link, useMatch, type LinkProps } from '@tanstack/react-router'
 import { useState, type ReactNode } from 'react'
 import { readExpanded, writeExpanded } from '../lib/sidebar.ts'
 import { Icon, type IconName } from './icons.tsx'
@@ -17,6 +17,8 @@ const bar = `${item} min-w-0 flex-1 flex-col items-center gap-0.5 px-0.5 py-2`
 /** The areas on the left, on a phone at the bottom, and the page beside them. */
 export function Shell({ children }: { children: ReactNode }) {
   const [expanded, setExpanded] = useState(() => readExpanded())
+  // On a phone the button that completes a task takes the place of the areas.
+  const hasTask = useMatch({ from: '/tasks/$id', shouldThrow: false }) !== undefined
   const toggle = () => {
     writeExpanded(!expanded)
     setExpanded(!expanded)
@@ -36,7 +38,7 @@ export function Shell({ children }: { children: ReactNode }) {
         </button>
       </div>
       <main id="content" tabIndex={-1} className="min-w-0 grow outline-none">{children}</main>
-      <nav aria-label="Areas" className="sticky bottom-0 z-10 flex gap-2 border-t border-line bg-surface px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] md:hidden">
+      <nav aria-label="Areas" className={`sticky bottom-0 z-10 gap-2 border-t border-line bg-surface px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] md:hidden ${hasTask ? 'hidden' : 'flex'}`}>
         <Link to="/" activeOptions={{ exact: true }} className={bar}><Icon name="home" size={19} /><span className="max-w-full truncate">Home</span></Link>
         {areas.map(({ to, icon, label }) => (
           <Link key={label} to={to} className={bar}><Icon name={icon} size={19} /><span className="max-w-full truncate">{label}</span></Link>

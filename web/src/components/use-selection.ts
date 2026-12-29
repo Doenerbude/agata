@@ -1,4 +1,4 @@
-import { useCallback, useState, useSyncExternalStore } from 'react'
+import { useCallback, useRef, useState, useSyncExternalStore } from 'react'
 
 // The same widths as the classes `xl` and `md`.
 const wide = '(min-width: 80rem)'
@@ -43,3 +43,35 @@ export function useSelection<T extends { id: string }>(items: T[]): Selection<T>
 
 /** On a phone a row opens the page of its object, because there is no room for a card beside it. */
 export const hasRoomForDetails = () => matches(notPhone)
+
+/** A form that takes the place of the preview in the details card. What is typed stays while it is not shown. */
+export function useSecondView<T extends { id: string }>(selection: Selection<T>) {
+  const [view, setView] = useState<'never' | 'shown' | 'hidden'>('never')
+  const opener = useRef<Element>(null)
+  const isShown = view === 'shown'
+  return {
+    isShown,
+    wasShown: view !== 'never',
+    show: () => {
+      opener.current = document.activeElement
+      setView('shown')
+      requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-details-title]')?.focus())
+    },
+    close: () => {
+      if (!isShown) return selection.close()
+      setView('hidden')
+      const button = opener.current
+      // On a phone the button is hidden until the card is gone.
+      if (button instanceof HTMLElement) requestAnimationFrame(() => button.focus())
+    },
+    /** The selection for the list, which closes the form when somebody chooses a row. */
+    selection: {
+      ...selection,
+      item: isShown ? undefined : selection.item,
+      pick: (item: T) => {
+        if (isShown) setView('hidden')
+        selection.pick(item)
+      },
+    },
+  }
+}

@@ -1,36 +1,34 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { CancelDialog } from '../components/cancel.tsx'
 import { Diagram } from '../components/diagram.tsx'
-import { Button, Dialog, Fact, Facts, linkClass, Loading, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { Back } from '../components/shell.tsx'
+import { MainStep, StoryView } from '../components/story.tsx'
+import { Button, Fact, linkClass, Loading, Page, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { useInstance } from '../components/use-instance.ts'
 import { useRetry } from '../components/use-retry.tsx'
-import { VariableTable } from '../components/variables.tsx'
-import { getJson, pathOf, postJson } from '../lib/api.ts'
-import type { CanceledInstance, ExternalTaskItem, ExternalTaskPage, Instance, Waiting } from '../lib/api-types.ts'
+import { useIsWide } from '../components/use-selection.ts'
+import { VariableList } from '../components/variables.tsx'
+import { SideCard, Workspace } from '../components/workspace.tsx'
+import type { ExternalTaskItem, Waiting } from '../lib/api-types.ts'
 import { marksOf } from '../lib/diagram.ts'
-import { loadExternalTasks } from '../lib/external-tasks.ts'
 import { focusTitle } from '../lib/focus.ts'
-import { ApiError } from '../lib/problems.ts'
 import { useVariables } from '../lib/queries.ts'
-import { instanceStatus, waitingStatus } from '../lib/states.ts'
+import { waitingStatus } from '../lib/states.ts'
+
+const back = <Back to="/operate/instances">All instances</Back>
 
 export function InstancePage({ id }: { id: string }) {
   const client = useQueryClient()
   const [canceling, setCanceling] = useState(false)
-  const query = useQuery({ queryKey: ['instance', id], queryFn: ({ signal }) => getJson<Instance>(pathOf('process-instances', id), signal) })
-  const instance = query.data
-  const workers = instance?.waiting.some((w) => w.waitsFor === 'worker' || instance.moreWaiting) ?? false
-  const external = useQuery({
-    queryKey: ['external-tasks', id],
-    queryFn: ({ signal }) => loadExternalTasks(id, (path) => getJson<ExternalTaskPage>(path, signal)),
-    enabled: workers,
-  })
+  const { query, instance, external, tasks, story } = useInstance(id)
   const variables = useVariables(id)
+  const isWide = useIsWide()
   const retry = useRetry()
   const [selected, setSelected] = useState<string>()
   const [inDiagram, setInDiagram] = useState<(id: string) => boolean>()
   const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => setInDiagram(() => has), [])
-  const tasks = useMemo(() => new Map(external.data?.map((task) => [task.id, task])), [external.data])
   const marks = useMemo(() => marksOf(instance?.waiting ?? [], tasks, instance?.stuck ?? false), [instance, tasks])
   const close = () => {
     setCanceling(false)
@@ -43,38 +41,51 @@ export function InstancePage({ id }: { id: string }) {
     variables.refresh()
   }
 
-  if (!instance) {
-    return query.error
-      ? <><PageTitle title="Instance" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
-      : <Loading what="the instance" />
+  if (!instance || !story) {
+    return (
+      <Page>
+        {query.error
+          ? <><PageTitle title="Instance" above={back} /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
+          : <Loading what="the instance" />}
+      </Page>
+    )
   }
-  const failed = instance.waiting.some((w) => waitingStatus(w, tasks.get(w.id)).icon === 'job-failed') || (instance.endedAt == null && (external.data?.some((task) => task.retries === 0) ?? false))
   const name = instance.businessKey || instance.id
+  const isOver = instance.endedAt != null
+  const cancel = () => setCanceling(true)
   return (
-    <>
-      <PageTitle title="Instance" actions={<>
-        <Button onClick={refresh}>Refresh</Button>
-        {instance.endedAt == null && <Button onClick={() => setCanceling(true)}>Cancel instance</Button>}
-      </>}>
-        Instance <Plain>{name}</Plain>
-      </PageTitle>
+    <Workspace
+      asideFirst
+      header={
+        <PageTitle title="Instance" above={back}
+          below={<>
+            <span role="status"><StatusBadge status={story.status} plain /></span>
+            <span><Link to="/operate/processes/$id" params={{ id: instance.definition.id }} className={linkClass}><Plain>{instance.definition.key}</Plain>, version {instance.definition.version}</Link></span>
+            <span>Started <Time value={instance.startedAt} /></span>
+          </>}
+          actions={<>
+            <Button variant="ghost" icon="retry" onClick={refresh}>Refresh</Button>
+            {!isOver && story.action?.kind !== 'cancel' && <Button variant="ghost" icon="cancel" onClick={cancel}>Cancel instance</Button>}
+          </>}>
+          <span className="sr-only">Instance </span><Plain>{name}</Plain>
+        </PageTitle>
+      }
+      aside={
+        <SideCard label="What happens in this instance">
+          <StoryView story={story}
+            steps={<MainStep action={story.action} onRetry={retry.open} onCancel={cancel} />}
+            facts={<Fact label="Instance ID"><Plain mono>{instance.id}</Plain></Fact>} />
+          {isWide && <div className="mt-auto border-t border-line px-5.5 pt-3.5 pb-4"><VariableList pages={variables} /></div>}
+        </SideCard>
+      }
+    >
       {query.error && <Problem error={query.error} />}
       {retry.message}
-      <Section title="Details">
-        <div className="px-5 pt-2 pb-4"><Facts>
-          <Fact label="State"><span role="status"><StatusBadge status={instanceStatus(instance, failed)} /></span></Fact>
-          <Fact label="Process"><Link to="/operate/processes/$id" params={{ id: instance.definition.id }} className={linkClass}><Plain>{instance.definition.key}</Plain>, version {instance.definition.version}</Link></Fact>
-          <Fact label="ID"><Plain mono>{instance.id}</Plain></Fact>
-          <Fact label="Started"><Time value={instance.startedAt} /></Fact>
-          {instance.endedAt && <Fact label="Ended"><Time value={instance.endedAt} /></Fact>}
-        </Facts></div>
-        {instance.stuck && <p className="border-t border-line px-4 py-2">This instance can never go on: only parallel joins wait, and no path can reach them. Cancel it, then correct the model.</p>}
-      </Section>
-      <Diagram definition={instance.definition} marks={marks} selected={selected} onSelect={setSelected} onDrawn={onDrawn} list={instance.endedAt == null ? waitingList : endedList} />
-      {instance.endedAt == null && (
+      <Diagram tall definition={instance.definition} marks={marks} selected={selected} onSelect={setSelected} onDrawn={onDrawn} list={isOver ? endedList : waitingList} />
+      {!isOver && (
         <Section title="Waiting for">
-          {instance.waiting.length === 0 && <p className="p-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
-          <ul>{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)}
+          {instance.waiting.length === 0 && <p className="px-5 pb-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
+          <ul className="px-2 pb-2">{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)}
             stuck={instance.stuck}
             selected={selected === w.elementId}
             isMissing={inDiagram !== undefined && !inDiagram(w.elementId)}
@@ -83,16 +94,16 @@ export function InstancePage({ id }: { id: string }) {
               document.querySelector('[data-diagram]')?.scrollIntoView({ block: 'nearest' })
             } : undefined}
             onRetry={() => retry.open({
-            kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
-          })} />)}</ul>
-          {instance.moreWaiting && <p className="border-t border-line px-4 py-2 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first, and the diagram marks only these.</p>}
-          {external.error && <Problem error={external.error} onRetry={() => void external.refetch()} />}
+              kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
+            })} />)}</ul>
+          {instance.moreWaiting && <p className="px-5 pb-4 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first, and the diagram marks only these.</p>}
+          {external.error && <div className="px-4 pb-4"><Problem error={external.error} onRetry={() => void external.refetch()} /></div>}
         </Section>
       )}
-      <Section title="Variables"><VariableTable pages={variables} /></Section>
+      {!isWide && <section className="rounded-lg bg-surface px-5 py-4 shadow-card"><VariableList pages={variables} /></section>}
       {retry.dialog}
-      {canceling && <Cancel id={id} name={name} onClose={close} />}
-    </>
+      {canceling && <CancelDialog id={id} name={name} onClose={close} />}
+    </Workspace>
   )
 }
 
@@ -132,42 +143,17 @@ function WaitingItem({ waiting, task, stuck, selected, isMissing, onShow, onRetr
   if (isMissing) lines.push('The diagram does not have this element.')
   if (status.icon === 'job-failed') lines.push(failedNext)
   return (
-    <li className={`grid gap-x-4 gap-y-1 border-t border-line px-4 py-2 first:border-t-0 sm:grid-cols-[14rem_1fr_auto] ${selected ? 'bg-selection' : ''}`}>
-      <div><Plain className="font-semibold">{elementId}</Plain><div className="text-ink-muted"><Plain>{elementType}</Plain></div></div>
-      <div>{lines.map((line, index) => <p key={index}>{line}</p>)}</div>
-      <div className="flex flex-wrap items-start gap-2">
+    <li className={`grid gap-x-4 gap-y-1 rounded-md px-3 py-2 sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto] ${selected ? 'bg-selection text-on-selection' : ''}`}>
+      <div>
+        <Plain className="font-semibold">{elementId}</Plain>
+        <div className={selected ? '' : 'text-ink-muted'}><Plain>{elementType}</Plain></div>
         <StatusBadge status={status} />
-        {onShow && <Button aria-pressed={selected} aria-label={`Show in the diagram: ${elementId}`} onClick={onShow}>Show</Button>}
+      </div>
+      <div>{lines.map((line, index) => <p key={index}>{line}</p>)}</div>
+      <div className="flex flex-wrap items-start gap-1">
+        {onShow && <Button variant="ghost" aria-pressed={selected} aria-label={`Show in the diagram: ${elementId}`} onClick={onShow}>Show</Button>}
         {status.icon === 'job-failed' && <Button aria-label={`Try again: ${elementId}`} onClick={onRetry}>Try again</Button>}
       </div>
     </li>
-  )
-}
-
-function Cancel({ id, name, onClose }: { id: string; name: string; onClose: () => void }) {
-  const client = useQueryClient()
-  const cancel = useMutation({
-    mutationFn: () => postJson<CanceledInstance>(pathOf('process-instances', id, '/cancel')),
-    onSuccess: () => {
-      onClose()
-      focusTitle()
-    },
-    // Also after an error: somebody else may have been faster.
-    onSettled: () => {
-      void client.invalidateQueries({ queryKey: ['instance', id] })
-      void client.invalidateQueries({ queryKey: ['list'], refetchType: 'none' })
-    },
-  })
-  // The page has shown the instance, so it is not unknown: it has ended in the meantime.
-  const ended = cancel.error instanceof ApiError && cancel.error.code === 'no-such-instance'
-  return (
-    <Dialog title={<>Cancel instance <Plain>{name}</Plain></>} onClose={onClose} busy={cancel.isPending}>
-      <p>The process stops, and its open tasks are gone. This cannot be undone. Its variables stay readable.</p>
-      {ended ? <p role="alert" className="font-semibold">This instance has already ended, so there is nothing to cancel.</p> : cancel.error && <Problem error={cancel.error} />}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button autoFocus aria-disabled={cancel.isPending} onClick={() => !cancel.isPending && onClose()}>{ended ? 'Close' : 'Keep it running'}</Button>
-        {!ended && <Button variant="danger" aria-disabled={cancel.isPending} onClick={() => !cancel.isPending && cancel.mutate()}>{cancel.isPending ? 'Canceling…' : 'Cancel instance'}</Button>}
-      </div>
-    </Dialog>
   )
 }

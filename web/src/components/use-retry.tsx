@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { focusTitle } from '../lib/focus.ts'
-import { RetryDialog, type RetryTarget } from './retry.tsx'
+import type { RetryTarget } from '../lib/story.ts'
+import { RetryDialog } from './retry.tsx'
 
 /** "Try again" for one page. The dialog belongs to the page, because its row can go away while it is open. */
 export function useRetry(): { open: (target: RetryTarget) => void; message: ReactNode; dialog: ReactNode } {
@@ -11,7 +12,7 @@ export function useRetry(): { open: (target: RetryTarget) => void; message: Reac
       setMessage(undefined)
       setTarget(next)
     },
-    message: <div role="status">{message && <p className="border-l-3 border-action bg-surface px-4 py-2">{message}</p>}</div>,
+    message: <div role="status">{message && <p className="rounded-md bg-selection px-3.5 py-2.5 text-on-selection">{message}</p>}</div>,
     dialog: target && <RetryDialog key={target.id} target={target} onDone={setMessage} onClose={(rowIsGone) => {
       setTarget(undefined)
       focusTitle(!rowIsGone)

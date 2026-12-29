@@ -121,7 +121,7 @@ function drawing(container: HTMLElement, get: <K extends keyof Services>(name: K
       for (const [id, { kind }] of marks) {
         if (!shape(id)) continue
         const place = document.createElement('div')
-        get('overlays').add(id, 'state', { position: { top: -12, left: 6 }, html: place })
+        get('overlays').add(id, 'state', { position: { bottom: 12, right: 16 }, html: place })
         const name = classes[kind]
         if (name) {
           canvas.addMarker(id, name)

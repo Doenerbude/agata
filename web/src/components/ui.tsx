@@ -77,13 +77,13 @@ const filled = new Map<AgataState, string>([
   ['task-overdue', 'bg-task-overdue-soft [--icon-cut:var(--task-overdue-soft)]'],
 ])
 
-/** Color, icon and label. `plain` is for headings, where the state needs no background of its own. */
-export function StatusBadge({ status: { icon, label }, plain = false }: { status: Status; plain?: boolean }) {
+/** Color, icon and label, with the name of an element before it. `plain` is for headings, where the state needs no background of its own. */
+export function StatusBadge({ status: { icon, label }, element, plain = false }: { status: Status; element?: string; plain?: boolean }) {
   const fill = icon && filled.get(icon)
   return (
     <span className={`inline-flex max-w-full items-center gap-1.5 text-label ${fill && icon ? tones[icon] : ''} ${fill && !plain ? `rounded-full pr-2.25 pl-1.75 leading-[22px] ${fill}` : ''}`}>
       {icon && <StateIcon state={icon} className={`shrink-0 ${tones[icon]}`} />}
-      <bdi className="truncate">{label}</bdi>
+      <span className={element === undefined ? 'truncate' : 'min-w-0'}>{element !== undefined && <><Plain>{element}</Plain>: </>}<bdi>{label}</bdi></span>
     </span>
   )
 }
@@ -199,5 +199,14 @@ export function Dialog({ title, children, onClose, busy = false }: { title: Reac
       <h2 id={id} className="text-heading">{title}</h2>
       {children}
     </dialog>
+  )
+}
+
+/** Filters of which one is chosen. */
+export function Pills<T extends string>({ label, options, value, onChoose }: { label: string; options: readonly (readonly [T, string])[]; value: T; onChoose: (value: T) => void }) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-wrap gap-0.5">
+      {options.map(([key, title]) => <button key={key} type="button" aria-pressed={key === value} className={pillClass} onClick={() => onChoose(key)}>{title}</button>)}
+    </div>
   )
 }

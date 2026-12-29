@@ -1,40 +1,84 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useNavigate } from '@tanstack/react-router'
+import { useNavigate } from '@tanstack/react-router'
 import { useRef, useState, type FormEvent } from 'react'
 import { Diagram } from '../components/diagram.tsx'
-import { Button, Fact, Facts, inputClass, linkClass, Loading, PageTitle, Plain, Problem, Section, Time } from '../components/ui.tsx'
+import { InstanceList, InstancePreview, NothingChosen } from '../components/instances.tsx'
+import { Back } from '../components/shell.tsx'
+import { Button, buttonClass, cardClass, inputClass, Loading, Page, PageTitle, Pills, Plain, Problem, Time } from '../components/ui.tsx'
+import { useRetry } from '../components/use-retry.tsx'
+import { useSecondView, useSelection } from '../components/use-selection.ts'
 import { VariableEditor } from '../components/variables.tsx'
+import { DetailsCard, DetailsTitle, Workspace } from '../components/workspace.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
-import type { ProcessDefinition, StartedInstance } from '../lib/api-types.ts'
+import type { InstanceItem, ProcessDefinition, StartedInstance } from '../lib/api-types.ts'
+import { useList } from '../lib/queries.ts'
+import { instanceQuery, processSearch, type InstanceSearch, type Show } from '../lib/search.ts'
 import { encodeVariables, type Draft, type DraftError } from '../lib/variables.ts'
 
-/** One version of a process, and the form that starts it. */
-export function ProcessPage({ id }: { id: string }) {
+const back = <Back to="/operate/processes">All processes</Back>
+const states: [Show | '', string][] = [['', 'All'], ['active', 'Active'], ['completed', 'Completed'], ['canceled', 'Canceled']]
+
+/** One version of a process with its instances, and the form that starts one. */
+export function ProcessPage({ id, search }: { id: string; search: Pick<InstanceSearch, 'show'> }) {
   const query = useQuery({ queryKey: ['definition', id], queryFn: ({ signal }) => getJson<ProcessDefinition>(pathOf('process-definitions', id), signal) })
-  if (query.error && !query.data) return <><PageTitle title="Process" /><Problem error={query.error} onRetry={() => void query.refetch()} /></>
-  if (!query.data) return <Loading what="the process" />
-  const definition = query.data
+  if (query.data) return <Version definition={query.data} error={query.error} search={search} />
+  return <Page>{query.error ? <><PageTitle title="Process" above={back} /><Problem error={query.error} onRetry={() => void query.refetch()} /></> : <Loading what="the process" />}</Page>
+}
+
+function Version({ definition, error, search }: { definition: ProcessDefinition; error: unknown; search: Pick<InstanceSearch, 'show'> }) {
+  const { id } = definition
+  const navigate = useNavigate()
+  const pages = useList<InstanceItem>('process-instances', instanceQuery({ ...search, definition: id }))
+  const selection = useSelection(pages.items)
+  const start = useSecondView(selection)
+  const retry = useRetry()
   return (
-    <>
-      <PageTitle title="Process"><Plain>{definition.name || definition.key}</Plain></PageTitle>
-      {query.error && <Problem error={query.error} />}
-      <Section title="Details">
-        <div className="px-5 pt-2 pb-4"><Facts>
-          <Fact label="Key"><Plain mono>{definition.key}</Plain></Fact>
-          <Fact label="Version">{definition.version}</Fact>
-          {definition.versionTag && <Fact label="Version tag"><Plain>{definition.versionTag}</Plain></Fact>}
-          <Fact label="Deployed"><Time value={definition.createdAt} /></Fact>
-          <Fact label="Instances"><Link to="/operate/instances" search={{ definition: id }} className={linkClass}>Show the instances of this version</Link></Fact>
-          <Fact label="Model"><a href={`/api/v1${pathOf('process-definitions', id, '/xml')}`} download className={linkClass}>Download the BPMN file</a></Fact>
-        </Facts></div>
-      </Section>
+    <Workspace
+      header={
+        <PageTitle title="Process" above={back}
+          below={<>
+            <span>Version {definition.version}{definition.versionTag && <>, <Plain>{definition.versionTag}</Plain></>}</span>
+            {definition.name && <Plain mono>{definition.key}</Plain>}
+            <span>Deployed <Time value={definition.createdAt} /></span>
+          </>}
+          actions={<>
+            <a href={`/api/v1${pathOf('process-definitions', id, '/xml')}`} download className={buttonClass('ghost')}>Download the BPMN file</a>
+            <Button icon="start" aria-expanded={start.isShown} onClick={start.show}>Start instance</Button>
+          </>}>
+          <Plain>{definition.name || definition.key}</Plain>
+        </PageTitle>
+      }
+      aside={
+        <>
+        <DetailsCard label={start.isShown ? 'Start an instance' : 'Chosen instance'} open={start.isShown || selection.isPicked} onClose={start.close} asPage>
+          {start.wasShown && (
+            <div hidden={!start.isShown} className="space-y-4 px-5.5 py-5">
+              <DetailsTitle onClose={start.close}>Start an instance</DetailsTitle>
+              {definition.startable ? <Start definition={definition} /> : (
+                <p>This server cannot start this version. A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>
+              )}
+            </div>
+          )}
+          {!start.isShown && (selection.item
+            ? <InstancePreview key={selection.item.id} id={selection.item.id} onRetry={retry.open} />
+            : <NothingChosen>An instance that you choose in the list is shown here.</NothingChosen>)}
+        </DetailsCard>
+          {retry.dialog}
+        </>
+      }
+    >
+      {error != null && <Problem error={error} />}
+      {retry.message}
       <Diagram definition={definition} />
-      <Section title="Start an instance">
-        {definition.startable ? <Start definition={definition} /> : (
-          <p className="p-4">This server cannot start this version. A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>
-        )}
-      </Section>
-    </>
+      <section aria-label="Instances of this version" className={cardClass}>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 pb-2">
+          <Pills label="State" options={states} value={search.show ?? ''} onChoose={(show) => void navigate({ to: '/operate/processes/$id', params: { id }, search: processSearch({ show }) })} />
+          <Button variant="ghost" icon="retry" onClick={pages.refresh}>Refresh</Button>
+        </div>
+        <InstanceList ofOneProcess pages={pages} selection={start.selection}
+          empty={search.show ? 'No instance of this version has this state.' : 'No instance of this version has run yet. Start one.'} />
+      </section>
+    </Workspace>
   )
 }
 
@@ -64,8 +108,8 @@ function Start({ definition }: { definition: ProcessDefinition }) {
     else requestAnimationFrame(() => form.current?.querySelector<HTMLElement>('[aria-invalid]')?.focus())
   }
   return (
-    <form ref={form} onSubmit={submit} className="space-y-4 p-4">
-      <label className="block max-w-md space-y-1">
+    <form ref={form} onSubmit={submit} className="space-y-4">
+      <label className="block space-y-1">
         <span className="text-label">Business key (optional)</span>
         <input dir="auto" className={inputClass} value={businessKey} onChange={(e) => setBusinessKey(e.target.value)} />
         <span className="block text-small text-ink-muted">A name from your application, such as the number of an order</span>
@@ -75,7 +119,7 @@ function Start({ definition }: { definition: ProcessDefinition }) {
         <VariableEditor drafts={drafts} onChange={setDrafts} errors={errors} empty="The instance starts without variables." />
       </fieldset>
       {start.error && <Problem error={start.error} />}
-      <Button type="submit" variant="primary" aria-disabled={start.isPending}>{start.isPending ? 'Starting…' : 'Start instance'}</Button>
+      <Button type="submit" variant="primary" icon="start" className="min-h-10.5 w-full" aria-disabled={start.isPending}>{start.isPending ? 'Starting…' : 'Start instance'}</Button>
     </form>
   )
 }

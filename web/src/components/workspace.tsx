@@ -13,7 +13,7 @@ interface WorkspaceProps {
 /** The page of Operate: the heading and the work on the left, the details card on the right. */
 export function Workspace({ header, children, aside, asideFirst = false }: WorkspaceProps) {
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-4 p-4 xl:grid-cols-[minmax(0,1fr)_392px] xl:grid-rows-[auto_1fr]">
+    <div className="grid grid-cols-[minmax(0,1fr)] content-start gap-4 p-4 max-md:has-[>[data-page]]:[&>:not([data-page],dialog)]:hidden xl:grid-cols-[minmax(0,1fr)_392px] xl:grid-rows-[auto_1fr]">
       <div>{header}</div>
       {asideFirst && aside}
       <div className="min-w-0 space-y-4 xl:col-start-1 xl:row-start-2">{children}</div>
@@ -29,16 +29,24 @@ export const SideCard = ({ label, children }: { label: string; children: ReactNo
   <aside aria-label={label} className={`${cardClass} ${placed} flex min-w-0 flex-col xl:overflow-y-auto`}>{children}</aside>
 )
 
+// Whole class names, because Tailwind looks for them in the text of this file.
+const over = {
+  always: 'overflow-y-auto max-xl:fixed max-xl:inset-y-4 max-xl:right-4 max-xl:z-20 max-xl:w-[min(392px,calc(100vw-2rem))] max-xl:shadow-dialog',
+  fromTablet: 'md:overflow-y-auto md:max-xl:fixed md:max-xl:inset-y-4 md:max-xl:right-4 md:max-xl:z-20 md:max-xl:w-[392px] md:max-xl:shadow-dialog',
+}
+
 interface DetailsProps {
   label: string
   /** Whether somebody has opened it. In a wide window it is always there. */
   open: boolean
   onClose: () => void
+  /** On a phone it takes the place of the page, so that it does not cover the logo of a diagram. */
+  asPage?: boolean
   children: ReactNode
 }
 
 /** The details card of a list. In a narrow window it lies over the list, takes the focus, and Escape closes it. */
-export function DetailsCard({ label, open, onClose, children }: DetailsProps) {
+export function DetailsCard({ label, open, onClose, asPage = false, children }: DetailsProps) {
   const card = useRef<HTMLElement>(null)
   const isOver = !useIsWide() && open
   const close = useRef(onClose)
@@ -56,10 +64,18 @@ export function DetailsCard({ label, open, onClose, children }: DetailsProps) {
     return () => window.removeEventListener('keydown', escape)
   }, [isOver])
   return (
-    <aside ref={card} aria-label={label} tabIndex={-1}
-      className={`${cardClass} ${placed} flex min-w-0 flex-col overflow-y-auto max-xl:fixed max-xl:inset-y-4 max-xl:right-4 max-xl:z-20 max-xl:w-[min(392px,calc(100vw-2rem))] max-xl:shadow-dialog ${open ? '' : 'max-xl:hidden'}`}>
+    <aside ref={card} aria-label={label} tabIndex={-1} data-page={(asPage && open) || undefined}
+      className={`${cardClass} ${placed} flex min-w-0 flex-col ${asPage ? over.fromTablet : over.always} ${open ? '' : 'max-xl:hidden'}`}>
       <div className="sticky top-0 z-10 flex h-0 justify-end xl:hidden"><IconButton label="Close" icon="close" onClick={onClose} className="m-2 bg-surface" /></div>
       {children}
     </aside>
   )
 }
+
+/** The heading of a form in the details card. In a narrow window the card has its own button to close it. */
+export const DetailsTitle = ({ children, onClose }: { children: ReactNode; onClose: () => void }) => (
+  <div className="flex items-start justify-between gap-2 pr-8 xl:pr-0">
+    <h2 data-details-title tabIndex={-1} className="rounded-sm text-[19px] leading-[26px] font-[650] tracking-[-0.005em]">{children}</h2>
+    <IconButton label="Close" icon="close" onClick={onClose} className="-my-1.5 -mr-2 max-xl:hidden" />
+  </div>
+)
