@@ -501,6 +501,14 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         if !can_be_expression(attr.value()) {
             return None;
         }
+        let max = self.ctx.limits.max_expr_len;
+        if attr.value().len() > max {
+            let message = format!(
+                "the name of the task stays as it is written: it is longer than {max} bytes"
+            );
+            self.warning(Code::ValueTooLong, message, attr.range_value().start);
+            return None;
+        }
         self.classify(
             Content::FreeText,
             "attribute 'name'",

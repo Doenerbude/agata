@@ -145,11 +145,11 @@ Both engines fill in the expressions in the name of a user task, such as `Approv
 - **A result that is no text,** such as `${amount}` with a number, stops the process in **Camunda 7** as well. **Agata** writes it as text.
 - **A blank name** is kept in **Camunda 7**. In **Agata**, the task then has no name, as in both engines if the result is `null`; `notSet` has `name`, and the web UI shows the ID of the element.
 - **A name of more than 1 KiB** is cut in **Agata** and ends with `…`.
-- **A name that starts with `=`** is FEEL in **Agata**, and shown as it is in **Camunda 7** (*not compared*). Deployment warns with `ambiguous-feel-prefix`.
+- **A name that starts with `=`** is shown as it is in **Camunda 7**. In **Agata**, it is FEEL if it is valid as such: `= a + 1` shows the result. Any other, such as `=== Review ===`, is shown as it is. Deployment warns in both cases.
 
 *Why:* a name is there for people. A mistake in it is no reason to stop the work.
 
-*What to do:* nothing. If a task shows `${…}`, look for the mistake in its name. Processes that an earlier version of Agata has deployed show the text of the model until you deploy them again. ([ADR-0073](adr/0073-expressions-in-task-names.md))
+*What to do:* if deployment warns with `ambiguous-feel-prefix` about a name that is meant as text, rename it, or write it as a FEEL text: `="= 5"` shows `= 5`. If a task shows `${…}`, look for the mistake in its name. Processes that an earlier version of Agata has deployed show the text of the model until you deploy them again. ([ADR-0073](adr/0073-expressions-in-task-names.md))
 
 ### The documentation of a user task is not shown
 

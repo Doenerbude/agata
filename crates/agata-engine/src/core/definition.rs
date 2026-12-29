@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use agata_model::diagnostics::quote;
+use agata_model::expr::Dialect;
 use agata_model::model::{
     Behavior, BusinessRule, Element, ElementIdx, FlowIdx, IoMapping, MapKey, MappingValue,
     SequenceFlow,
@@ -66,15 +67,16 @@ impl Definition {
     /// A [`DefinitionError`] for the first problem, or with all diagnostics if
     /// there are mistakes in expressions.
     pub fn new(
-        process: CompiledProcess,
+        mut process: CompiledProcess,
         options: &ExprOptions,
     ) -> Result<(Self, Vec<Diagnostic>), DefinitionError> {
         check_options(options)?;
         let start = check(&process)?;
-        let (expressions, diagnostics) = compile_expressions(&process, options);
+        let (mut expressions, diagnostics) = compile_expressions(&process, options);
         if diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err(DefinitionError::Expressions(diagnostics));
         }
+        drop_text_names(&mut process, &mut expressions);
         let definition = Self::with(process, expressions, options.clone(), start);
         Ok((definition, diagnostics))
     }
@@ -82,12 +84,13 @@ impl Definition {
     /// One process of a document whose expressions were compiled together, with
     /// `options` and without errors.
     pub(crate) fn compiled(
-        process: CompiledProcess,
-        expressions: CompiledExpressions,
+        mut process: CompiledProcess,
+        mut expressions: CompiledExpressions,
         options: &ExprOptions,
     ) -> Result<Self, DefinitionError> {
         check_options(options)?;
         let start = check(&process)?;
+        drop_text_names(&mut process, &mut expressions);
         Ok(Self::with(process, expressions, options.clone(), start))
     }
 
@@ -156,6 +159,26 @@ impl Definition {
     /// Whether an outgoing flow of the element has a condition.
     pub(super) fn has_conditions(&self, element: ElementIdx) -> bool {
         self.conditional.contains(&element)
+    }
+}
+
+/// Names of user tasks that have turned out to be only text are no expressions any more
+/// (ADR-0073), so the process is stored like one with plain names. Their places in the
+/// table stay, as empty texts: the others keep their numbers.
+fn drop_text_names(process: &mut CompiledProcess, expressions: &mut CompiledExpressions) {
+    for element in &mut process.elements {
+        let Behavior::UserTask(task) = &mut element.behavior else {
+            continue;
+        };
+        let Some(id) = task.name.filter(|id| expressions.is_text(*id)) else {
+            continue;
+        };
+        task.name = None;
+        expressions.clear(id);
+        if let Some(expression) = process.expressions.get_mut(id.0 as usize) {
+            expression.dialect = Dialect::Literal;
+            expression.source = String::new();
+        }
     }
 }
 

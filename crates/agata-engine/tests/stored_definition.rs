@@ -624,6 +624,106 @@ fn a_format_that_is_too_low_is_an_error() {
     assert!(read(3, NAMES).is_ok());
 }
 
+/// ADR-0073 point 4: such a name is only text, so the definition is stored as before.
+#[test]
+fn a_name_that_is_no_feel_stays_text() {
+    let deep = format!("= {}1{}", "(".repeat(300), ")".repeat(300));
+    let deep_juel = format!("${{{}1{}}}", "(".repeat(300), ")".repeat(300));
+    for name in [
+        "=== Review ===",
+        "=&gt; Approve",
+        "= (",
+        "= foo(1)",
+        &deep,
+        &deep_juel,
+    ] {
+        for strict_expressions in [false, true] {
+            let process = parse(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="{name}" camunda:assignee="= user"/>{}"#,
+                flows("S>T")
+            ));
+            let options = ExprOptions {
+                strict_expressions,
+                ..options("Z")
+            };
+            let text = name.replace("&gt;", ">");
+            let (definition, found) = Definition::new(process, &options).expect(name);
+            let warning = found.last().expect("a warning");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(warning.severity, agata_model::Severity::Warning);
+            assert_eq!(warning.element_id.as_deref(), Some("T"));
+            assert!(
+                warning
+                    .message
+                    .starts_with("the name of the task stays as it is written: "),
+                "{warning:?}"
+            );
+
+            // Format 1, see `encode`.
+            check_round_trip(&definition);
+            let loaded = decode(&encode(&definition)).expect("it can be read");
+            for definition in [&definition, &loaded] {
+                let task = &definition.process().elements[1];
+                assert_eq!(task.name.as_deref(), Some(&*text));
+                let Behavior::UserTask(def) = &task.behavior else {
+                    panic!("{task:?}");
+                };
+                assert_eq!(def.name, None, "{name}");
+                assert!(def.assignee.is_some());
+            }
+        }
+    }
+}
+
+/// ADR-0073 point 4: Camunda 7 refuses broken JUEL, too.
+#[test]
+fn a_name_in_juel_is_checked_like_other_fields() {
+    let deploy = |name: &str, strict_expressions| {
+        let process = parse(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="{name}"/>{}"#,
+            flows("S>T")
+        ));
+        let options = ExprOptions {
+            strict_expressions,
+            ..options("Z")
+        };
+        Definition::new(process, &options)
+    };
+    let code = |name, strict| match deploy(name, strict) {
+        Err(DefinitionError::Expressions(found)) => found[0].code.as_str(),
+        other => panic!("{name}: {other:?}"),
+    };
+    for name in ["Pay ${a", "Pay ${}", "Pay ${a a}", "${a} #{a}"] {
+        for strict in [false, true] {
+            assert_eq!(code(name, strict), "juel-syntax", "{name}");
+        }
+    }
+    assert_eq!(code("${task.name}", true), "juel-untranslatable");
+    let (definition, found) = deploy("${task.name}", false).expect("only a warning");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].code.as_str(), "juel-untranslatable");
+    encode(&definition);
+}
+
+/// The limit for all expressions together still ends the deployment, because nothing after
+/// it is checked.
+#[test]
+fn a_name_does_not_hide_the_end_of_the_budget() {
+    let process = parse(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="= 1 + 1 + 1" camunda:assignee="= user"/>{}"#,
+        flows("S>T")
+    ));
+    let options = ExprOptions {
+        max_total_source: 8,
+        ..options("Z")
+    };
+    let result = Definition::new(process, &options);
+    assert!(
+        matches!(result, Err(DefinitionError::Expressions(_))),
+        "{result:?}"
+    );
+}
+
 /// ADR-0073: what was stored before keeps its name as text until it is deployed again.
 #[test]
 fn a_name_that_was_stored_as_text_stays_text() {

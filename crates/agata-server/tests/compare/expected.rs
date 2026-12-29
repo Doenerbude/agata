@@ -118,6 +118,7 @@ pub const EXPECTED: &[Expected] = &[
         "text Order 5",
         NUMBERS,
     ),
+    entry("user-name-feel", "task U: name", "= a + 1", "8", NAMES),
     entry("user-name-blank", "task U: name", "", NOTHING, NAMES),
     entry("user-name-number", "start", "refused", "ok", NAMES),
     entry("user-name-unknown", "start", "refused", "ok", NAMES),
@@ -322,6 +323,36 @@ pub const MEANT: &[Meant] = &[
         By::Both("task-not-locked"),
     ),
     meant("external-priority-null", "start", "refused", By::Camunda),
+    meant(
+        "user-name-empty",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "user-name-mixed",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "user-name-open",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "user-name-operator",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "user-name-two-words",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
     meant("user-name-number", "start", "refused", By::Camunda),
     meant("user-name-unknown", "start", "refused", By::Camunda),
     meant(
@@ -565,6 +596,12 @@ pub const MEANT: &[Meant] = &[
 
 /// What the engine that goes on does if only the other one refuses the start.
 pub const PINS: &[Pin] = &[
+    pin(
+        "user-name-equals",
+        Engine::Agata,
+        "task U: name",
+        "=== Review ===",
+    ),
     pin("user-name-number", Engine::Agata, "task U: name", "7"),
     pin(
         "user-name-unknown",

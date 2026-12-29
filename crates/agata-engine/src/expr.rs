@@ -21,7 +21,7 @@ use agata_feel::{
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{MapKey, MappingValue};
+use agata_model::model::{Behavior, MapKey, MappingValue};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -100,7 +100,8 @@ const NAME_STEPS_PART: u64 = 10;
 /// directly has its own step limit, but takes nothing from an [`Evaluation`].
 #[derive(Debug, Clone)]
 pub enum CompiledExpression {
-    /// A constant string.
+    /// A constant string. Also the name of a user task that looks like an expression but
+    /// is none, so that it is only text (ADR-0073).
     Literal(String),
     Feel(Expr),
     /// JUEL as FEEL (ADR-0039).
@@ -119,6 +120,9 @@ pub enum CompiledExpression {
     /// An expression with a mistake; [`compile_expressions`] reported it.
     Failed,
 }
+
+/// How a warning begins if a name is no expression (ADR-0073).
+const NAME_STAYS: &str = "the name of the task stays as it is written";
 
 /// One entry per [`CompiledProcess::expressions`], indexed by [`ExprId`].
 #[derive(Debug, Clone)]
@@ -300,6 +304,18 @@ impl CompiledExpressions {
     /// All entries, in the order of their [`ExprId`].
     pub fn iter(&self) -> impl Iterator<Item = &CompiledExpression> {
         self.entries.iter()
+    }
+
+    /// Whether [`compile_expressions`] has found that this name is only text.
+    pub(crate) fn is_text(&self, id: ExprId) -> bool {
+        matches!(self.get(id), Some(CompiledExpression::Literal(_)))
+    }
+
+    /// Forgets the text of an expression that nothing uses.
+    pub(crate) fn clear(&mut self, id: ExprId) {
+        if let Some(entry) = self.entries.get_mut(id.0 as usize) {
+            *entry = CompiledExpression::Literal(String::new());
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1084,6 +1100,7 @@ pub(crate) fn load_expressions(
         source: Some(usize::MAX),
         name_work: u64::MAX,
     };
+    compiler.is_deployment = false;
     let expressions = compiler.table(process, |compiler, index, expression| {
         match translations.get(index) {
             Some(Some(feel)) => compiler.stored(process, expression, feel),
@@ -1098,6 +1115,9 @@ struct Compiler<'a> {
     names: Names,
     report: Report,
     budget: CompileBudget,
+    /// Whether this is a deployment, where a name that does not compile becomes text. A
+    /// name that was deployed stays an expression, which another node may know.
+    is_deployment: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -1108,6 +1128,7 @@ impl<'a> Compiler<'a> {
             names: Names::default(),
             report: Report::new(options.max_diagnostics),
             budget: CompileBudget::new(options),
+            is_deployment: true,
         }
     }
 
@@ -1184,9 +1205,43 @@ impl<'a> Compiler<'a> {
                     self.budget.source = None;
                     error.message.push_str(": the rest are not checked");
                 }
+                // The end of the shared budget must be an error: nothing after it is checked.
+                if self.budget.source.is_some() && self.is_new_name(process, expression) {
+                    let code = compile_error_code(&error);
+                    let at = error.span.start;
+                    return self.text(process, expression, code, &error.message, at);
+                }
                 self.failed(process, expression, &error, error.span.start)
             }
         }
+    }
+
+    /// Whether the expression is the name of a user task that is deployed now.
+    fn is_new_name(&self, process: &CompiledProcess, expression: &Expression) -> bool {
+        let Owner::Element(idx) = expression.owner else {
+            return false;
+        };
+        let name = process.get_element(idx).and_then(|e| match &e.behavior {
+            Behavior::UserTask(task) => process.get_expression(task.name?),
+            _ => None,
+        });
+        self.is_deployment && name.is_some_and(|name| std::ptr::eq(name, expression))
+    }
+
+    /// A name that looks like an expression but is none, such as `=== Review ===`. It is no
+    /// reason to refuse a model (ADR-0073).
+    fn text(
+        &mut self,
+        process: &CompiledProcess,
+        expression: &Expression,
+        code: Code,
+        problem: &str,
+        at: usize,
+    ) -> CompiledExpression {
+        let message = format!("{NAME_STAYS}: {problem}");
+        let kind = (Severity::Warning, code);
+        self.report.add(process, expression, kind, &message, at);
+        CompiledExpression::Literal(expression.source.clone())
     }
 
     /// Reports a mistake at byte `at` of the source.
@@ -1250,6 +1305,10 @@ impl<'a> Compiler<'a> {
                     .budget
                     .source
                     .map(|left| left.saturating_sub(error.written));
+                if error.reason == juel::Reason::Limit && self.is_new_name(process, expression) {
+                    let at = error.span.start;
+                    return self.text(process, expression, Code::FeelLimit, &error.message, at);
+                }
                 let (severity, code, entry) = self.untranslated(error.reason);
                 let message = match error.reason {
                     juel::Reason::Internal => format!("a mistake in Agata: {}", error.message),
