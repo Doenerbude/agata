@@ -26,6 +26,8 @@ function usePages<T>(key: unknown[], load: (after: string | undefined, signal: A
   const name = JSON.stringify(key)
   const query = useInfiniteQuery(pagesOptions(key, load))
   return {
+    /** Which list it is, with its filters. */
+    name,
     items: itemsOf(query.data),
     loaded: query.data !== undefined,
     error: query.error,

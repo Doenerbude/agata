@@ -12,15 +12,7 @@ The look of [ADR-0072](../adr/0072-agate-floating-cards-and-sidebar.md), as a mo
 
 Each file shows light and dark. The data is invented.
 
-## Files for `web/`
-
-| File | Replaces |
-| --- | --- |
-| [index.css](index.css) | `web/src/index.css` |
-| [diagram-theme.css](diagram-theme.css) | `web/src/styles/diagram-theme.css` |
-| [screens/screens.css](screens/screens.css) | Nothing. It holds the component styles of the screens, to look up values |
-
-The change that puts the look into `web/` moves the first two files there and deletes them here.
+[screens.css](screens/screens.css) has the component styles of the screens, to look up values. The tokens and the diagram theme are in `web/src/index.css` and `web/src/styles/diagram-theme.css`.
 
 ## Definition
 

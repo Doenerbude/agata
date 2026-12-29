@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { instanceStatus, taskStatus, waitingStatus } from '../src/lib/states.ts'
+import { instanceStatus, taskStatus, taskStatuses, waitingStatus } from '../src/lib/states.ts'
 import { formatAge, formatTime } from '../src/lib/time.ts'
 
 const waiting = (more: object) => ({ id: '1', elementId: 'A', elementType: 'task', waitsFor: 'job', ...more })
@@ -35,6 +35,14 @@ test('tasks: overdue before due soon before the assignee', () => {
   expect(label('2026-12-27T12:00:00Z', null)).toBe('Due soon')
   expect(label('2026-12-27T12:00:01Z', 'kim')).toBe('Assigned')
   expect(label('not a date', null)).toBe('Unassigned')
+})
+
+test('a task shows how urgent it is and who has it', () => {
+  const now = Date.parse('2026-12-26T12:00:00Z')
+  const labels = (dueAt: string | null, assignee: string | null) => taskStatuses({ dueAt, assignee }, now).map((status) => status.label)
+  expect(labels('2026-12-26T11:59:59Z', 'kim')).toEqual(['Overdue', 'Assigned'])
+  expect(labels('2026-12-26T13:00:00Z', null)).toEqual(['Due soon', 'Unassigned'])
+  expect(labels(null, 'kim')).toEqual(['Assigned'])
 })
 
 test('times are local and in ISO order; what is no time stays as it is', () => {

@@ -57,6 +57,12 @@ export function instanceSearch(raw: Record<string, unknown>): InstanceSearch {
   return result
 }
 
+/** The state on the page of one version. The API has no failed or stuck instances of a version alone. */
+export function processSearch(raw: Record<string, unknown>): Pick<InstanceSearch, 'show'> {
+  const { show } = instanceSearch({ show: raw.show })
+  return show && !standsAlone(show) ? { show } : {}
+}
+
 export function instanceQuery(search: InstanceSearch): URLSearchParams {
   const query = new URLSearchParams()
   if (search.show) query.set(shows[search.show][0], shows[search.show][1])

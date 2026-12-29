@@ -2,16 +2,9 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { putJson } from '../lib/api.ts'
 import type { ChangedJob, ChangedTask } from '../lib/api-types.ts'
-import { isGone, maxAttempts, parseAttempts, retryRequest, type RetryKind } from '../lib/retry.ts'
+import { isGone, maxAttempts, parseAttempts, retryRequest } from '../lib/retry.ts'
+import type { RetryTarget } from '../lib/story.ts'
 import { Button, Dialog, inputClass, Plain, Problem, Time } from './ui.tsx'
-
-export interface RetryTarget {
-  kind: RetryKind
-  id: string
-  element: string
-  topic?: string | null
-  lockExpiresAt?: string | null
-}
 
 export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; onDone: (message: ReactNode) => void; onClose: (rowIsGone: boolean) => void }) {
   const { kind, id, element, topic } = target

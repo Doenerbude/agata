@@ -13,8 +13,10 @@ vi.mock('bpmn-js/lib/NavigatedViewer', async (load) => {
     }
     get = (name: string) => ({
       moddle: new BpmnModdle(),
-      canvas: { zoom: () => 1, resized: () => undefined },
-      elementRegistry: { get: (id: string) => (id === 'T' ? { id } : undefined) },
+      canvas: { zoom: () => 1, resized: () => undefined, viewbox: () => ({ x: 0, y: 0, width: 9, height: 9 }) },
+      elementRegistry: { get: (id: string) => (id === 'T' ? { id, businessObject: { name: ' Pay\n now ' } } : undefined) },
+      // Like the real one, it also reports what the page itself selects.
+      selection: { select: (shape: object | null) => seen.handlers.get('selection.changed')!({ newSelection: shape ? [shape] : [] }) },
     })[name]
     importDefinitions = async (definitions: { diagrams: { plane: { planeElement: { get: (name: string) => unknown }[] } }[] }) => {
       seen.imported = definitions.diagrams[0]!.plane.planeElement[0]!.get('bioc:fill')
@@ -63,6 +65,24 @@ test('a click on a label selects its element', async () => {
   click({ id: 'T' })
   click()
   expect(selected).toEqual(['T', 'T', undefined])
+})
+
+test('what the page itself selects is not reported as the choice of a person', async () => {
+  const selected: (string | undefined)[] = []
+  const drawn = await viewer((id) => selected.push(id)).drawn
+  if (drawn?.kind !== 'drawn') throw new Error('not drawn')
+  drawn.drawing.select('T')
+  drawn.drawing.select(undefined)
+  expect(selected).toEqual([])
+  seen.handlers.get('selection.changed')!({ newSelection: [{ id: 'T' }] })
+  expect(selected).toEqual(['T'])
+})
+
+test('the name of an element is one line, and unknown elements have none', async () => {
+  const drawn = await viewer().drawn
+  if (drawn?.kind !== 'drawn') throw new Error('not drawn')
+  expect(drawn.drawing.nameOf('T')).toBe('Pay now')
+  expect(drawn.drawing.nameOf('Gone')).toBeUndefined()
 })
 
 test('nothing is imported after the page is gone', async () => {

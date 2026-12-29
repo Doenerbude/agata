@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { instanceQuery, instanceSearch, parseSearch, stringifySearch, taskQuery, taskSearch } from '../src/lib/search.ts'
+import { instanceQuery, instanceSearch, processSearch, parseSearch, stringifySearch, taskQuery, taskSearch } from '../src/lib/search.ts'
 
 const id = '019b2c3d-0000-7000-8000-000000000001'
 
@@ -28,4 +28,10 @@ test('tasks: all, without anybody, of one person, of one instance', () => {
   expect(query({ unassigned: 'no' })).toBe('')
   expect(query({ assignee: 'kim', unassigned: 'true' })).toBe('assignee=kim')
   expect(query({ instance: id, assignee: 'kim' })).toBe(`processInstanceId=${id}`)
+})
+
+test('the page of a process filters only by states that go together with a version', () => {
+  expect(processSearch({ show: 'active' })).toEqual({ show: 'active' })
+  expect(processSearch({ show: 'canceled', process: 'x' })).toEqual({ show: 'canceled' })
+  for (const show of ['failed', 'stuck', 'x', undefined]) expect(processSearch({ show })).toEqual({})
 })
