@@ -50,8 +50,8 @@ The name of the style is also its idea. **Agate** is the small type newspapers u
 - Operate pages have the diagram or the list on the left and one details card (392 px) on the right. The details card always answers: what happened, why, what next.
 - Selecting a row shows a preview in the details card. The full page is one more click.
 - From 1280 px on, the first row is shown until somebody chooses another one. A preview reads one object, never one for each row.
-- Below 1280 px the details card opens over the list, takes the focus, and closes with Escape. On the page of an instance it is part of the page, above the diagram.
-- On a phone (below 768 px), list and detail are separate pages and the sidebar becomes a bottom bar. Tasks have separate pages below 1024 px, because a form needs the room.
+- Below 1280 px the details card opens over the list as a modal dialog, but only when somebody chooses a row or opens a form. It takes the focus, and closes with Escape or a press beside it. On the page of an instance it is part of the page, above the diagram.
+- On a phone (below 768 px), the sidebar becomes a bottom bar, and an instance, a process and a task open as pages of their own instead of a preview. A problem and the form "Deploy models" have no page, so they open as the card over the list. The form "Start instance" takes the place of the page, so that it does not cover the logo. Tasks have separate pages below 1024 px, because a form needs the room.
 
 ## Motion
 
@@ -204,7 +204,8 @@ Exempt or below 3:1 on purpose:
 
 - **Texts from models and users** go through `Plain`, or `Short` on one line. Both isolate the direction of the text and never make HTML or a link of it. A shortened text is whole in the tooltip and on the page of its object.
 - **Rows:** a click, or Enter, chooses a row. The link of the chosen row opens the page of its object.
-- **Forms in the details card** ("Start instance", "Deploy models") keep what is typed while a preview takes their place.
+- **Forms in the details card** ("Start instance", "Deploy models") keep what is typed while a preview takes their place. So does the result of a task while somebody looks at another one, until the task is completed or gone, or the UI is loaded again.
+- **Elements** have their name from the model beside a drawn diagram, and the ID as a detail. Elsewhere they have their ID, because the API gives no more.
 - **Lists** do not refresh by themselves. They have "Refresh" and "Load more", and their filters are in the URL.
 - **Errors** go through `Problem`. The sentences for the codes of the API are in `web/src/lib/problems.ts`; a test checks that every code of `docs/api.md` has one.
 - **A state that the UI does not know** shows its name without an icon.

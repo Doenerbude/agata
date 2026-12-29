@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { keptPick, shownRow } from '../src/lib/selection.ts'
+import { chosenElement, isSettled, keptPick, shownRow } from '../src/lib/selection.ts'
 
 const rows = (...ids: string[]) => ids.map((id) => ({ id }))
 const pick = { list: 'all', id: 'b' }
@@ -24,4 +24,21 @@ test('the card shows the pick, and without one the first row, but only where tha
   expect(shownRow(rows('a', 'b'), undefined, true)).toEqual({ id: 'a' })
   expect(shownRow(rows('a', 'b'), undefined, false)).toBeUndefined()
   expect(shownRow([], undefined, true)).toBeUndefined()
+})
+
+test('the diagram follows what is wrong until somebody chooses an element', () => {
+  expect(chosenElement(undefined, 'A')).toBe('A')
+  expect(chosenElement(undefined, 'B')).toBe('B')
+  expect(chosenElement('C', 'B')).toBe('C')
+  // Chosen nothing on purpose.
+  expect(chosenElement(null, 'B')).toBeUndefined()
+})
+
+test('several lists have their first row when each has loaded or failed', () => {
+  const loading = { loaded: false, error: null }
+  const loaded = { loaded: true, error: null }
+  const failed = { loaded: false, error: new Error('x') }
+  expect(isSettled([loaded, loading, loaded])).toBe(false)
+  expect(isSettled([loaded, failed, loading])).toBe(false)
+  expect(isSettled([loaded, failed, loaded])).toBe(true)
 })

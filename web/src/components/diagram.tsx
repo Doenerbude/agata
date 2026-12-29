@@ -21,8 +21,8 @@ interface Props {
   marks?: ReadonlyMap<string, Mark>
   selected?: string
   onSelect?: (id: string | undefined) => void
-  /** Whether an element is in the diagram, once it is drawn. */
-  onDrawn?: (has: ((id: string) => boolean) | undefined) => void
+  /** What the diagram has, once it is drawn. */
+  onDrawn?: (drawing: Drawing | undefined) => void
   /** Where to find the elements if there is no diagram. Without it, they are listed here. */
   list?: string
   /** The diagram is the main thing on the page. */
@@ -52,7 +52,7 @@ export function Diagram({ definition, marks = noMarks, selected, onSelect, onDra
     const show = (result: Drawn | { kind: 'no-viewer' }) => {
       if (ended) return
       setDrawn(result)
-      if (result.kind === 'drawn') events.current.onDrawn?.(result.drawing.has)
+      if (result.kind === 'drawn') events.current.onDrawn?.(result.drawing)
     }
     void (async () => {
       const { createViewer } = await import('../lib/viewer.ts')

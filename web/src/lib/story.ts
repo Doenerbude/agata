@@ -19,6 +19,8 @@ export interface Story {
   status: Status
   /** The element of the model that it is about. */
   element?: string
+  /** Its ID, if `element` is its name. */
+  elementId?: string
   title: string
   why: string
   /** The words of a worker or of the server. */
@@ -51,7 +53,7 @@ export function failedTask({ id, elementId, topic, errorMessage, lockExpiresAt }
   }
 }
 
-export function failedJob({ id, error }: Pick<JobItem, 'id' | 'error' | 'retries'>, element: string): Story {
+export function failedJob({ id, error }: Pick<JobItem, 'id' | 'error'>, element: string): Story {
   return {
     status: failed,
     element,
@@ -71,7 +73,7 @@ export const stuckStory: Story = {
   action: { kind: 'cancel' },
 }
 
-const left = (retries: number) => `${retries} ${retries === 1 ? 'attempt is' : 'attempts are'} left, so it goes on by itself.`
+const left = (retries: number, next: string) => `${retries} ${retries === 1 ? 'attempt is' : 'attempts are'} left, so ${next}.`
 
 /** What one element waits for, if nothing has failed. */
 function waitingStory(waiting: Waiting, task: ExternalTaskItem | undefined): Omit<Story, 'status'> {
@@ -79,8 +81,8 @@ function waitingStory(waiting: Waiting, task: ExternalTaskItem | undefined): Omi
   const topic = waiting.topic ?? undefined
   if (waitingStatus(waiting, task).icon === 'job-retrying') {
     return job
-      ? { element, title: 'An attempt has failed', why: left(job.retries), ...errorOf(job.error), ...(job.nextAttemptAt && { at: { label: 'Next attempt', time: job.nextAttemptAt } }) }
-      : { element, title: 'An attempt has failed', why: left(task?.retries ?? 0), ...messageOf(task?.errorMessage), topic }
+      ? { element, title: 'An attempt has failed', why: left(job.retries, 'it goes on by itself'), ...errorOf(job.error), ...(job.nextAttemptAt && { at: { label: 'Next attempt', time: job.nextAttemptAt } }) }
+      : { element, title: 'An attempt has failed', why: left(task?.retries ?? 0, 'a worker can try it again'), ...messageOf(task?.errorMessage), topic }
   }
   switch (waitsFor) {
     case 'user': return { element, title: 'A person has to do a task', why: 'The process goes on when the task is completed.', action: { kind: 'task', id } }
@@ -106,7 +108,7 @@ export function instanceStory(instance: Instance, tasks: ExternalTaskItem[] | un
   if (endedAt != null || state !== 'active') {
     const at = endedAt != null ? { at: { label: 'Ended', time: endedAt } } : {}
     const status = instanceStatus({ state, stuck: false })
-    if (state === 'completed') return { status, title: 'The process has ended', why: 'Everything is done. Its variables stay readable.', ...at }
+    if (state === 'completed') return { status, title: 'The process has ended', why: 'It has reached its end. Its variables stay readable.', ...at }
     if (state === 'terminated') return { status, title: 'This instance was canceled', why: 'The process has stopped, and its open tasks are gone. Its variables stay readable.', ...at }
     return { status, title: 'This state is unknown here', why: 'This version of the UI does not know it. Reload the page, or update the server.', ...at }
   }
@@ -116,7 +118,7 @@ export function instanceStory(instance: Instance, tasks: ExternalTaskItem[] | un
   const shownFailures = waiting.flatMap((w) => {
     const task = byId.get(w.id)
     if (waitingStatus(w, task).icon !== 'job-failed') return []
-    return [w.waitsFor === 'job' ? failedJob({ id: w.id, error: w.job?.error, retries: 0 }, w.elementId) : failedTask({ ...task!, topic: w.topic ?? task!.topic })]
+    return [w.waitsFor === 'job' ? failedJob({ id: w.id, error: w.job?.error }, w.elementId) : failedTask({ ...task!, topic: w.topic ?? task!.topic })]
   })
   // Also one that is too far down for the list of what waits.
   const failures = [...shownFailures, ...(tasks ?? []).filter((task) => task.retries === 0 && !shown.has(task.id)).map(failedTask)]
@@ -138,4 +140,12 @@ export function instanceStory(instance: Instance, tasks: ExternalTaskItem[] | un
     ...(isOpen && { next: `Whether ${waiting.length === 1 ? 'it' : 'something'} has failed is not known here yet.` }),
     rest: join(...restOf(waiting.length - 1), ...more),
   }
+}
+
+/** Shows the names of the model instead of IDs, where there are any. */
+export function withNames(story: Story, nameOf: (id: string) => string | undefined): Story {
+  const { element, action } = story
+  const name = element === undefined ? undefined : nameOf(element)
+  if (name === undefined) return story
+  return { ...story, element: name, elementId: element, ...(action?.kind === 'retry' && { action: { ...action, target: { ...action.target, element: name } } }) }
 }

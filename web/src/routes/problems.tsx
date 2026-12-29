@@ -12,6 +12,7 @@ import { useSelection, type Selection } from '../components/use-selection.ts'
 import { DetailsCard, Workspace } from '../components/workspace.tsx'
 import type { Definition, ExternalTaskItem, InstanceItem, JobItem } from '../lib/api-types.ts'
 import { useList, type Pages } from '../lib/queries.ts'
+import { isSettled } from '../lib/selection.ts'
 import { failedJob, failedTask, stuckStory, type Story } from '../lib/story.ts'
 import { formatAge } from '../lib/time.ts'
 
@@ -24,12 +25,12 @@ interface Entry {
   definition?: Definition | null
   instance?: string | null
   name?: string | null
-  since: string
+  since: { label: 'Created' | 'Started'; time: string }
 }
 
-const ofTask = (t: ExternalTaskItem): Entry => ({ id: t.id, story: failedTask(t), definition: t.definition, instance: t.processInstanceId, name: t.businessKey, since: t.createdAt })
-const ofJob = (j: JobItem): Entry => ({ id: j.id, story: failedJob(j, j.elementId ?? 'Job'), definition: j.definition, instance: j.processInstanceId, since: j.createdAt })
-const ofInstance = (i: InstanceItem): Entry => ({ id: i.id, story: stuckStory, definition: i.definition, instance: i.id, name: i.businessKey, since: i.startedAt })
+const ofTask = (t: ExternalTaskItem): Entry => ({ id: t.id, story: failedTask(t), definition: t.definition, instance: t.processInstanceId, name: t.businessKey, since: { label: 'Created', time: t.createdAt } })
+const ofJob = (j: JobItem): Entry => ({ id: j.id, story: failedJob(j, j.elementId ?? 'Job'), definition: j.definition, instance: j.processInstanceId, since: { label: 'Created', time: j.createdAt } })
+const ofInstance = (i: InstanceItem): Entry => ({ id: i.id, story: stuckStory, definition: i.definition, instance: i.id, name: i.businessKey, since: { label: 'Started', time: i.startedAt } })
 
 /** Everything that does not go on without a person. */
 export function ProblemsPage() {
@@ -42,7 +43,7 @@ export function ProblemsPage() {
     { title: 'Stuck instances', what: 'stuck instances', empty: 'No instance is stuck.', pages: stuck, entries: stuck.items.map(ofInstance) },
   ]
   const entries = groups.flatMap((group) => group.entries)
-  const selection = useSelection('problems', entries)
+  const selection = useSelection('problems', entries, isSettled(groups.map((group) => group.pages)))
   const rows = useRows(entries.map((entry) => entry.id))
   const retry = useRetry(selection.uncover)
   const refresh = () => [tasks, jobs, stuck].forEach((pages) => pages.refresh())
@@ -63,7 +64,7 @@ export function ProblemsPage() {
               facts={<>
                 {chosen.name && <Fact label="Business key"><Plain>{chosen.name}</Plain></Fact>}
                 {chosen.definition && <Fact label="Process"><Plain>{chosen.definition.key}</Plain>, version {chosen.definition.version}</Fact>}
-                <Fact label="Created"><Time value={chosen.since} /></Fact>
+                <Fact label={chosen.since.label}><Time value={chosen.since.time} /></Fact>
                 {chosen.instance && <Fact label="Instance ID"><Plain mono>{chosen.instance}</Plain></Fact>}
               </>}
             />
@@ -114,7 +115,7 @@ function Row({ entry, selection, props }: { entry: Entry; selection: Selection<E
         </span>
         <span className="col-start-2 md:col-start-3">
           <span className="block font-medium">{story.status.label}</span>
-          <span className={`block text-label !font-normal ${muted}`}>Created {formatAge(since)}</span>
+          <span className={`block text-label !font-normal ${muted}`}>{since.label} {formatAge(since.time)}</span>
         </span>
       </button>
     </li>

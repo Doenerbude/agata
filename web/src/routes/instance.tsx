@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { CancelDialog } from '../components/cancel.tsx'
 import { Diagram } from '../components/diagram.tsx'
 import { Back } from '../components/shell.tsx'
@@ -15,7 +15,10 @@ import type { ExternalTaskItem, Waiting } from '../lib/api-types.ts'
 import { marksOf } from '../lib/diagram.ts'
 import { focusTitle } from '../lib/focus.ts'
 import { useVariables } from '../lib/queries.ts'
+import { chosenElement } from '../lib/selection.ts'
 import { waitingStatus } from '../lib/states.ts'
+import { withNames } from '../lib/story.ts'
+import type { Drawing } from '../lib/viewer.ts'
 
 const back = <Back to="/operate/instances">All instances</Back>
 
@@ -28,8 +31,7 @@ export function InstancePage({ id }: { id: string }) {
   const retry = useRetry()
   // `null`: somebody has chosen nothing.
   const [picked, setPicked] = useState<string | null>()
-  const [inDiagram, setInDiagram] = useState<(id: string) => boolean>()
-  const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => setInDiagram(() => has), [])
+  const [drawing, setDrawing] = useState<Drawing>()
   const marks = useMemo(() => marksOf(instance?.waiting ?? [], tasks, instance?.stuck ?? false), [instance, tasks])
   const close = () => {
     setCanceling(false)
@@ -53,10 +55,11 @@ export function InstancePage({ id }: { id: string }) {
   }
   const name = instance.businessKey || instance.id
   // The details card starts with what is wrong, so the diagram starts there too.
-  const wrong = story.status.icon === 'incident' && story.element !== undefined && inDiagram?.(story.element) ? story.element : undefined
-  const selected = picked === undefined ? wrong : picked ?? undefined
-  // The viewer also reports that nothing is chosen before anybody has chosen anything.
-  const onSelect = (element: string | undefined) => setPicked((before) => element ?? (before === undefined ? undefined : null))
+  const wrong = story.status.icon === 'incident' && story.element !== undefined && drawing?.has(story.element) ? story.element : undefined
+  const selected = chosenElement(picked, wrong)
+  const nameOf = (element: string) => drawing?.nameOf(element)
+  const shown = withNames(story, nameOf)
+  const retryInCard = isWide && story.action?.kind === 'retry' ? story.action.target.id : undefined
   const isOver = instance.endedAt != null
   const cancel = () => setCanceling(true)
   return (
@@ -78,8 +81,8 @@ export function InstancePage({ id }: { id: string }) {
       }
       aside={
         <SideCard label="What happens in this instance">
-          <StoryView story={story}
-            steps={<MainStep action={story.action} onRetry={retry.open} onCancel={cancel} />}
+          <StoryView story={shown}
+            steps={<MainStep action={shown.action} onRetry={retry.open} onCancel={cancel} />}
             facts={<Fact label="Instance ID"><Plain mono>{instance.id}</Plain></Fact>} />
           {isWide && <div className="mt-auto border-t border-line px-5.5 pt-3.5 pb-4"><VariableList pages={variables} /></div>}
         </SideCard>
@@ -87,20 +90,21 @@ export function InstancePage({ id }: { id: string }) {
     >
       {query.error && <Problem error={query.error} />}
       {retry.message}
-      <Diagram tall definition={instance.definition} marks={marks} selected={selected} onSelect={onSelect} onDrawn={onDrawn} list={isOver ? endedList : waitingList} />
+      <Diagram tall definition={instance.definition} marks={marks} selected={selected} onSelect={(element) => setPicked(element ?? null)} onDrawn={setDrawing} list={isOver ? endedList : waitingList} />
       {!isOver && (
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="px-5 pb-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
-          <ul className="@container px-2 pb-2">{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)}
+          <ul className="@container px-2 pb-2">{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} name={nameOf(w.elementId)} task={tasks.get(w.id)}
             stuck={instance.stuck}
             selected={selected === w.elementId}
-            isMissing={inDiagram !== undefined && !inDiagram(w.elementId)}
-            onShow={inDiagram?.(w.elementId) ? () => {
+            isMissing={drawing !== undefined && !drawing.has(w.elementId)}
+            hasRetryInCard={selected === w.elementId && retryInCard === w.id}
+            onShow={drawing?.has(w.elementId) ? () => {
               setPicked(selected === w.elementId ? null : w.elementId)
               document.querySelector('[data-diagram]')?.scrollIntoView({ block: 'nearest' })
             } : undefined}
             onRetry={() => retry.open({
-              kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
+              kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: nameOf(w.elementId) ?? w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
             })} />)}</ul>
           {instance.moreWaiting && <p className="px-5 pb-4 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first, and the diagram marks only these.</p>}
           {external.error && <div className="px-4 pb-4"><Problem error={external.error} onRetry={() => void external.refetch()} /></div>}
@@ -120,17 +124,21 @@ const failedNext = 'Nobody tries it again by itself. Correct the cause, then try
 
 interface WaitingProps {
   waiting: Waiting
+  /** The name of the element in the model. */
+  name?: string
   task?: ExternalTaskItem
   stuck: boolean
   selected: boolean
   /** There is a diagram, but without this element. */
   isMissing: boolean
+  /** The details card beside the list has the same button. */
+  hasRetryInCard: boolean
   /** Only if the element is in the diagram. */
   onShow?: () => void
   onRetry: () => void
 }
 
-function WaitingItem({ waiting, task, stuck, selected, isMissing, onShow, onRetry }: WaitingProps) {
+function WaitingItem({ waiting, name, task, stuck, selected, isMissing, hasRetryInCard, onShow, onRetry }: WaitingProps) {
   const { elementId, elementType, waitsFor, job, topic, missingFlows } = waiting
   const status = waitingStatus(waiting, task, stuck)
   const lines: ReactNode[] = []
@@ -151,14 +159,14 @@ function WaitingItem({ waiting, task, stuck, selected, isMissing, onShow, onRetr
   return (
     <li className={`grid gap-x-4 gap-y-1 rounded-md px-3 py-2 @2xl:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto] ${selected ? 'bg-selection text-on-selection' : ''}`}>
       <div>
-        <Plain className="font-semibold">{elementId}</Plain>
-        <div className={selected ? '' : 'text-ink-muted'}><Plain>{elementType}</Plain></div>
+        <div className="font-semibold"><Plain>{name ?? elementId}</Plain></div>
+        <div className={selected ? '' : 'text-ink-muted'}><Plain>{elementType}</Plain>{name !== undefined && <> <Plain mono>{elementId}</Plain></>}</div>
         <StatusBadge status={status} />
       </div>
       <div>{lines.map((line, index) => <p key={index}>{line}</p>)}</div>
       <div className="flex flex-wrap items-start gap-1">
-        {onShow && <Button variant="ghost" aria-pressed={selected} aria-label={`Show in the diagram: ${elementId}`} onClick={onShow}>Show</Button>}
-        {status.icon === 'job-failed' && <Button aria-label={`Try again: ${elementId}`} onClick={onRetry}>Try again</Button>}
+        {onShow && <Button variant="ghost" aria-pressed={selected} aria-label={`Show in the diagram: ${name ?? elementId}`} onClick={onShow}>Show</Button>}
+        {status.icon === 'job-failed' && !hasRetryInCard && <Button aria-label={`Try again: ${name ?? elementId}`} onClick={onRetry}>Try again</Button>}
       </div>
     </li>
   )

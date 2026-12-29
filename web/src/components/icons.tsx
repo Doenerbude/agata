@@ -8,7 +8,6 @@ const paths = {
   'sidebar': <><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></>,
   'back': <><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></>,
   'open': <><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></>,
-  'more': <path d="m9 18 6-6-6-6"/>,
   'minus': <path d="M5 12h14"/>,
   'plus': <><path d="M5 12h14"/><path d="M12 5v14"/></>,
   'fit': <><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></>,

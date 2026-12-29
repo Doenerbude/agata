@@ -12,9 +12,12 @@ interface Props {
   facts?: ReactNode
 }
 
+/** Whether a message can need more than its box, which has 11 lines of about 40 characters. */
+const isLong = (text: string) => text.length > 250 || text.split('\n').length > 7
+
 /** The upper part of the details card: what happened, why, what next. */
 export function StoryView({ story, steps, facts }: Props) {
-  const { status, element, title, why, message, topic, at, next, rest } = story
+  const { status, element, elementId, title, why, message, topic, at, next, rest } = story
   return (
     <div className="px-5.5 py-5">
       <div className="pr-8 xl:pr-0"><StatusBadge status={status} element={element} plain /></div>
@@ -23,7 +26,8 @@ export function StoryView({ story, steps, facts }: Props) {
       {message && (
         <div className="mt-3.5 flex gap-2.5 rounded-md bg-sunk px-3 py-2.5">
           <Icon name="info" size={17} className="mt-0.5 text-ink-muted" />
-          <div className="max-h-56 min-w-0 grow overflow-y-auto">
+          {/* Some browsers let the keyboard scroll only what can take the focus. */}
+          <div role="group" aria-label={message.from} tabIndex={isLong(message.text) ? 0 : undefined} className="max-h-56 min-w-0 grow overflow-y-auto rounded-sm">
             <p className="font-semibold">{message.from}</p>
             <Plain>{message.text}</Plain>
             {message.code !== undefined && <div className="text-ink-muted"><Plain mono>{message.code}</Plain></div>}
@@ -33,11 +37,12 @@ export function StoryView({ story, steps, facts }: Props) {
       {next && <p className="mt-3.5">{next}</p>}
       {steps && <div className="mt-4.5 grid max-w-[348px] gap-1 empty:hidden">{steps}</div>}
       {rest && <p className="mt-3.5 text-ink-muted">{rest}</p>}
-      {(topic !== undefined || at || facts) && (
+      {(topic !== undefined || at || elementId !== undefined || facts) && (
         <div className="mt-5">
           <Facts>
             {topic !== undefined && <Fact label="Topic"><Plain mono>{topic}</Plain></Fact>}
             {at && <Fact label={at.label}><Time value={at.time} /></Fact>}
+            {elementId !== undefined && <Fact label="Element ID"><Plain mono>{elementId}</Plain></Fact>}
             {facts}
           </Facts>
         </div>

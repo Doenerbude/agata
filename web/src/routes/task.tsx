@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Back } from '../components/shell.tsx'
 import { Button, buttonClass, cardClass, Fact, Facts, linkClass, Loading, PageTitle, Plain, Problem, StatusBadge, Time } from '../components/ui.tsx'
 import { newDraft, VariableEditor, VariableTable } from '../components/variables.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
 import type { ChangedInstance, UserTask } from '../lib/api-types.ts'
+import { taskDrafts } from '../lib/drafts.ts'
 import { ApiError } from '../lib/problems.ts'
 import { useVariables } from '../lib/queries.ts'
 import type { TaskSearch } from '../lib/search.ts'
@@ -27,14 +28,18 @@ export function TaskPage({ id, search }: { id: string; search: TaskSearch }) {
     enabled: done === undefined,
   })
   const task = query.data
+  const isGone = gone(query.error)
+  useEffect(() => {
+    if (isGone) taskDrafts.drop(id)
+  }, [isGone, id])
   const back = <div className="lg:hidden"><Back to="/tasks" search={search}>Tasks</Back></div>
   if (done) return <div className={`${paneClass} gap-3 px-5 py-6 md:px-9`}><Done instance={done} search={search} back={back} /></div>
   // Also when the task was open a moment ago: then somebody else was faster.
-  if (query.error && (!task || gone(query.error))) {
+  if (query.error && (!task || isGone)) {
     return (
       <div className={`${paneClass} gap-3 px-5 py-6 md:px-9`}>
         <PageTitle title="Task" above={back} />
-        <Problem error={query.error} onRetry={gone(query.error) ? undefined : () => void query.refetch()} />
+        <Problem error={query.error} onRetry={isGone ? undefined : () => void query.refetch()} />
         <p><Link to="/tasks" search={search} className={linkClass}>Show the open tasks</Link></p>
       </div>
     )
@@ -61,11 +66,20 @@ function Work({ task, search, back, onDone }: { task: UserTask; search: TaskSear
   const client = useQueryClient()
   const form = useRef<HTMLFormElement>(null)
   const variables = useVariables(task.processInstanceId)
-  const [drafts, setDrafts] = useState<Draft[]>([])
+  const [drafts, setDraftsHere] = useState(() => taskDrafts.of(task.id))
+  // They are still here after a look at another task.
+  const setDrafts = (next: Draft[]) => {
+    taskDrafts.keep(task.id, next)
+    setDraftsHere(next)
+  }
   const [errors, setErrors] = useState(new Map<number, DraftError>())
   const complete = useMutation({
     mutationFn: (json: string) => postJson<ChangedInstance>(pathOf('user-tasks', task.id, '/complete'), `{"variables":${json}}`),
+    onError: (error) => {
+      if (gone(error)) taskDrafts.drop(task.id)
+    },
     onSuccess: (instance) => {
+      taskDrafts.drop(task.id)
       onDone(instance)
       // The list beside the form reads itself again, because this task is not in it any more.
       void client.invalidateQueries({ queryKey: ['list'] })

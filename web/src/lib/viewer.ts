@@ -6,7 +6,7 @@ import 'diagram-js/assets/diagram-js.css'
 import '../styles/diagram-theme.css'
 import { clean, diagramOf, elementsOf, missingIn, type Definitions, type Mark, type ModelElement } from './diagram.ts'
 
-interface Shape { id: string; labelTarget?: Shape; x?: number; y?: number; width?: number; height?: number }
+interface Shape { id: string; labelTarget?: Shape; x?: number; y?: number; width?: number; height?: number; businessObject?: { name?: unknown } }
 interface Canvas {
   zoom: (level: number | 'fit-viewport', center?: 'auto') => number
   addMarker: (id: string, marker: string) => void
@@ -25,6 +25,8 @@ interface Services {
 
 export interface Drawing {
   has: (id: string) => boolean
+  /** The name of an element in the model, on one line. */
+  nameOf: (id: string) => string | undefined
   /** Colors the elements, and gives an empty place for the marker of each. */
   mark: (marks: ReadonlyMap<string, Mark>, onPlaces: (places: Map<string, HTMLElement>) => void) => void
   select: (id: string | undefined) => void
@@ -63,6 +65,8 @@ export function createViewer(container: HTMLElement): { draw: (options: Options)
   const get = <K extends keyof Services>(name: K) => viewer.get(name) as Services[K]
   const canvas = get('canvas')
   let isDestroyed = false
+  /** The library also reports what the page itself selects. Only people choose. */
+  let isOwn = false
   const size = new ResizeObserver(() => canvas.resized())
 
   const draw = async ({ xml, processKey, onSelect }: Options): Promise<Drawn | undefined> => {
@@ -89,11 +93,19 @@ export function createViewer(container: HTMLElement): { draw: (options: Options)
     }
     size.observe(container)
     viewer.on('selection.changed', ({ newSelection }: { newSelection: Shape[] }) => {
+      if (isOwn || isDestroyed) return
       // A name beside its element is a shape of its own.
       const shape = newSelection.length === 1 ? newSelection[0] : undefined
       onSelect(shape?.labelTarget?.id ?? shape?.id)
     })
-    return { kind: 'drawn', drawing: drawing(container, get), missing }
+    return { kind: 'drawn', drawing: drawing(container, get, (element) => {
+      isOwn = true
+      try {
+        get('selection').select(element)
+      } finally {
+        isOwn = false
+      }
+    }), missing }
   }
   return {
     draw,
@@ -107,12 +119,16 @@ export function createViewer(container: HTMLElement): { draw: (options: Options)
 
 const classes = { waiting: 'ag-active', unknown: undefined, failed: 'ag-incident', stuck: 'ag-incident' }
 
-function drawing(container: HTMLElement, get: <K extends keyof Services>(name: K) => Services[K]): Drawing {
+function drawing(container: HTMLElement, get: <K extends keyof Services>(name: K) => Services[K], select: (element: Shape | null) => void): Drawing {
   const canvas = get('canvas')
   const shape = (id: string) => get('elementRegistry').get(id)
   let marked: [id: string, name: string][] = []
   return {
     has: (id) => shape(id) !== undefined,
+    nameOf: (id) => {
+      const name = shape(id)?.businessObject?.name
+      return (typeof name === 'string' && name.replace(/\s+/g, ' ').trim()) || undefined
+    },
     mark: (marks, onPlaces) => {
       for (const [id, name] of marked) canvas.removeMarker(id, name)
       get('overlays').remove({ type: 'state' })
@@ -133,7 +149,7 @@ function drawing(container: HTMLElement, get: <K extends keyof Services>(name: K
     },
     select: (id) => {
       const element = id === undefined ? undefined : shape(id)
-      get('selection').select(element ?? null)
+      select(element ?? null)
       if (!element) return
       // The library also moves the diagram if the element is in view already.
       const { x = 0, y = 0, width = 0, height = 0 } = element

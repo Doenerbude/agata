@@ -43,7 +43,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
           </>}
           actions={<>
             <a href={`/api/v1${pathOf('process-definitions', id, '/xml')}`} download className={buttonClass('ghost')}>Download the BPMN file</a>
-            <Button icon="start" aria-expanded={start.isShown} onClick={start.show}>Start instance</Button>
+            {definition.startable && <Button icon="start" aria-expanded={start.isShown} onClick={start.show}>Start instance</Button>}
           </>}>
           <Plain>{definition.name || definition.key}</Plain>
         </PageTitle>
@@ -54,9 +54,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
           {start.wasShown && (
             <div hidden={!start.isShown} className="space-y-4 px-5.5 py-5">
               <DetailsTitle onClose={start.close}>Start an instance</DetailsTitle>
-              {definition.startable ? <Start definition={definition} /> : (
-                <p>This server cannot start this version. A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>
-              )}
+              <Start definition={definition} />
             </div>
           )}
           {!start.isShown && (selection.item
@@ -68,6 +66,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
       }
     >
       {error != null && <Problem error={error} />}
+      {!definition.startable && <p className="rounded-md bg-sunk px-3.5 py-2.5"><strong className="font-semibold">This server cannot start this version.</strong> A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>}
       {retry.message}
       <Diagram definition={definition} />
       <section aria-label="Instances of this version" className={cardClass}>
@@ -76,7 +75,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
           <Refresh onClick={pages.refresh} />
         </div>
         <InstanceList ofOneProcess pages={pages} selection={start.selection}
-          empty={search.show ? 'No instance of this version has this state.' : 'No instance of this version has run yet. Start one.'} />
+          empty={search.show ? 'No instance of this version has this state.' : `No instance of this version has run yet.${definition.startable ? ' Start one.' : ''}`} />
       </section>
     </Workspace>
   )

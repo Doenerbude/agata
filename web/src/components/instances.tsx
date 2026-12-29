@@ -47,6 +47,7 @@ export function InstancePreview({ id, onRetry }: { id: string; onRetry: (target:
   const hasStep = story.action !== undefined && story.action.kind !== 'cancel'
   return (
     <>
+      {query.error && <div className="px-4 pt-14 xl:pt-4"><Problem error={query.error} onRetry={() => void query.refetch()} /></div>}
       <StoryView
         story={story}
         steps={<>

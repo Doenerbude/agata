@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { ExternalTaskItem, Instance, Waiting } from '../src/lib/api-types.ts'
-import { failedJob, failedTask, instanceStory, stuckStory } from '../src/lib/story.ts'
+import { failedJob, failedTask, instanceStory, stuckStory, withNames } from '../src/lib/story.ts'
 
 const definition = { id: 'd', key: 'order', version: 3 }
 const instance = (waiting: Partial<Waiting>[], more: Partial<Instance> = {}): Instance => ({
@@ -34,7 +34,7 @@ test('a failed job: the message of the server with its code', () => {
     action: { kind: 'retry', target: { kind: 'jobs', id: 'w0', element: 'E0' } },
   })
   expect(story.rest).toBeUndefined()
-  expect(failedJob({ id: 'j', retries: 0 }, 'Job').why).toContain('kept no message')
+  expect(failedJob({ id: 'j' }, 'Job').why).toContain('kept no message')
 })
 
 test('several failures: the first one, and how many more', () => {
@@ -65,7 +65,7 @@ test('what runs normally says who is next', () => {
   expect(one({ waitsFor: 'user' })).toMatchObject({ status: { label: 'Active' }, title: 'A person has to do a task', action: { kind: 'task', id: 'w0' } })
   expect(one({ waitsFor: 'worker', topic: 'pay' }, [task('w0')])).toMatchObject({ title: 'A worker does the next step', topic: 'pay' })
   expect(one({ waitsFor: 'worker', topic: 'pay' }, [task('w0', { retries: 2, errorMessage: 'HTTP 503' })])).toMatchObject({
-    title: 'An attempt has failed', why: '2 attempts are left, so it goes on by itself.', message: { text: 'HTTP 503' },
+    title: 'An attempt has failed', why: '2 attempts are left, so a worker can try it again.', message: { text: 'HTTP 503' },
   })
   expect(one({ waitsFor: 'job', job: { retries: 1, error: { code: 'c', message: 'm' }, nextAttemptAt: 't' } })).toMatchObject({
     title: 'An attempt has failed', why: '1 attempt is left, so it goes on by itself.', at: { label: 'Next attempt', time: 't' },
@@ -93,9 +93,18 @@ test('without its external tasks, the state is open and nobody is told that all 
 
 test('the end', () => {
   const ended = { endedAt: '2026-01-02T00:00:00Z' }
-  expect(instanceStory(instance([], { state: 'completed', ...ended }), [])).toMatchObject({ status: { icon: 'completed' }, title: 'The process has ended', at: { label: 'Ended', time: ended.endedAt } })
+  expect(instanceStory(instance([], { state: 'completed', ...ended }), [])).toMatchObject({ status: { icon: 'completed' }, title: 'The process has ended', why: 'It has reached its end. Its variables stay readable.', at: { label: 'Ended', time: ended.endedAt } })
   expect(instanceStory(instance([], { state: 'terminated', ...ended }), [])).toMatchObject({ status: { icon: 'canceled' }, title: 'This instance was canceled' })
   const odd = instanceStory(instance([], { state: 'frozen', ...ended }), [])
   expect(odd.status).toEqual({ icon: undefined, label: 'frozen' })
   expect(odd.title).toBe('This state is unknown here')
+})
+
+test('names of the model take the place of IDs, which stay as a detail', () => {
+  const story = failedTask(task('x', { retries: 0 }))
+  const named = withNames(story, (id) => (id === 'Charge' ? 'Charge payment' : undefined))
+  expect(named).toMatchObject({ element: 'Charge payment', elementId: 'Charge', action: { target: { id: 'x', element: 'Charge payment' } } })
+  // Without a diagram or a name, the ID stays.
+  expect(withNames(story, () => undefined)).toEqual(story)
+  expect(withNames(stuckStory, () => 'x')).toEqual(stuckStory)
 })
