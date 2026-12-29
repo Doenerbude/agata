@@ -200,7 +200,7 @@ Behind an async boundary, both engines try a job three times if the model does n
 
 *Why:* a short problem, such as a restart of another system, must not use up all attempts at once.
 
-*What to do:* nothing, or set `camunda:failedJobRetryTimeCycle`. Cycles such as `R5/PT1H`, lists such as `PT1H,PT2H` and expressions mean the same in both engines. So far, only the model can say something else than the default: the server has no setting for it yet, only the library (`CommandLimits::default_retry_cycle`). ([ADR-0066](adr/0066-job-execution.md), [REST API](api.md#jobs))
+*What to do:* nothing, or set `camunda:failedJobRetryTimeCycle`. Cycles such as `R5/PT1H`, lists such as `PT1H,PT2H` and expressions mean the same in both engines. If you set `failedJobRetryTimeCycle` in the configuration of Camunda 7 for all processes, set the server setting `default_retry_cycle` (`AGATA_DEFAULT_RETRY_CYCLE`) to the same value, such as `R3/PT5M`. It takes the forms of an element but no expression, so a cycle that is an expression has to go into the elements. A job keeps the cycle that it was created with, so set it before the first start and to the same on every node; a library uses `CommandLimits::default_retry_cycle`. ([ADR-0066](adr/0066-job-execution.md), [REST API](api.md#jobs))
 
 Also good to know about jobs:
 

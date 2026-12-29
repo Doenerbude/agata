@@ -134,6 +134,13 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         time_zone = %cfg.time_zone,
         "definitions deployed by this node read dates without an offset in this time zone"
     );
+    tracing::info!(
+        default_retry_cycle = %cfg.default_retry_cycle.as_str(),
+        "jobs that this node creates for elements without a retry cycle get this one"
+    );
+    for change in cfg.default_retry_cycle.changes() {
+        tracing::warn!(setting = "default_retry_cycle", "{change}");
+    }
     let engine = agata_engine::Engine::start(cfg.engine())
         .await
         .context("starting engine")?;

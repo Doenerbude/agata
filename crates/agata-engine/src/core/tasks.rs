@@ -306,7 +306,14 @@ impl Run<'_> {
                 self.charge(cycle.as_str().len())?;
                 cycle
             }
-            None => self.ctx.limits.default_retry_cycle.clone(),
+            None => {
+                let cycle = &self.ctx.limits.default_retry_cycle;
+                // The job stores the text, and that of a setting can be long.
+                if cycle.as_str().len() > MIN_WRITTEN {
+                    self.charge(cycle.as_str().len())?;
+                }
+                cycle.clone()
+            }
         };
         RowChange::Insert(JobRow { retry_cycle }).add_to(&mut self.changes.jobs, id);
         Ok(())

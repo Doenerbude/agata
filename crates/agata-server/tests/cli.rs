@@ -484,6 +484,79 @@ fn the_time_zone_can_be_in_the_file() {
     fails(&output, 1, "'Mars/Base' is not a known time zone");
 }
 
+/// The URL of the database is wrong, so an error of the retry cycle comes before it.
+#[test]
+fn an_unreadable_default_retry_cycle_stops_the_start() {
+    let start = |cycle: &str| {
+        let mut command = agata();
+        command
+            .current_dir(dir("cycle"))
+            .env("AGATA_DATABASE_URL", "none")
+            .env("AGATA_DEFAULT_RETRY_CYCLE", cycle);
+        command.output().unwrap()
+    };
+    let refused = |cycle: &str, message: &str| {
+        let output = start(cycle);
+        fails(&output, 1, message);
+        let (_, _, stderr) = parts(&output);
+        assert!(stderr.contains("DEFAULT_RETRY_CYCLE"), "{stderr}");
+        assert!(!stderr.contains("starting engine"), "{stderr}");
+    };
+    for cycle in ["often", "R3/often", "R3", "", "5 minutes", "R3/P2000D"] {
+        refused(cycle, &format!("'{cycle}' is not a retry cycle"));
+    }
+    for cycle in ["${cycle}", "#{cycle}", "= cycle", " =cycle", "R3/PT${n}M"] {
+        // The environment loses the space around a value.
+        refused(cycle, &format!("'{}' is an expression", cycle.trim()));
+    }
+    // A number is not a text.
+    refused("5", "expected a string");
+    refused("a\u{202e}b", r"'a\u{202E}b' is not");
+
+    for cycle in ["R5/PT1H", "PT1M,PT10M"] {
+        let output = start(cycle);
+        let (code, stdout, stderr) = parts(&output);
+        assert_eq!(code, 1);
+        let line = stdout.lines().find(|line| line.contains("retry cycle"));
+        assert!(line.is_some_and(|line| line.contains(cycle)), "{stdout}");
+        assert!(!stdout.contains("WARN"), "{stdout}");
+        assert!(stderr.contains("starting engine"), "{stderr}");
+    }
+}
+
+#[test]
+fn what_is_changed_in_the_default_retry_cycle_is_a_warning() {
+    let changed = file(
+        "cycle",
+        "changed.toml",
+        "default_retry_cycle = \"R20000/PT0S\"",
+    );
+    let mut command = agata();
+    command
+        .env("AGATA_DATABASE_URL", "none")
+        .arg("--config")
+        .arg(changed);
+    let output = command.output().unwrap();
+    let (_, stdout, stderr) = parts(&output);
+    for change in [
+        "there are at most 10000 attempts",
+        "a pause shorter than 1 second is 1 second",
+    ] {
+        let line = stdout.lines().find(|line| line.contains(change));
+        assert!(
+            line.is_some_and(|line| line.contains("WARN") && line.contains("default_retry_cycle")),
+            "{stdout}"
+        );
+    }
+    assert!(stderr.contains("starting engine"), "{stderr}");
+
+    let wrong = file("cycle", "wrong.toml", "default_retry_cycle = \"often\"");
+    let output = agata().arg("--config").arg(wrong).output().unwrap();
+    fails(&output, 1, "'often' is not a retry cycle");
+    let (_, _, stderr) = parts(&output);
+    assert!(stderr.contains("default_retry_cycle"), "{stderr}");
+}
+
 #[test]
 fn wrong_usage_keeps_the_code_of_clap() {
     fails(&feel(&[]), 2, "Usage");

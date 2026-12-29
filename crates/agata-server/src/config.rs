@@ -8,7 +8,8 @@ use std::str::FromStr;
 
 use agata_engine::feel::DefaultZone;
 use agata_engine::model::diagnostics::quote;
-use agata_engine::runtime::DeploymentOptions;
+use agata_engine::retry::{RetryCycle, RetryCycleError};
+use agata_engine::runtime::{CommandOptions, DeploymentOptions};
 use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,9 @@ pub struct Config {
     /// The zone of due and follow-up dates without an offset, and of `now()`, in
     /// definitions that this node deploys from now on (ADR-0047).
     pub time_zone: TimeZone,
+    /// The retry cycle of the jobs that this node creates for elements without one
+    /// (ADR-0066).
+    pub default_retry_cycle: DefaultRetryCycle,
     pub node_id: Option<String>,
     /// `pretty` or `json`
     pub log_format: String,
@@ -87,6 +91,68 @@ impl fmt::Display for TimeZone {
     }
 }
 
+/// A retry cycle as an element has it, but no expression (ADR-0066).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct DefaultRetryCycle(RetryCycle);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DefaultRetryCycleError {
+    #[error(
+        "'{}' is an expression: the default retry cycle is a fixed value, such as R3/PT5M \
+         or PT10S,PT1M",
+        quote(.0)
+    )]
+    Expression(String),
+    #[error("'{}' is not a retry cycle: {problem}", quote(text))]
+    Unreadable {
+        text: String,
+        problem: RetryCycleError,
+    },
+}
+
+impl DefaultRetryCycle {
+    /// The text that it was made of.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// What [`RetryCycle::changes`] says about it.
+    pub fn changes(&self) -> impl Iterator<Item = &'static str> {
+        self.0.changes()
+    }
+}
+
+impl FromStr for DefaultRetryCycle {
+    type Err = DefaultRetryCycleError;
+
+    fn from_str(text: &str) -> Result<Self, DefaultRetryCycleError> {
+        if text.trim_start().starts_with('=') || text.contains("${") || text.contains("#{") {
+            return Err(DefaultRetryCycleError::Expression(text.to_owned()));
+        }
+        text.parse()
+            .map(Self)
+            .map_err(|problem| DefaultRetryCycleError::Unreadable {
+                text: text.to_owned(),
+                problem,
+            })
+    }
+}
+
+impl TryFrom<String> for DefaultRetryCycle {
+    type Error = DefaultRetryCycleError;
+
+    fn try_from(text: String) -> Result<Self, DefaultRetryCycleError> {
+        text.parse()
+    }
+}
+
+impl From<DefaultRetryCycle> for String {
+    fn from(cycle: DefaultRetryCycle) -> Self {
+        cycle.as_str().to_owned()
+    }
+}
+
 /// Leaves out the database URL.
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -100,6 +166,7 @@ impl fmt::Debug for Config {
             allowed_hosts,
             allowed_origins,
             time_zone,
+            default_retry_cycle,
             node_id,
             log_format,
         } = self;
@@ -112,6 +179,7 @@ impl fmt::Debug for Config {
             .field("allowed_hosts", allowed_hosts)
             .field("allowed_origins", allowed_origins)
             .field("time_zone", time_zone)
+            .field("default_retry_cycle", &default_retry_cycle.as_str())
             .field("node_id", node_id)
             .field("log_format", log_format)
             .finish_non_exhaustive()
@@ -131,6 +199,7 @@ impl Default for Config {
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             time_zone: TimeZone::default(),
+            default_retry_cycle: DefaultRetryCycle::default(),
             node_id: None,
             log_format: "pretty".into(),
         }
@@ -186,6 +255,8 @@ impl Config {
     pub fn engine(&self) -> agata_engine::EngineConfig {
         let mut deployments = DeploymentOptions::default();
         deployments.expressions.default_zone = self.time_zone.0.clone();
+        let mut commands = CommandOptions::default();
+        commands.limits.default_retry_cycle = self.default_retry_cycle.0.clone();
         agata_engine::EngineConfig {
             database_url: self.database_url.clone(),
             schema: self.schema.clone(),
@@ -193,6 +264,7 @@ impl Config {
             auto_migrate: self.auto_migrate,
             node_id: self.node_id.clone(),
             deployments,
+            commands,
             ..agata_engine::EngineConfig::default()
         }
     }
@@ -260,6 +332,20 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(zone(&berlin), "Europe/Berlin".parse().expect("a zone"));
+    }
+
+    #[test]
+    fn the_engine_gets_the_default_retry_cycle() {
+        let cycle = |config: &Config| {
+            let cycle = config.engine().commands.limits.default_retry_cycle;
+            (cycle.attempts(), cycle.as_str().to_owned())
+        };
+        assert_eq!(cycle(&Config::default()), (3, "PT10S,PT1M".into()));
+        let other = Config {
+            default_retry_cycle: " R5/PT1H ".parse().expect("a cycle"),
+            ..Config::default()
+        };
+        assert_eq!(cycle(&other), (5, "R5/PT1H".into()));
     }
 
     #[test]
