@@ -1,0 +1,33 @@
+# Monthly version updates (ADR-0028). Security updates are a setting of the repository:
+# they come at once and do not wait for the schedule or the cooldown.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: monthly }
+    # A new version can be faulty or malicious, which is mostly found within days.
+    cooldown: { default-days: 7 }
+    groups:
+      rust: { update-types: [minor, patch] }
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+    groups:
+      web: { update-types: [minor, patch] }
+
+  # Also updates the comment with the version next to a pinned commit.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
+
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+    groups:
+      images: { update-types: [minor, patch] }
