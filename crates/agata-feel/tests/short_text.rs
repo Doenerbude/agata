@@ -55,3 +55,23 @@ fn it_ends_at_the_limit_between_two_characters() {
     assert_eq!(short(r#"["ab", 2]"#, 6), cut("[\"ab\","));
     assert_eq!(short(r#""a""#, 0), cut(""));
 }
+
+#[test]
+fn a_large_string_inside_is_cut_as_well() {
+    let long = r#"string join(for i in 1..50000 return "é\n")"#;
+    for (source, start) in [
+        (format!("[{long}]"), "[\""),
+        (format!("{{a: {long}}}"), "{\"a\": \""),
+    ] {
+        let value = evaluate(&source);
+        for max in 0..60 {
+            let (text, is_cut) = value.short_text(max).unwrap();
+            let whole = format!("{start}{}", "é\\n".repeat(20));
+            assert!(
+                is_cut && text.len() <= max && max - text.len() < 2,
+                "{max}: {text}"
+            );
+            assert!(whole.starts_with(&text), "{max}: {text}");
+        }
+    }
+}
