@@ -317,6 +317,8 @@ async fn the_cycle_can_be_a_list_or_an_expression_and_mistakes_are_errors() {
         for (cycle, value, retries, kept) in [
             ("PT1M,PT2M", Value::Null, 3, "PT1M,PT2M"),
             ("${c}", json!("R7/PT1H"), 7, "R7/PT1H"),
+            ("${c}", json!("R99999/PT1M"), 10_000, "R99999/PT1M"),
+            ("${c}", json!("R0/PT0S"), 1, "R0/PT0S"),
             ("${c}", Value::Null, 3, "PT10S,PT1M"),
             ("", Value::Null, 3, "PT10S,PT1M"),
         ] {
@@ -327,12 +329,7 @@ async fn the_cycle_can_be_a_list_or_an_expression_and_mistakes_are_errors() {
             api.sql("DELETE FROM job").await;
         }
         api.deploy(&choice("${c}")).await;
-        for wrong in [
-            json!(SECRET),
-            json!("R3/PT0S"),
-            json!("R99999/PT1M"),
-            json!(5),
-        ] {
+        for wrong in [json!(SECRET), json!("P366D"), json!(","), json!(5)] {
             let body = json!({"definitionKey": "P", "variables": {"c": {"value": wrong}}});
             let answer = api.post("/process-instances", &body).await;
             assert_eq!(answer.problem(422, "execution-failed")["elementId"], "G");

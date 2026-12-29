@@ -125,24 +125,33 @@ fn extensions_of_activiti_are_reported() {
     assert!(parsed.warnings[0].message.contains("activiti"));
 }
 
-/// The one element of this older namespace that Camunda 7 reads.
+/// The one element of this older namespace that Camunda 7 reads, and only where it
+/// reads the one of `camunda:`.
 #[test]
-fn the_retry_cycle_of_fox_is_reported() {
+fn a_retry_cycle_of_fox_without_effect_is_reported() {
+    let cycle = "<fox:failedJobRetryTimeCycle>R3/PT5M</fox:failedJobRetryTimeCycle>";
     let xml = definitions(&format!(
-        r#"<bpmn:process id="P" isExecutable="true" xmlns:fox="http://www.camunda.com/fox">{START}
-<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>
+        r#"<bpmn:process id="P" isExecutable="true" xmlns:fox="http://www.camunda.com/fox">
+<bpmn:extensionElements>{cycle}<fox:other/></bpmn:extensionElements>{START}
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"><bpmn:extensionElements>
+{cycle}</bpmn:extensionElements></bpmn:sequenceFlow>
 <bpmn:userTask id="T" camunda:asyncBefore="true"><bpmn:extensionElements>
-<fox:failedJobRetryTimeCycle>R3/PT5M</fox:failedJobRetryTimeCycle>
 <fox:other/></bpmn:extensionElements></bpmn:userTask></bpmn:process>"#
     ));
     assert_eq!(
         warnings(&xml),
-        [warning(Code::IgnoredExtension, "T", 6)],
+        [
+            warning(Code::IgnoredExtension, "P", 4),
+            warning(Code::IgnoredExtension, "F", 6),
+        ],
         "Camunda 7 does not read other elements either"
     );
     let parsed = parse(&xml).expect("valid");
-    let message = &parsed.warnings[0].message;
-    assert!(message.contains("fox:") && message.contains("camunda:"));
+    assert!(
+        parsed.warnings[0].message.contains("no effect"),
+        "{}",
+        parsed.warnings[0].message
+    );
 }
 
 #[test]

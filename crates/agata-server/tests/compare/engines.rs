@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 
@@ -41,9 +41,11 @@ pub struct Job {
 }
 
 impl Job {
-    /// Nobody runs it now.
+    /// Nobody runs it now, nor in the next seconds: an empty entry of a retry cycle
+    /// is a pause of 1 second in Agata and none in Camunda 7.
     fn rests(&self) -> bool {
-        self.retries == 0 || (self.has_failed && self.due.is_some_and(|due| due > Timestamp::now()))
+        let soon = Timestamp::now() + SignedDuration::from_secs(5);
+        self.retries == 0 || (self.has_failed && self.due.is_some_and(|due| due > soon))
     }
 
     /// The engines do not calculate the pause at the same time, so only hours count.

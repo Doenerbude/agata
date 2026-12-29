@@ -642,9 +642,10 @@ fn a_retry_cycle_with_a_mistake_is_an_error_of_the_command() {
     for cycle in [
         "= n",
         "= missing",
-        r#"= "R/PT1M""#,
         r#"= "often""#,
-        r#"= "PT0S""#,
+        r#"= "P366D""#,
+        r#"= ",""#,
+        r#"= "PT1M,R3/PT1M""#,
         "${missing}",
     ] {
         for attributes in [BEFORE, AFTER] {
@@ -653,6 +654,52 @@ fn a_retry_cycle_with_a_mistake_is_an_error_of_the_command() {
             assert_eq!(error.element.as_deref(), Some("A"));
             assert!(matches!(error.cause, Cause::Field { .. }), "{error}");
         }
+    }
+}
+
+/// The warnings of the retry cycle of the only new job.
+fn cycle_warnings(outcome: &Outcome) -> Vec<String> {
+    let of_field = |event: &HistoryEvent| match event {
+        HistoryEvent::FieldWarnings { warnings, .. } => warnings.clone(),
+        _ => Vec::new(),
+    };
+    outcome
+        .history
+        .iter()
+        .flat_map(of_field)
+        .map(|w| w.message)
+        .collect()
+}
+
+/// JOB-5: the result of an expression follows the rules of a literal.
+#[test]
+fn a_retry_cycle_of_an_expression_that_is_changed_is_a_warning() {
+    const SHORT: &str = "a pause shorter than 1 second is 1 second";
+    const MANY: &str = "there are at most 10000 attempts";
+    for (cycle, attempts, warnings) in [
+        ("R0/PT1M", 1, &[][..]),
+        ("PT1M,,,", 2, &[]),
+        ("R/PT1M", 10_000, &[MANY]),
+        ("R10001/PT1M", 10_000, &[MANY]),
+        ("PT0S", 2, &[SHORT]),
+        ("PT1M,,PT5M", 4, &[SHORT]),
+        ("R/PT0S", 10_000, &[MANY, SHORT]),
+    ] {
+        for attributes in [BEFORE, AFTER] {
+            let body = with_cycle("task", attributes, &format!(r#"= "{cycle}""#));
+            let outcome = start(&definition(&body));
+            assert_eq!(job(&outcome), (attempts, cycle));
+            let found = cycle_warnings(&outcome);
+            let expected: Vec<_> = warnings
+                .iter()
+                .map(|text| format!("failedJobRetryTimeCycle: {text}"))
+                .collect();
+            assert_eq!(found, expected, "{cycle}");
+        }
+        // The deployment has warned of a literal.
+        let literal = start(&definition(&with_cycle("task", BEFORE, cycle)));
+        assert_eq!(job(&literal), (attempts, cycle));
+        assert_eq!(cycle_warnings(&literal), [""; 0], "{cycle}");
     }
 }
 

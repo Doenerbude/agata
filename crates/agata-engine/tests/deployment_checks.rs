@@ -186,13 +186,58 @@ async fn a_literal_retry_cycle_with_a_mistake_is_found_at_the_deployment() {
     for cycle in ["R3/PT5M", " PT1M, PT10M ", "${cycle}", "= cycle"] {
         assert_accepted(&deploy(with(before, cycle)).await);
     }
-    for cycle in ["R/PT5M", "R0/PT5M", "PT0S", "5 minutes", "R3"] {
+    for cycle in ["R0/PT5M", "PT5M,,,"] {
+        assert_accepted(&deploy(with(before, cycle)).await);
+    }
+    for cycle in ["P366D", ",", "PT1M,R3/PT5M", "5 minutes", "R3"] {
         for attributes in [before, after] {
             let files = rejected(deploy(with(attributes, cycle)).await);
             let expected = ("f", Code::InvalidAttribute, Some("T"), Some(3));
             assert_eq!(errors(&files), [expected], "{cycle}");
         }
         assert_accepted(&deploy(with("", cycle)).await);
+    }
+}
+
+/// JOB-5: a cycle that is changed is a warning, with and without a job.
+#[tokio::test]
+async fn a_literal_retry_cycle_that_is_changed_is_a_warning() {
+    let with = |attributes: &str, cycle: &str| {
+        let body = format!(
+            r#"<bpmn:startEvent id="S"/>
+<bpmn:task id="T" {attributes}><bpmn:extensionElements><camunda:failedJobRetryTimeCycle>{cycle}</camunda:failedJobRetryTimeCycle></bpmn:extensionElements></bpmn:task>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>"#
+        );
+        // A file with an error, so that the warnings come back without a database.
+        let bad = document(&[("B", &self::body("B", "= 1 +"))]);
+        deployment(vec![file("f", document(&[("P", &body)])), file("g", bad)])
+    };
+    for (cycle, expected) in [
+        ("R/PT5M", &["at most 10000 attempts"][..]),
+        ("R10001/PT5M", &["at most 10000 attempts"]),
+        ("PT0S", &["shorter than 1 second"]),
+        ("PT5M,,PT5M", &["shorter than 1 second"]),
+        (
+            "R/PT0S",
+            &["at most 10000 attempts", "shorter than 1 second"],
+        ),
+        ("R0/PT5M", &[]),
+        ("PT5M,", &[]),
+    ] {
+        for attributes in [r#"camunda:asyncBefore="true""#, ""] {
+            let files = rejected(deploy(with(attributes, cycle)).await);
+            let warnings: Vec<_> = files
+                .iter()
+                .filter(|file| file.file == "f")
+                .flat_map(|file| &file.diagnostics)
+                .collect();
+            assert_eq!(warnings.len(), expected.len(), "{cycle}: {warnings:?}");
+            for (warning, text) in warnings.iter().zip(expected) {
+                assert_eq!(warning.code, Code::InvalidAttribute);
+                assert_eq!(warning.element_id.as_deref(), Some("T"));
+                assert!(warning.message.contains(text), "{}", warning.message);
+            }
+        }
     }
 }
 

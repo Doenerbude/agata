@@ -578,6 +578,64 @@ fn failed_job_retry_time_cycle_is_value_field() {
     assert_eq!(element(&p, "T").retry_time_cycle, None);
 }
 
+/// DEP-3, ADR-0066: `fox:` is read like `camunda:`, and wins if both are there.
+#[test]
+fn the_retry_cycle_of_fox_is_read() {
+    const FOX: &str = r#"xmlns:fox="http://www.camunda.com/fox""#;
+    let fox = |text: &str| {
+        format!(
+            "<fox:failedJobRetryTimeCycle {FOX}>{text}</fox:failedJobRetryTimeCycle><fox:other {FOX}/>"
+        )
+    };
+    let cycle = |vendor: &str, text: &str| {
+        format!("<{vendor}:failedJobRetryTimeCycle>{text}</{vendor}:failedJobRetryTimeCycle>")
+    };
+    let read = |inner: &str| {
+        let (p, warnings) = ok(parse(task_xml("userTask", "", &ext(inner))));
+        let id = element(&p, "T").retry_time_cycle;
+        let source = id.map(|i| p.expressions[i.0 as usize].source.clone());
+        (source, p.expressions.len(), warnings)
+    };
+    let (source, count, warnings) = read(&fox("R4/PT1M"));
+    assert_eq!((source.as_deref(), count), (Some("R4/PT1M"), 1));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    for (vendor, both) in [
+        ("camunda", [cycle("camunda", "R3/PT1M"), fox("R4/PT1M")]),
+        ("camunda", [fox("R4/PT1M"), cycle("camunda", "R3/PT1M")]),
+    ] {
+        let (source, count, warnings) = read(&both.concat());
+        assert_eq!((source.as_deref(), count), (Some("R4/PT1M"), 1));
+        let [warning] = &warnings[..] else {
+            panic!("{warnings:?}");
+        };
+        assert_eq!(warning.code, Code::IgnoredExtension);
+        assert_eq!(warning.element_id.as_deref(), Some("T"));
+        let message = &warning.message;
+        assert!(
+            message.contains(&format!("of {vendor}: is ignored")),
+            "{message}"
+        );
+    }
+
+    // As in Camunda 7, also an empty one wins.
+    let (source, _, warnings) = read(&(fox(" ") + &cycle("camunda", "R3/PT1M")));
+    assert_eq!((source, warnings.len()), (None, 1));
+    let agata = r#"<a:failedJobRetryTimeCycle xmlns:a="http://agata.dev/schema/1.0/bpmn">R2/PT1M</a:failedJobRetryTimeCycle>"#;
+    let (source, _, warnings) = read(&(fox("R4/PT1M") + agata));
+    assert_eq!(source.as_deref(), Some("R4/PT1M"));
+    assert!(warnings[0].message.contains("of agata: is ignored"));
+
+    for twice in [
+        fox("R4/PT1M") + &fox("R5/PT1M"),
+        cycle("camunda", "R3/PT1M") + &cycle("camunda", "R3/PT1M") + &fox("R4/PT1M"),
+    ] {
+        let res = parse(task_xml("userTask", "", &ext(&twice)));
+        let d = assert_diag(&res, Code::ConflictingExtension, Some("T"));
+        assert_eq!(d.severity, Severity::Error);
+    }
+}
+
 /// Step 6 warns about `jobPriority` on tasks; every other element must too,
 /// and only once.
 #[test]

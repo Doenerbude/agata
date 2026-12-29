@@ -771,6 +771,8 @@ impl CompiledExpressions {
     }
 
     /// Evaluates the retry cycle of a job (ADR-0066). `null` is `None` (ADR-0061).
+    /// What [`RetryCycle::changes`] has for the result of an expression is a
+    /// warning; the deployment warns of a literal.
     ///
     /// # Errors
     ///
@@ -784,17 +786,29 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Option<RetryCycle>>, ExprError> {
+        let is_literal = matches!(self.get(id), Some(CompiledExpression::Literal(_)));
         let evaluated = self.evaluate(id, variables, evaluation)?;
         unless_null(evaluated, MissingKey::Error, |evaluated| {
             let Evaluated {
-                value, warnings, ..
+                value,
+                mut warnings,
+                ..
             } = evaluated;
             let Value::String(text) = &value else {
                 return Err(wrong_type("string", &value, warnings));
             };
             evaluation.budget.pay_text(text)?;
-            match text.parse() {
-                Ok(value) => Ok(Typed { value, warnings }),
+            match text.parse::<RetryCycle>() {
+                Ok(value) => {
+                    if !is_literal {
+                        warnings.extend(value.changes().map(|change| Warning {
+                            kind: WarningKind::NoResult,
+                            span: 0..0,
+                            message: format!("failedJobRetryTimeCycle: {change}"),
+                        }));
+                    }
+                    Ok(Typed { value, warnings })
+                }
                 Err(problem) => Err(ExprError::InvalidRetryCycle { problem, warnings }),
             }
         })
@@ -1139,8 +1153,9 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Reports literal retry cycles that no job could have (JOB-5). Without an async
-    /// boundary, an element has no job, and nobody would notice the mistake.
+    /// Reports literal retry cycles that no job could have (JOB-5), and what is changed
+    /// in the others. Without an async boundary, an element has no job, and nobody
+    /// would notice the mistake.
     fn check_retry_cycles(&mut self, process: &CompiledProcess) {
         for element in &process.elements {
             let id = element.retry_time_cycle;
@@ -1150,17 +1165,26 @@ impl<'a> Compiler<'a> {
             if expression.dialect != Dialect::Literal {
                 continue;
             }
-            let Err(problem) = expression.source.parse::<RetryCycle>() else {
-                continue;
-            };
-            let severity = if element.asynchrony.before || element.asynchrony.after {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
-            let kind = (severity, Code::InvalidAttribute);
-            let message = format!("failedJobRetryTimeCycle is not valid: {problem}");
-            self.report.add(process, expression, kind, &message, 0);
+            match expression.source.parse::<RetryCycle>() {
+                Ok(cycle) => {
+                    let kind = (Severity::Warning, Code::InvalidAttribute);
+                    for change in cycle.changes() {
+                        let message = format!("failedJobRetryTimeCycle: {change}");
+                        self.report.add(process, expression, kind, &message, 0);
+                    }
+                }
+                Err(problem) => {
+                    let has_job = element.asynchrony.before || element.asynchrony.after;
+                    let severity = if has_job {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    };
+                    let kind = (severity, Code::InvalidAttribute);
+                    let message = format!("failedJobRetryTimeCycle is not valid: {problem}");
+                    self.report.add(process, expression, kind, &message, 0);
+                }
+            }
         }
     }
 

@@ -61,7 +61,7 @@ impl Case {
     pub fn xml(&self) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" targetNamespace="http://example.com/compare">
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" xmlns:fox="http://www.camunda.com/fox" targetNamespace="http://example.com/compare">
 <bpmn:process id="{}" isExecutable="true" camunda:historyTimeToLive="1" {}>{}</bpmn:process>{}</bpmn:definitions>"#,
             self.name, self.process, self.nodes, self.root
         )
@@ -1317,6 +1317,26 @@ fn failing_boundaries() -> Vec<Case> {
     ]
 }
 
+/// The retry cycle of the older namespace `fox:`, alone and next to the one of
+/// `camunda:`.
+fn fox_cycles() -> Vec<Case> {
+    const FOX: &str = "<fox:failedJobRetryTimeCycle>R5/PT2H</fox:failedJobRetryTimeCycle>";
+    const CAMUNDA: &str =
+        "<camunda:failedJobRetryTimeCycle>R3/PT1H</camunda:failedJobRetryTimeCycle>";
+    [
+        ("job-cycle-fox", FOX.to_owned()),
+        ("job-cycle-fox-wins", [CAMUNDA, FOX].concat()),
+    ]
+    .into_iter()
+    .map(|(name, cycles)| {
+        let cycles = extension(&cycles);
+        let task = format!(r#"<bpmn:task id="A" camunda:asyncBefore="true">{cycles}</bpmn:task>"#);
+        let nodes = [task, ends("E"), when("A>E", "${missing > 1}")];
+        case(name, model(&nodes, "S>A"), &[], vec![])
+    })
+    .collect()
+}
+
 /// The job of `A` fails: the condition behind it cannot be used in either engine.
 fn failing_jobs() -> Vec<Case> {
     let failing = |name, cycle: &str, vars, steps| {
@@ -1353,5 +1373,34 @@ fn failing_jobs() -> Vec<Case> {
         ),
         failing("job-cycle-wrong-literal", "R3/often", &[], vec![]),
         failing("job-cancel", "R5/PT1H", &[], vec![Step::Cancel]),
+        failing("job-cycle-zero", "R0/PT1H", &[], vec![]),
+        failing("job-cycle-comma", "PT1H,PT2H,,,", &[], vec![]),
+        failing("job-cycle-comma-repeat", "R3/PT1H,", &[], vec![]),
+        failing("job-cycle-comma-space", "PT1H, ", &[], vec![]),
+        failing("job-cycle-comma-first", ",PT1H", &[], vec![]),
+        failing(
+            "job-cycle-empty-entry",
+            "PT1H,,PT2H",
+            &[],
+            vec![Step::Again("A")],
+        ),
+        failing("job-cycle-short-pause", "PT0S,PT1H", &[], vec![]),
+        failing("job-cycle-endless", "R/PT1H", &[], vec![]),
+        failing("job-cycle-too-many", "R10001/PT1H", &[], vec![]),
+        failing(
+            "job-cycle-expression-comma",
+            "${cycle}",
+            &[("cycle", In::Text(",PT1H,"))],
+            vec![],
+        ),
+        failing(
+            "job-cycle-expression-endless",
+            "${cycle}",
+            &[("cycle", In::Text("R/PT1H"))],
+            vec![],
+        ),
     ]
+    .into_iter()
+    .chain(fox_cycles())
+    .collect()
 }
