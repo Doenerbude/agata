@@ -26,6 +26,7 @@
         "required_status_checks": [
           { "context": "Rust (ubuntu-latest)", "integration_id": 15368 },
           { "context": "Rust (windows-latest)", "integration_id": 15368 },
+          { "context": "PostgreSQL", "integration_id": 15368 },
           { "context": "Supply chain", "integration_id": 15368 },
           { "context": "Web", "integration_id": 15368 }
         ]
