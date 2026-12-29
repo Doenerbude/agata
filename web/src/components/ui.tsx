@@ -23,6 +23,9 @@ export function Button({ variant, className = '', icon, children, ...props }: Bu
   return <button type="button" className={`${buttonClass(variant)} ${className}`} {...props}>{icon && <Icon name={icon} />}{children}</button>
 }
 
+/** Reads the page again. On a phone it is only an icon. */
+export const Refresh = ({ onClick }: { onClick: () => void }) => <Button variant="ghost" icon="retry" onClick={onClick}><span className="max-md:sr-only">Refresh</span></Button>
+
 /** A button with only an icon. The label is also its tooltip. */
 export function IconButton({ label, icon, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; icon: IconName }) {
   return (
@@ -81,7 +84,7 @@ const filled = new Map<AgataState, string>([
 export function StatusBadge({ status: { icon, label }, element, plain = false }: { status: Status; element?: string; plain?: boolean }) {
   const fill = icon && filled.get(icon)
   return (
-    <span className={`inline-flex max-w-full items-center gap-1.5 text-label ${fill && icon ? tones[icon] : ''} ${fill && !plain ? `rounded-full pr-2.25 pl-1.75 leading-[22px] ${fill}` : ''}`}>
+    <span className={`inline-flex max-w-full items-center gap-1.5 align-middle text-label leading-5 ${fill && icon ? tones[icon] : ''} ${fill && !plain ? `min-h-5.5 rounded-full pr-2.25 pl-1.75 ${fill}` : ''}`}>
       {icon && <StateIcon state={icon} className={`shrink-0 ${tones[icon]}`} />}
       <span className={element === undefined ? 'truncate' : 'min-w-0'}>{element !== undefined && <><Plain>{element}</Plain>: </>}<bdi>{label}</bdi></span>
     </span>

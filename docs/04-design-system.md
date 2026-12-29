@@ -2,7 +2,7 @@
 
 Decisions: [ADR-0032](adr/0032-agate-design-system.md) and, for the current look, [ADR-0072](adr/0072-agate-floating-cards-and-sidebar.md). Covers UI-1 to UI-5, UI-10 and UI-11.
 
-> **Status:** This document describes the look of ADR-0072. The code in `web/` still has the first look: dark top bar, 13 px text, compact rows. The new values and the reference screens are in [docs/design](design/README.md).
+The reference screens are in [docs/design](design/README.md).
 
 Agata is an open-source BPMN 2.0 and DMN workflow engine. Its interface is a working tool: calm, modern and precise. The diagram is the workspace, and everything else floats beside it.
 
@@ -46,10 +46,12 @@ The name of the style is also its idea. **Agate** is the small type newspapers u
 ## Page layout
 
 - The sidebar is an 80 px rail with icon and label. Expanded, it is 232 px wide and adds counts and saved views. There is no top bar.
-- Search is the first entry and opens with Ctrl K. It finds instances, definitions, tasks and actions.
+- Search is the first entry and opens with Ctrl K. It finds instances, definitions, tasks and actions. *(Not built yet, like saved views and counts: the API lacks them.)*
 - Operate pages have the diagram or the list on the left and one details card (392 px) on the right. The details card always answers: what happened, why, what next.
 - Selecting a row shows a preview in the details card. The full page is one more click.
-- Below 1280 px the details card opens over the list. On a phone, list and detail are separate pages and the sidebar becomes a bottom bar.
+- From 1280 px on, the first row is shown until somebody chooses another one. A preview reads one object, never one for each row.
+- Below 1280 px the details card opens over the list, takes the focus, and closes with Escape. On the page of an instance it is part of the page, above the diagram.
+- On a phone (below 768 px), list and detail are separate pages and the sidebar becomes a bottom bar. Tasks have separate pages below 1024 px, because a form needs the room.
 
 ## Motion
 
@@ -178,24 +180,31 @@ Exempt or below 3:1 on purpose:
 | `web/src/index.css` | Tokens, Tailwind v4 theme, shadcn/ui names, base styles |
 | `web/src/styles/diagram-theme.css` | Theme for bpmn-js, dmn-js and form-js. Import it after their stylesheets, next to the first viewer |
 | `web/src/components/state-icons.tsx` | The fourteen state icons as one React component |
-| `web/src/components/ui.tsx` | Button, state badge, page title, region, error, dialog and texts from models |
+| `web/src/components/icons.tsx` | The interface icons from Lucide that are in use |
+| `web/src/components/shell.tsx` | Sidebar, bottom bar, the pages of Operate and the way back |
+| `web/src/components/workspace.tsx` | The page with its details card. `use-selection.ts` has the chosen row |
+| `web/src/components/story.tsx` | What the details card says. `web/src/lib/story.ts` has the texts for each state |
+| `web/src/components/ui.tsx` | Button, state badge, filter pills, page title, card, error, dialog and texts from models |
 | `web/src/components/list.tsx` | List with one tab stop, J and K, and "Load more" |
-| `web/src/components/variables.tsx` | Variables as a table and as form fields |
+| `web/src/components/instances.tsx` | The list of instances and the preview of one |
+| `web/src/components/variables.tsx` | Variables as a table, as a list in the details card and as form fields |
 | `web/src/components/diagram.tsx` | The BPMN diagram with marks, legend and zoom. `web/src/lib/viewer.ts` has bpmn-js in a chunk of its own |
 | `web/src/components/use-retry.tsx` | "Try again" for a job or an external task |
 | `web/src/fonts/` | Archivo and Spline Sans Mono, Latin subset |
-| `web/public/licenses/` | Font licenses, shipped with the built UI |
+| `web/public/licenses/` | Licenses of the fonts and icons, shipped with the built UI |
 
 ### Theme and density
 
 - Set `data-theme="light"` or `"dark"` on `<html>`. Without it, light applies. `web/src/lib/theme.ts` follows `prefers-color-scheme`; a manual choice does not exist yet.
-- Comfortable is the default. Set `data-density="compact"` on `<html>` when the person chooses it.
+- Comfortable is the default. `data-density="compact"` on `<html>` gives compact rows; there is no setting for it yet.
 - `text-state-incident`, `bg-surface`, `border-line-strong`, `h-row`, `h-control`, `text-body`, `shadow-card` and `shadow-popover` work as Tailwind classes.
 - Tailwind's default colors are switched off. `bg-red-500` produces nothing, so only tokens can be used.
 
 ### Patterns
 
 - **Texts from models and users** go through `Plain`, or `Short` on one line. Both isolate the direction of the text and never make HTML or a link of it. A shortened text is whole in the tooltip and on the page of its object.
+- **Rows:** a click, or Enter, chooses a row. The link of the chosen row opens the page of its object.
+- **Forms in the details card** ("Start instance", "Deploy models") keep what is typed while a preview takes their place.
 - **Lists** do not refresh by themselves. They have "Refresh" and "Load more", and their filters are in the URL.
 - **Errors** go through `Problem`. The sentences for the codes of the API are in `web/src/lib/problems.ts`; a test checks that every code of `docs/api.md` has one.
 - **A state that the UI does not know** shows its name without an icon.
@@ -259,7 +268,6 @@ Nothing loads from a CDN at runtime.
 - Dates in English use ISO order, because operators compare them with logs.
 - The state of a job and its number of retries are available through the API.
 - Decisions and Admin use the same components. They have no reference screen yet.
-- The components exist as designs (markup and styles) only. The React components are built with shadcn/ui, screen by screen.
 
 ### Open questions
 

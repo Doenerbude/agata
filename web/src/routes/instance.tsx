@@ -1,11 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CancelDialog } from '../components/cancel.tsx'
 import { Diagram } from '../components/diagram.tsx'
 import { Back } from '../components/shell.tsx'
 import { MainStep, StoryView } from '../components/story.tsx'
-import { Button, Fact, linkClass, Loading, Page, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { Button, Fact, linkClass, Loading, Page, PageTitle, Plain, Problem, Refresh, Section, StatusBadge, Time } from '../components/ui.tsx'
 import { useInstance } from '../components/use-instance.ts'
 import { useRetry } from '../components/use-retry.tsx'
 import { useIsWide } from '../components/use-selection.ts'
@@ -28,7 +28,15 @@ export function InstancePage({ id }: { id: string }) {
   const retry = useRetry()
   const [selected, setSelected] = useState<string>()
   const [inDiagram, setInDiagram] = useState<(id: string) => boolean>()
-  const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => setInDiagram(() => has), [])
+  // The details card starts with what is wrong, so the diagram starts there too.
+  const wrong = useRef<string>(undefined)
+  useEffect(() => {
+    wrong.current = story?.status.icon === 'incident' ? story.element : undefined
+  })
+  const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => {
+    setInDiagram(() => has)
+    if (has) setSelected((before) => before ?? (wrong.current !== undefined && has(wrong.current) ? wrong.current : undefined))
+  }, [])
   const marks = useMemo(() => marksOf(instance?.waiting ?? [], tasks, instance?.stuck ?? false), [instance, tasks])
   const close = () => {
     setCanceling(false)
@@ -64,7 +72,7 @@ export function InstancePage({ id }: { id: string }) {
             <span>Started <Time value={instance.startedAt} /></span>
           </>}
           actions={<>
-            <Button variant="ghost" icon="retry" onClick={refresh}>Refresh</Button>
+            <Refresh onClick={refresh} />
             {!isOver && story.action?.kind !== 'cancel' && <Button variant="ghost" icon="cancel" onClick={cancel}>Cancel instance</Button>}
           </>}>
           <span className="sr-only">Instance </span><Plain>{name}</Plain>
@@ -85,7 +93,7 @@ export function InstancePage({ id }: { id: string }) {
       {!isOver && (
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="px-5 pb-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
-          <ul className="px-2 pb-2">{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)}
+          <ul className="@container px-2 pb-2">{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} task={tasks.get(w.id)}
             stuck={instance.stuck}
             selected={selected === w.elementId}
             isMissing={inDiagram !== undefined && !inDiagram(w.elementId)}
@@ -130,7 +138,7 @@ function WaitingItem({ waiting, task, stuck, selected, isMissing, onShow, onRetr
   const lines: ReactNode[] = []
   if (waitsFor === 'user') lines.push(<>For a person: <Link to="/tasks/$id" params={{ id: waiting.id }} className={linkClass}>open the task</Link></>)
   else if (waitsFor === 'worker') lines.push(<>For a worker of the topic <Plain mono>{topic ?? '?'}</Plain></>)
-  else if (waitsFor === 'job') lines.push('For the server, which goes on by itself')
+  else if (waitsFor === 'job') lines.push(status.icon === 'job-failed' ? 'For the server' : 'For the server, which goes on by itself')
   else if (waitsFor === 'paths') lines.push(missingFlows?.length ? <>For the paths <Plain mono>{missingFlows.join(', ')}</Plain>{waiting.moreMissingFlows && ' and more'}</> : 'For other paths')
   else lines.push(<>For <Plain>{waitsFor}</Plain></>)
 
@@ -143,7 +151,7 @@ function WaitingItem({ waiting, task, stuck, selected, isMissing, onShow, onRetr
   if (isMissing) lines.push('The diagram does not have this element.')
   if (status.icon === 'job-failed') lines.push(failedNext)
   return (
-    <li className={`grid gap-x-4 gap-y-1 rounded-md px-3 py-2 sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto] ${selected ? 'bg-selection text-on-selection' : ''}`}>
+    <li className={`grid gap-x-4 gap-y-1 rounded-md px-3 py-2 @2xl:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto] ${selected ? 'bg-selection text-on-selection' : ''}`}>
       <div>
         <Plain className="font-semibold">{elementId}</Plain>
         <div className={selected ? '' : 'text-ink-muted'}><Plain>{elementType}</Plain></div>

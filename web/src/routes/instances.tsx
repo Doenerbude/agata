@@ -2,7 +2,7 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { useState, type FormEvent } from 'react'
 import { InstanceList, InstancePreview, NothingChosen } from '../components/instances.tsx'
 import { OperatePages } from '../components/shell.tsx'
-import { Button, cardClass, inputClass, linkClass, PageTitle, Pills } from '../components/ui.tsx'
+import { Button, cardClass, inputClass, linkClass, PageTitle, Pills, Refresh } from '../components/ui.tsx'
 import { useRetry } from '../components/use-retry.tsx'
 import { useSelection } from '../components/use-selection.ts'
 import { DetailsCard, Workspace } from '../components/workspace.tsx'
@@ -17,7 +17,7 @@ export function InstancesPage({ search }: { search: InstanceSearch }) {
   const filtered = Object.keys(search).length > 0
   return (
     <Workspace
-      header={<PageTitle title="Instances" above={<OperatePages />} below="Every run of a process, the newest first." actions={<Button variant="ghost" icon="retry" onClick={pages.refresh}>Refresh</Button>} />}
+      header={<PageTitle title="Instances" above={<OperatePages />} below="Every run of a process, the newest first." actions={<Refresh onClick={pages.refresh} />} />}
       aside={
         <DetailsCard label="Chosen instance" open={selection.isPicked} onClose={selection.close}>
           {selection.item ? <InstancePreview key={selection.item.id} id={selection.item.id} onRetry={retry.open} /> : <NothingChosen>An instance that you choose in the list is shown here.</NothingChosen>}

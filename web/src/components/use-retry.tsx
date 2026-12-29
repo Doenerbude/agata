@@ -12,7 +12,7 @@ export function useRetry(): { open: (target: RetryTarget) => void; message: Reac
       setMessage(undefined)
       setTarget(next)
     },
-    message: <div role="status">{message && <p className="rounded-md bg-selection px-3.5 py-2.5 text-on-selection">{message}</p>}</div>,
+    message: <div role="status" className="empty:absolute">{message && <p className="rounded-md bg-selection px-3.5 py-2.5 text-on-selection">{message}</p>}</div>,
     dialog: target && <RetryDialog key={target.id} target={target} onDone={setMessage} onClose={(rowIsGone) => {
       setTarget(undefined)
       focusTitle(!rowIsGone)

@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
-import { Button, linkClass, Loading, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
+import { linkClass, Loading, PageTitle, Plain, Problem, Refresh, Section, StatusBadge, Time } from '../components/ui.tsx'
 import { SideCard, Workspace } from '../components/workspace.tsx'
 import { getJson } from '../lib/api.ts'
 import type { Info, InstanceItem, UserTask } from '../lib/api-types.ts'
@@ -19,7 +19,7 @@ export function HomePage() {
   const refresh = () => [failed, stuck, tasks].forEach((pages) => pages.refresh())
   return (
     <Workspace
-      header={<PageTitle title="What needs attention" below="Problems first, then the newest tasks." actions={<Button variant="ghost" icon="retry" onClick={refresh}>Refresh</Button>} />}
+      header={<PageTitle title="What needs attention" below="Problems first, then the newest tasks." actions={<Refresh onClick={refresh} />} />}
       aside={
         <SideCard label="Newest tasks">
           <div className="flex items-center justify-between gap-4 px-5.5 pt-5 pb-1"><h2 className="text-heading">Newest tasks</h2><Link to="/tasks" className={linkClass}>All tasks</Link></div>

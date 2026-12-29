@@ -4,7 +4,7 @@ import { useRef, useState, type FormEvent } from 'react'
 import { Diagram } from '../components/diagram.tsx'
 import { InstanceList, InstancePreview, NothingChosen } from '../components/instances.tsx'
 import { Back } from '../components/shell.tsx'
-import { Button, buttonClass, cardClass, inputClass, Loading, Page, PageTitle, Pills, Plain, Problem, Time } from '../components/ui.tsx'
+import { Button, buttonClass, cardClass, inputClass, Loading, Page, PageTitle, Pills, Plain, Problem, Refresh, Time } from '../components/ui.tsx'
 import { useRetry } from '../components/use-retry.tsx'
 import { useSecondView, useSelection } from '../components/use-selection.ts'
 import { VariableEditor } from '../components/variables.tsx'
@@ -73,7 +73,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
       <section aria-label="Instances of this version" className={cardClass}>
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 pb-2">
           <Pills label="State" options={states} value={search.show ?? ''} onChoose={(show) => void navigate({ to: '/operate/processes/$id', params: { id }, search: processSearch({ show }) })} />
-          <Button variant="ghost" icon="retry" onClick={pages.refresh}>Refresh</Button>
+          <Refresh onClick={pages.refresh} />
         </div>
         <InstanceList ofOneProcess pages={pages} selection={start.selection}
           empty={search.show ? 'No instance of this version has this state.' : 'No instance of this version has run yet. Start one.'} />
@@ -119,7 +119,7 @@ function Start({ definition }: { definition: ProcessDefinition }) {
         <VariableEditor drafts={drafts} onChange={setDrafts} errors={errors} empty="The instance starts without variables." />
       </fieldset>
       {start.error && <Problem error={start.error} />}
-      <Button type="submit" variant="primary" icon="start" className="min-h-10.5 w-full" aria-disabled={start.isPending}>{start.isPending ? 'Starting…' : 'Start instance'}</Button>
+      <Button type="submit" variant="primary" icon="start" className="min-h-10.5! w-full" aria-disabled={start.isPending}>{start.isPending ? 'Starting…' : 'Start instance'}</Button>
     </form>
   )
 }

@@ -5,7 +5,7 @@ import { More } from '../components/list.tsx'
 import { OperatePages } from '../components/shell.tsx'
 import { StateIcon } from '../components/state-icons.tsx'
 import { MainStep, StoryView } from '../components/story.tsx'
-import { Button, buttonClass, cardClass, Fact, Loading, PageTitle, Plain, Problem, Short, Time } from '../components/ui.tsx'
+import { buttonClass, cardClass, Fact, Loading, PageTitle, Plain, Problem, Refresh, Short, Time } from '../components/ui.tsx'
 import { useRetry } from '../components/use-retry.tsx'
 import { useRows } from '../components/use-rows.ts'
 import { useSelection, type Selection } from '../components/use-selection.ts'
@@ -49,7 +49,7 @@ export function ProblemsPage() {
   const chosen = selection.item
   return (
     <Workspace
-      header={<PageTitle title="Problems" above={<OperatePages />} below="What does not go on without a person." actions={<Button variant="ghost" icon="retry" onClick={refresh}>Refresh</Button>} />}
+      header={<PageTitle title="Problems" above={<OperatePages />} below="What does not go on without a person." actions={<Refresh onClick={refresh} />} />}
       aside={
         <DetailsCard label="Chosen problem" open={selection.isPicked} onClose={selection.close}>
           {chosen ? (

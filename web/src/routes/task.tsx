@@ -92,7 +92,7 @@ function Work({ task, search, back, onDone }: { task: UserTask; search: TaskSear
   }
   return (
     <form ref={form} onSubmit={submit} className={paneClass}>
-      <div className="grow space-y-6 px-3 py-5 text-reading md:px-9 lg:overflow-y-auto">
+      <div className="grow space-y-6 px-4 py-5 text-reading md:px-9 lg:overflow-y-auto">
         <div className="-mx-2">
           <PageTitle title="Task" above={back} below={taskStatuses(task).map((status) => <StatusBadge key={status.label} status={status} plain />)}><Plain>{task.name || task.elementId}</Plain></PageTitle>
         </div>
@@ -106,12 +106,12 @@ function Work({ task, search, back, onDone }: { task: UserTask; search: TaskSear
           <VariableEditor drafts={drafts} onChange={setDrafts} errors={errors} empty="Change a variable above, or add a new one. You can also complete the task without a result." />
         </section>
       </div>
-      <div className="space-y-2 rounded-b-lg border-t border-line bg-surface px-3 py-3.5 max-lg:sticky max-lg:bottom-0 md:pr-5 md:pl-9">
+      <div className="space-y-2 rounded-b-lg border-t border-line bg-surface px-4 py-3.5 max-lg:sticky max-lg:bottom-0 md:pr-5 md:pl-9">
         {complete.error && <Problem error={complete.error} />}
         <div className="flex justify-end">
           {gone(complete.error)
             ? <Link to="/tasks" search={search} className={buttonClass()}>Show the open tasks</Link>
-            : <Button type="submit" variant="primary" className="min-h-10.5 max-md:w-full" aria-disabled={complete.isPending}>{complete.isPending ? 'Completing…' : 'Complete task'}</Button>}
+            : <Button type="submit" variant="primary" className="min-h-10.5! max-md:w-full" aria-disabled={complete.isPending}>{complete.isPending ? 'Completing…' : 'Complete task'}</Button>}
         </div>
       </div>
     </form>

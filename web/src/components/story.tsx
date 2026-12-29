@@ -31,7 +31,7 @@ export function StoryView({ story, steps, facts }: Props) {
         </div>
       )}
       {next && <p className="mt-3.5">{next}</p>}
-      {steps && <div className="mt-4.5 grid gap-1 empty:hidden">{steps}</div>}
+      {steps && <div className="mt-4.5 grid max-w-[348px] gap-1 empty:hidden">{steps}</div>}
       {rest && <p className="mt-3.5 text-ink-muted">{rest}</p>}
       {(topic !== undefined || at || facts) && (
         <div className="mt-5">
@@ -49,9 +49,9 @@ export function StoryView({ story, steps, facts }: Props) {
 /** The one main button of a details card. */
 export function MainStep({ action, onRetry, onCancel }: { action: NextStep | undefined; onRetry: (target: RetryTarget) => void; onCancel?: () => void }) {
   switch (action?.kind) {
-    case 'retry': return <Button variant="primary" icon="retry" className="min-h-10.5" aria-label={`Try again: ${action.target.element}`} onClick={() => onRetry(action.target)}>Try again</Button>
-    case 'task': return <Link to="/tasks/$id" params={{ id: action.id }} className={`${buttonClass('primary')} min-h-10.5`}><Icon name="tasks" />Open the task</Link>
-    case 'cancel': return onCancel && <Button icon="cancel" className="min-h-10.5" onClick={onCancel}>Cancel instance</Button>
+    case 'retry': return <Button variant="primary" icon="retry" className="min-h-10.5!" aria-label={`Try again: ${action.target.element}`} onClick={() => onRetry(action.target)}>Try again</Button>
+    case 'task': return <Link to="/tasks/$id" params={{ id: action.id }} className={`${buttonClass('primary')} min-h-10.5!`}><Icon name="tasks" />Open the task</Link>
+    case 'cancel': return onCancel && <Button icon="cancel" className="min-h-10.5!" onClick={onCancel}>Cancel instance</Button>
     default: return undefined
   }
 }

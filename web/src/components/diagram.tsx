@@ -102,13 +102,13 @@ export function Diagram({ definition, marks = noMarks, selected, onSelect, onDra
       {drawn?.kind === 'drawn' && drawn.missing > 0 && <Sentence>The diagram does not have all elements of the process: {drawn.missing} {drawn.missing === 1 ? 'is' : 'are'} missing.</Sentence>}
       <div className="relative">
         {/* It has its size before the drawing begins, because labels and zoom need it. */}
-        <div ref={box} data-diagram className={text === undefined || failed ? 'hidden' : `overflow-hidden px-2 ${tall ? 'h-[clamp(20rem,46vh,34rem)]' : 'h-[clamp(17rem,34vh,24rem)]'} ${drawing ? '' : 'invisible'}`} />
+        <div ref={box} data-diagram className={text === undefined || failed ? 'hidden' : `overflow-hidden px-2 max-md:h-64 ${tall ? 'md:h-[clamp(20rem,46vh,34rem)]' : 'md:h-[clamp(17rem,34vh,24rem)]'} ${drawing ? '' : 'invisible'}`} />
         {/* Below the drawing, beside the logo, which nothing may cover. */}
         {drawing && (
           <div className="pointer-events-none absolute right-0 bottom-0 left-24 flex min-h-11 flex-wrap items-center justify-end gap-x-4 gap-y-1">
             {present.length > 0 && (
               <ul aria-label="Legend" className="flex flex-wrap gap-x-4 gap-y-1 text-label">
-                {present.map((kind) => <li key={kind} className="flex items-center gap-1.5"><span className="ag-marker" data-state={kinds[kind].state}><MarkIcon kind={kind} /></span>{kinds[kind].label}</li>)}
+                {present.map((kind) => <li key={kind} className="flex items-center gap-1.5"><span className="ag-marker" data-alone data-state={kinds[kind].state}><MarkIcon kind={kind} /></span>{kinds[kind].label}</li>)}
               </ul>
             )}
             <div className="pointer-events-auto flex">
@@ -122,7 +122,7 @@ export function Diagram({ definition, marks = noMarks, selected, onSelect, onDra
       {[...marks].map(([id, { kind, count }]) => {
         const place = places.get(id)
         return place && createPortal(
-          <span className="ag-marker" data-state={kinds[kind].state} title={`${kinds[kind].label}: ${count}`}><MarkIcon kind={kind} />{count > 1 && count}</span>, place, id)
+          <span className="ag-marker" data-alone={count === 1 || undefined} data-state={kinds[kind].state} title={count > 1 ? `${kinds[kind].label}: ${count}` : kinds[kind].label}><MarkIcon kind={kind} />{count > 1 && count}</span>, place, id)
       })}
     </section>
   )

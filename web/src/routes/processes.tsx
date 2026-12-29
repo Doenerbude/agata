@@ -5,7 +5,7 @@ import { Icon } from '../components/icons.tsx'
 import { NothingChosen } from '../components/instances.tsx'
 import { List } from '../components/list.tsx'
 import { OperatePages } from '../components/shell.tsx'
-import { Button, buttonClass, cardClass, Fact, Facts, linkClass, PageTitle, Plain, Problem, Short, Time } from '../components/ui.tsx'
+import { Button, buttonClass, cardClass, Fact, Facts, linkClass, PageTitle, Plain, Problem, Refresh, Short, Time } from '../components/ui.tsx'
 import { useSecondView, useSelection } from '../components/use-selection.ts'
 import { DetailsCard, DetailsTitle, Workspace } from '../components/workspace.tsx'
 import { postJson } from '../lib/api.ts'
@@ -23,7 +23,7 @@ export function ProcessesPage() {
       header={
         <PageTitle title="Processes" above={<OperatePages />} below="The latest version of each process."
           actions={<>
-            <Button variant="ghost" icon="retry" onClick={pages.refresh}>Refresh</Button>
+            <Refresh onClick={pages.refresh} />
             <Button icon="upload" aria-expanded={deploy.isShown} onClick={deploy.show}>Deploy models</Button>
           </>} />
       }
@@ -64,7 +64,7 @@ const ProcessPreview = ({ definition }: { definition: ProcessDefinition }) => (
     <p className="pr-8 text-label text-ink-muted">Version {definition.version}{definition.versionTag && <>, <Plain>{definition.versionTag}</Plain></>}</p>
     <h2 className="mt-2 text-[19px] leading-[26px] font-[650] tracking-[-0.005em]"><Plain>{definition.name || definition.key}</Plain></h2>
     {!definition.startable && <p className="mt-1.5">This server cannot start this version. The page of the process says what to do.</p>}
-    <div className="mt-4.5 grid"><Link to="/operate/processes/$id" params={{ id: definition.id }} className={`${buttonClass('primary')} min-h-10.5`}><Icon name="open" />Open process</Link></div>
+    <div className="mt-4.5 grid"><Link to="/operate/processes/$id" params={{ id: definition.id }} className={`${buttonClass('primary')} min-h-10.5!`}><Icon name="open" />Open process</Link></div>
     <div className="mt-5">
       <Facts>
         <Fact label="Key"><Plain mono>{definition.key}</Plain></Fact>
@@ -138,7 +138,7 @@ function Deploy() {
             setFiles([...(event.target.files ?? [])])
           }}
         />
-        <Button type="submit" variant="primary" icon="upload" className="min-h-10.5 w-full" aria-disabled={files.length === 0 || deploy.isPending}>
+        <Button type="submit" variant="primary" icon="upload" className="min-h-10.5! w-full" aria-disabled={files.length === 0 || deploy.isPending}>
           {deploy.isPending ? 'Deploying…' : files.length === 0 ? 'Deploy files' : `Deploy ${count(files.length, 'file')}`}
         </Button>
       </form>

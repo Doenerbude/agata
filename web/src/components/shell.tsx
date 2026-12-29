@@ -10,9 +10,9 @@ const areas: { to: LinkProps['to']; icon: IconName; label: string }[] = [
 ]
 
 const item = 'flex rounded-md text-small font-medium text-ink-muted transition-colors duration-(--duration-fast) hover:bg-hover hover:text-ink aria-[current]:bg-selection aria-[current]:font-semibold aria-[current]:text-on-selection'
-const rail = `${item} w-full flex-col items-center gap-[3px] px-0.5 py-2`
+const rail = `${item} condensed w-full flex-col items-center gap-[3px] px-0.5 py-2`
 const row = `${item} w-full items-center gap-2.5 px-2.5 py-2 text-left !text-body`
-const bar = `${item} min-w-0 flex-1 flex-col items-center gap-0.5 px-0.5 py-2`
+const bar = `${item} condensed min-w-0 flex-1 flex-col items-center gap-0.5 px-0.5 py-2`
 
 /** The areas on the left, on a phone at the bottom, and the page beside them. */
 export function Shell({ children }: { children: ReactNode }) {

@@ -85,8 +85,10 @@
 .ag-marker {
   display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px;
   font: 650 12px/20px var(--font-sans); font-variant-numeric: tabular-nums; white-space: nowrap;
-  min-width: 24px; justify-content: center; border-radius: 10px; color: var(--on-state); background: var(--marker); --icon-cut: var(--marker);
+  border-radius: 10px; color: var(--on-state); background: var(--marker); --icon-cut: var(--marker);
 }
+/* Without a count: a round mark, set apart from the shape. */
+.ag-marker[data-alone] { justify-content: center; width: 22px; height: 22px; padding: 0; border-radius: 11px; box-shadow: 0 0 0 2.5px var(--ground); }
 .ag-marker[data-state="active"] { --marker: var(--state-active); }
 .ag-marker[data-state="incident"] { --marker: var(--state-incident); }
 .ag-marker[data-state="suspended"] { --marker: var(--state-suspended); }
@@ -97,7 +99,7 @@
 
 /* A strip below the drawing for the logo and the buttons, so that neither lies on an element. The library sets
    its places in the DOM, hence "important". */
-.bjs-container > .djs-container { height: calc(100% - 44px) !important; overflow: visible !important; }
+.bjs-container > .djs-container { height: calc(100% - 44px) !important; overflow: visible !important; background: none; }
 .bjs-container > .djs-container > svg { overflow: visible; }
 .bjs-container > .bjs-powered-by { right: auto !important; bottom: 8px !important; left: 0 !important; }
 
