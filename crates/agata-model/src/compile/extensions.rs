@@ -122,8 +122,10 @@ pub(super) fn compile(
 /// A task with `camunda:type="external"`, the only one on which Camunda 7 reads
 /// error definitions.
 fn is_external_task(node: Node<'_, '_>) -> bool {
-    matches!(node.tag_name().name(), "serviceTask" | "businessRuleTask")
-        && vendor_attribute(node, "type").is_some_and(|(a, _)| a.value().trim() == "external")
+    matches!(
+        node.tag_name().name(),
+        "serviceTask" | "sendTask" | "businessRuleTask"
+    ) && vendor_attribute(node, "type").is_some_and(|(a, _)| a.value().trim() == "external")
 }
 
 /// Reports what is in the `extensionElements` of a sequence flow or its

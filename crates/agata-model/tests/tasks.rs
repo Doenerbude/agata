@@ -265,6 +265,14 @@ fn error_event_definition_on_an_external_task_is_an_error() {
             "<camunda:errorEventDefinition",
             &format!(r#"<v:errorEventDefinition xmlns:v="{namespace}""#),
         );
+        // The attributes of the task can have another of the three namespaces.
+        for namespace in ["camunda.org", "operaton.org", "agata.dev"] {
+            let attrs = format!(
+                r#"xmlns:w="http://{namespace}/schema/1.0/bpmn" w:type="external" w:topic="t""#
+            );
+            let res = parse_task(tag, &attrs, &inner);
+            assert_diag(&res, Code::UnsupportedElement, Some("T"));
+        }
         let res = parse_task(tag, r#"camunda:type="external" camunda:topic="t""#, &inner);
         let d = assert_diag(&res, Code::UnsupportedElement, Some("T"));
         assert_eq!(d.severity, Severity::Error, "{tag} {namespace}");
