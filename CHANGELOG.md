@@ -58,6 +58,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- CI runs the tests with PostgreSQL 15 and 17 next to each other instead of one after the other, so a pull request waits less (NFR-7, #168). All tests still run for both versions.
 - **Models with `camunda:errorEventDefinition` on an external task no longer deploy** (DEP-3, NFR-11, #145). Deployment and `agata check` report the error `unsupported-element` (also for `operaton:` and `agata:`) until BPMN errors exist (planned: M5). Before, the definition was ignored with a warning, so a failure took another way than in Camunda 7. Let the worker complete the task with a variable and decide with an exclusive gateway, see the migration guide. Definitions that are already deployed run as before.
 - A missing key or list position in an expression from JUEL, such as `${order.assignee}` or `${people[0]}`, no longer stops the process if the assignee, priority, due date, follow-up date or form becomes `null` by it. The field is then not set, as in Camunda 7, and the history has a warning that names the field. In FEEL it stays an error, and so do unknown variables, type errors and failed conversions in both (ENG-5, ENG-12, NFR-11, ADR-0061, #144).
 - **Agata is licensed under the GNU AGPL 3.0 (`AGPL-3.0-only`) instead of Apache 2.0**, with an additional permission for the bpmn.io libraries. Versions published before stay available under Apache 2.0 (NFR-13, ADR-0071, #153).

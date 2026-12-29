@@ -106,7 +106,7 @@ Urgent fixes take the same path: `fix/…` → `dev` → `main`. Nothing else is
 ## Branch rules for `main` and `dev`
 
 - Changes only through pull requests, for administrators too. No approval is required, but review threads must be resolved.
-- These checks must pass: `Rust (ubuntu-latest)`, `Rust (windows-latest)`, `Supply chain`, `Web`. The branch must be up to date with its target.
+- These checks must pass: `Rust (ubuntu-latest)`, `Rust (windows-latest)`, `PostgreSQL`, `Supply chain`, `Web`. The branch must be up to date with its target.
 - Squash merges only.
 - No force pushes and no deletion.
 - GitHub cannot restrict the source branch of a pull request. That `main` only receives the content of `dev` is a convention.
