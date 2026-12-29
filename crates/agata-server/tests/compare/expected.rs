@@ -26,6 +26,7 @@ const ERRORS: &str = "Error definitions of external tasks are refused";
 const PRIORITY: &str = "An external task can have no priority";
 const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
+const CHANGED: &str = "A few retry cycles count differently";
 
 pub const EXPECTED: &[Expected] = &[
     entry(
@@ -257,6 +258,41 @@ pub const EXPECTED: &[Expected] = &[
     entry("job-cycle-missing", "start", "ok", "refused", CYCLES),
     entry("job-cycle-wrong", "start", "ok", "refused", CYCLES),
     entry("job-cycle-wrong-literal", "deploy", "ok", "refused", CYCLES),
+    entry(
+        "job-cycle-comma-space",
+        "0 job A",
+        "2 attempts left, in 1 h",
+        "1 attempts left, in 1 h",
+        CHANGED,
+    ),
+    entry(
+        "job-cycle-endless",
+        "0 job A",
+        "2147483646 attempts left, in 1 h",
+        "9999 attempts left, in 1 h",
+        CHANGED,
+    ),
+    entry(
+        "job-cycle-expression-endless",
+        "0 job A",
+        "2147483646 attempts left, in 1 h",
+        "9999 attempts left, in 1 h",
+        CHANGED,
+    ),
+    entry(
+        "job-cycle-too-many",
+        "0 job A",
+        "10000 attempts left, in 1 h",
+        "9999 attempts left, in 1 h",
+        CHANGED,
+    ),
+    entry(
+        "job-cycle-zero",
+        "0 job A",
+        "no attempts left, due in 0 h",
+        "no attempts left",
+        CHANGED,
+    ),
 ];
 
 /// The failures that the cases are about, by engine, with the cause in Agata.

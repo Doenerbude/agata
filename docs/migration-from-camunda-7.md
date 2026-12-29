@@ -219,18 +219,34 @@ Agata reads two forms: `R<attempts>/<duration>`, and a list of durations with co
 
 | Refused | Write instead |
 |---|---|
-| `R/PT5M`, without a number | the number of attempts, such as `R10/PT5M` |
-| `R0/PT5M` | `R1/PT5M` for a single attempt |
-| a pause under a second, such as `PT0S`, or over 365 days | a pause from 1 second to 365 days; Agata does not change it by itself |
-| more than 10,000 attempts | at most `R10000/…` |
+| a pause over 365 days | a pause of up to 365 days |
 | more than 1,024 bytes | a shorter cycle |
-| a comma at the end, such as `PT5M,` | `PT5M` |
+| only commas, such as `,` | the number of attempts, such as `R1/PT5M` for a single one |
 | a repetition in a list, such as `PT1M,R3/PT5M` | the pauses alone: `PT1M,PT5M`, which means 3 attempts. Camunda 7 ignores the number of such a repetition when it counts the attempts |
 | a start or end date, such as `R3/2026-01-01T00:00:00Z/PT5M` | `R3/PT5M` |
 
 *Why:* otherwise nobody notices the mistake until a job fails and is not tried again as planned.
 
-*What to do:* correct the cycle; `agata check` finds it if it is no expression. `failedJobRetryTimeCycle` in the older namespace `fox:` (`http://www.camunda.com/fox`) is not read, and is only a warning: write it with `camunda:`. ([ADR-0066](adr/0066-job-execution.md))
+*What to do:* correct the cycle; `agata check` finds it if it is no expression. ([ADR-0066](adr/0066-job-execution.md))
+
+### A few retry cycles count differently
+
+These cycles mean the same in both engines, so a model needs no change: `R0/PT5M` is one attempt, and commas at the end, as in `PT1M,PT5M,,`, are ignored. An empty entry elsewhere, as in `,PT5M` or `PT1M,,PT5M`, is one more attempt. `fox:failedJobRetryTimeCycle` (`http://www.camunda.com/fox`) is read, and wins over the one of `camunda:` if an element has both.
+
+The differences:
+
+| Cycle | **Camunda 7** | **Agata** |
+|---|---|---|
+| `R/PT5M`, without a number | 2,147,483,647 attempts | 10,000 attempts |
+| `R10001/PT5M` or more | as written | 10,000 attempts |
+| a number above 2,147,483,647 | the default (*not compared*) | 10,000 attempts |
+| a pause under 1 second, such as `PT0S`, or an empty entry | no pause | 1 second |
+| space after a comma at the end, such as `PT5M, ` | one more attempt | the space around a cycle does not count |
+| `R0/PT5M`, after its one attempt | the job is due at once | the job has no due date |
+
+*Why:* a job that is tried without an end or without a pause keeps a node busy and fills the log.
+
+*What to do:* nothing. Where Agata changes a number or a pause, the deployment and `agata check` warn of it. For the result of an expression, the warning is in the history of the instance. ([ADR-0066](adr/0066-job-execution.md))
 
 ## How the list is checked
 
