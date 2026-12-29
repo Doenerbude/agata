@@ -25,7 +25,7 @@ The rules are in [docs/04-design-system.md](../04-design-system.md), the referen
 
 - Fewer rows fit on a screen: 40 px instead of 28 px. Compact brings most of them back.
 - The details card needs 392 px, so below 1280 px it opens over the list.
-- `web/` still has the first look until the new one is built. The pages, the shell and most class names change; the state icons and the logic in `web/src/lib/` stay.
+- The pages, the shell and most class names in `web/` change; the state icons and the logic in `web/src/lib/` stay (built in #164).
 - Some parts need new API functions first: saved views, counts in the sidebar, global search, the history of an instance and groups of incidents. The UI leaves them out until then.
 
 ## Alternatives considered
@@ -33,3 +33,14 @@ The rules are in [docs/04-design-system.md](../04-design-system.md), the referen
 - **Keep the first look and change only colors:** the top bar and the dense tables cause the resemblance, not the colors.
 - **Compact as the default in Operate:** more rows, but it brings back the crowded look.
 - **Resizable panels instead of cards:** more flexible, but more lines and controls on every page.
+
+## Note: the look in `web/` (2026-12-29, #164)
+
+Decided during the implementation.
+
+1. What the API cannot answer yet is left out without a placeholder: search, saved views, counts, the history of an instance, and groups of problems. The card "Waiting for" is in the place of the history.
+2. The details card of an instance is written from its state (`web/src/lib/story.ts`). The words of a worker or of the server are marked as such, because a title in plain words needs data that does not exist yet.
+3. A preview reads the instance and, if workers have a part in it, its external tasks. Only they say whether a worker has failed.
+4. "Start instance" and "Deploy models" are forms in the details card, so the list and the diagram stay in view.
+5. The strip below a diagram belongs to the logo of bpmn.io and the zoom buttons. On a phone, the form that starts an instance takes the place of the page, so it does not cover the logo.
+6. The sidebar remembers its width in `localStorage`. If the browser refuses that, it starts narrow.

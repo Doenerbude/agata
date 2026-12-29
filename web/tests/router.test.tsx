@@ -26,3 +26,10 @@ test('filters that the API refuses do not reach the page', async () => {
   expect(await listAt('/tasks?assignee=a&unassigned=true')).toEqual(['user-tasks?assignee=a'])
   expect(await listAt('/tasks?instance=abc')).toEqual(['user-tasks?'])
 })
+
+test('an open task keeps the list and its filter beside it', async () => {
+  const id = '019b2c3d-0000-7000-8000-000000000001'
+  const queries = await listAt(`/tasks/${id}?assignee=kim&x=1`)
+  expect(queries).toContain('user-tasks?assignee=kim')
+  expect(queries).toContain(id)
+})

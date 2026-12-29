@@ -37,9 +37,14 @@ export function waitingStatus({ waitsFor, job }: Waiting, task?: Pick<ExternalTa
 
 const day = 24 * 60 * 60 * 1000
 
-export function taskStatus({ dueAt, assignee }: Pick<UserTask, 'dueAt' | 'assignee'>, now = Date.now()): Status {
+/** How urgent a task is, if it is, and then whether somebody has it. */
+export function taskStatuses({ dueAt, assignee }: Pick<UserTask, 'dueAt' | 'assignee'>, now = Date.now()): Status[] {
   const left = dueAt ? Date.parse(dueAt) - now : Number.NaN
-  if (left < 0) return { icon: 'task-overdue', label: 'Overdue' }
-  if (left <= day) return { icon: 'task-due-soon', label: 'Due soon' }
-  return assignee ? { icon: 'task-others', label: 'Assigned' } : { icon: 'task-unassigned', label: 'Unassigned' }
+  const who: Status = assignee ? { icon: 'task-others', label: 'Assigned' } : { icon: 'task-unassigned', label: 'Unassigned' }
+  if (left < 0) return [{ icon: 'task-overdue', label: 'Overdue' }, who]
+  if (left <= day) return [{ icon: 'task-due-soon', label: 'Due soon' }, who]
+  return [who]
 }
+
+/** Only the most important state. */
+export const taskStatus = (task: Pick<UserTask, 'dueAt' | 'assignee'>, now = Date.now()): Status => taskStatuses(task, now)[0]!

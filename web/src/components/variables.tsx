@@ -2,7 +2,7 @@ import { useId, useRef, useState } from 'react'
 import type { Pages } from '../lib/queries.ts'
 import { draftOf, kinds, type Draft, type DraftError, type Kind, type VariableView } from '../lib/variables.ts'
 import { More } from './list.tsx'
-import { Button, inputClass, Loading, Plain, Problem } from './ui.tsx'
+import { Button, inputClass, linkClass, Loading, Plain, Problem } from './ui.tsx'
 
 const missing = new Map([
   ['too-large', 'Too large to show here. A program can read it with the API.'],
@@ -11,22 +11,53 @@ const missing = new Map([
 
 const cut = 300
 
-function Value({ variable: { name, type, text, missing: reason, converted } }: { variable: VariableView }) {
+/** JSON on one line. Its texts have no line breaks of their own: those are written as \n. */
+const flat = (json: string) => json.replace(/\n\s*/g, ' ')
+
+/** `compact`: JSON is one line until somebody opens it. */
+function Value({ variable: { name, type, text, missing: reason, converted }, compact = false }: { variable: VariableView; compact?: boolean }) {
   const [open, setOpen] = useState(false)
   if (text === undefined) return <span className="text-ink-muted">{missing.get(reason ?? '') ?? 'The server has left out this value.'}</span>
   if (text === '') return <span className="text-ink-muted">Empty text</span>
-  const long = text.length > cut
+  const isJson = compact && type === 'json' && text.includes('\n')
+  const closed = isJson ? flat(text).slice(0, cut) : text.length > cut ? `${text.slice(0, cut)}…` : text
+  const long = isJson || text.length > cut
   return (
     <div className="space-y-1">
       <div className={open ? 'max-h-96 overflow-auto' : ''} tabIndex={open ? 0 : undefined}>
-        <Plain mono={type !== 'string'}>{long && !open ? `${text.slice(0, cut)}…` : text}</Plain>
+        {isJson && !open ? <bdi className="block truncate font-mono text-code">{closed}</bdi> : <Plain mono={type !== 'string'}>{open ? text : closed}</Plain>}
       </div>
       {converted && <p className="text-ink-muted">Decimals and dates in this value are shown as texts.</p>}
       {long && (
-        <button type="button" aria-expanded={open} aria-label={`${open ? 'Show less' : 'Show all'} of ${name}`} className="text-action hover:underline" onClick={() => setOpen(!open)}>
-          {open ? 'Show less' : `Show all ${text.length.toLocaleString('en')} characters`}
+        <button type="button" aria-expanded={open} aria-label={`${open ? 'Show less' : 'Show all'} of ${name}`} className={linkClass} onClick={() => setOpen(!open)}>
+          {open ? 'Show less' : isJson ? 'Show all' : `Show all ${text.length.toLocaleString('en')} characters`}
         </button>
       )}
+    </div>
+  )
+}
+
+/** For the details card: name, value and type, one below the other. */
+export function VariableList({ pages }: { pages: Pages<VariableView> }) {
+  if (!pages.loaded) return pages.error ? <Problem error={pages.error} onRetry={pages.refresh} /> : <p role="status" className="text-ink-muted">Loading variables…</p>
+  return (
+    <div className="space-y-2">
+      <div className="flex items-baseline justify-between gap-2">
+        <h2 className="text-body-strong">Variables</h2>
+        {!pages.more && pages.items.length > 0 && <span className="text-ink-muted">{pages.items.length} {pages.items.length === 1 ? 'value' : 'values'}</span>}
+      </div>
+      {pages.items.length > 0 ? (
+        <dl className="space-y-3">
+          {pages.items.map((variable) => (
+            <div key={variable.name} className="grid grid-cols-[minmax(0,8rem)_minmax(0,1fr)_auto] gap-x-2.5">
+              <dt className="text-ink-muted"><Plain>{variable.name}</Plain></dt>
+              <dd className="min-w-0"><Value compact variable={variable} /></dd>
+              <dd className="text-small leading-5 text-ink-muted"><Plain>{variable.type}</Plain></dd>
+            </div>
+          ))}
+        </dl>
+      ) : !pages.more && <p className="text-ink-muted">There are no variables.</p>}
+      <More pages={pages} />
     </div>
   )
 }
@@ -38,7 +69,7 @@ export function VariableTable({ pages, onEdit }: { pages: Pages<VariableView>; o
       {pages.items.length > 0 ? (
         <table className="w-full table-fixed border-collapse text-left">
           <caption className="sr-only">Variables</caption>
-          <thead className="bg-sunk text-label text-ink-muted">
+          <thead className="border-b border-line text-label text-ink-muted [&_th]:font-medium">
             <tr>
               <th scope="col" className="w-2/5 px-4 sm:w-1/4 py-1.5">Name</th>
               <th scope="col" className="hidden w-24 px-4 py-1.5 sm:table-cell">Type</th>
@@ -48,13 +79,13 @@ export function VariableTable({ pages, onEdit }: { pages: Pages<VariableView>; o
           </thead>
           <tbody>
             {pages.items.map((variable) => (
-              <tr key={variable.name} className="border-t border-line align-top">
-                <th scope="row" className="px-4 py-1.5 font-semibold"><Plain>{variable.name}</Plain></th>
-                <td className="hidden px-4 py-1.5 text-ink-muted sm:table-cell"><Plain>{variable.type}</Plain></td>
-                <td className="px-4 py-1.5"><Value variable={variable} /></td>
+              <tr key={variable.name} className="align-top">
+                <th scope="row" className="px-4 py-2 font-semibold"><Plain>{variable.name}</Plain></th>
+                <td className="hidden px-4 py-2 text-ink-muted sm:table-cell"><Plain>{variable.type}</Plain></td>
+                <td className="px-4 py-2"><Value variable={variable} /></td>
                 {onEdit && (
-                  <td className="px-4 py-1 text-right">
-                    <Button aria-label={`Change ${variable.name}`} disabled={!draftOf(variable, 0)} onClick={() => onEdit(variable)}>Change</Button>
+                  <td className="px-2 py-0.5 text-right">
+                    <Button variant="ghost" aria-label={`Change ${variable.name}`} disabled={!draftOf(variable, 0)} onClick={() => onEdit(variable)}>Change</Button>
                   </td>
                 )}
               </tr>
@@ -83,7 +114,7 @@ export function VariableEditor({ drafts, onChange, errors, empty }: EditorProps)
   const add = useRef<HTMLButtonElement>(null)
   const [added, setAdded] = useState<number>()
   return (
-    <div className="space-y-3">
+    <div className="@container space-y-3">
       {drafts.length === 0 && <p className="text-ink-muted">{empty}</p>}
       {drafts.map((draft, index) => (
         <Row
@@ -102,7 +133,7 @@ export function VariableEditor({ drafts, onChange, errors, empty }: EditorProps)
       <button
         ref={add}
         type="button"
-        className="min-h-control text-body-strong text-action hover:underline"
+        className={`${linkClass} min-h-control`}
         onClick={() => {
           const draft = newDraft()
           setAdded(draft.id)
@@ -138,7 +169,7 @@ function Row({ number, draft, error, focus, onChange, onRemove }: RowProps) {
   }
   const long = draft.kind === 'string' || draft.kind === 'json'
   return (
-    <div className="grid gap-2 border-b border-line pb-3 sm:grid-cols-[1fr_9rem_2fr_auto]">
+    <div className="grid gap-2 border-b border-line pb-3 @lg:grid-cols-[minmax(0,1fr)_9rem_minmax(0,2fr)_auto]">
       <input aria-label={`Name of variable ${number}`} placeholder="Name" autoFocus={focus} dir="auto" spellCheck={false} className={inputClass} value={draft.name}
         onChange={(e) => onChange({ ...draft, name: e.target.value })} {...invalid('name')} />
       <select aria-label={`Type of ${label}`} className={inputClass} value={draft.kind}
@@ -166,7 +197,7 @@ function Row({ number, draft, error, focus, onChange, onRemove }: RowProps) {
           onChange={(e) => onChange({ ...draft, text: e.target.value })} />
       )}
       <Button aria-label={`Remove ${label}`} onClick={onRemove}>Remove</Button>
-      {error && <p id={errorId} className="text-danger sm:col-span-full"><Plain>{error.message}</Plain></p>}
+      {error && <p id={errorId} className="text-danger @lg:col-span-full"><Plain>{error.message}</Plain></p>}
     </div>
   )
 }

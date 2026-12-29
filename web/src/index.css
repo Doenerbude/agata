@@ -2,7 +2,7 @@
 /* If you add shadcn/ui animations: npm i tw-animate-css, then @import "tw-animate-css"; here. */
 
 /* Agata tokens. Raw palette -> semantic tokens -> Tailwind and shadcn/ui names.
-   Components use semantic tokens only. Rules: docs/04-design-system.md, ADR-0032. */
+   Components use semantic tokens only. Rules: docs/04-design-system.md, ADR-0032, ADR-0072. */
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
@@ -18,32 +18,34 @@
 
 /* 1. Raw palette. Do not use in components. */
 :root {
-  --mist-0: #fbfcfb;
-  --mist-50: #eceeec;
-  --mist-100: #e4e8e5;
-  --mist-200: #d0d6d2;
-  --mist-300: #b4c0b9;
-  --mist-400: #a5b0aa;
-  --mist-500: #78827c;
-  --mist-600: #4c5852;
+  --mist-0: #ffffff;
+  --mist-50: #f5f7f6;
+  --mist-75: #edf0ee;
+  --mist-100: #eef1ef;
+  --mist-200: #e2e6e3;
+  --mist-300: #b9c3be;
+  --mist-400: #a3ada8;
+  --mist-500: #7b857f;
+  --mist-550: #748079;
+  --mist-600: #57605b;
   --mist-650: #43534b;
-  --mist-700: #35423c;
-  --mist-750: #303834;
-  --mist-800: #2a332e;
-  --mist-850: #232a26;
-  --mist-900: #1a1f1c;
-  --mist-925: #17201c;
-  --mist-950: #121614;
-  --mist-975: #0e1210;
+  --mist-700: #3c4541;
+  --mist-750: #2c3330;
+  --mist-800: #262c29;
+  --mist-850: #1f2422;
+  --mist-900: #1a1e1c;
+  --mist-925: #171b19;
+  --mist-950: #101312;
+  --mist-975: #141817;
   --moss-50: #edf4f0;
-  --moss-100: #d3e5dc;
+  --moss-100: #e3efe9;
   --moss-200: #a9dcc7;
   --moss-300: #80cbb0;
   --moss-400: #63b397;
   --moss-700: #1c5a48;
   --moss-800: #154838;
   --moss-850: #0f382b;
-  --moss-900: #234035;
+  --moss-900: #20362d;
   --moss-950: #1b2f28;
   --moss-975: #0b1512;
   --blue-100: #dce8f5;
@@ -88,14 +90,14 @@
   --surface: var(--mist-0);
   --raised: var(--mist-0);
   --sunk: var(--mist-100);
-  --hover: var(--mist-50);
+  --hover: var(--mist-75);
   --line: var(--mist-200);
   --line-strong: var(--mist-500);
   --ink: var(--mist-925);
   --ink-muted: var(--mist-600);
   --ink-disabled: var(--mist-500);
-  --nav: var(--moss-950);
-  --on-nav: var(--mist-50);
+  --nav: var(--mist-50);
+  --on-nav: var(--mist-600);
   --action: var(--moss-700);
   --action-hover: var(--moss-800);
   --action-pressed: var(--moss-850);
@@ -147,6 +149,7 @@
   --heat-5: var(--petrol-700);
   --on-heat-low: var(--mist-925);
   --on-heat-high: var(--white);
+  --shadow-card: 0 0 0 1px rgba(23,27,25,0.07), 0 1px 2px rgba(23,27,25,0.05), 0 10px 30px rgba(23,27,25,0.07);
   --shadow-popover: 0 1px 2px rgba(18,22,20,0.10), 0 6px 20px rgba(18,22,20,0.14);
   --shadow-dialog: 0 2px 4px rgba(18,22,20,0.10), 0 20px 56px rgba(18,22,20,0.24);
 }
@@ -162,8 +165,8 @@
   --ink: var(--mist-100);
   --ink-muted: var(--mist-400);
   --ink-disabled: var(--mist-500);
-  --nav: var(--moss-975);
-  --on-nav: var(--mist-100);
+  --nav: var(--mist-950);
+  --on-nav: var(--mist-400);
   --action: var(--moss-300);
   --action-hover: var(--moss-200);
   --action-pressed: var(--moss-400);
@@ -179,7 +182,7 @@
   --on-state: var(--moss-975);
   --diagram-fill: var(--mist-850);
   --diagram-stroke: var(--mist-300);
-  --diagram-idle: var(--mist-500);
+  --diagram-idle: var(--mist-550);
   --state-active: var(--blue-300);
   --state-active-soft: var(--blue-900);
   --state-suspended: var(--ochre-300);
@@ -215,6 +218,7 @@
   --heat-5: var(--petrol-200);
   --on-heat-low: var(--white);
   --on-heat-high: var(--moss-975);
+  --shadow-card: 0 0 0 1px rgba(255,255,255,0.08), 0 12px 36px rgba(0,0,0,0.40);
   --shadow-popover: 0 0 0 1px rgba(120,130,124,0.45), 0 8px 24px rgba(0,0,0,0.55);
   --shadow-dialog: 0 0 0 1px rgba(120,130,124,0.45), 0 24px 64px rgba(0,0,0,0.70);
 }
@@ -226,9 +230,9 @@
   --space-4: 16px;
   --space-6: 24px;
   --space-8: 32px;
-  --radius-sm: 2px;
-  --radius-md: 3px;
-  --radius-lg: 6px;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
   --font-sans: "Archivo", system-ui, sans-serif;
   --font-mono: "Spline Sans Mono", ui-monospace, monospace;
   --duration-fast: 120ms;  /* color and border changes */
@@ -236,9 +240,9 @@
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
 }
 
-/* Density. Set data-density on the area: compact in Operate, comfortable in Tasks. */
-:root, [data-density="compact"] { --row-h: 28px; --control-h: 28px; }
-[data-density="comfortable"] { --row-h: 40px; --control-h: 36px; }
+/* Density. Comfortable is the default; people can choose compact. */
+:root, [data-density="comfortable"] { --row-h: 40px; --control-h: 36px; }
+[data-density="compact"] { --row-h: 30px; --control-h: 30px; }
 @media (pointer: coarse) { :root, [data-density] { --row-h: 44px; --control-h: 44px; } }
 
 @media (prefers-reduced-motion: reduce) {
@@ -351,28 +355,28 @@
 
   --font-sans: "Archivo", system-ui, sans-serif;
   --font-mono: "Spline Sans Mono", ui-monospace, monospace;
-  --radius-sm: 2px;
-  --radius-md: 3px;
-  --radius-lg: 6px;
-  --radius-xl: 6px;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 12px;
 
-  --text-title: 20px;
-  --text-title--line-height: 26px;
+  --text-title: 22px;
+  --text-title--line-height: 28px;
   --text-title--font-weight: 650;
   --text-heading: 16px;
   --text-heading--line-height: 22px;
   --text-heading--font-weight: 650;
-  --text-body: 13px;
-  --text-body--line-height: 18px;
+  --text-body: 14px;
+  --text-body--line-height: 20px;
   --text-body--font-weight: 400;
-  --text-body-strong: 13px;
-  --text-body-strong--line-height: 18px;
+  --text-body-strong: 14px;
+  --text-body-strong--line-height: 20px;
   --text-body-strong--font-weight: 600;
-  --text-reading: 14px;
-  --text-reading--line-height: 21px;
+  --text-reading: 15px;
+  --text-reading--line-height: 23px;
   --text-reading--font-weight: 400;
-  --text-label: 12px;
-  --text-label--line-height: 16px;
+  --text-label: 13px;
+  --text-label--line-height: 18px;
   --text-label--font-weight: 600;
   --text-small: 12px;
   --text-small--line-height: 16px;
@@ -385,13 +389,14 @@
 }
 
 /* Utilities, not theme keys: Tailwind would bake the light value into a theme shadow. */
+@utility shadow-card { box-shadow: var(--shadow-card); }
 @utility shadow-popover { box-shadow: var(--shadow-popover); }
 @utility shadow-dialog { box-shadow: var(--shadow-dialog); }
 
 @layer base {
   * { border-color: var(--line); }
   html { background: var(--ground); }
-  body { margin: 0; background: var(--ground); color: var(--ink); font: 400 13px/18px var(--font-sans); }
+  body { margin: 0; background: var(--ground); color: var(--ink); font: 400 14px/20px var(--font-sans); }
   :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   table, time, .tabular { font-variant-numeric: tabular-nums; }
   code, pre, kbd { font-family: var(--font-mono); font-size: 12px; line-height: 18px; }
