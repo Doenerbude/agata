@@ -1,6 +1,6 @@
 # ADR-0028: Supply-chain checks with cargo-audit and cargo-deny
 
-- **Status:** Accepted. Note 2026-12-23, confirmed by the project owner with the M4 plan: there are no exceptions any more. With `sqlx` 0.9, `rsa` (RUSTSEC-2023-0071) is gone from the lock file; `libsqlite3-sys` (RUSTSEC-2026-0459) is still in it and still not built, but in a version without the advisory; the one for `chrono` went with ADR-0035
+- **Status:** Accepted. Note 2026-12-23, confirmed by the project owner with the M4 plan: there are no exceptions any more. With `sqlx` 0.9, `rsa` (RUSTSEC-2023-0071) is gone from the lock file; `libsqlite3-sys` (RUSTSEC-2026-0459) is still in it and still not built, but in a version without the advisory; the one for `chrono` went with ADR-0035. Note 2026-12-29 (#174), confirmed by the project owner: Dependabot reports known vulnerabilities, also in npm packages, and opens pull requests for them and once a month for new versions (`.github/dependabot.yml`). It adds to the checks above and replaces none; its pull requests are reviewed like all others
 - **Date:** 2026-12-21
 - **Source:** Project owner, 2026-12-21 (install the tools); the M1a security review found that they were missing
 

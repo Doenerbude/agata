@@ -30,7 +30,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ### 3.1 Modeling & deployment
 | ID | Req | Prio |
 |---|---|---|
-| DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI *(M4: BPMN in the engine library; API and UI are open)* | M |
+| DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI *(M4: BPMN through the API and the UI; DMN and forms are missing)* | M |
 | DEP-2 | Version definitions automatically per key. Running instances stay on their version *(M4: versions, also over HTTP)* | M |
 | DEP-3 | Validate models at deployment time with clear errors (element ID, line) and reject unsupported elements *(M1a: parser part; M4: deployment)* | M |
 | DEP-4 | Detect duplicates (unchanged resources do not create a new version) | S |
