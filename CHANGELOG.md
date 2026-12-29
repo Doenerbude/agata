@@ -65,6 +65,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- The README says what works today, shows the web UI and compares Agata with other engines, and `docs/` has a start page for users and the settings for a website. The example `order.bpmn` has a diagram (ADR-0074, #176).
 - Dependabot reports vulnerable dependencies and proposes updates for Rust, npm, GitHub Actions and Docker images once a month (NFR-7, ADR-0028, #174).
 - CI runs the tests with PostgreSQL 15 and 17 next to each other instead of one after the other, so a pull request waits less (NFR-7, #168). All tests still run for both versions.
 - **Models with `camunda:errorEventDefinition` on an external task no longer deploy** (DEP-3, NFR-11, #145). Deployment and `agata check` report the error `unsupported-element` (also for `operaton:` and `agata:`) until BPMN errors exist (planned: M5). Before, the definition was ignored with a warning, so a failure took another way than in Camunda 7. Let the worker complete the task with a variable and decide with an exclusive gateway, see the migration guide. Definitions that are already deployed run as before.

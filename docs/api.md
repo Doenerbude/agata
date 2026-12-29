@@ -27,7 +27,7 @@ The API itself always returns `dueAt` and `followUpAt` in UTC.
 
 ## The web UI
 
-The server has the UI at `/`, if it was built before the server ([CONTRIBUTING.md](../CONTRIBUTING.md)); the image from `deploy/Dockerfile` has it. The same rules for `Host` and `Origin` apply, so behind a proxy with TLS, the address of the website belongs into `allowed_origins`. Paths below `/api`, `/health` and `/engine-rest` are never pages of the UI. A program that asks for an address that is not there gets `404 no-such-route`, and only a browser that asks for HTML gets the UI. The answers of the server allow a browser to load only files of the server itself, and no page of another website can show it in a frame (ADR-0008).
+The server has the UI at `/`, if it was built before the server ([CONTRIBUTING.md](https://github.com/Doenerbude/agata/blob/dev/CONTRIBUTING.md)); the image from `deploy/Dockerfile` has it. The same rules for `Host` and `Origin` apply, so behind a proxy with TLS, the address of the website belongs into `allowed_origins`. Paths below `/api`, `/health` and `/engine-rest` are never pages of the UI. A program that asks for an address that is not there gets `404 no-such-route`, and only a browser that asks for HTML gets the UI. The answers of the server allow a browser to load only files of the server itself, and no page of another website can show it in a frame (ADR-0008).
 
 ## A first process
 
