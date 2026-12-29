@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use agata_engine::runtime::CommandOptions;
+use agata_engine::runtime::{CommandOptions, DeploymentOptions};
 use agata_engine::{Engine, EngineConfig};
 use agata_server::http::limits::Limits;
 use common::database::{self, forward, with_options, with_schema};
 use common::*;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -141,6 +142,69 @@ async fn an_instance_that_is_canceled_keeps_its_variables() {
         let variables = format!("/process-instances/{id}/variables?values=true");
         let variables = test.get(&variables).await.ok(200);
         assert_eq!(variables["variables"]["a"]["value"], 1);
+    })
+    .await;
+}
+
+/// ADR-0047 point 4: the setting of the node counts when it deploys, and never later.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_change_of_the_time_zone_applies_to_new_deployments() {
+    const DATES: &str = r#"<bpmn:startEvent id="S"/>
+        <bpmn:userTask id="T" camunda:dueDate="${due}" camunda:followUpDate="PT24H"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="T"/>"#;
+    let due = json!({"due": {"value": "2026-07-01T10:00"}});
+    /// The task of the instance.
+    async fn task(test: &Test, instance: &str) -> Value {
+        let path = format!("/user-tasks?processInstanceId={instance}");
+        test.get(&path).await.ok(200)["items"][0].clone()
+    }
+    let started = async |test: &Test| {
+        let id = test.start(due.clone()).await;
+        let task = task(test, &id).await;
+        (id, text(&task["dueAt"]))
+    };
+    with_schema(async |config| {
+        let engine = |zone: &str| {
+            let mut deployments = DeploymentOptions::default();
+            deployments.expressions.default_zone = zone.parse().expect("a zone");
+            EngineConfig {
+                database_url: config.database_url.clone(),
+                schema: config.schema.clone(),
+                deployments,
+                ..EngineConfig::default()
+            }
+        };
+        let limits = Limits::default;
+        run(
+            config.clone(),
+            engine("Europe/Berlin"),
+            limits(),
+            async |berlin| {
+                berlin.deploy(DATES).await;
+                let (old, at) = started(&berlin).await;
+                assert_eq!(at, "2026-07-01T08:00:00Z");
+                let row = task(&berlin, &old).await;
+                let moment = |name: &str| text(&row[name]).parse::<Timestamp>().expect("a time");
+                let ahead = moment("followUpAt").duration_since(moment("createdAt"));
+                let day = SignedDuration::from_hours(24);
+                assert!(
+                    (ahead - day).abs() < SignedDuration::from_secs(60),
+                    "{ahead}"
+                );
+
+                // Another node with another setting, at the same time.
+                run(config.clone(), engine("Z"), limits(), async |utc| {
+                    assert_eq!(started(&utc).await.1, "2026-07-01T08:00:00Z");
+                    utc.deploy(DATES).await;
+                    assert_eq!(started(&utc).await.1, "2026-07-01T10:00:00Z");
+                    assert_eq!(task(&utc, &old).await, row);
+                })
+                .await;
+                assert_eq!(started(&berlin).await.1, "2026-07-01T10:00:00Z");
+            },
+        )
+        .await;
     })
     .await;
 }

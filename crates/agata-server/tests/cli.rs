@@ -443,6 +443,47 @@ fn settings_can_be_lists_in_the_environment() {
     assert!(stderr.contains("http://wrong"), "{stderr}");
 }
 
+/// The URL of the database is wrong, so an error of the time zone comes before it.
+#[test]
+fn an_unknown_time_zone_stops_the_start() {
+    let start = |zone: &str| {
+        let mut command = agata();
+        command
+            .current_dir(dir("zone"))
+            .env("AGATA_DATABASE_URL", "none")
+            .env("AGATA_TIME_ZONE", zone);
+        command.output().unwrap()
+    };
+    for zone in ["Europe/Nowhere", "CEST", "+02:00", "Z", "local", ""] {
+        let output = start(zone);
+        fails(&output, 1, &format!("'{zone}' is not a known time zone"));
+        let (_, _, stderr) = parts(&output);
+        assert!(stderr.contains("TIME_ZONE"), "{stderr}");
+        assert!(!stderr.contains("starting engine"), "{stderr}");
+    }
+    fails(&start("a\u{202e}b"), 1, r"'a\u{202E}b' is not");
+
+    for (zone, name) in [
+        ("Europe/Berlin", "Europe/Berlin"),
+        ("europe/berlin", "Europe/Berlin"),
+        ("UTC", "UTC"),
+    ] {
+        let output = start(zone);
+        let (code, stdout, stderr) = parts(&output);
+        assert_eq!(code, 1);
+        let line = stdout.lines().find(|line| line.contains("time zone"));
+        assert!(line.is_some_and(|line| line.contains(name)), "{stdout}");
+        assert!(stderr.contains("starting engine"), "{stderr}");
+    }
+}
+
+#[test]
+fn the_time_zone_can_be_in_the_file() {
+    let wrong = file("zone", "wrong.toml", "time_zone = \"Mars/Base\"");
+    let output = agata().arg("--config").arg(wrong).output().unwrap();
+    fails(&output, 1, "'Mars/Base' is not a known time zone");
+}
+
 #[test]
 fn wrong_usage_keeps_the_code_of_clap() {
     fails(&feel(&[]), 2, "Usage");

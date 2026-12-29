@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agata_engine::runtime::{CommandOptions, JobOptions};
+use agata_engine::runtime::{CommandOptions, DeploymentOptions, JobOptions};
 use agata_engine::{Engine, EngineConfig};
 use agata_server::api::router;
 use agata_server::http::limits::Limits;
@@ -205,7 +205,23 @@ pub async fn with_server(test: impl AsyncFnOnce(Test)) {
 }
 
 pub async fn with_limits(limits: Limits, commands: CommandOptions, test: impl AsyncFnOnce(Test)) {
+    with_all(limits, commands, "Z", test).await;
+}
+
+/// A server that deploys in this time zone.
+pub async fn with_zone(zone: &str, test: impl AsyncFnOnce(Test)) {
+    with_all(Limits::default(), CommandOptions::default(), zone, test).await;
+}
+
+async fn with_all(
+    limits: Limits,
+    commands: CommandOptions,
+    zone: &str,
+    test: impl AsyncFnOnce(Test),
+) {
     with_schema(async |config| {
+        let mut deployments = DeploymentOptions::default();
+        deployments.expressions.default_zone = zone.parse().expect("a zone");
         let engine = EngineConfig {
             database_url: config.database_url.clone(),
             schema: config.schema.clone(),
@@ -215,6 +231,7 @@ pub async fn with_limits(limits: Limits, commands: CommandOptions, test: impl As
                 ..JobOptions::default()
             },
             commands,
+            deployments,
             ..EngineConfig::default()
         };
         run(config, engine, limits, test).await;

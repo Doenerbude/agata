@@ -128,12 +128,14 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 
 ### Dates of user tasks
 
-- **Without an offset:** `2026-12-24T10:00:00` or `2026-12-24` as the due or follow-up date is in the time zone of the Java that runs **Camunda 7**. In **Agata**, it is in UTC, and the server has no setting for it yet.
-- **Durations and offsets without a colon:** `P3D` means "in three days" in **Camunda 7**, and it accepts `+0100`. In **Agata**, both are errors when the task starts, and deployment does not warn yet.
+- **Without an offset:** `2026-12-24T10:00:00` or `2026-12-24` as the due or follow-up date is in the time zone of the Java that runs **Camunda 7**. In **Agata**, it is in the zone of the setting `time_zone`, which is UTC by default.
+- **Durations** such as `P3D`, `PT2H` or `P1M-3D` count from the creation of the task in both engines. `P1D` keeps the time of day when the clocks change, and `PT24H` does not. `P` without a number is "now" in **Camunda 7** and an error in **Agata**. From February 29, `P1Y1M` leads to March 28 in **Camunda 7** and to March 29 in **Agata** (*not compared*).
+- **Other forms:** both read offsets such as `+0100` and `+01`, and times without seconds. **Camunda 7** also reads weeks (`2026-W27`), months (`2026-12`) and hours (`2026-12-24T10`). In **Agata**, these are errors when the task starts, and deployment does not warn yet.
+- **A time that does not exist,** because the clocks go forward, is an error in **Camunda 7**. **Agata** moves it forward, so 02:30 becomes 03:30.
 
-*Why:* a date should not change its meaning with the server that runs the process. Durations and the other form of offsets are not supported yet.
+*Why:* a date should not change its meaning with the computer that runs the process, so the zone is a setting. The forms that Agata does not read are rare, and easily a mistake.
 
-*What to do:* write the offset with a colon, `2026-12-24T10:00:00+01:00`, or `Z` for UTC; this is the same in both engines. Replace a duration with a variable that has the date, or in Agata with `=now() + duration("P3D")`. ([ADR-0047](adr/0047-typed-targets.md))
+*What to do:* **before you deploy your models,** set `time_zone = "Europe/Berlin"` in `agata.toml`, or `AGATA_TIME_ZONE`, to the zone of your Camunda 7 server, on every node. A process definition keeps the zone of its deployment. If you change the setting later, deploy the models again; instances that already run, and the dates of their tasks, stay as they are. Dates with an offset or `Z` do not need the setting. Write a day instead of a week or month. ([ADR-0047](adr/0047-typed-targets.md))
 
 ### Names of user tasks are plain text
 
@@ -230,7 +232,7 @@ Agata reads two forms: `R<attempts>/<duration>`, and a list of durations with co
 
 If only one engine refuses the start, the comparison checks what the other one does. Each failure that the cases are about is in a list, so a failure that both engines have by mistake counts as a problem.
 
-Whole numbers, `Long` and `Double` count as the same if their value is the same, because Agata has one kind of number. JSON is compared as data, without the order of its keys. Camunda 7 runs in the time zone of Berlin, so that the comparison shows where it uses the one of its server.
+Whole numbers, `Long` and `Double` count as the same if their value is the same, because Agata has one kind of number. JSON is compared as data, without the order of its keys. Both engines run in the time zone of Berlin, Agata with `time_zone`, so that the comparison shows where they use the one of the server.
 
 It needs Docker and a PostgreSQL database only for tests:
 
