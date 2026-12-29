@@ -88,6 +88,13 @@ impl Default for ExprOptions {
     }
 }
 
+/// The longest evaluated name of a task in bytes. A longer one is cut (ADR-0073).
+pub const MAX_NAME_LEN: usize = 1024;
+
+/// The names of all tasks of a command have their own steps: this part of
+/// [`ExprOptions::max_command_steps`], in addition to it (ADR-0073).
+const NAME_STEPS_PART: u64 = 10;
+
 /// The compiled form of one expression, to inspect or show it. To evaluate it,
 /// use the functions of [`CompiledExpressions`]: an [`Expr`] that is evaluated
 /// directly has its own step limit, but takes nothing from an [`Evaluation`].
@@ -141,14 +148,18 @@ pub(crate) fn heap_block(bytes: usize) -> usize {
 pub struct Evaluation<'a> {
     pub clock: &'a dyn Clock,
     pub budget: StepBudget,
+    /// Only for [`CompiledExpressions::name`]. A name must not stop a process, so it
+    /// takes nothing from the steps that the process needs (ADR-0073).
+    pub names: StepBudget,
 }
 
 impl<'a> Evaluation<'a> {
-    /// With a budget of [`ExprOptions::max_command_steps`].
+    /// With a budget of [`ExprOptions::max_command_steps`], and a tenth of it for names.
     pub fn new(clock: &'a dyn Clock, options: &ExprOptions) -> Self {
         Self {
             clock,
             budget: StepBudget::new(options.max_command_steps),
+            names: StepBudget::new(options.max_command_steps / NAME_STEPS_PART),
         }
     }
 }
@@ -401,6 +412,49 @@ impl CompiledExpressions {
         unless_null(evaluated, self.missing_key(id), |evaluated| {
             self.to_identifier(evaluated, &mut evaluation.budget)
         })
+    }
+
+    /// Evaluates the name of a task (ADR-0073), with the steps for names. It is for
+    /// people and can have any characters. A value that is no text is written as by the
+    /// function `string`, a text above [`MAX_NAME_LEN`] is cut and ends with `…`, and
+    /// `null` or a blank text is `None`.
+    ///
+    /// # Errors
+    ///
+    /// If there is no result, or `null` with a warning as for
+    /// [`optional_identifier`](Self::optional_identifier).
+    pub fn name(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<Option<String>>, ExprError> {
+        const MARK: char = '…';
+        let instant = evaluation.clock.now();
+        let evaluated = self.evaluate_at(id, variables, instant, &mut evaluation.names)?;
+        let mut name = unless_null(evaluated, self.missing_key(id), |evaluated| {
+            let Evaluated {
+                value, warnings, ..
+            } = evaluated;
+            let Some((mut text, is_cut)) = value.short_text(MAX_NAME_LEN) else {
+                return Err(wrong_type("string", &value, warnings));
+            };
+            if is_cut {
+                text.truncate(text.floor_char_boundary(MAX_NAME_LEN - MARK.len_utf8()));
+                text.push(MARK);
+            }
+            // PostgreSQL has no such character in a text.
+            if text.contains('\0') {
+                text = text.replace('\0', " ");
+            }
+            text.shrink_to_fit();
+            Ok(Typed {
+                value: text,
+                warnings,
+            })
+        })?;
+        name.value = name.value.filter(|text| !text.trim().is_empty());
+        Ok(name)
     }
 
     fn to_identifier(

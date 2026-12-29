@@ -313,7 +313,7 @@ fn a_user_task_has_all_its_fields() {
 #[test]
 fn debug_does_not_show_the_fields_of_a_task() {
     let version = r#"camunda:formRef="secret" camunda:formRefBinding="version" camunda:formRefVersion="4711""#;
-    let people = r#"camunda:assignee="secret" camunda:candidateUsers="secret" camunda:candidateGroups="secret""#;
+    let people = r#"name="= &quot;secret&quot;" camunda:assignee="secret" camunda:candidateUsers="secret" camunda:candidateGroups="secret""#;
     for (task, kind) in [
         (service("A", "secret", &[]), "ExternalTaskRow"),
         (
@@ -343,6 +343,7 @@ fn a_user_task_needs_no_fields() {
         flows("S>A")
     )));
     let expected = UserTaskRow {
+        name: None,
         assignee: None,
         candidate_users: Vec::new(),
         candidate_groups: Vec::new(),
@@ -538,6 +539,7 @@ fn field_error(process: &str) -> (Field, ExprError) {
 #[test]
 fn a_field_that_is_null_is_not_set() {
     let nothing = |field| UserTaskRow {
+        name: None,
         assignee: None,
         candidate_users: Vec::new(),
         candidate_groups: Vec::new(),
@@ -924,6 +926,193 @@ fn the_warnings_of_fields_are_in_the_history() {
 }
 
 /// The two paths of an instance with an external task `A` and a user task `B`.
+/// The new user task `A` with this `name`, and the messages about it. It has the
+/// variables of [`start_with_null`] and the input `x`, which is 7.
+fn named(name: &str) -> (UserTaskRow, Vec<String>) {
+    let io = io(&["x: = n + 2"]);
+    let task = format!(r#"<bpmn:userTask id="A" name="{name}">{io}</bpmn:userTask>"#);
+    let outcome = start_with_null(&format!("{S}{task}{}", flows("S>A"))).expect(name);
+    let messages = field_warnings(&outcome)
+        .into_iter()
+        .flat_map(|(field, warnings)| {
+            assert_eq!(field, Field::Name, "{name}");
+            warnings.iter().map(|w| w.message.clone())
+        });
+    let messages = messages.collect();
+    let row = user_row(&outcome).clone();
+    let expected: Vec<_> = row.not_set.clone();
+    assert_eq!(fields_not_set(&outcome), expected, "{name}");
+    (row, messages)
+}
+
+/// ADR-0073.
+#[test]
+fn the_name_of_a_user_task_is_evaluated() {
+    for (name, expected) in [
+        ("Approve ${n}", "Approve 5"),
+        // The input of the task.
+        ("#{x} of #{n}", "7 of 5"),
+        ("${order.secret}", "s3cret"),
+        (r"\${n} is ${n}", "${n} is 5"),
+        ("Approve ${none}", "Approve "),
+        ("=&quot;Approve &quot; + string(x)", "Approve 7"),
+        // Everything else is a text as in the function `string`.
+        ("${n}", "5"),
+        ("= x > 5", "true"),
+        ("= @&quot;2026-02-01&quot;", "2026-02-01"),
+        ("= [1, &quot;a&quot;]", r#"[1, "a"]"#),
+        // It is for people: every character is possible, but not in PostgreSQL.
+        ("= &quot;a\\nb&quot;", "a\nb"),
+        ("= &quot;a\\u0000b&quot;", "a b"),
+    ] {
+        let (row, messages) = named(name);
+        assert_eq!(row.name.as_deref(), Some(expected), "{name}");
+        assert_eq!((row.not_set, messages), (vec![], vec![]), "{name}");
+    }
+}
+
+/// The task has the name of the model, which is not copied.
+#[test]
+fn a_plain_name_is_not_evaluated() {
+    for name in ["Approve", "", " ", "=", "5 $ {n}"] {
+        let (row, messages) = named(name);
+        assert_eq!((row.name, row.not_set), (None, vec![]), "{name}");
+        assert!(messages.is_empty(), "{name}");
+    }
+    // Only user tasks.
+    let task =
+        r#"<bpmn:serviceTask id="A" name="= missing" camunda:type="external" camunda:topic="t"/>"#;
+    let outcome = start_with_null(&format!("{S}{task}{}", flows("S>A"))).expect("it waits");
+    assert!(field_warnings(&outcome).is_empty());
+}
+
+#[test]
+fn a_name_without_a_value_is_not_set() {
+    for name in [
+        "${none}",
+        "= none",
+        "= if n = 5 then null else order",
+        "= &quot; &quot;",
+        "${none == null ? '' : 'a'}",
+    ] {
+        let (row, messages) = named(name);
+        assert_eq!(row.name, None, "{name}");
+        assert_eq!(row.not_set, [Field::Name], "{name}");
+        assert!(messages.is_empty(), "{name}: {messages:?}");
+    }
+    // As for the other fields: a missing key in JUEL, with its warning.
+    let (row, messages) = named("${order.missing}");
+    assert_eq!((row.name, row.not_set), (None, vec![Field::Name]));
+    assert_eq!(messages.len(), 1);
+}
+
+#[test]
+fn a_name_that_fails_is_that_of_the_model_and_warns() {
+    for (name, problem) in [
+        ("Approve ${missing}", "a variable that does not exist"),
+        ("= missing", "a variable that does not exist"),
+        ("= order.missing", "expected a string, but got null"),
+        ("= 1 / 0", "expected a string, but got null"),
+        ("${n / 0}", "an operation of the JUEL expression"),
+        ("${task.name}", "no translation to FEEL"),
+        (
+            "= count(for i in 1..100000000 return i)",
+            "too many evaluation steps",
+        ),
+    ] {
+        let (row, messages) = named(name);
+        assert_eq!((row.name, row.not_set), (None, vec![]), "{name}");
+        let first = messages.first().expect(name);
+        assert!(
+            first.starts_with("the task has the name of the model: "),
+            "{first}"
+        );
+        assert!(first.contains(problem), "{name}: {first}");
+        let all = messages.join(" ");
+        assert!(!all.contains("s3cret"), "{all}");
+    }
+}
+
+#[test]
+fn a_long_name_is_cut() {
+    let max = agata_engine::expr::MAX_NAME_LEN;
+    for (count, expected) in [
+        (max, "x".repeat(max)),
+        (max + 1, format!("{}…", "x".repeat(max - 3))),
+        (100_000, format!("{}…", "x".repeat(max - 3))),
+    ] {
+        let name = format!("= string join(for i in 1..{count} return &quot;x&quot;)");
+        let (row, _) = named(&name);
+        assert_eq!(row.name, Some(expected), "{count}");
+    }
+}
+
+/// Names have steps and bytes of their own: what they use, the process does not miss.
+#[test]
+fn names_cannot_stop_a_process() {
+    let costly = r#"name="= count(for i in 1..2000 return i)""#;
+    let body = |name: &str| {
+        let task = |id| user(id, &format!(r#"{name} camunda:assignee="= string(n + 1)""#));
+        let all = flows("S>A S>B S>C");
+        let body = format!("{S}{}{}{}{all}", task("A"), task("B"), task("C"));
+        let options = ExprOptions {
+            max_command_steps: 60_000,
+            ..ExprOptions::default()
+        };
+        Definition::new(parse(&body), &options).expect("valid").0
+    };
+    let names = |definition: &Definition, limits: &CommandLimits| -> Vec<Option<String>> {
+        let outcome = try_start(definition, limits).expect("names do not count");
+        let rows = outcome.changes.user_tasks.values();
+        let names = rows.map(|row| match row {
+            RowChange::Insert(row) => {
+                assert_eq!(row.assignee.as_deref(), Some("6"));
+                row.name.clone()
+            }
+            other => panic!("{other:?}"),
+        });
+        let names: Vec<_> = names.collect();
+        let failed = field_warnings(&outcome).len();
+        assert_eq!(failed, names.iter().filter(|name| name.is_none()).count());
+        names
+    };
+    // The steps of the names end before the third one.
+    let found = names(&body(costly), &CommandLimits::default());
+    let evaluated = found.iter().flatten().count();
+    assert!(found[0].is_some(), "{found:?}");
+    assert!((1..3).contains(&evaluated), "{found:?}");
+
+    // The least bytes that the process needs without names are enough with them.
+    let fits = |max_written: usize| CommandLimits {
+        max_written,
+        ..CommandLimits::default()
+    };
+    let plain = body("");
+    let least = (1..100_000)
+        .find(|bytes| try_start(&plain, &fits(*bytes)).is_ok())
+        .expect("it fits");
+    let long = body(r#"name="= string join(for i in 1..100 return &quot;x&quot;)""#);
+    let found = names(&long, &fits(least));
+    assert!(found.contains(&None), "{found:?}");
+}
+
+/// Variables that change later do not change it.
+#[test]
+fn a_name_is_evaluated_once() {
+    let body = format!(
+        "{S}{}{}{}",
+        user("A", r#"name="${n}""#),
+        user("B", r#"name="${n}""#),
+        flows("S>A S>B")
+    );
+    let definition = definition(&body);
+    let state = start(&definition).state;
+    let id = waiting(&definition, &state, "A");
+    let outcome = run(&definition, state, user_done(id, &[("n", 9)])).expect("it goes on");
+    let changes: Vec<_> = outcome.changes.user_tasks.values().collect();
+    assert!(matches!(changes[..], [RowChange::Delete]), "{changes:?}");
+}
+
 fn two_paths() -> (Definition, InstanceState) {
     let body = format!(
         "{S}{}{}{}",

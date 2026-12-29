@@ -274,6 +274,8 @@ pub struct ExternalTask<'a> {
 pub struct UserTask<'a> {
     pub id: Uuid,
     pub element: &'a str,
+    /// Only one that differs from the model, see [`crate::read::UserTask::name`].
+    pub name: Option<&'a str>,
     pub assignee: Option<&'a str>,
     pub candidate_users: &'a [String],
     pub candidate_groups: &'a [String],
@@ -449,7 +451,7 @@ macro_rules! write_statement {
         INSERT INTO user_task
             (id, process_instance_id, element_id, definition_id, assignee, candidate_users,
              candidate_groups, due_at, follow_up_at, priority, form_key, form_ref, form_binding,
-             form_version, form_version_tag, not_set, created_at)
+             form_version, form_version_tag, not_set, created_at, name)
         SELECT n.id, $1, n.element_id, $3, n.assignee, ",
     texts!("n.users"),
     ", ",
@@ -457,12 +459,14 @@ macro_rules! write_statement {
     ", n.due_at, n.follow_up_at, n.priority, n.form_key, n.form_ref, n.form_binding,
                n.form_version, n.form_version_tag, ",
     texts!("n.not_set"),
-    ", $10
+    ", $10, n.name
         FROM UNNEST($29::uuid[], $30::text[], $31::text[], $32::jsonb[], $33::jsonb[],
                     $34::timestamptz[], $35::timestamptz[], $36::integer[], $37::text[],
-                    $38::text[], $39::text[], $40::integer[], $41::text[], $42::jsonb[])
+                    $38::text[], $39::text[], $40::integer[], $41::text[], $42::jsonb[],
+                    $70::text[])
             AS n (id, element_id, assignee, users, groups, due_at, follow_up_at, priority,
-                  form_key, form_ref, form_binding, form_version, form_version_tag, not_set)
+                  form_key, form_ref, form_binding, form_version, form_version_tag, not_set,
+                  name)
     )"),
             only_if!($user_tasks, only_if_not!($new, ", deleted_user_tasks AS (
         DELETE FROM user_task WHERE id = ANY($43) AND coalesce(process_instance_id = $1, false)
@@ -786,6 +790,8 @@ async fn write_as(
         .bind(column(&write.new_jobs, |j| j.retries))
         .bind(column(&write.new_jobs, |j| j.retry_policy))
         .bind(&write.deleted_jobs)
+        // $70
+        .bind(column(&write.new_user_tasks, |t| t.name))
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {

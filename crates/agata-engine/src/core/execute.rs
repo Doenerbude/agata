@@ -104,7 +104,8 @@ pub struct CommandLimits {
     /// Bytes written to rows and to the history, each at least 64; 64 MiB by
     /// default. A variable counts for its row and for its history, with at
     /// least 64 for every value and every key in it. So does a task, with at
-    /// least 64 for every text and every candidate.
+    /// least 64 for every text and every candidate. Evaluated names of tasks do not
+    /// count here: they may write a sixteenth of this in addition (ADR-0073).
     pub max_written: usize,
     /// Paths that wait in the instance, also those of earlier commands; 10,000
     /// by default. Each task and each async boundary is one, and each path that
@@ -336,6 +337,8 @@ pub(super) struct Run<'a> {
     pub(super) current: Option<ElementIdx>,
     entered: usize,
     written: usize,
+    /// What the names of tasks write. It does not count in `written` (ADR-0073).
+    pub(super) names_written: usize,
     /// The paths that wait now, see [`CommandLimits::max_waiting`].
     pub(super) waiting: usize,
     pub(super) size: VariablesSize,
@@ -369,6 +372,7 @@ impl<'a> Run<'a> {
             current: None,
             entered: 0,
             written: 0,
+            names_written: 0,
             waiting,
             size,
             canceled: false,

@@ -238,6 +238,7 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
         }
         Behavior::UserTask(task) => {
             let UserTaskDef {
+                name,
                 assignee,
                 candidate_users,
                 candidate_groups,
@@ -247,6 +248,7 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
                 form,
             } = task;
             match (field, form) {
+                (Field::Name, _) => *name,
                 (Field::Assignee, _) => *assignee,
                 (Field::CandidateUsers, _) => only(candidate_users),
                 (Field::CandidateGroups, _) => only(candidate_groups),

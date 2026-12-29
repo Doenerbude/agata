@@ -60,6 +60,27 @@ fn scalar(value: &Value) -> Option<String> {
     })
 }
 
+impl Value {
+    /// The text of the function `string`, for people: at most `max` bytes, and whether
+    /// more was cut off. `None` for `null`. The work ends with the text, so it does not
+    /// grow with the value.
+    pub fn short_text(&self, max: usize) -> Option<(String, bool)> {
+        let mut writer = Writer(Short {
+            out: String::new(),
+            max,
+        });
+        let written = match self {
+            Self::Null => return None,
+            Self::String(text) => writer.push(text),
+            _ => match scalar(self) {
+                Some(text) => writer.push(&text),
+                None => writer.literal(self),
+            },
+        };
+        Some((writer.0.out, written.is_err()))
+    }
+}
+
 /// Where a [`Writer`] writes to.
 trait Sink {
     type Error;
@@ -102,6 +123,33 @@ impl Sink for &mut fmt::Formatter<'_> {
 
     fn push(&mut self, text: &str) -> fmt::Result {
         self.write_str(text)
+    }
+}
+
+/// Keeps the beginning of a text.
+struct Short {
+    out: String,
+    max: usize,
+}
+
+/// There is no room for more.
+struct Full;
+
+impl Sink for Short {
+    type Error = Full;
+
+    fn pay(&mut self, _: usize) -> Result<(), Full> {
+        Ok(())
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), Full> {
+        let left = self.max.saturating_sub(self.out.len());
+        let fits = &text[..text.floor_char_boundary(left)];
+        self.out.push_str(fits);
+        if fits.len() < text.len() {
+            return Err(Full);
+        }
+        Ok(())
     }
 }
 
