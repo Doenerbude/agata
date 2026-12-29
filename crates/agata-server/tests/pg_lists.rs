@@ -912,6 +912,142 @@ async fn long_names_are_cut_in_a_list() {
     .await;
 }
 
+/// ADR-0073: a name with expressions belongs to the task. Every node shows it, also one that
+/// cannot read the model.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn evaluated_names_are_stored_with_the_task() {
+    with_schema(async |config| {
+        let model = r#"<bpmn:startEvent id="S"/>
+            <bpmn:userTask id="Juel" name="Approve ${n}"/>
+            <bpmn:userTask id="Feel" name="= string join(for i in 1..n return &quot;ab&quot;)"/>
+            <bpmn:userTask id="Null" name="${none}"/>
+            <bpmn:userTask id="Fails" name="Pay ${missing}"/>
+            <bpmn:userTask id="Plain" name="Check"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Juel"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="S" targetRef="Feel"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="S" targetRef="Null"/>
+            <bpmn:sequenceFlow id="f4" sourceRef="S" targetRef="Fails"/>
+            <bpmn:sequenceFlow id="f5" sourceRef="S" targetRef="Plain"/>"#;
+        let long = format!("{}…", "ab".repeat(510) + "a");
+        let names = async |test: &Test| {
+            let tasks = test.list("/user-tasks?order=asc").await;
+            for task in &tasks {
+                let path = format!("/user-tasks/{}", text(&task["id"]));
+                assert_eq!(test.get(&path).await.ok(200), *task);
+                let not_set = if task["elementId"] == "Null" {
+                    json!(["name"])
+                } else {
+                    json!([])
+                };
+                assert_eq!(task["notSet"], not_set);
+            }
+            let name = |task: &Value| (text(&task["elementId"]), task["name"].clone());
+            tasks.iter().map(name).collect::<Vec<_>>()
+        };
+        let expected = |fails: Value, plain: Value| {
+            [
+                ("Juel", json!("Approve 1000")),
+                ("Feel", json!(long)),
+                ("Null", Value::Null),
+                ("Fails", fails),
+                ("Plain", plain),
+            ]
+            .map(|(element, name)| (element.to_owned(), name))
+        };
+        let of_model = || expected(json!("Pay ${missing}"), json!("Check"));
+        run(config.clone(), node(&config), Limits::default(), async |test| {
+            test.deploy_as("names", model).await;
+            let variables = json!({"n": {"value": 1000}, "none": {"value": null}});
+            let body = json!({"definitionKey": "names", "variables": variables});
+            test.post("/process-instances", &body).await.ok(201);
+            assert_eq!(names(&test).await, of_model());
+            // Plain names are not stored twice.
+            let stored: Vec<String> = sqlx::query_scalar(
+                "SELECT element_id FROM user_task WHERE name IS NOT NULL ORDER BY id",
+            )
+            .fetch_all(&test.pool)
+            .await
+            .expect("tasks");
+            assert_eq!(stored, ["Juel", "Feel"]);
+            // The reason is in the history, without values.
+            let warnings: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT element_id, source, name, message FROM hist_warning
+                 WHERE message IS NOT NULL ORDER BY id",
+            )
+            .fetch_all(&test.pool)
+            .await
+            .expect("warnings");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            for (element, source, name, _) in &warnings {
+                assert_eq!((&**element, &**source, &**name), ("Fails", "field", "name"));
+            }
+            let first = "the task has the name of the model: the expression reads a variable that does not exist";
+            assert_eq!(warnings[0].3, first);
+            assert!(warnings[1].3.contains("missing"), "{warnings:?}");
+        })
+        .await;
+        // Another node, which has loaded nothing yet.
+        run(config.clone(), node(&config), Limits::default(), async |test| {
+            assert_eq!(names(&test).await, of_model());
+        })
+        .await;
+        // An older or damaged one: a newer version has stored the model.
+        run(config.clone(), node(&config), Limits::default(), async |test| {
+            test.sql("UPDATE process_definition SET compiled_format = 30000")
+                .await;
+            assert_eq!(names(&test).await, expected(Value::Null, Value::Null));
+        })
+        .await;
+    })
+    .await;
+}
+
+/// ADR-0073: rows and definitions of the versions before show what they showed there.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn older_tasks_and_definitions_keep_the_name_of_the_model() {
+    with_schema(async |config| {
+        let model = TASK.replace("\"Check\"", "\"Approve ${secret}\"");
+        let only_name = async |test: &Test| {
+            let tasks = test.list("/user-tasks").await;
+            assert_eq!(tasks.len(), 1);
+            text(&tasks[0]["name"])
+        };
+        run(config.clone(), node(&config), Limits::default(), async |test| {
+            test.deploy_as("task", &model).await;
+            let format = "SELECT compiled_format FROM process_definition";
+            let format: i16 = sqlx::query_scalar(format).fetch_one(&test.pool).await.expect("one");
+            assert_eq!(format, 3);
+            let instance = test.start_as("task", None).await;
+            assert_eq!(only_name(&test).await, format!("Approve {SECRET}"));
+            // As older versions write the row.
+            test.sql("UPDATE user_task SET name = NULL").await;
+            assert_eq!(only_name(&test).await, "Approve ${secret}");
+            test.cancel(&instance).await;
+            // As they have stored the definition.
+            test.sql(
+                r#"UPDATE process_definition SET compiled_format = 1, compiled = convert_to(replace(
+                    convert_from(compiled, 'UTF8'), '"userTask":{"name":0}', '"userTask":{}'), 'UTF8')"#,
+            )
+            .await;
+        })
+        .await;
+        run(config.clone(), node(&config), Limits::default(), async |test| {
+            test.start_as("task", None).await;
+            assert_eq!(only_name(&test).await, "Approve ${secret}");
+            // Until it is deployed again.
+            test.deploy_as("task", &model).await;
+            test.start_as("task", None).await;
+            let tasks = test.list("/user-tasks").await;
+            assert_eq!(tasks[0]["name"], format!("Approve {SECRET}"));
+            assert_eq!(tasks[1]["name"], "Approve ${secret}");
+        })
+        .await;
+    })
+    .await;
+}
+
 /// A page needs the definitions only for the names of its tasks. It does not wait long for
 /// them, and it is there without them.
 #[tokio::test]

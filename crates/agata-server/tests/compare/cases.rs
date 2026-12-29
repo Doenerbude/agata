@@ -874,6 +874,31 @@ fn user_tasks() -> Vec<Case> {
             &[("a", In::Int(7))],
             vec![],
         ),
+        one_user(
+            "user-name-escaped",
+            r#"name="Pay \${a}""#,
+            &[("a", In::Int(7))],
+            vec![],
+        ),
+        one_user(
+            "user-name-null",
+            r#"name="${a}""#,
+            &[("a", In::Null)],
+            vec![],
+        ),
+        one_user(
+            "user-name-blank",
+            r#"name="${a}""#,
+            &[("a", In::Text(""))],
+            vec![],
+        ),
+        one_user(
+            "user-name-number",
+            r#"name="${a}""#,
+            &[("a", In::Int(7))],
+            vec![],
+        ),
+        one_user("user-name-unknown", r#"name="Pay ${missing}""#, &[], vec![]),
         case(
             "user-result-decides",
             model(
