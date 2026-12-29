@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { CancelDialog } from '../components/cancel.tsx'
 import { Diagram } from '../components/diagram.tsx'
 import { Back } from '../components/shell.tsx'
@@ -26,17 +26,10 @@ export function InstancePage({ id }: { id: string }) {
   const variables = useVariables(id)
   const isWide = useIsWide()
   const retry = useRetry()
-  const [selected, setSelected] = useState<string>()
+  // `null`: somebody has chosen nothing.
+  const [picked, setPicked] = useState<string | null>()
   const [inDiagram, setInDiagram] = useState<(id: string) => boolean>()
-  // The details card starts with what is wrong, so the diagram starts there too.
-  const wrong = useRef<string>(undefined)
-  useEffect(() => {
-    wrong.current = story?.status.icon === 'incident' ? story.element : undefined
-  })
-  const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => {
-    setInDiagram(() => has)
-    if (has) setSelected((before) => before ?? (wrong.current !== undefined && has(wrong.current) ? wrong.current : undefined))
-  }, [])
+  const onDrawn = useCallback((has: ((id: string) => boolean) | undefined) => setInDiagram(() => has), [])
   const marks = useMemo(() => marksOf(instance?.waiting ?? [], tasks, instance?.stuck ?? false), [instance, tasks])
   const close = () => {
     setCanceling(false)
@@ -59,6 +52,11 @@ export function InstancePage({ id }: { id: string }) {
     )
   }
   const name = instance.businessKey || instance.id
+  // The details card starts with what is wrong, so the diagram starts there too.
+  const wrong = story.status.icon === 'incident' && story.element !== undefined && inDiagram?.(story.element) ? story.element : undefined
+  const selected = picked === undefined ? wrong : picked ?? undefined
+  // The viewer also reports that nothing is chosen before anybody has chosen anything.
+  const onSelect = (element: string | undefined) => setPicked((before) => element ?? (before === undefined ? undefined : null))
   const isOver = instance.endedAt != null
   const cancel = () => setCanceling(true)
   return (
@@ -89,7 +87,7 @@ export function InstancePage({ id }: { id: string }) {
     >
       {query.error && <Problem error={query.error} />}
       {retry.message}
-      <Diagram tall definition={instance.definition} marks={marks} selected={selected} onSelect={setSelected} onDrawn={onDrawn} list={isOver ? endedList : waitingList} />
+      <Diagram tall definition={instance.definition} marks={marks} selected={selected} onSelect={onSelect} onDrawn={onDrawn} list={isOver ? endedList : waitingList} />
       {!isOver && (
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="px-5 pb-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
@@ -98,7 +96,7 @@ export function InstancePage({ id }: { id: string }) {
             selected={selected === w.elementId}
             isMissing={inDiagram !== undefined && !inDiagram(w.elementId)}
             onShow={inDiagram?.(w.elementId) ? () => {
-              setSelected(selected === w.elementId ? undefined : w.elementId)
+              setPicked(selected === w.elementId ? null : w.elementId)
               document.querySelector('[data-diagram]')?.scrollIntoView({ block: 'nearest' })
             } : undefined}
             onRetry={() => retry.open({
