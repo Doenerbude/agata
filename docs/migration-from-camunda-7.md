@@ -242,6 +242,7 @@ The differences:
 | a number above 2,147,483,647 | the default (*not compared*) | 10,000 attempts |
 | a pause under 1 second, such as `PT0S`, or an empty entry | no pause | 1 second |
 | space after a comma at the end, such as `PT5M, ` | one more attempt | the space around a cycle does not count |
+| the same after a repetition, such as `R5/PT5M, ` | 3 attempts, the number does not count (*not compared*) | 5 attempts |
 | `R0/PT5M`, after its one attempt | the job is due at once | the job has no due date |
 
 *Why:* a job that is tried without an end or without a pause keeps a node busy and fills the log.
