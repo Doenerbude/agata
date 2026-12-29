@@ -101,7 +101,8 @@ pub enum HistoryEvent {
     /// The warnings of a field of the new task or async boundary `id`, which got its
     /// value all the same. The spans are in the expression of the field, or in
     /// any of its expressions if it has several candidates; for JUEL, in its
-    /// translation.
+    /// translation. For a [`Field::Name`] that has failed, the first one is not from
+    /// the expression but says so (ADR-0073).
     FieldWarnings {
         id: Uuid,
         /// Of the task or boundary. No other step has the `id` of a boundary.

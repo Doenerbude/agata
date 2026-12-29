@@ -508,10 +508,13 @@ impl Services {
             Box::pin(rows::user_task(connection, id))
         });
         let (row, guard) = row.await?;
-        let row = row.ok_or(ServiceError::NoSuchTask(id))?;
-        let name = match self.usable_definition(row.definition).await? {
-            Some(definition) => element_name(&definition, &row.element).map(str::to_owned),
-            None => None,
+        let mut row = row.ok_or(ServiceError::NoSuchTask(id))?;
+        let name = match own_name(&mut row) {
+            Some(name) => name,
+            None => {
+                let definition = self.usable_definition(row.definition).await?;
+                definition.and_then(|d| element_name(&d, &row.element).map(str::to_owned))
+            }
         };
         let view = UserTaskView {
             id,
@@ -594,6 +597,13 @@ impl Services {
             error
         })
     }
+}
+
+/// The name that the task got when it was created (ADR-0073): `None` if it has that of the
+/// model, and `Some(None)` if its expression gave no value.
+fn own_name(task: &mut rows::UserTask) -> Option<Option<String>> {
+    let is_not_set = || task.not_set.iter().any(|field| field == "name");
+    (task.name.is_some() || is_not_set()).then(|| task.name.take())
 }
 
 fn element_name<'a>(definition: &'a Definition, element: &str) -> Option<&'a str> {

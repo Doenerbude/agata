@@ -97,6 +97,11 @@ pub(crate) fn classify_value<'a>(
     }))
 }
 
+/// Whether [`classify_value`] can find an expression in `text`.
+pub(crate) fn can_be_expression(text: &str) -> bool {
+    text.trim_start().starts_with('=') || text.contains("${") || text.contains("#{")
+}
+
 /// The dialect that a `language` attribute names: FEEL, JUEL or none.
 pub(crate) fn language_dialect(language: &str) -> Option<Dialect> {
     match language.to_ascii_lowercase().as_str() {

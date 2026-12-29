@@ -179,7 +179,7 @@ Built in #85:
 - Without a priority, an external task has the one of its process (`camunda:taskPriority`, ADR-0062) or 0, and a user task 50, as in Camunda 7 (`DefaultPriorityProvider`, `TaskDecorator`). **Deviation:** a `null` priority of an external task or of the process is an error there; here the next one is used.
 - An assignee, priority, date or form that evaluates to `null` is not set. If the `null` comes from an unknown variable or a failed calculation, the command ends with an error that names the field (ADR-0061, #96).
 - A field that the model has, but that is not set, is in `HistoryEvent::FieldNotSet` and in `not_set` of the row, and so are candidates that are an empty list. M4 has to store both; otherwise the task looks like one without the field in the model.
-- **Deviation from Camunda 7:** the `name` and `documentation` of a user task are not evaluated. Camunda 7 evaluates expressions in both (`TaskDecorator`; ADR-0062).
+- **Deviation from Camunda 7** *(names: until #99, ADR-0073)*: the `name` and `documentation` of a user task are not evaluated. Camunda 7 evaluates expressions in both (`TaskDecorator`; ADR-0062).
 - The result of a worker is set before its local variables (`ExternalTaskEntity.ensureVariablesSet`), so it never changes a local variable of the same name.
 - `Cause::Field` names the field. `HistoryEvent::FieldWarnings` keeps the warnings; M4 needs a place for them, as for those of conditions and mappings.
 - `Cause::NoSuchElementInstance` for an ID that never existed or has gone on, `Cause::WrongKind` for another kind of element, `Cause::NotRunning` for an instance that has not started or has ended.

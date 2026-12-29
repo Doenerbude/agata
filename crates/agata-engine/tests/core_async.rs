@@ -597,6 +597,36 @@ fn every_boundary_has_a_job_with_its_retry_cycle() {
     }
 }
 
+/// ADR-0073: when the task is created, not when its path comes to the boundary.
+#[test]
+fn a_name_behind_a_boundary_has_the_variables_of_its_task() {
+    let definition = definition(&format!(
+        "{S}{}{}{}",
+        element("userTask", "A", ""),
+        element("userTask", "B", &format!(r#"{BEFORE} name="${{n}}""#)),
+        flows("S>A S>B")
+    ));
+    let first = start(&definition);
+    assert_eq!(first.changes.user_tasks.len(), 1);
+    let place = first
+        .state
+        .elements
+        .values()
+        .position(|e| e.kind == Kind::UserTask);
+    let user_task = nth(&first.state, place.expect("a task"));
+    let done = Command::CompleteUserTask {
+        element_instance: user_task,
+        variables: numbers(&[("n", 9)]),
+    };
+    let second = run(&definition, first.state, done).expect("it goes on");
+    let third = resume(&definition, &second.state, only(&second.state));
+    let [RowChange::Insert(row)] = &third.changes.user_tasks.values().collect::<Vec<_>>()[..]
+    else {
+        panic!("{:?}", third.changes);
+    };
+    assert_eq!(row.name.as_deref(), Some("9"));
+}
+
 #[test]
 fn a_retry_cycle_that_is_null_is_in_the_history() {
     let definition = definition(&with_cycle("task", BEFORE, "= null"));

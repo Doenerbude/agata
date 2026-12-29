@@ -20,6 +20,9 @@ pub enum In {
 
 pub type Vars = &'static [(&'static str, In)];
 
+/// The variable of the cases with a broken name.
+const A: Vars = &[("a", In::Int(7))];
+
 pub enum Step {
     /// A user completes the task of this element.
     User(&'static str, Vars),
@@ -874,6 +877,43 @@ fn user_tasks() -> Vec<Case> {
             &[("a", In::Int(7))],
             vec![],
         ),
+        one_user(
+            "user-name-escaped",
+            r#"name="Pay \${a}""#,
+            &[("a", In::Int(7))],
+            vec![],
+        ),
+        one_user(
+            "user-name-null",
+            r#"name="${a}""#,
+            &[("a", In::Null)],
+            vec![],
+        ),
+        one_user(
+            "user-name-blank",
+            r#"name="${a}""#,
+            &[("a", In::Text(""))],
+            vec![],
+        ),
+        one_user(
+            "user-name-number",
+            r#"name="${a}""#,
+            &[("a", In::Int(7))],
+            vec![],
+        ),
+        one_user("user-name-equals", r#"name="=== Review ===""#, &[], vec![]),
+        one_user(
+            "user-name-feel",
+            r#"name="= a + 1""#,
+            &[("a", In::Int(7))],
+            vec![],
+        ),
+        one_user("user-name-open", r#"name="Pay ${a""#, A, vec![]),
+        one_user("user-name-empty", r#"name="Pay ${}""#, A, vec![]),
+        one_user("user-name-two-words", r#"name="Pay ${a a}""#, A, vec![]),
+        one_user("user-name-operator", r#"name="Pay ${a +}""#, A, vec![]),
+        one_user("user-name-mixed", r#"name="${a} #{a}""#, A, vec![]),
+        one_user("user-name-unknown", r#"name="Pay ${missing}""#, &[], vec![]),
         case(
             "user-result-decides",
             model(

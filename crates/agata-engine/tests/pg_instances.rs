@@ -1691,7 +1691,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 69];
+        let mut going_on = vec!["NULL".to_owned(); 70];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -1920,7 +1920,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 69];
+            let mut values = vec!["NULL".to_owned(); 70];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

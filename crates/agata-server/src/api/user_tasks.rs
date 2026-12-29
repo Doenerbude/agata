@@ -29,8 +29,9 @@ struct UserTask {
     /// The deployment of the definition, to find its forms.
     deployment_id: Uuid,
     element_id: String,
-    /// As in the model. `null` also if this server cannot use the definition, for example
-    /// because a newer version has stored it.
+    /// As in the model, with the values that its expressions had when the task was created.
+    /// `null` also if this server cannot use the definition, for example because a newer
+    /// version has stored it.
     name: Option<String>,
     assignee: Option<String>,
     candidate_users: Vec<String>,

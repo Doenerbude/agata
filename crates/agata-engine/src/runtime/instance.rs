@@ -579,7 +579,11 @@ fn written(changes: &Changes) -> usize {
                     }
             }
         };
-        len(&task.assignee) + texts(&task.candidate_users) + texts(&task.candidate_groups) + form
+        len(&task.name)
+            + len(&task.assignee)
+            + texts(&task.candidate_users)
+            + texts(&task.candidate_groups)
+            + form
     });
     let cycles = new(&changes.jobs).map(|job| job.retry_cycle.as_str().len());
     variables
@@ -879,6 +883,7 @@ fn external_task_row<'a>(
 
 fn user_task_row<'a>(id: Uuid, element: &'a str, task: &'a UserTaskRow) -> rows::UserTask<'a> {
     let UserTaskRow {
+        name,
         assignee,
         candidate_users,
         candidate_groups,
@@ -891,6 +896,7 @@ fn user_task_row<'a>(id: Uuid, element: &'a str, task: &'a UserTaskRow) -> rows:
     let mut row = rows::UserTask {
         id,
         element,
+        name: name.as_deref(),
         assignee: assignee.as_deref(),
         candidate_users,
         candidate_groups,
@@ -994,6 +1000,7 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::FormKey => "form_key",
         Field::FormRef => "form_ref",
         Field::FormVersion => "form_version",
+        Field::Name => "name",
         Field::RetryCycle => "retry_cycle",
     }
 }

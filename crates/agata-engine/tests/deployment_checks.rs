@@ -339,6 +339,28 @@ async fn strict_expressions_apply_at_the_deployment() {
     assert_eq!(errors(&files).len(), 1);
 }
 
+/// ADR-0073 point 4.
+#[tokio::test]
+async fn only_a_broken_name_in_juel_is_refused_at_the_deployment() {
+    let deploy = async |name: &str, strict| {
+        let body = r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="NAME"/>
+            <bpmn:sequenceFlow id="f" sourceRef="S" targetRef="T"/>"#;
+        let model = document(&[("P", &body.replace("NAME", name))]);
+        let mut options = DeploymentOptions::default();
+        options.expressions.strict_expressions = strict;
+        deploy_with(options, deployment(vec![file("f", model)])).await
+    };
+    for strict in [false, true] {
+        assert_accepted(&deploy("= (", strict).await);
+        assert_accepted(&deploy("=== Review ===", strict).await);
+        let files = rejected(deploy("Pay ${a", strict).await);
+        assert_eq!(errors(&files)[0].1, Code::JuelSyntax);
+    }
+    assert_accepted(&deploy("${task.name}", false).await);
+    let files = rejected(deploy("${task.name}", true).await);
+    assert_eq!(errors(&files)[0].1, Code::JuelUntranslatable);
+}
+
 #[tokio::test]
 async fn the_number_of_processes_is_limited() {
     let options = DeploymentOptions {

@@ -272,6 +272,9 @@ pub async fn values(
 pub struct UserTask {
     pub instance: Uuid,
     pub element: String,
+    /// The value of a name with an expression (ADR-0073). `None` for all other tasks: the
+    /// name is that of the model, or there is none if `not_set` has `name`.
+    pub name: Option<String>,
     pub definition: Uuid,
     pub definition_key: String,
     pub definition_version: i32,
@@ -296,7 +299,7 @@ pub async fn user_task(
     id: Uuid,
 ) -> Result<Option<UserTask>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT t.process_instance_id, t.element_id, t.definition_id, d.key, d.version,
+        "SELECT t.process_instance_id, t.element_id, t.name, t.definition_id, d.key, d.version,
                 d.deployment_id, t.assignee, t.candidate_users, t.candidate_groups, t.priority,
                 t.due_at, t.follow_up_at, t.form_key, t.form_ref, t.form_binding, t.form_version,
                 t.form_version_tag, t.not_set, t.created_at
@@ -314,6 +317,7 @@ impl UserTask {
         Ok(Self {
             instance: row.try_get("process_instance_id")?,
             element: row.try_get("element_id")?,
+            name: row.try_get("name")?,
             definition: row.try_get("definition_id")?,
             definition_key: row.try_get("key")?,
             definition_version: row.try_get("version")?,

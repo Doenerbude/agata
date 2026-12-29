@@ -60,12 +60,39 @@ fn scalar(value: &Value) -> Option<String> {
     })
 }
 
+impl Value {
+    /// The text of the function `string`, for people: at most `max` bytes, and whether
+    /// more was cut off. `None` for `null`. The work ends with the text, so it does not
+    /// grow with the value.
+    pub fn short_text(&self, max: usize) -> Option<(String, bool)> {
+        let mut writer = Writer(Short {
+            out: String::new(),
+            max,
+        });
+        let written = match self {
+            Self::Null => return None,
+            Self::String(text) => writer.push(text),
+            _ => match scalar(self) {
+                Some(text) => writer.push(&text),
+                None => writer.literal(self),
+            },
+        };
+        Some((writer.0.out, written.is_err()))
+    }
+}
+
 /// Where a [`Writer`] writes to.
 trait Sink {
     type Error;
 
     /// Pays the steps for the work that follows.
     fn pay(&mut self, steps: usize) -> Result<(), Self::Error>;
+
+    /// The part of `text` that is worth looking at. If it is not all of `text`, it does not
+    /// fit, and pushing it is an error.
+    fn needed<'t>(&self, text: &'t str) -> &'t str {
+        text
+    }
 
     /// Appends text that has been paid for.
     fn push(&mut self, text: &str) -> Result<(), Self::Error>;
@@ -102,6 +129,39 @@ impl Sink for &mut fmt::Formatter<'_> {
 
     fn push(&mut self, text: &str) -> fmt::Result {
         self.write_str(text)
+    }
+}
+
+/// Keeps the beginning of a text.
+struct Short {
+    out: String,
+    max: usize,
+}
+
+/// There is no room for more.
+struct Full;
+
+impl Sink for Short {
+    type Error = Full;
+
+    fn pay(&mut self, _: usize) -> Result<(), Full> {
+        Ok(())
+    }
+
+    fn needed<'t>(&self, text: &'t str) -> &'t str {
+        // One character more than there is room for.
+        let left = self.max.saturating_sub(self.out.len());
+        &text[..text.floor_char_boundary(left.saturating_add(char::MAX_LEN_UTF8))]
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), Full> {
+        let left = self.max.saturating_sub(self.out.len());
+        let fits = &text[..text.floor_char_boundary(left)];
+        self.out.push_str(fits);
+        if fits.len() < text.len() {
+            return Err(Full);
+        }
+        Ok(())
     }
 }
 
@@ -195,7 +255,7 @@ impl<S: Sink> Writer<S> {
     fn quoted(&mut self, text: &str) -> Result<(), S::Error> {
         self.0.pay(text.len())?;
         self.push("\"")?;
-        let mut rest = text;
+        let mut rest = self.0.needed(text);
         while let Some(i) = rest.find(['"', '\\', '\n', '\r', '\t']) {
             self.push(&rest[..i])?;
             self.push(match rest.as_bytes()[i] {
@@ -209,5 +269,59 @@ impl<S: Sink> Writer<S> {
         }
         self.push(rest)?;
         self.push("\"")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::{Context, List};
+
+    /// Looks at three bytes of each text, and never has enough.
+    struct Narrow(String);
+
+    impl Sink for Narrow {
+        type Error = Full;
+
+        fn pay(&mut self, _: usize) -> Result<(), Full> {
+            Ok(())
+        }
+
+        fn needed<'t>(&self, text: &'t str) -> &'t str {
+            &text[..text.len().min(3)]
+        }
+
+        fn push(&mut self, text: &str) -> Result<(), Full> {
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    /// A string or key in a list or context is read only as far as the sink needs it.
+    #[test]
+    fn only_the_needed_part_of_a_string_is_read() {
+        let long = "ab\n".repeat(1_000);
+        let list = Value::List(List::new([Value::from(long.as_str())]));
+        let context = Value::Context(Context::new([(long.as_str().into(), 1.into())]));
+        for (value, expected) in [(list, r#"["ab\n"]"#), (context, r#"{"ab\n": 1}"#)] {
+            let mut writer = Writer(Narrow(String::new()));
+            assert!(writer.literal(&value).is_ok());
+            assert_eq!(writer.0.0, expected);
+        }
+    }
+
+    #[test]
+    fn a_short_text_needs_little_more_than_its_room() {
+        let long = "é".repeat(1_000_000);
+        for (used, max) in [("", 0), ("", 7), ("abc", 10), ("abc", 3)] {
+            let sink = Short {
+                out: used.to_owned(),
+                max,
+            };
+            let room = max - used.len();
+            let needed = sink.needed(&long).len();
+            assert!(needed > room && needed <= room + 4, "{room}: {needed}");
+            assert_eq!(sink.needed("é"), "é");
+        }
     }
 }

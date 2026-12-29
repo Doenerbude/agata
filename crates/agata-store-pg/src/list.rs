@@ -618,8 +618,8 @@ pub enum UserTaskFilter {
 macro_rules! user_tasks {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $source:tt) => {
         concat!(
-            "SELECT t.id, t.process_instance_id, t.element_id, t.definition_id, d.key, d.version,
-                    d.deployment_id, t.assignee, t.priority, t.due_at, t.follow_up_at, t.form_key,
+            "SELECT t.id, t.process_instance_id, t.element_id, t.name, t.definition_id, d.key,
+                    d.version, d.deployment_id, t.assignee, t.priority, t.due_at, t.follow_up_at, t.form_key,
                     t.form_ref, t.form_binding, t.form_version, t.form_version_tag, t.not_set,
                     t.created_at, t.fits,
                     CASE WHEN t.fits OR t.n = 1 THEN t.candidate_users ELSE '{}' END

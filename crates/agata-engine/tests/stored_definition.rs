@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` and `format-2` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-3` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -33,6 +33,7 @@ const COMPLETE: &[u8] = include_bytes!("fixtures/format-1/complete.json");
 const ORDER: &[u8] = include_bytes!("fixtures/format-1/order.json");
 const SMALL: &[u8] = include_bytes!("fixtures/format-1/small.json");
 const BOUNDARIES: &[u8] = include_bytes!("fixtures/format-2/boundaries.json");
+const NAMES: &[u8] = include_bytes!("fixtures/format-3/names.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -45,11 +46,15 @@ fn options(zone: &str) -> ExprOptions {
 
 fn encode(definition: &Definition) -> Vec<u8> {
     let stored = definition.encode().expect("it can be stored");
-    let mut elements = definition.process().elements.iter();
-    let creates_jobs = elements.any(|e| e.asynchrony.before || e.asynchrony.after);
+    let elements = definition.process().elements.iter();
+    let needed = elements.map(|e| match &e.behavior {
+        Behavior::UserTask(task) if task.name.is_some() => 3,
+        _ if e.asynchrony.before || e.asynchrony.after => 2,
+        _ => 1,
+    });
     assert_eq!(
-        stored.format,
-        if creates_jobs { 2 } else { 1 },
+        Some(stored.format),
+        needed.max(),
         "a higher format shuts out older nodes"
     );
     stored.json
@@ -301,6 +306,8 @@ fn complete() -> CompiledProcess {
     });
     let task = b.element("Check", |b, owner| {
         Behavior::UserTask(UserTaskDef {
+            // Its own sample has it, because it needs format 3.
+            name: None,
             assignee: Some(b.expression(owner, Juel, "${reviewer}")),
             candidate_users: vec![
                 b.expression(owner, Literal, "u1"),
@@ -423,6 +430,15 @@ fn boundaries() -> CompiledProcess {
     ))
 }
 
+fn names() -> CompiledProcess {
+    parse(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:userTask id="J" name="Approve ${{order}}"/>
+        <bpmn:userTask id="F" name="= order"/><bpmn:userTask id="N" name="${{task.name}}"/>
+        <bpmn:endEvent id="E"/>{}"#,
+        flows("S>J J>F F>N N>E")
+    ))
+}
+
 fn small() -> CompiledProcess {
     parse(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" camunda:assignee="${{user}}"/><bpmn:endEvent id="E"/>{}"#,
@@ -469,6 +485,7 @@ fn the_samples_do_not_change() {
         ("order", ORDER, order(), "Z"),
         ("small", SMALL, small(), "Z"),
         ("boundaries", BOUNDARIES, boundaries(), "Z"),
+        ("names", NAMES, names(), "Z"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -520,7 +537,7 @@ fn every_fixture_stays_the_same() {
         ("zeebe-service-task.bpmn", 0),
     ];
     assert_eq!(found, expected);
-    for process in [order(), small(), complete(), boundaries()] {
+    for process in [order(), small(), complete(), boundaries(), names()] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
 }
@@ -583,8 +600,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 2);
-    for format in [i16::MIN, -1, 0, 3, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 3);
+    for format in [i16::MIN, -1, 0, 4, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -602,6 +619,128 @@ fn a_format_that_is_too_low_is_an_error() {
     assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
     assert!(read(2, BOUNDARIES).is_ok());
     assert!(read(1, SMALL).is_ok());
+    let error = read(2, NAMES).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(3, NAMES).is_ok());
+}
+
+/// ADR-0073 point 4: such a name is only text, so the definition is stored as before.
+#[test]
+fn a_name_that_is_no_feel_stays_text() {
+    let deep = format!("= {}1{}", "(".repeat(300), ")".repeat(300));
+    let deep_juel = format!("${{{}1{}}}", "(".repeat(300), ")".repeat(300));
+    for name in [
+        "=== Review ===",
+        "=&gt; Approve",
+        "= (",
+        "= foo(1)",
+        &deep,
+        &deep_juel,
+    ] {
+        for strict_expressions in [false, true] {
+            let process = parse(&format!(
+                r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="{name}" camunda:assignee="= user"/>{}"#,
+                flows("S>T")
+            ));
+            let options = ExprOptions {
+                strict_expressions,
+                ..options("Z")
+            };
+            let text = name.replace("&gt;", ">");
+            let (definition, found) = Definition::new(process, &options).expect(name);
+            let warning = found.last().expect("a warning");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(warning.severity, agata_model::Severity::Warning);
+            assert_eq!(warning.element_id.as_deref(), Some("T"));
+            assert!(
+                warning
+                    .message
+                    .starts_with("the name of the task stays as it is written: "),
+                "{warning:?}"
+            );
+
+            // Format 1, see `encode`.
+            check_round_trip(&definition);
+            let loaded = decode(&encode(&definition)).expect("it can be read");
+            for definition in [&definition, &loaded] {
+                let task = &definition.process().elements[1];
+                assert_eq!(task.name.as_deref(), Some(&*text));
+                let Behavior::UserTask(def) = &task.behavior else {
+                    panic!("{task:?}");
+                };
+                assert_eq!(def.name, None, "{name}");
+                assert!(def.assignee.is_some());
+            }
+        }
+    }
+}
+
+/// ADR-0073 point 4: Camunda 7 refuses broken JUEL, too.
+#[test]
+fn a_name_in_juel_is_checked_like_other_fields() {
+    let deploy = |name: &str, strict_expressions| {
+        let process = parse(&format!(
+            r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="{name}"/>{}"#,
+            flows("S>T")
+        ));
+        let options = ExprOptions {
+            strict_expressions,
+            ..options("Z")
+        };
+        Definition::new(process, &options)
+    };
+    let code = |name, strict| match deploy(name, strict) {
+        Err(DefinitionError::Expressions(found)) => found[0].code.as_str(),
+        other => panic!("{name}: {other:?}"),
+    };
+    for name in ["Pay ${a", "Pay ${}", "Pay ${a a}", "${a} #{a}"] {
+        for strict in [false, true] {
+            assert_eq!(code(name, strict), "juel-syntax", "{name}");
+        }
+    }
+    assert_eq!(code("${task.name}", true), "juel-untranslatable");
+    let (definition, found) = deploy("${task.name}", false).expect("only a warning");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].code.as_str(), "juel-untranslatable");
+    encode(&definition);
+}
+
+/// The limit for all expressions together still ends the deployment, because nothing after
+/// it is checked.
+#[test]
+fn a_name_does_not_hide_the_end_of_the_budget() {
+    let process = parse(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" name="= 1 + 1 + 1" camunda:assignee="= user"/>{}"#,
+        flows("S>T")
+    ));
+    let options = ExprOptions {
+        max_total_source: 8,
+        ..options("Z")
+    };
+    let result = Definition::new(process, &options);
+    assert!(
+        matches!(result, Err(DefinitionError::Expressions(_))),
+        "{result:?}"
+    );
+}
+
+/// ADR-0073: what was stored before keeps its name as text until it is deployed again.
+#[test]
+fn a_name_that_was_stored_as_text_stays_text() {
+    let name = "Approve ${order}";
+    let old = changed(SMALL, |json| {
+        json["process"]["elements"][1]["name"] = name.into();
+    });
+    let (definition, diagnostics) =
+        Definition::decode(1, &old, &ExprOptions::default()).expect("it can be read");
+    assert_eq!(diagnostics, []);
+    let task = &definition.process().elements[1];
+    assert_eq!(task.name.as_deref(), Some(name));
+    let Behavior::UserTask(def) = &task.behavior else {
+        panic!("{task:?}");
+    };
+    assert_eq!(def.name, None);
+    assert_same_json(&encode(&definition), &old);
 }
 
 #[test]
@@ -684,6 +823,10 @@ fn a_wrong_index_is_an_error() {
         for index in [json!(1_000), json!(u32::MAX), json!(-1), json!(1.5)] {
             refused(&with(COMPLETE, place, index));
         }
+    }
+    let name = "/process/elements/1/behavior/userTask/name";
+    for index in [json!(1_000), json!(-1), json!(1)] {
+        refused(&with(NAMES, name, index));
     }
     // They exist, but belong to another element or flow.
     for (place, index) in [
@@ -1080,7 +1223,7 @@ proptest! {
         len in 0..4_usize,
         new in prop::collection::vec(prop::sample::select(br#"0123456789"{}[],:-ean\"#.to_vec()), 0..4),
     ) {
-        for sample in [COMPLETE, ORDER, SMALL] {
+        for sample in [COMPLETE, ORDER, SMALL, NAMES] {
             let mut json = sample.to_vec();
             let at = at.index(json.len());
             let end = (at + len).min(json.len());
@@ -1093,7 +1236,7 @@ proptest! {
 
     #[test]
     fn a_changed_number_does_no_harm(at in 0..400_usize, new in 0..40_u32) {
-        for sample in [COMPLETE, ORDER, SMALL] {
+        for sample in [COMPLETE, ORDER, SMALL, NAMES] {
             let json = changed(sample, |json| change_number(json, &mut { at }, new));
             if let Ok(definition) = decode(&json) {
                 let _ = drive(&definition, 20);

@@ -42,7 +42,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// |---|---|
 /// | 1 | the first one |
 /// | 2 | async boundaries, whose jobs an older node would not create |
-pub const STORED_FORMAT: i16 = 2;
+/// | 3 | expressions in the names of user tasks |
+pub const STORED_FORMAT: i16 = 3;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -636,6 +637,7 @@ impl Uses {
 
     fn user_task(&mut self, task: &UserTaskDef) {
         let UserTaskDef {
+            name,
             assignee,
             candidate_users,
             candidate_groups,
@@ -646,7 +648,8 @@ impl Uses {
         } = task;
         self.expressions
             .extend(candidate_users.iter().chain(candidate_groups));
-        for field in [assignee, due_date, follow_up_date, priority] {
+        self.format(if name.is_some() { 3 } else { 1 });
+        for field in [name, assignee, due_date, follow_up_date, priority] {
             self.expressions.extend(field);
         }
         self.form(form.as_ref());
@@ -696,9 +699,13 @@ mod tests {
 
     /// The format of a process with a task that has these attributes.
     fn format(attributes: &str) -> i16 {
+        format_with("task", attributes)
+    }
+
+    fn format_with(kind: &str, attributes: &str) -> i16 {
         let xml = format!(
             r#"<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
-            <process id="P" isExecutable="true"><startEvent id="S"/><task id="A" {attributes}/>
+            <process id="P" isExecutable="true"><startEvent id="S"/><{kind} id="A" {attributes}/>
             <sequenceFlow id="f" sourceRef="S" targetRef="A"/></process></definitions>"#
         );
         let parsed = parse_bpmn(xml.as_bytes(), &ParseOptions::default()).expect("valid");
@@ -721,5 +728,17 @@ mod tests {
         ] {
             assert!(is_known(format(other), 1), "{other}");
         }
+    }
+
+    /// The nodes before #99 know only the formats 1 and 2.
+    #[test]
+    fn only_a_name_with_an_expression_needs_a_newer_node() {
+        for name in ["Approve ${n}", "= n"] {
+            let attributes = format!(r#"name="{name}""#);
+            assert_eq!(format_with("userTask", &attributes), 3, "{name}");
+            // Only names of user tasks are evaluated.
+            assert_eq!(format(&attributes), 1, "{name}");
+        }
+        assert_eq!(format_with("userTask", r#"name="Approve""#), 1);
     }
 }

@@ -261,6 +261,10 @@ pub enum TopicOrigin {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserTaskDef {
+    /// The name of the element, if it has an expression (ADR-0073). Otherwise,
+    /// [`Element::name`] is all there is.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub name: Option<ExprId>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub assignee: Option<ExprId>,
     #[serde(default, skip_serializing_if = "is_default")]

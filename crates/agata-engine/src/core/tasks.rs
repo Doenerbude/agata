@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use agata_feel::Variables;
+use agata_feel::{Variables, Warning, WarningKind};
 use agata_model::expr::ExprId;
 use agata_model::model::{Binding, ElementIdx, ExternalTaskDef, FormDef, UserTaskDef};
 use jiff::Timestamp;
@@ -28,6 +28,10 @@ use crate::variable::{MIN_WRITTEN, Variable};
 const EXTERNAL_TASK_PRIORITY: i32 = 0;
 /// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).
 const USER_TASK_PRIORITY: i32 = 50;
+
+/// The names of all tasks of a command may write this part of
+/// [`max_written`](super::CommandLimits::max_written), in addition to it (ADR-0073).
+const NAMES_PART: usize = 16;
 
 /// A new external task. Its key is the ID of the element instance, and it was
 /// created at [`Outcome::at`](super::Outcome::at).
@@ -54,9 +58,14 @@ impl fmt::Debug for ExternalTaskRow {
 
 /// A new user task, with the same key and time as an [`ExternalTaskRow`].
 ///
-/// `Debug` does not show the people, which are personal data.
+/// `Debug` does not show the people, which are personal data, nor the name, which can
+/// come from variables.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserTaskRow {
+    /// The value of a name with an expression (ADR-0073). `None` if the name of the
+    /// model applies: it has no expression, or it has failed. Also `None` if
+    /// `not_set` has [`Field::Name`]; then the task has no name.
+    pub name: Option<String>,
     pub assignee: Option<String>,
     pub candidate_users: Vec<String>,
     pub candidate_groups: Vec<String>,
@@ -71,6 +80,7 @@ pub struct UserTaskRow {
 impl fmt::Debug for UserTaskRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UserTaskRow")
+            .field("name", &hidden(self.name.as_ref()))
             .field("assignee", &hidden(self.assignee.as_ref()))
             .field("candidate_users", &self.candidate_users.len())
             .field("candidate_groups", &self.candidate_groups.len())
@@ -151,6 +161,8 @@ pub enum Field {
     FormKey,
     FormRef,
     FormVersion,
+    /// Of a user task.
+    Name,
     /// Of a job.
     RetryCycle,
 }
@@ -169,6 +181,7 @@ impl fmt::Display for Field {
             Self::FormKey => "form key",
             Self::FormRef => "form reference",
             Self::FormVersion => "form version",
+            Self::Name => "name",
             Self::RetryCycle => "retry cycle",
         })
     }
@@ -248,6 +261,7 @@ impl Run<'_> {
         self.wait(idx, id, Kind::UserTask)?;
         self.charge_task()?;
         let task = &mut Task::new(id, idx, scopes);
+        let name = self.name(task, def.name);
         let date = CompiledExpressions::timestamp;
         let due_at = self.optional(task, Field::DueDate, def.due_date, date)?;
         let follow_up_at = self.optional(task, Field::FollowUpDate, def.follow_up_date, date)?;
@@ -255,6 +269,7 @@ impl Run<'_> {
         let priority = self.optional(task, Field::Priority, def.priority, priority)?;
         let assignee = self.optional_identifier(task, Field::Assignee, def.assignee)?;
         let row = UserTaskRow {
+            name,
             assignee,
             candidate_users: self.candidates(task, Field::CandidateUsers, &def.candidate_users)?,
             candidate_groups: self.candidates(
@@ -491,6 +506,74 @@ impl Run<'_> {
             self.charge_text(text)?;
         }
         Ok(text)
+    }
+
+    /// The name of a user task (ADR-0073). It never ends the command: if it has no
+    /// result, the name of the model applies, and the history has the reason.
+    fn name(&mut self, task: &mut Task<'_>, expression: Option<ExprId>) -> Option<String> {
+        let expression = expression?;
+        let result = self.definition.expressions().name(
+            expression,
+            &self.state.visible(task.scopes),
+            &mut self.evaluation,
+        );
+        let (result, mut warnings) = match result {
+            Ok(Typed { value, warnings }) => (Ok(value), warnings),
+            Err(error) => (Err(error.to_string()), error.warnings().to_vec()),
+        };
+        let size = |name: &String| name.len().max(MIN_WRITTEN).saturating_mul(2);
+        let result = result.and_then(|name| match name {
+            Some(name) if !self.charge_name(size(&name)) => {
+                Err("the names of the command are too long together".to_owned())
+            }
+            name => Ok(name),
+        });
+        if !warnings.is_empty() && !self.charge_name(warnings_size(&warnings)) {
+            warnings.clear();
+        }
+        let (id, element, field) = (task.id, task.element, Field::Name);
+        // These steps count nowhere. There is at most one of each for a task, and they
+        // are short.
+        let (name, is_set) = match result {
+            Ok(name) => {
+                let is_set = name.is_some();
+                (name, is_set)
+            }
+            Err(problem) => {
+                let problem = Warning {
+                    kind: WarningKind::NoResult,
+                    span: 0..0,
+                    message: format!("the task has the name of the model: {problem}"),
+                };
+                warnings.insert(0, problem);
+                (None, true)
+            }
+        };
+        if !warnings.is_empty() {
+            warnings.shrink_to_fit();
+            self.record_charged(HistoryEvent::FieldWarnings {
+                id,
+                element,
+                field,
+                warnings,
+            });
+        }
+        if !is_set {
+            self.record_charged(HistoryEvent::FieldNotSet { id, element, field });
+            task.not_set.push(field);
+        }
+        name
+    }
+
+    /// Takes room for what a name writes, if there is any. Names have their own, so that
+    /// they take nothing from what the process needs.
+    fn charge_name(&mut self, size: usize) -> bool {
+        let written = self.names_written.saturating_add(size);
+        let fits = written <= self.ctx.limits.max_written / NAMES_PART;
+        if fits {
+            self.names_written = written;
+        }
+        fits
     }
 
     /// The candidates of one field. They are limited together

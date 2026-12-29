@@ -15,7 +15,8 @@ use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, check_identifier};
 use crate::diagnostics::{Code, quote};
 use crate::expr::{
-    Dialect, ExprId, Owner, classify_value, language_dialect, split_list, split_owner_list,
+    Dialect, ExprId, Owner, can_be_expression, classify_value, language_dialect, split_list,
+    split_owner_list,
 };
 use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
 use crate::model::{
@@ -494,10 +495,36 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
         (text, start)
     }
 
+    /// The name of a user task, if it is more than text (ADR-0073).
+    fn name(&mut self) -> Option<ExprId> {
+        let attr = self.node.attribute_node("name")?;
+        if !can_be_expression(attr.value()) {
+            return None;
+        }
+        let max = self.ctx.limits.max_expr_len;
+        if attr.value().len() > max {
+            let message = format!(
+                "the name of the task stays as it is written: it is longer than {max} bytes"
+            );
+            self.warning(Code::ValueTooLong, message, attr.range_value().start);
+            return None;
+        }
+        self.classify(
+            Content::FreeText,
+            "attribute 'name'",
+            attr.value(),
+            attr.range_value().start,
+            // The attribute belongs to BPMN, but `=` means the same there as in one of
+            // Camunda 7: a literal.
+            Some(VendorNs::Camunda),
+        )
+    }
+
     fn user_task(&mut self) -> UserTaskDef {
         let mut users = CandidateList::new("candidate users");
         let mut groups = CandidateList::new("candidate groups");
         let mut def = UserTaskDef {
+            name: self.name(),
             assignee: self.value("assignee"),
             candidate_users: Vec::new(),
             candidate_groups: Vec::new(),

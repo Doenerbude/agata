@@ -512,6 +512,54 @@ fn user_task_assignment_fields() {
     assert_eq!(user(&p), UserTaskDef::default());
 }
 
+/// ADR-0073: only a name with an expression is one, and the text stays.
+#[test]
+fn the_name_of_a_user_task_can_have_expressions() {
+    for (name, dialect, source) in [
+        ("Approve ${orderId}", Dialect::Juel, "Approve ${orderId}"),
+        ("#{title}", Dialect::Juel, "#{title}"),
+        (r"\${title}", Dialect::Juel, r"\${title}"),
+        (" = title", Dialect::Feel, " title"),
+        // FEEL first, also if it has the text of JUEL.
+        ("= '${title}'", Dialect::Feel, " '${title}'"),
+    ] {
+        let (p, w) = ok_task("userTask", &format!(r#"name="{name}""#), "");
+        let found = expr(&p, user(&p).name.expect(name));
+        assert_eq!((found.dialect, found.source.as_str()), (dialect, source));
+        // Camunda 7 shows a name with `=` as it is.
+        let expected: &[Code] = match dialect {
+            Dialect::Feel => &[Code::AmbiguousFeelPrefix],
+            _ => &[],
+        };
+        assert_eq!(codes(&w), expected, "{name}");
+        let element = p.element(p.by_id["T"]);
+        assert_eq!(element.name.as_deref(), Some(name));
+    }
+    let long = "x".repeat(60_000);
+    for name in ["Approve", "", " ", "=", " = ", "5 $ {a}", "a = b", &long] {
+        let (p, w) = ok_task("userTask", &format!(r#"name="{name}""#), "");
+        assert_eq!(user(&p), UserTaskDef::default(), "{name}");
+        assert_eq!(codes(&w), [], "{name}");
+        assert!(p.expressions.is_empty(), "{name}");
+    }
+    let (p, _) = ok_task("task", r#"name="Approve ${orderId}""#, "");
+    assert!(p.expressions.is_empty());
+}
+
+/// ADR-0073: it is no reason to refuse the model.
+#[test]
+fn a_name_that_is_too_long_for_an_expression_is_text() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+        <bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"/>
+        <bpmn:userTask id="T" name="Approve ${orderId}"/>
+        <bpmn:sequenceFlow id="f" sourceRef="S" targetRef="T"/></bpmn:process></bpmn:definitions>"#;
+    let mut options = agata_model::ParseOptions::default();
+    options.limits.max_expr_len = 17;
+    let parsed = agata_model::parse_bpmn(xml.as_bytes(), &options).expect("a warning");
+    assert_eq!(codes(&parsed.warnings), [Code::ValueTooLong]);
+    assert_eq!(user(&parsed.processes[0]), UserTaskDef::default());
+}
+
 fn performer(tag: &str, text: &str) -> String {
     format!(
         r#"<bpmn:{tag} id="R{tag}"><bpmn:resourceAssignmentExpression><bpmn:formalExpression>{text}</bpmn:formalExpression></bpmn:resourceAssignmentExpression></bpmn:{tag}>"#

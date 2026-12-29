@@ -21,7 +21,7 @@ use agata_feel::{
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{MapKey, MappingValue};
+use agata_model::model::{Behavior, MapKey, MappingValue};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -88,12 +88,20 @@ impl Default for ExprOptions {
     }
 }
 
+/// The longest evaluated name of a task in bytes. A longer one is cut (ADR-0073).
+pub const MAX_NAME_LEN: usize = 1024;
+
+/// The names of all tasks of a command have their own steps: this part of
+/// [`ExprOptions::max_command_steps`], in addition to it (ADR-0073).
+const NAME_STEPS_PART: u64 = 10;
+
 /// The compiled form of one expression, to inspect or show it. To evaluate it,
 /// use the functions of [`CompiledExpressions`]: an [`Expr`] that is evaluated
 /// directly has its own step limit, but takes nothing from an [`Evaluation`].
 #[derive(Debug, Clone)]
 pub enum CompiledExpression {
-    /// A constant string.
+    /// A constant string. Also the name of a user task that looks like an expression but
+    /// is none, so that it is only text (ADR-0073).
     Literal(String),
     Feel(Expr),
     /// JUEL as FEEL (ADR-0039).
@@ -112,6 +120,9 @@ pub enum CompiledExpression {
     /// An expression with a mistake; [`compile_expressions`] reported it.
     Failed,
 }
+
+/// How a warning begins if a name is no expression (ADR-0073).
+const NAME_STAYS: &str = "the name of the task stays as it is written";
 
 /// One entry per [`CompiledProcess::expressions`], indexed by [`ExprId`].
 #[derive(Debug, Clone)]
@@ -141,14 +152,18 @@ pub(crate) fn heap_block(bytes: usize) -> usize {
 pub struct Evaluation<'a> {
     pub clock: &'a dyn Clock,
     pub budget: StepBudget,
+    /// Only for [`CompiledExpressions::name`]. A name must not stop a process, so it
+    /// takes nothing from the steps that the process needs (ADR-0073).
+    pub names: StepBudget,
 }
 
 impl<'a> Evaluation<'a> {
-    /// With a budget of [`ExprOptions::max_command_steps`].
+    /// With a budget of [`ExprOptions::max_command_steps`], and a tenth of it for names.
     pub fn new(clock: &'a dyn Clock, options: &ExprOptions) -> Self {
         Self {
             clock,
             budget: StepBudget::new(options.max_command_steps),
+            names: StepBudget::new(options.max_command_steps / NAME_STEPS_PART),
         }
     }
 }
@@ -291,6 +306,18 @@ impl CompiledExpressions {
         self.entries.iter()
     }
 
+    /// Whether [`compile_expressions`] has found that this name is only text.
+    pub(crate) fn is_text(&self, id: ExprId) -> bool {
+        matches!(self.get(id), Some(CompiledExpression::Literal(_)))
+    }
+
+    /// Forgets the text of an expression that nothing uses.
+    pub(crate) fn clear(&mut self, id: ExprId) {
+        if let Some(entry) = self.entries.get_mut(id.0 as usize) {
+            *entry = CompiledExpression::Literal(String::new());
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -401,6 +428,49 @@ impl CompiledExpressions {
         unless_null(evaluated, self.missing_key(id), |evaluated| {
             self.to_identifier(evaluated, &mut evaluation.budget)
         })
+    }
+
+    /// Evaluates the name of a task (ADR-0073), with the steps for names. It is for
+    /// people and can have any characters. A value that is no text is written as by the
+    /// function `string`, a text above [`MAX_NAME_LEN`] is cut and ends with `…`, and
+    /// `null` or a blank text is `None`.
+    ///
+    /// # Errors
+    ///
+    /// If there is no result, or `null` with a warning as for
+    /// [`optional_identifier`](Self::optional_identifier).
+    pub fn name(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<Option<String>>, ExprError> {
+        const MARK: char = '…';
+        let instant = evaluation.clock.now();
+        let evaluated = self.evaluate_at(id, variables, instant, &mut evaluation.names)?;
+        let mut name = unless_null(evaluated, self.missing_key(id), |evaluated| {
+            let Evaluated {
+                value, warnings, ..
+            } = evaluated;
+            let Some((mut text, is_cut)) = value.short_text(MAX_NAME_LEN) else {
+                return Err(wrong_type("string", &value, warnings));
+            };
+            if is_cut {
+                text.truncate(text.floor_char_boundary(MAX_NAME_LEN - MARK.len_utf8()));
+                text.push(MARK);
+            }
+            // PostgreSQL has no such character in a text.
+            if text.contains('\0') {
+                text = text.replace('\0', " ");
+            }
+            text.shrink_to_fit();
+            Ok(Typed {
+                value: text,
+                warnings,
+            })
+        })?;
+        name.value = name.value.filter(|text| !text.trim().is_empty());
+        Ok(name)
     }
 
     fn to_identifier(
@@ -1030,6 +1100,7 @@ pub(crate) fn load_expressions(
         source: Some(usize::MAX),
         name_work: u64::MAX,
     };
+    compiler.is_deployment = false;
     let expressions = compiler.table(process, |compiler, index, expression| {
         match translations.get(index) {
             Some(Some(feel)) => compiler.stored(process, expression, feel),
@@ -1044,6 +1115,9 @@ struct Compiler<'a> {
     names: Names,
     report: Report,
     budget: CompileBudget,
+    /// Whether this is a deployment, where a name that does not compile becomes text. A
+    /// name that was deployed stays an expression, which another node may know.
+    is_deployment: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -1054,6 +1128,7 @@ impl<'a> Compiler<'a> {
             names: Names::default(),
             report: Report::new(options.max_diagnostics),
             budget: CompileBudget::new(options),
+            is_deployment: true,
         }
     }
 
@@ -1130,9 +1205,43 @@ impl<'a> Compiler<'a> {
                     self.budget.source = None;
                     error.message.push_str(": the rest are not checked");
                 }
+                // The end of the shared budget must be an error: nothing after it is checked.
+                if self.budget.source.is_some() && self.is_new_name(process, expression) {
+                    let code = compile_error_code(&error);
+                    let at = error.span.start;
+                    return self.text(process, expression, code, &error.message, at);
+                }
                 self.failed(process, expression, &error, error.span.start)
             }
         }
+    }
+
+    /// Whether the expression is the name of a user task that is deployed now.
+    fn is_new_name(&self, process: &CompiledProcess, expression: &Expression) -> bool {
+        let Owner::Element(idx) = expression.owner else {
+            return false;
+        };
+        let name = process.get_element(idx).and_then(|e| match &e.behavior {
+            Behavior::UserTask(task) => process.get_expression(task.name?),
+            _ => None,
+        });
+        self.is_deployment && name.is_some_and(|name| std::ptr::eq(name, expression))
+    }
+
+    /// A name that looks like an expression but is none, such as `=== Review ===`. It is no
+    /// reason to refuse a model (ADR-0073).
+    fn text(
+        &mut self,
+        process: &CompiledProcess,
+        expression: &Expression,
+        code: Code,
+        problem: &str,
+        at: usize,
+    ) -> CompiledExpression {
+        let message = format!("{NAME_STAYS}: {problem}");
+        let kind = (Severity::Warning, code);
+        self.report.add(process, expression, kind, &message, at);
+        CompiledExpression::Literal(expression.source.clone())
     }
 
     /// Reports a mistake at byte `at` of the source.
@@ -1196,6 +1305,10 @@ impl<'a> Compiler<'a> {
                     .budget
                     .source
                     .map(|left| left.saturating_sub(error.written));
+                if error.reason == juel::Reason::Limit && self.is_new_name(process, expression) {
+                    let at = error.span.start;
+                    return self.text(process, expression, Code::FeelLimit, &error.message, at);
+                }
                 let (severity, code, entry) = self.untranslated(error.reason);
                 let message = match error.reason {
                     juel::Reason::Internal => format!("a mistake in Agata: {}", error.message),

@@ -95,8 +95,8 @@ impl Services {
                 rows::user_tasks(connection, &filter, short(range), MAX_CANDIDATES).await
             })
         });
-        let (page, guard) = page.await?;
-        let mut names = self.listed_names(&page.items).await;
+        let (mut page, guard) = page.await?;
+        let mut names = self.listed_names(&mut page.items).await;
         let items = page.items.into_iter().map(|(id, row)| UserTaskView {
             id,
             name: names.remove(&id),
@@ -114,20 +114,25 @@ impl Services {
         Ok((page, guard))
     }
 
-    /// The names of the elements of these tasks, by the ID of the task. Definitions are loaded
-    /// one after another, so that others who need one get their turn.
-    async fn listed_names(&self, tasks: &[(Uuid, UserTask)]) -> HashMap<Uuid, String> {
+    /// The names of these tasks, by the ID of the task. The definitions of those without a name
+    /// of their own are loaded one after another, so that others who need one get their turn.
+    async fn listed_names(&self, tasks: &mut [(Uuid, UserTask)]) -> HashMap<Uuid, String> {
         let deadline = Instant::now() + NAMES_LIMIT;
         let mut of_definition: HashMap<_, Vec<_>> = HashMap::new();
         let mut definitions = Vec::new();
+        let (mut names, mut loads) = (HashMap::new(), 0);
         for (id, task) in tasks {
+            if let Some(mut name) = super::own_name(task) {
+                cut(&mut name, MAX_LISTED_NAME);
+                names.extend(name.map(|name| (*id, name)));
+                continue;
+            }
             let of_definition = of_definition.entry(task.definition).or_default();
             if of_definition.is_empty() {
                 definitions.push(task.definition);
             }
             of_definition.push((*id, &task.element));
         }
-        let (mut names, mut loads) = (HashMap::new(), 0);
         for id in definitions {
             let mut definition = self.definitions.cached(id);
             // A load goes on when nobody waits for it any more, so none begins too late.
