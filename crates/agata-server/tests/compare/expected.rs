@@ -21,7 +21,8 @@ const DATES: &str = "Dates of user tasks";
 const NAMES: &str = "Names of user tasks are plain text";
 const DOCUMENTATION: &str = "The documentation of a user task is not shown";
 const JAVA: &str = "Java delegates become external tasks";
-const IGNORED: &str = "Listeners, form fields and error definitions are ignored";
+const IGNORED: &str = "Listeners and form fields are ignored";
+const ERRORS: &str = "Error definitions of external tasks are refused";
 const PRIORITY: &str = "An external task can have no priority";
 const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
@@ -246,13 +247,7 @@ pub const EXPECTED: &[Expected] = &[
         NOTHING,
         IGNORED,
     ),
-    entry(
-        "java-error-definition",
-        "element E",
-        NOTHING,
-        "completed",
-        IGNORED,
-    ),
+    entry("java-error-definition", "deploy", "ok", "refused", ERRORS),
     entry(
         "async-parallel",
         "element Join",
@@ -569,6 +564,12 @@ pub const MEANT: &[Meant] = &[
         "refused",
         By::Agata("invalid-model"),
     ),
+    meant(
+        "java-error-definition",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
 ];
 
 /// What the engine that goes on does if only the other one refuses the start.
@@ -759,6 +760,12 @@ pub const PINS: &[Pin] = &[
         Engine::Camunda,
         "0 job A",
         "no attempts left",
+    ),
+    pin(
+        "java-error-definition",
+        Engine::Camunda,
+        "element X",
+        "completed",
     ),
 ];
 

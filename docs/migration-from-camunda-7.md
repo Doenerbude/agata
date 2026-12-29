@@ -159,17 +159,24 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 
 *What to do:* write a worker for the topic that sends the result as a variable with the name of the `resultVariable`. For a simple expression, an output parameter such as `<camunda:outputParameter name="b">${a + 1}</camunda:outputParameter>` on another task is enough. ([ADR-0025](adr/0025-java-delegate-topic-derivation.md))
 
-### Listeners, form fields and error definitions are ignored
+### Listeners and form fields are ignored
 
 **Agata** deploys models with the following, but ignores it. Deployment warns with `ignored-extension`.
 
 - **Listeners** of executions and tasks. In **Camunda 7**, an execution listener with `${execution.setVariable('seen', true)}` sets the variable; in Agata, nobody does. Task listeners are *not compared*.
 - **Form fields** (`camunda:formData`). People can complete the task in both engines. The fields themselves, with default values and checks, are *not compared*.
-- **Error definitions of external tasks** (`camunda:errorEventDefinition`). In **Camunda 7**, a BPMN error occurs if the expression is true when the worker completes the task, or reports a failure (*not compared*). If nothing catches it, this path ends there. In Agata, **the process goes on as if there was no error**.
 
-*Why:* Agata runs neither Java nor scripts. BPMN errors and forms are not supported yet.
+*Why:* Agata runs neither Java nor scripts. Forms are not supported yet.
 
-*What to do:* look for the warning before you move a model. Replace a listener that sets variables with an output parameter, or with an input parameter if only this element needs the value. Let the worker send a variable instead of an error, and decide with an exclusive gateway. ([ADR-0024](adr/0024-unsupported-elements-and-extensions.md))
+*What to do:* look for the warning before you move a model. Replace a listener that sets variables with an output parameter, or with an input parameter if only this element needs the value. ([ADR-0024](adr/0024-unsupported-elements-and-extensions.md))
+
+### Error definitions of external tasks are refused
+
+**Camunda 7** raises a BPMN error if the expression of a `camunda:errorEventDefinition` is true when the worker completes the task, or reports a failure. If nothing catches the error, this path ends there (*not compared*). **Agata** does not deploy such a model: deployment and `agata check` report `unsupported-element`. Definitions that an earlier version of Agata has deployed, with a warning, stay and run as before: without the error.
+
+*Why:* BPMN errors are not supported yet (planned: M5). If Agata ignored the definition, a failure would take another way than the model says.
+
+*What to do:* remove the definition. Let the worker **complete** the task with a variable that says what happened, on every completion, and decide with an exclusive gateway after the task. Do not report a failure for it: that makes the task wait for a retry. ([ADR-0024](adr/0024-unsupported-elements-and-extensions.md))
 
 ### An external task can have no priority
 
