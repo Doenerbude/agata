@@ -6,7 +6,7 @@ use roxmltree::{Document, Node};
 
 use super::Sink;
 use super::content::{Open, is_bpmn};
-use super::extensions::is_known_extension;
+use super::extensions::{is_fox_retry_cycle, is_known_extension};
 use super::process::is_skipped_process;
 use crate::diagnostics::{Code, Severity, quote};
 use crate::ext::VendorNs;
@@ -62,11 +62,12 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
         let uri = node.tag_name().namespace();
         let older = match uri {
             Some(ns::ACTIVITI) => Some("activiti"),
-            Some(ns::FOX) if node.tag_name().name() == "failedJobRetryTimeCycle" => Some("fox"),
+            _ if is_fox_retry_cycle(node) => Some("fox"),
             _ => None,
         };
         let candidate = if older.is_some() {
-            parent.tag_name().namespace() != uri
+            // Only a retry cycle of `fox:` can have been read.
+            parent.tag_name().namespace() != uri && !sink.is_read(node)
         } else {
             uri.and_then(VendorNs::from_uri).is_some()
                 && parent.tag_name().namespace() == Some(ns::BPMN)
@@ -80,14 +81,14 @@ pub(super) fn report(doc: &Document<'_>, sink: &mut Sink) {
             continue;
         }
         let name = quote(node.tag_name().name());
-        let (code, message) = if let Some(prefix) = older {
+        let (code, message) = if let Some(prefix) = older.filter(|prefix| *prefix != "fox") {
             (
                 Code::IgnoredExtension,
                 format!(
                     "<{name}> of the namespace {prefix}: is not read and is ignored; use camunda:"
                 ),
             )
-        } else if is_known_extension(node.tag_name().name()) {
+        } else if older.is_some() || is_known_extension(node.tag_name().name()) {
             (
                 Code::IgnoredExtension,
                 format!("<{name}> has no effect here and is ignored"),

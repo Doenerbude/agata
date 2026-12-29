@@ -23,6 +23,15 @@ impl VendorNs {
             _ => None,
         }
     }
+
+    /// The usual prefix of the namespace.
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Camunda => "camunda",
+            Self::Operaton => "operaton",
+            Self::Agata => "agata",
+        }
+    }
 }
 
 /// The first vendor attribute `local` on `node`, in any vendor namespace.

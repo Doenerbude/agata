@@ -62,18 +62,31 @@ pub(super) fn compile(
         properties: Vec::new(),
     };
     let (inputs, outputs) = io_allowed(behavior);
-    let mut retry_seen = false;
+    let (mut retry_seen, mut fox_seen) = (false, false);
     let containers: Vec<_> = node
         .children()
         .filter(|n| n.is_element() && n.tag_name().namespace() == Some(crate::ns::BPMN))
         .filter(|n| n.tag_name().name() == "extensionElements")
         .collect();
     containers.iter().for_each(|c| tc.sink.set_read(*c));
+    // As in Camunda 7, the one of `fox:` wins, also if it is empty.
+    let has_fox = containers
+        .iter()
+        .any(|c| c.children().any(is_fox_retry_cycle));
     for child in containers
         .iter()
         .flat_map(|c| c.children().filter(|n| n.is_element()))
     {
         let id = tc.node.attribute("id");
+        if is_fox_retry_cycle(child) {
+            tc.sink.set_read(child);
+            if !std::mem::replace(&mut fox_seen, true) {
+                out.retry_time_cycle = tc.retry_time_cycle(child, Some(VendorNs::Camunda));
+            } else {
+                tc.set_more_than_once(child);
+            }
+            continue;
+        }
         if vendor_of(child).is_none() {
             if !is_foreign(child, &[]) {
                 reject_child(tc.sink, id, child);
@@ -84,26 +97,22 @@ pub(super) fn compile(
             "inputOutput" => tc.input_output(child, inputs, outputs, &mut out.io),
             "properties" => tc.properties(child, &mut out.properties),
             "failedJobRetryTimeCycle" => {
-                // Camunda 7 refuses the model too (`Element.elementNS`).
-                if retry_seen {
-                    tc.error_at(
-                        Code::ConflictingExtension,
-                        "<failedJobRetryTimeCycle> is set more than once".into(),
+                if std::mem::replace(&mut retry_seen, true) {
+                    tc.set_more_than_once(child);
+                } else if has_fox {
+                    tc.sink.warning(
+                        Code::IgnoredExtension,
+                        format!(
+                            "<failedJobRetryTimeCycle> of {}: is ignored, \
+                             the one of fox: applies",
+                            vendor_of(child).map_or("", VendorNs::prefix)
+                        ),
+                        id,
                         child.range().start,
                     );
-                    continue;
+                } else {
+                    out.retry_time_cycle = tc.retry_time_cycle(child, vendor_of(child));
                 }
-                retry_seen = true;
-                let (text, base) = expression_text(tc.sink, id, child);
-                let base = base.unwrap_or_else(|| child.range().start);
-                let vendor = vendor_of(child);
-                out.retry_time_cycle = tc.classify(
-                    Content::FreeText,
-                    "failedJobRetryTimeCycle",
-                    &text,
-                    base,
-                    vendor,
-                );
             }
             // It turns a failure of the task into a BPMN error, so ignoring it
             // would send the process another way (#145).
@@ -201,6 +210,12 @@ fn vendor_of(node: Node<'_, '_>) -> Option<VendorNs> {
     node.tag_name().namespace().and_then(VendorNs::from_uri)
 }
 
+/// The one element of the older namespace `fox:` that Camunda 7 reads.
+pub(super) fn is_fox_retry_cycle(node: Node<'_, '_>) -> bool {
+    node.tag_name().namespace() == Some(crate::ns::FOX)
+        && node.tag_name().name() == "failedJobRetryTimeCycle"
+}
+
 /// An open `list` or `map` while its items are read.
 struct Frame<'a, 'i> {
     children: Children<'a, 'i>,
@@ -267,6 +282,28 @@ enum Step<'a, 'i> {
 }
 
 impl<'a, 'i> Tc<'a, 'i, '_, '_> {
+    fn retry_time_cycle(&mut self, node: Node<'_, '_>, vendor: Option<VendorNs>) -> Option<ExprId> {
+        let id = self.node.attribute("id");
+        let (text, base) = expression_text(self.sink, id, node);
+        let base = base.unwrap_or_else(|| node.range().start);
+        self.classify(
+            Content::FreeText,
+            "failedJobRetryTimeCycle",
+            &text,
+            base,
+            vendor,
+        )
+    }
+
+    // Camunda 7 refuses the model too (`Element.elementNS`).
+    fn set_more_than_once(&mut self, node: Node<'_, '_>) {
+        self.error_at(
+            Code::ConflictingExtension,
+            "<failedJobRetryTimeCycle> is set more than once".into(),
+            node.range().start,
+        );
+    }
+
     /// `asyncBefore`, `asyncAfter`, `exclusive` and the legacy `async`.
     fn asynchrony(&mut self) -> Async {
         let flag = |tc: &mut Self, name: &str| -> Option<bool> {
