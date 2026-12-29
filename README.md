@@ -42,9 +42,9 @@ The goal for size and speed is a start in under a second and less than 100 MB of
 | **License** | AGPL-3.0 | Apache 2.0 | Camunda License; production needs a [paid edition](https://docs.camunda.io/docs/reference/licenses/) | Apache 2.0 |
 | **Runs on** | one binary | Java | [Java](https://docs.camunda.io/docs/reference/supported-environments/) | Java |
 | **Stores data in** | PostgreSQL | H2, PostgreSQL, MySQL, MariaDB, Oracle, SQL Server, DB2 | its own store, with Elasticsearch, OpenSearch or a relational database next to it | relational databases |
-| **Camunda 7 models** | run if they use [what works today](#status); the rest is refused with a reason | run unchanged | have to be [converted](https://docs.camunda.io/docs/guides/migrating-from-camunda-7/migration-tooling/) | no path that we know of |
+| **Camunda 7 models** | run if they use [what works today](#status); the rest gives an error or a warning | run unchanged | have to be [converted](https://docs.camunda.io/docs/guides/migrating-from-camunda-7/migration-tooling/) | no path that we know of |
 | **Java code inside the engine** | no | yes | no | yes |
-| **DMN decisions** | planned | yes | yes | yes |
+| **DMN decisions** | not yet | yes | yes | yes |
 
 From the public documentation of these projects, December 2026. Please open an issue if something is wrong.
 
