@@ -33,6 +33,8 @@ const COMPLETE: &[u8] = include_bytes!("fixtures/format-1/complete.json");
 const ORDER: &[u8] = include_bytes!("fixtures/format-1/order.json");
 const SMALL: &[u8] = include_bytes!("fixtures/format-1/small.json");
 const BOUNDARIES: &[u8] = include_bytes!("fixtures/format-2/boundaries.json");
+/// Stored while `errorEventDefinition` on an external task was only ignored.
+const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
 fn options(zone: &str) -> ExprOptions {
     ExprOptions {
@@ -521,6 +523,16 @@ fn every_fixture_stays_the_same() {
     for process in [order(), small(), complete(), boundaries()] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
+}
+
+/// DEP-6, #145: such a model is refused at the deployment now. What is stored
+/// is not parsed again, so it loads and its instances go on.
+#[test]
+fn a_definition_with_an_ignored_error_definition_still_runs() {
+    let loaded = decode(ERROR_DEFINITION).expect("it can be read");
+    assert!(encode(&loaded) == ERROR_DEFINITION);
+    // Only the external task waits, and the instance ends after it.
+    assert_eq!(drive(&loaded, 2).expect("it runs"), 1);
 }
 
 /// 32 levels, the most that the parser takes, in the form with the most nesting
