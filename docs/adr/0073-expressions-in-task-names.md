@@ -34,6 +34,7 @@ Not part of this:
 - **Deviation:** in Camunda 7, a name that fails stops the process, and so does a result that is no text, such as `${amount}` with a number.
 - **Deviation:** Camunda 7 keeps a blank name. In a list, nobody can tell such tasks apart.
 - A model whose name starts with `=` but is no FEEL can no longer be deployed. The name `="= 5"` shows `= 5`.
+- **Not covered by point 2:** names need memory while a command is written, and count towards the memory that one command may take. A command that is only just below this limit without its names can be above it with them, and then fails. With the default limits, names add at most 4 MiB of text to a command.
 - Names can have personal data from now on. `Debug` output hides them.
 
 ## Alternatives considered
