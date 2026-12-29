@@ -92,6 +92,7 @@ A waiting parallel join has one `element_instance` for each round that is not co
 - Binary data goes into `blob` (or S3 later). The variable only holds a reference [VAR-3].
 - Sensitive variables are encrypted with AES-GCM using a key from the configuration, and masked in history [VAR-5].
 - Expressions are FEEL. All visible variables form the FEEL context. FEEL results are stored as `number` if that loses nothing, otherwise as `decimal`; times and durations are stored as ISO 8601 strings (ADR-0034).
+- The name of a user task is evaluated when the task is created and stored in `user_task.name`, which is `NULL` for a name without an expression. A failure never stops the process: the name of the model applies (ADR-0073).
 - A condition must evaluate to `true` or `false`; anything else is an error, and the default flow is not taken (ADR-0036).
 
 ### 3.5 Model compilation

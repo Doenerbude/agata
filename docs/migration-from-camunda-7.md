@@ -137,19 +137,25 @@ For a variable of the type `Json`, **Camunda 7** needs the methods of its JSON l
 
 *What to do:* **before you deploy your models,** set `time_zone = "Europe/Berlin"` in `agata.toml`, or `AGATA_TIME_ZONE`, to the zone of your Camunda 7 server, on every node. A process definition keeps the zone of its deployment. If you change the setting later, deploy the models again; instances that already run, and the dates of their tasks, stay as they are. Dates with an offset or `Z` do not need the setting. Write a day instead of a week or month. ([ADR-0047](adr/0047-typed-targets.md))
 
-### Names of user tasks are plain text
+### A name of a user task never stops the process
 
-**Camunda 7** evaluates expressions in the name of a user task. **Agata** shows `Approve ${orderId}` as it is written in the model.
+Both engines fill in the expressions in the name of a user task, such as `Approve ${orderId}`, once, when the task is created. They differ if that does not work:
 
-*Why:* this is not final. Evaluating names needs rules for errors and limits first, so that a name cannot stop a process.
+- **A name that fails,** for example because a variable does not exist, stops the process in **Camunda 7**. In **Agata**, the task has the name as it is written in the model, and the history has a warning with the reason. The same happens if Agata cannot translate the expression.
+- **A result that is no text,** such as `${amount}` with a number, stops the process in **Camunda 7** as well. **Agata** writes it as text.
+- **A blank name** is kept in **Camunda 7**. In **Agata**, the task then has no name, as in both engines if the result is `null`; `notSet` has `name`, and the web UI shows the ID of the element.
+- **A name of more than 1 KiB** is cut in **Agata** and ends with `…`.
+- **A name that starts with `=`** is FEEL in **Agata**, and shown as it is in **Camunda 7** (*not compared*). Deployment warns with `ambiguous-feel-prefix`.
 
-*What to do:* use a fixed name, and show the variable next to it. ([ADR-0062](adr/0062-process-task-priority-and-names.md))
+*Why:* a name is there for people. A mistake in it is no reason to stop the work.
+
+*What to do:* nothing. If a task shows `${…}`, look for the mistake in its name. Processes that an earlier version of Agata has deployed show the text of the model until you deploy them again. ([ADR-0073](adr/0073-expressions-in-task-names.md))
 
 ### The documentation of a user task is not shown
 
 **Camunda 7** gives the `documentation` of a user task to the people who work on it, as its description, and evaluates expressions in it. **Agata** does not show it.
 
-*Why:* this is not final. It will be decided together with the names.
+*Why:* this is not final. Agata does not keep the documentation yet.
 
 *What to do:* put what people need to know into a variable or into the form. ([ADR-0062](adr/0062-process-task-priority-and-names.md))
 

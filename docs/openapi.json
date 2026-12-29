@@ -2927,7 +2927,7 @@
               "string",
               "null"
             ],
-            "description": "As in the model. `null` also if this server cannot use the definition, for example\nbecause a newer version has stored it."
+            "description": "As in the model, with the values that its expressions had when the task was created.\n`null` also if this server cannot use the definition, for example because a newer\nversion has stored it."
           },
           "notSet": {
             "type": "array",

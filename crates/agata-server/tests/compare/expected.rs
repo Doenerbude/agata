@@ -18,7 +18,7 @@ const DECIMALS: &str = "Calculations use decimal numbers";
 const NUMBERS: &str = "Whole numbers in text have no decimal point";
 const DATES_IN_TEXT: &str = "Dates in text have another form";
 const DATES: &str = "Dates of user tasks";
-const NAMES: &str = "Names of user tasks are plain text";
+const NAMES: &str = "A name of a user task never stops the process";
 const DOCUMENTATION: &str = "The documentation of a user task is not shown";
 const JAVA: &str = "Java delegates become external tasks";
 const IGNORED: &str = "Listeners and form fields are ignored";
@@ -118,13 +118,9 @@ pub const EXPECTED: &[Expected] = &[
         "text Order 5",
         NUMBERS,
     ),
-    entry(
-        "user-name",
-        "task U: name",
-        "Approve 7",
-        "Approve ${a}",
-        NAMES,
-    ),
+    entry("user-name-blank", "task U: name", "", NOTHING, NAMES),
+    entry("user-name-number", "start", "refused", "ok", NAMES),
+    entry("user-name-unknown", "start", "refused", "ok", NAMES),
     entry("external-priority-null", "start", "refused", "ok", PRIORITY),
     entry(
         "cancel-outputs-unknown",
@@ -326,6 +322,8 @@ pub const MEANT: &[Meant] = &[
         By::Both("task-not-locked"),
     ),
     meant("external-priority-null", "start", "refused", By::Camunda),
+    meant("user-name-number", "start", "refused", By::Camunda),
+    meant("user-name-unknown", "start", "refused", By::Camunda),
     meant(
         "external-priority-of-process-null",
         "start",
@@ -567,6 +565,13 @@ pub const MEANT: &[Meant] = &[
 
 /// What the engine that goes on does if only the other one refuses the start.
 pub const PINS: &[Pin] = &[
+    pin("user-name-number", Engine::Agata, "task U: name", "7"),
+    pin(
+        "user-name-unknown",
+        Engine::Agata,
+        "task U: name",
+        "Pay ${missing}",
+    ),
     pin("json-method", Engine::Camunda, "element Yes", "completed"),
     pin(
         "juel-date-time",

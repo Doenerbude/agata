@@ -172,7 +172,7 @@ curl -s "$api/process-instances?definitionKey=order&state=active&limit=20&after=
 
 - **Order:** as they were created (process definitions differ, see below), the newest first, or the oldest first with `order=asc`. With several servers, this is as exact as their clocks: of two entries that different servers have created at nearly the same time, the later one can come first. But the order is always the same.
 - **Pages:** `limit` is 50 by default and at most 100. As long as there can be more, the answer has a `next`: send it as `after`, with the same filters and the same `order`. **Only a missing `next` means the end:** a page can have fewer entries than `limit`, for example if its tasks have very many candidates.
-- **Names of user tasks:** a `name` of more than 1 KiB is cut in the list and ends with `…`. It is `null` if the server could not read the model in time, and usually there when you read the page again. The task itself has the whole name.
+- **Names of user tasks:** a `name` of more than 1 KiB is cut in the list and ends with `…`. It is `null` if the server could not read the model in time, and usually there when you read the page again. The task itself has the whole name. Evaluated names are never longer than that.
 - **While you read,** entries come and go. None comes twice, and none is left out that was there and fitted the filter all the time. With the newest first, you usually do not see what is created after your first page.
 - **`400 invalid-cursor`:** `after` is not from this list with these filters and this order, or it is from another version of Agata, or the process definition that it names is gone (with `key` or `latest`). Begin again with the first page. A cursor does not expire.
 - **`400 filters-not-supported`:** these filters do not go together. Agata offers only what it can answer quickly, also with millions of process instances. The error names what works. `definitionKey` looks at each version of the process, so it takes longer the more versions there are; `definitionId` looks at one.
@@ -214,7 +214,8 @@ A variable is `{"type": …, "value": …}`. The type can be left out in request
 ## Answers
 
 - `id` is always the object that the path names or that the request has created. Every other object has a name: completing a task returns the `processInstanceId`.
-- The `name` of a user task is `null` if the model has none, or if this server cannot use the definition, for example because a newer version has stored it. For the same reason, a join can lack its `missingFlows`.
+- The `name` of a user task has the values that its expressions had when the task was created. If one of them failed, it is the text of the model, such as `Approve ${orderId}`.
+- It is `null` if the model has none, if its expression gave no value (then `notSet` has `name`), or if this server cannot use the definition, for example because a newer version has stored it. For the same reason, a join can lack its `missingFlows`.
 - `notSet` of a user task lists fields of the answer, such as `dueAt`, whose expression in the model gave no value.
 
 ## Errors

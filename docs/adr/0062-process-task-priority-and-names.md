@@ -11,7 +11,7 @@ In Camunda 7, `camunda:taskPriority` on a process is the priority of its externa
 ## Decision
 
 1. **`camunda:taskPriority` of a process** is a value field (ADR-0023) and no longer gives `ignored-extension`. An external task uses it if it has no priority of its own or if that one is `null` (ADR-0061). It is evaluated for each such task, in the scope of the task, so it sees its inputs. If it is `null` too, the priority is 0. An error names the element and "the priority of the process". User tasks do not use it.
-2. **Names and documentation are not evaluated** for now. Evaluating them needs decisions of its own:
+2. *(Note, 2026-12-29: replaced for names by [ADR-0073](0073-expressions-in-task-names.md), decided by the project owner on 2026-12-25, #99. It still holds for the documentation.)* **Names and documentation are not evaluated** for now. Evaluating them needs decisions of its own:
    - They are no value fields, so a leading `=` has no meaning in them yet.
    - They are free text, for which there is no typed target and no limit.
    - An expression without a translation from JUEL does no harm in a name today. It would then stop the process.
