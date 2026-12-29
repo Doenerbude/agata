@@ -16,7 +16,7 @@ cd agata
 docker compose -f deploy/docker-compose.yml --profile full up --build
 ```
 
-The first build takes a while. Then open <http://localhost:8080>. Under **Operate**, choose [order.bpmn](examples/order.bpmn), deploy it and start it with a variable `amount` of 1500. Its task is then under **Tasks**.
+The first build takes a while. Then open <http://localhost:8080>. Under **Operate**, choose [order.bpmn](examples/order.bpmn), deploy it and start it with a variable `amount` of the type **Number** and the value 1500. Its task is then under **Tasks**.
 
 ## Guides
 
