@@ -1,4 +1,6 @@
 import { useCallback, useRef, useState, useSyncExternalStore } from 'react'
+import { flushSync } from 'react-dom'
+import { keptPick, shownRow, type Pick } from '../lib/selection.ts'
 
 // The same widths as the classes `xl` and `md`.
 const wide = '(min-width: 80rem)'
@@ -6,15 +8,18 @@ const notPhone = '(min-width: 48rem)'
 
 const matches = (query: string) => typeof window !== 'undefined' && window.matchMedia(query).matches
 
-/** Whether the details card has its place beside the list, instead of over it. */
-export function useIsWide(): boolean {
+function useMatches(query: string): boolean {
   const subscribe = useCallback((changed: () => void) => {
-    const query = window.matchMedia(wide)
-    query.addEventListener('change', changed)
-    return () => query.removeEventListener('change', changed)
-  }, [])
-  return useSyncExternalStore(subscribe, () => matches(wide), () => false)
+    const list = window.matchMedia(query)
+    list.addEventListener('change', changed)
+    return () => list.removeEventListener('change', changed)
+  }, [query])
+  return useSyncExternalStore(subscribe, () => matches(query), () => false)
 }
+
+/** Whether the details card has its place beside the list, instead of over it. */
+export const useIsWide = () => useMatches(wide)
+export const useIsPhone = () => !useMatches(notPhone)
 
 export interface Selection<T> {
   /** What the details card shows. In a wide window it starts with the first row. */
@@ -23,20 +28,27 @@ export interface Selection<T> {
   isPicked: boolean
   pick: (item: T) => void
   close: () => void
+  /** Closes the card if it lies over the list, because the page has something to say. */
+  uncover: () => void
 }
 
-/** The chosen row of a list. */
-export function useSelection<T extends { id: string }>(items: T[]): Selection<T> {
+/** The chosen row of a list. `ready`: whether the first row will stay the first one. */
+export function useSelection<T extends { id: string }>(list: string, items: T[], ready = true): Selection<T> {
   const isWide = useIsWide()
-  const [picked, setPicked] = useState<string>()
-  const found = items.find((item) => item.id === picked)
+  const [last, setPick] = useState<Pick>()
+  const pick = keptPick(last, list, items)
+  if (last !== pick) setPick(pick)
   return {
-    item: found ?? (isWide ? items[0] : undefined),
-    isPicked: found !== undefined,
-    pick: (item) => setPicked(item.id),
+    item: shownRow(items, pick, isWide && ready),
+    isPicked: pick !== undefined,
+    pick: (item) => setPick({ list, id: item.id }),
     close: () => {
-      setPicked(undefined)
-      if (picked !== undefined) document.querySelector<HTMLElement>(`[data-row="${CSS.escape(picked)}"]`)?.focus()
+      // The row can take the focus only when the card does not lie over it any more.
+      flushSync(() => setPick(undefined))
+      if (pick) document.querySelector<HTMLElement>(`[data-row="${CSS.escape(pick.id)}"]`)?.focus()
+    },
+    uncover: () => {
+      if (!isWide) setPick(undefined)
     },
   }
 }
@@ -59,10 +71,9 @@ export function useSecondView<T extends { id: string }>(selection: Selection<T>)
     },
     close: () => {
       if (!isShown) return selection.close()
-      setView('hidden')
-      const button = opener.current
-      // On a phone the button is hidden until the card is gone.
-      if (button instanceof HTMLElement) requestAnimationFrame(() => button.focus())
+      // The button can take the focus only when the card is gone.
+      flushSync(() => setView('hidden'))
+      if (opener.current instanceof HTMLElement) opener.current.focus()
     },
     /** The selection for the list, which closes the form when somebody chooses a row. */
     selection: {

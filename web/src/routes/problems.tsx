@@ -42,15 +42,15 @@ export function ProblemsPage() {
     { title: 'Stuck instances', what: 'stuck instances', empty: 'No instance is stuck.', pages: stuck, entries: stuck.items.map(ofInstance) },
   ]
   const entries = groups.flatMap((group) => group.entries)
-  const selection = useSelection(entries)
+  const selection = useSelection('problems', entries)
   const rows = useRows(entries.map((entry) => entry.id))
-  const retry = useRetry()
+  const retry = useRetry(selection.uncover)
   const refresh = () => [tasks, jobs, stuck].forEach((pages) => pages.refresh())
   const chosen = selection.item
   return (
     <Workspace
       header={<PageTitle title="Problems" above={<OperatePages />} below="What does not go on without a person." actions={<Refresh onClick={refresh} />} />}
-      aside={
+      aside={<>
         <DetailsCard label="Chosen problem" open={selection.isPicked} onClose={selection.close}>
           {chosen ? (
             <StoryView
@@ -69,7 +69,8 @@ export function ProblemsPage() {
             />
           ) : <NothingChosen>A problem that you choose in the list is shown here.</NothingChosen>}
         </DetailsCard>
-      }
+        {retry.dialog}
+      </>}
     >
       {retry.message}
       <div {...rows.list} className={`${cardClass} overflow-hidden pb-2`}>
@@ -79,7 +80,6 @@ export function ProblemsPage() {
           </Group>
         ))}
       </div>
-      {retry.dialog}
     </Workspace>
   )
 }

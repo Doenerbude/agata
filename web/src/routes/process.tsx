@@ -29,9 +29,9 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
   const { id } = definition
   const navigate = useNavigate()
   const pages = useList<InstanceItem>('process-instances', instanceQuery({ ...search, definition: id }))
-  const selection = useSelection(pages.items)
+  const selection = useSelection(pages.name, pages.items)
   const start = useSecondView(selection)
-  const retry = useRetry()
+  const retry = useRetry(selection.uncover)
   return (
     <Workspace
       header={

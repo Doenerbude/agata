@@ -16,7 +16,7 @@ import { useList } from '../lib/queries.ts'
 
 export function ProcessesPage() {
   const pages = useList<ProcessDefinition>('process-definitions', new URLSearchParams({ latest: 'true' }))
-  const selection = useSelection(pages.items)
+  const selection = useSelection(pages.name, pages.items)
   const deploy = useSecondView(selection)
   return (
     <Workspace

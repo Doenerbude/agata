@@ -12,17 +12,18 @@ import { instanceQuery, instanceSearch, standsAlone, type InstanceSearch, type S
 
 export function InstancesPage({ search }: { search: InstanceSearch }) {
   const pages = useList<InstanceItem>('process-instances', instanceQuery(search))
-  const selection = useSelection(pages.items)
-  const retry = useRetry()
+  const selection = useSelection(pages.name, pages.items)
+  const retry = useRetry(selection.uncover)
   const filtered = Object.keys(search).length > 0
   return (
     <Workspace
       header={<PageTitle title="Instances" above={<OperatePages />} below="Every run of a process, the newest first." actions={<Refresh onClick={pages.refresh} />} />}
-      aside={
+      aside={<>
         <DetailsCard label="Chosen instance" open={selection.isPicked} onClose={selection.close}>
           {selection.item ? <InstancePreview key={selection.item.id} id={selection.item.id} onRetry={retry.open} /> : <NothingChosen>An instance that you choose in the list is shown here.</NothingChosen>}
         </DetailsCard>
-      }
+        {retry.dialog}
+      </>}
     >
       {retry.message}
       <section aria-label={filtered ? 'Matching instances' : 'All instances'} className={cardClass}>
@@ -32,7 +33,6 @@ export function InstancesPage({ search }: { search: InstanceSearch }) {
             ? <>No instance matches these filters. <Link to="/operate/instances" className={linkClass}>Remove the filters</Link>.</>
             : <>No process has run yet. <Link to="/operate/processes" className={linkClass}>Choose a process</Link> and start it.</>} />
       </section>
-      {retry.dialog}
     </Workspace>
   )
 }

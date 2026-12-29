@@ -1,6 +1,8 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { focusTitle } from '../lib/focus.ts'
+import { disableAround } from '../lib/modal.ts'
 import { cardClass, IconButton } from './ui.tsx'
-import { useIsWide } from './use-selection.ts'
+import { useIsPhone, useIsWide } from './use-selection.ts'
 
 interface WorkspaceProps {
   header: ReactNode
@@ -45,26 +47,41 @@ interface DetailsProps {
   children: ReactNode
 }
 
-/** The details card of a list. In a narrow window it lies over the list, takes the focus, and Escape closes it. */
+/** The details card of a list. In a narrow window it lies over the list like a dialog: it takes the focus,
+ * nothing else can be reached, and Escape or a press beside it closes it. */
 export function DetailsCard({ label, open, onClose, asPage = false, children }: DetailsProps) {
   const card = useRef<HTMLElement>(null)
   const isOver = !useIsWide() && open
+  // As a page there is nothing below it.
+  const isPage = useIsPhone() && asPage
+  const isModal = isOver && !isPage
   const close = useRef(onClose)
   useEffect(() => {
     close.current = onClose
   })
+  // A layout effect, so that the page can take the focus again as soon as the card is closed.
+  useLayoutEffect(() => (isModal && card.current ? disableAround(card.current) : undefined), [isModal])
   useEffect(() => {
     if (!isOver) return
-    card.current?.focus()
+    if (!card.current?.contains(document.activeElement)) card.current?.focus()
     const escape = (event: KeyboardEvent) => {
       // Escape in a dialog belongs to the dialog.
       if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open]')) close.current()
     }
+    const press = (event: PointerEvent) => {
+      if (isModal && !card.current?.contains(event.target as Node) && !document.querySelector('dialog[open]')) close.current()
+    }
     window.addEventListener('keydown', escape)
-    return () => window.removeEventListener('keydown', escape)
-  }, [isOver])
+    window.addEventListener('pointerdown', press)
+    return () => {
+      window.removeEventListener('keydown', escape)
+      window.removeEventListener('pointerdown', press)
+      // The row can be gone, and then nothing has the focus.
+      focusTitle(true)
+    }
+  }, [isOver, isModal])
   return (
-    <aside ref={card} aria-label={label} tabIndex={-1} data-page={(asPage && open) || undefined}
+    <aside ref={card} role={isModal ? 'dialog' : undefined} aria-modal={isModal || undefined} aria-label={label} tabIndex={-1} data-page={(asPage && open) || undefined}
       className={`${cardClass} ${placed} flex min-w-0 flex-col ${asPage ? over.fromTablet : over.always} ${open ? '' : 'max-xl:hidden'}`}>
       <div className="sticky top-0 z-10 flex h-0 justify-end xl:hidden"><IconButton label="Close" icon="close" onClick={onClose} className="m-2 bg-surface" /></div>
       {children}
