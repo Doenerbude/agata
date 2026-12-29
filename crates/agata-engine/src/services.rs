@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agata_store_pg::definition as definition_rows;
+use agata_store_pg::idempotency;
 use agata_store_pg::read as rows;
 use agata_store_pg::{Pool, sqlstate, tested};
 use jiff::Timestamp;
@@ -37,7 +38,8 @@ use uuid::Uuid;
 use crate::core::{Definition, Start};
 use crate::runtime::{
     Background, CommandError, Commands, Completed, Definitions, DeployError, Deployed,
-    DeploymentOptions, Deployments, LoadError, Logged, NewDeployment, Places,
+    DeploymentOptions, Deployments, LoadError, Logged, NewDeployment, Once, Places, Record,
+    RequestKey, StoredAnswer,
 };
 use crate::variable::Variable;
 
@@ -58,6 +60,9 @@ pub use lists::{
     MAX_PAGE, Order, Page, Range, States, UserTaskFilter,
 };
 pub use variables::{VariablePage, VariableQuery};
+
+/// The longest answer of an idempotency key that is read without room for it.
+const SHORT_ANSWER: usize = 64 * 1024;
 
 /// How long a read waits for a connection and the database together.
 const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -86,6 +91,16 @@ pub struct Caller(());
 
 impl Caller {
     pub const ANONYMOUS: Self = Self(());
+
+    /// Who owns the idempotency keys of the caller.
+    fn principal(self) -> &'static str {
+        "anonymous"
+    }
+
+    fn record<T>(self, once: Option<Once<T>>) -> Option<Record<T>> {
+        let principal = self.principal();
+        once.map(|once| Record { principal, once })
+    }
 }
 
 /// Why a service has not done what it should.
@@ -115,19 +130,35 @@ pub enum ServiceError {
     /// Nothing was locked. Others have to end their waiting first.
     #[error("too many requests wait for tasks")]
     TooManyWaiting,
+    /// The idempotency key belongs to another request, and nothing was changed.
+    #[error("the idempotency key was used for another request")]
+    KeyReused,
+    /// Another request with the same idempotency key was faster, and this one has changed
+    /// nothing. [`Services::answer_of`] has the answer.
+    #[error("the idempotency key was used meanwhile")]
+    KeyUsed,
     /// Trying again later can help. Nothing was changed.
     #[error("the engine is busy")]
     Busy,
     #[error(transparent)]
     Command(CommandError),
     #[error(transparent)]
-    Deploy(#[from] DeployError),
+    Deploy(DeployError),
     /// A read has failed.
     #[error("the database has reported an error: {0}")]
     Db(#[from] sqlx::Error),
     /// A mistake in Agata. Nothing was changed.
     #[error("reading has ended without a result")]
     Lost,
+}
+
+impl From<DeployError> for ServiceError {
+    fn from(error: DeployError) -> Self {
+        match error {
+            DeployError::KeyUsed => Self::KeyUsed,
+            error => Self::Deploy(error),
+        }
+    }
 }
 
 impl From<CommandError> for ServiceError {
@@ -137,6 +168,7 @@ impl From<CommandError> for ServiceError {
             CommandError::NoSuchTask(id) => Self::NoSuchTask(id),
             CommandError::NotLocked(id) => Self::NotLocked(id),
             CommandError::Definition(LoadError::NotFound(_)) => Self::NoSuchDefinition,
+            CommandError::KeyUsed => Self::KeyUsed,
             CommandError::Busy
             | CommandError::SlowInstance { .. }
             | CommandError::Definition(LoadError::Busy | LoadError::Timeout) => Self::Busy,
@@ -307,18 +339,68 @@ impl Services {
         self.deployments.options()
     }
 
-    /// Deploys all files or nothing.
+    /// The answer that is stored for an idempotency key, if it was used for the same
+    /// request and has not expired. To be asked before a request with a key runs, after
+    /// [`ServiceError::KeyUsed`], and before a client hears that something is not there:
+    /// the same request can have ended it.
+    ///
+    /// `room` makes room for so many bytes, or returns `None` if there is none. It is only
+    /// asked for a long answer.
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Deploy`].
+    /// A [`ServiceError`], such as [`ServiceError::KeyReused`].
+    pub async fn answer_of<G: Send + 'static>(
+        &self,
+        caller: Caller,
+        key: &RequestKey,
+        room: impl AsyncFnOnce(usize) -> Option<G>,
+    ) -> Result<Option<(StoredAnswer, Option<G>)>, ServiceError> {
+        let find = async |max: usize, guard: Option<G>| {
+            let text = key.key.clone();
+            let max = i32::try_from(max).unwrap_or(i32::MAX);
+            let read = self.read(guard, move |connection| {
+                let principal = caller.principal();
+                Box::pin(async move { idempotency::find(connection, principal, &text, max).await })
+            });
+            let (found, guard) = read.await?;
+            match found {
+                Some(kept) if kept.hash != key.hash => Err(ServiceError::KeyReused),
+                found => Ok((found, guard)),
+            }
+        };
+        let (mut found, mut guard) = find(SHORT_ANSWER, None).await?;
+        if let Some(long) = found.as_ref().filter(|kept| kept.answer.is_none()) {
+            let len = usize::try_from(long.len).unwrap_or(usize::MAX);
+            let room = room(len).await.ok_or(ServiceError::Busy)?;
+            (found, guard) = find(len, Some(room)).await?;
+        }
+        let Some(kept) = found else {
+            return Ok(None);
+        };
+        // Somebody has used the key for another answer meanwhile.
+        let body = kept.answer.ok_or(ServiceError::Busy)?;
+        let status = u16::try_from(kept.status).map_err(|_| ServiceError::Lost)?;
+        Ok(Some((StoredAnswer { status, body }, guard)))
+    }
+
+    /// Deploys all files or nothing.
+    ///
+    /// With `once`, the answer is stored with the deployment. This holds for all services
+    /// that have it.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Deploy`], or [`ServiceError::KeyUsed`].
     pub async fn deploy(
         &self,
-        _caller: Caller,
+        caller: Caller,
         deployment: NewDeployment,
+        once: Option<Once<Deployed>>,
         guard: impl Any + Send + Sync,
     ) -> Result<Deployed, ServiceError> {
         let deployments = self.deployments.with_guard(Arc::new(guard));
+        let deployments = deployments.with_record(caller.record(once));
         self.logged(deployments.deploy(deployment).await)
     }
 
@@ -329,8 +411,9 @@ impl Services {
     /// A [`ServiceError`].
     pub async fn start(
         &self,
-        _caller: Caller,
+        caller: Caller,
         new: NewInstance,
+        once: Option<Once<Started>>,
         guard: impl Any + Send + Sync,
     ) -> Result<Started, ServiceError> {
         let definition = match new.definition {
@@ -350,12 +433,18 @@ impl Services {
                 found.await?.0.ok_or(ServiceError::NoSuchDefinition)?
             }
         };
-        let commands = self.commands.with_guard(Arc::new(guard));
-        let completed = self.logged(commands.start(definition, new.start).await)?;
-        Ok(Started {
+        let started = move |completed: Completed| Started {
             definition,
             completed,
-        })
+        };
+        let once = once.map(|Once { key, answer }| Once {
+            key,
+            answer: Box::new(move |completed: &Completed| answer(&started(*completed))),
+        });
+        let commands = self.commands.with_guard(Arc::new(guard));
+        let commands = commands.with_record(caller.record(once));
+        let completed = self.logged(commands.start(definition, new.start).await)?;
+        Ok(started(completed))
     }
 
     /// Ends an instance at once. This works with every damaged instance.
@@ -374,12 +463,14 @@ impl Services {
     /// A [`ServiceError`].
     pub async fn complete_user_task(
         &self,
-        _caller: Caller,
+        caller: Caller,
         task: Uuid,
         variables: BTreeMap<String, Variable>,
+        once: Option<Once<Completed>>,
         guard: impl Any + Send + Sync,
     ) -> Result<Completed, ServiceError> {
         let commands = self.commands.with_guard(Arc::new(guard));
+        let commands = commands.with_record(caller.record(once));
         self.logged(commands.complete_user_task(task, variables).await)
     }
 

@@ -4,6 +4,7 @@
 mod definitions;
 mod deployments;
 mod external_tasks;
+mod idempotency;
 mod instances;
 mod jobs;
 mod lists;
@@ -16,11 +17,11 @@ use std::time::Duration;
 use agata_engine::Engine;
 use agata_engine::services::{Caller, Services};
 use axum::Router;
-use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, request};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, request};
+use axum::middleware;
+use axum::response::Response;
 use axum::routing::{MethodRouter, get, post, put};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -41,8 +42,6 @@ use types::Reader;
 /// at once.
 const PROBE: Duration = Duration::from_secs(5);
 const PROBES: usize = 2;
-
-const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 
 /// What the handlers share.
 #[derive(Clone)]
@@ -188,7 +187,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         .fallback(async |method: Method, uri: Uri, headers: HeaderMap| {
             ui::answer(ui::EMBEDDED, &method, &uri, &headers)
         })
-        .layer(middleware::from_fn(refuse_idempotency_key));
+        .layer(middleware::from_fn(idempotency::refuse_elsewhere));
     let origins = allowed.origins();
     if !origins.is_empty() {
         // Only these websites get the headers with which a browser lets them in.
@@ -196,7 +195,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(origins))
                 .allow_methods([Method::GET, Method::POST, Method::PUT])
-                .allow_headers([CONTENT_TYPE])
+                .allow_headers([CONTENT_TYPE, idempotency::HEADER])
                 // A script cannot read them otherwise.
                 .expose_headers([RETRY_AFTER, CONTENT_DISPOSITION]),
         );
@@ -208,18 +207,6 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         .merge(guarded)
         .layer(middleware::map_response(ui::secure))
         .with_state(api)
-}
-
-/// Nothing stores the keys yet, so a client that relies on one has to know (ADR-0068
-/// point 5).
-async fn refuse_idempotency_key(request: Request, next: Next) -> Response {
-    if request.headers().contains_key(IDEMPOTENCY_KEY) {
-        let detail =
-            "This version does not support the header Idempotency-Key yet. Nothing has changed.";
-        let code = "idempotency-key-not-supported";
-        return Problem::new(StatusCode::BAD_REQUEST, code, detail).into_response();
-    }
-    next.run(request).await
 }
 
 async fn ready(State(api): State<Api>) -> StatusCode {

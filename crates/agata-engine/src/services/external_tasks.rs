@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::variables::{Bare, Needs, append, entry_memory, len};
 use super::{Caller, DefinitionRef, READ_LIMIT, ServiceError, Services, Statement};
-use crate::runtime::{CommandError, Completed, Woken};
+use crate::runtime::{CommandError, Completed, Once, Woken};
 use crate::variable::{Numbers, Variable};
 
 /// The longest message of an error of a worker, in bytes. A longer one is cut.
@@ -213,12 +213,14 @@ impl Services {
     /// A [`ServiceError`], such as [`ServiceError::NotLocked`].
     pub async fn complete_external_task(
         &self,
-        _caller: Caller,
+        caller: Caller,
         task: Uuid,
         completion: Completion,
+        once: Option<Once<Completed>>,
         guard: impl Any + Send + Sync,
     ) -> Result<Completed, ServiceError> {
         let commands = self.commands.with_guard(Arc::new(guard));
+        let commands = commands.with_record(caller.record(once));
         let Completion {
             worker,
             variables,

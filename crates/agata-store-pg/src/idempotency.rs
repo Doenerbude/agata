@@ -76,8 +76,12 @@ pub async fn find(
     principal: &str,
     key: &str,
     max_len: i32,
-) -> Result<Option<Kept>, StoreError> {
-    let mut transaction = begin(connection).await?;
+) -> Result<Option<Kept>, sqlx::Error> {
+    let mut transaction = begin(connection).await.map_err(|error| match error {
+        StoreError::Begin(error) | StoreError::Db(error) => error,
+        // `begin` has no others.
+        error => sqlx::Error::Protocol(error.to_string()),
+    })?;
     let row = sqlx::query(FIND)
         .bind(principal)
         .bind(key)
@@ -86,14 +90,14 @@ pub async fn find(
         .await?;
     transaction.rollback().await?;
     let kept = row.map(|row| {
-        Ok::<_, sqlx::Error>(Kept {
+        Ok(Kept {
             hash: row.try_get("request_hash")?,
             status: row.try_get("status")?,
             len: row.try_get("len")?,
             answer: row.try_get("answer")?,
         })
     });
-    Ok(kept.transpose()?)
+    kept.transpose()
 }
 
 /// Stores the answer of a request with a key. `false` means that a valid key is there, so

@@ -42,7 +42,10 @@ async fn with_instance(test: impl AsyncFnOnce(&Test)) {
         let services = engine.services();
         let caller = Caller::ANONYMOUS;
         let model = deployment(vec![file("p.bpmn", document(&[("P", TASK)]))]);
-        services.deploy(caller, model, ()).await.expect("deployed");
+        services
+            .deploy(caller, model, None, ())
+            .await
+            .expect("deployed");
         let value = VariableValue::String("x".into());
         let limits = agata_feel::Limits::default();
         let value = Variable::new(value, &limits).expect("a variable");
@@ -53,7 +56,10 @@ async fn with_instance(test: impl AsyncFnOnce(&Test)) {
                 ..Start::default()
             },
         };
-        let started = services.start(caller, new, ()).await.expect("started");
+        let started = services
+            .start(caller, new, None, ())
+            .await
+            .expect("started");
         let pool = connect(&config).await.expect("a pool");
         let instance = started.completed.instance;
         let all = Test {

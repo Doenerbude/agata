@@ -66,6 +66,7 @@ use super::instance::{
     lock_target, memory_for, store_rows, store_warnings,
 };
 use super::logged::Logged;
+use super::once::{NotKept, Record};
 use super::places::Places;
 use super::slots::ComputingSlots;
 use super::turns::{Turn, Turns};
@@ -125,8 +126,8 @@ pub struct CommandOptions {
     /// ([`JobOptions::lease`](super::JobOptions::lease)) has to be longer.
     pub max_wait: Duration,
     /// How long the database may take for each statement that stores a command, and
-    /// again to commit it; 40 s by default. There are two statements if the command
-    /// has warnings, otherwise one. Afterwards the connection is closed. The time
+    /// again to commit it; 40 s by default. There is one statement, one more if the command
+    /// has warnings, and one for an idempotency key. Afterwards the connection is closed. The time
     /// limit of the server for a statement is shorter, so this is for a server that
     /// does not answer.
     pub max_store: Duration,
@@ -244,6 +245,9 @@ pub enum CommandError {
     TooLargeForNode { max: usize },
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+    /// Another request with the same idempotency key was faster, so its answer is stored.
+    #[error("the idempotency key was used by another request")]
+    KeyUsed,
     /// The database did not answer in time. Nothing was stored.
     #[error("the database did not store the command in time")]
     Timeout,
@@ -287,6 +291,16 @@ impl From<ExecutionError> for CommandError {
             Self::NotCompiled(Box::new(error))
         } else {
             Self::Execution(Box::new(error))
+        }
+    }
+}
+
+impl From<NotKept> for CommandError {
+    fn from(error: NotKept) -> Self {
+        match error {
+            NotKept::Used => Self::KeyUsed,
+            NotKept::NoAnswer => Self::Lost,
+            NotKept::Db(error) => error.into(),
         }
     }
 }
@@ -357,6 +371,7 @@ pub struct Waited {
 pub struct Commands {
     node: Arc<Node>,
     guard: Option<Guard>,
+    record: Option<Arc<Record<Completed>>>,
 }
 
 struct Node {
@@ -430,6 +445,8 @@ enum Work {
 /// A command with what its caller wants to keep as long as anything uses it.
 struct Guarded {
     work: Work,
+    /// Stored with what the command changes.
+    record: Option<Arc<Record<Completed>>>,
     _guard: Option<Guard>,
 }
 
@@ -654,7 +671,11 @@ impl Commands {
             waited: Default::default(),
             options,
         });
-        Ok(Self { node, guard: None })
+        Ok(Self {
+            node,
+            guard: None,
+            record: None,
+        })
     }
 
     /// The same commands. Those that are run through the result keep `guard` until
@@ -662,14 +683,26 @@ impl Commands {
     #[must_use]
     pub fn with_guard(&self, guard: Guard) -> Self {
         Self {
-            node: self.node.clone(),
             guard: Some(guard),
+            ..self.clone()
+        }
+    }
+
+    /// The same commands. One that is run through the result stores this with its
+    /// changes, or is [`CommandError::KeyUsed`]. It is only for one command, and not for
+    /// a `Cancel`.
+    #[must_use]
+    pub(crate) fn with_record(self, record: Option<Record<Completed>>) -> Self {
+        Self {
+            record: record.map(Arc::new),
+            ..self
         }
     }
 
     async fn run(&self, work: Work) -> Result<Completed, CommandError> {
         let guarded = Guarded {
             work,
+            record: self.record.clone(),
             _guard: self.guard.clone(),
         };
         self.node.clone().run(Arc::new(guarded)).await
@@ -1298,7 +1331,7 @@ impl Node {
         }
         held.slot = None;
         let id = instance.definition();
-        self.store(transaction, id, &definition, &outcome, sizes)
+        self.store(transaction, id, &definition, &outcome, sizes, work)
             .await?;
         Ok(Ok((completed(&outcome), created(&outcome))))
     }
@@ -1324,7 +1357,7 @@ impl Node {
             return Ok(Step::NoRoom(memory));
         }
         held.slot = None;
-        let inserted = self.insert(id, &definition, &outcome, sizes).await;
+        let inserted = self.insert(id, &definition, &outcome, sizes, work).await;
         self.announce(&inserted, &created(&outcome));
         inserted?;
         Ok(Step::Done(completed(&outcome)))
@@ -1379,12 +1412,19 @@ impl Node {
         definition: &Definition,
         outcome: &Outcome,
         sizes: Sizes,
+        work: &Guarded,
     ) -> Result<(), CommandError> {
         let limit = self.options.max_store;
         let rows = store_rows(transaction, id, definition, outcome, sizes);
         timeout_of(limit, rows).await??;
         let warnings = store_warnings(transaction, definition, outcome);
-        Ok(timeout_of(limit, warnings).await??)
+        timeout_of(limit, warnings).await??;
+        if let Some(record) = &work.record {
+            // Nothing comes after it, see `Record::keep`.
+            let completed = completed(outcome);
+            timeout_of(limit, record.keep(transaction, &completed)).await??;
+        }
+        Ok(())
     }
 
     /// Stores a new instance, or only its history if it has already ended.
@@ -1394,6 +1434,7 @@ impl Node {
         definition: &Definition,
         outcome: &Outcome,
         sizes: Sizes,
+        work: &Guarded,
     ) -> Result<(), CommandError> {
         let limit = self.options.max_store;
         let mut connection = match timeout(limit, self.pool.acquire()).await {
@@ -1408,7 +1449,7 @@ impl Node {
                 let error = CommandError::from(RuntimeError::from(error));
                 (!error.is_begin(), error)
             })?;
-            let stored = self.store(&mut transaction, id, definition, outcome, sizes);
+            let stored = self.store(&mut transaction, id, definition, outcome, sizes, work);
             match stored.await {
                 Ok(()) => Ok(transaction),
                 Err(CommandError::Timeout) => Err((false, CommandError::Timeout)),

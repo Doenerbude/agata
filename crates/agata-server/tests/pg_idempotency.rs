@@ -98,13 +98,22 @@ impl Test {
 }
 
 /// Sends the same request many times at the same moment to both servers. Returns the only
-/// answer.
+/// answer. Few deployments can wait, so some are `busy` and try again.
 async fn at_once(one: &Test, other: &Test, path: &str, body: &Value) -> Answer {
     let mut requests = JoinSet::new();
     for n in 0..24 {
         let address = if n % 2 == 0 { one } else { other }.address;
         let request = keyed(path, "at-once", &body.to_string());
-        requests.spawn(async move { raw(address, request.as_bytes()).await });
+        requests.spawn(async move {
+            loop {
+                let answer = raw(address, request.as_bytes()).await;
+                if answer.status != 503 {
+                    return answer;
+                }
+                answer.problem(503, "busy");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
     }
     let answers = requests.join_all().await;
     let first = answers[0].body.clone();
@@ -416,7 +425,7 @@ async fn a_key_has_1_to_255_visible_characters_and_only_some_requests_can_have_o
                     &method.to_uppercase(),
                     &path.replace("{id}", NOBODY),
                     "Idempotency-Key: k\r\n",
-                    "[]",
+                    "no JSON",
                 );
                 let answer = raw(test.address, request.as_bytes()).await;
                 if is_described {

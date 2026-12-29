@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agata_store_pg::external_task::{self, topics_with_tasks};
+use agata_store_pg::idempotency;
 use agata_store_pg::{Pool, StoreConfig, StoreError, begin, tested};
 use serde::{Deserialize, Serialize};
 use sqlx::Postgres;
@@ -39,6 +40,13 @@ const LISTEN_AGAIN: Duration = Duration::from_secs(5);
 /// After so much time without a message, a node asks whether the connection for them still
 /// works. Otherwise it could wait for a server that is gone without a word.
 const QUIET: Duration = Duration::from_secs(60);
+
+/// A node looks for expired idempotency keys once in so many looks for tasks, so once a
+/// minute by default.
+const LOOKS_FOR_KEYS: u32 = 12;
+
+/// The pause between two batches of keys, so that others get the connection.
+const PAUSE_OF_KEYS: Duration = Duration::from_millis(20);
 
 /// A message between nodes. Later versions can add fields, and older ones ignore them.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -102,7 +110,8 @@ impl Background {
         let tasks = [
             tokio::spawn(send).abort_handle(),
             tokio::spawn(listen(wakes.clone(), store, node)).abort_handle(),
-            tokio::spawn(look(wakes.clone(), connections, poll)).abort_handle(),
+            tokio::spawn(look(wakes.clone(), connections.clone(), poll)).abort_handle(),
+            tokio::spawn(clean(connections, poll.saturating_mul(LOOKS_FOR_KEYS))).abort_handle(),
         ];
         Self {
             tasks: Arc::new(Running {
@@ -297,6 +306,52 @@ async fn find(connections: &Connections, names: Vec<String>) -> Result<Vec<Strin
     });
     let found = found.await;
     found.unwrap_or_else(|_| {
+        drop(connection.detach());
+        Err(sqlx::Error::PoolTimedOut.into())
+    })
+}
+
+/// Deletes expired idempotency keys now and then. All nodes do it, and skip those that
+/// another one is deleting.
+async fn clean(connections: Connections, pause: Duration) {
+    let mut is_logged = false;
+    let mut ticks = interval(pause.max(Duration::from_millis(1)));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        loop {
+            match delete_keys(&connections).await {
+                Ok(true) => sleep(PAUSE_OF_KEYS).await,
+                Ok(false) => {
+                    is_logged = false;
+                    break;
+                }
+                Err(error) => {
+                    if is_logged {
+                        tracing::debug!(%error, "deleting expired idempotency keys has failed again");
+                    } else {
+                        tracing::warn!(%error, "deleting expired idempotency keys has failed, so their table grows");
+                    }
+                    is_logged = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Deletes one batch, and says whether there can be more.
+async fn delete_keys(connections: &Connections) -> Result<bool, StoreError> {
+    let (mut connection, _place) = connections.get().await?;
+    let deleted = timeout(LIMIT, async {
+        let mut transaction = begin(&mut connection).await?;
+        external_task::limit_statements(&mut transaction, LIMIT).await?;
+        let deleted = idempotency::delete_expired(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(i64::try_from(deleted).unwrap_or(i64::MAX) >= idempotency::BATCH)
+    });
+    let deleted = deleted.await;
+    deleted.unwrap_or_else(|_| {
         drop(connection.detach());
         Err(sqlx::Error::PoolTimedOut.into())
     })

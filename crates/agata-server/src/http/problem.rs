@@ -247,7 +247,13 @@ impl From<ServiceError> for Problem {
                 TOO_MANY_LONG_POLLS,
                 "Too many requests wait for tasks. There is no task now; try again later, or without waiting.",
             ),
-            ServiceError::Busy => Self::busy(),
+            ServiceError::KeyReused => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "idempotency-key-reused",
+                "The Idempotency-Key was used for a request with another method, address or body. Nothing has changed.",
+            ),
+            // The answer of the faster request has expired since then.
+            ServiceError::Busy | ServiceError::KeyUsed => Self::busy(),
             ServiceError::Command(error) => error.into(),
             ServiceError::Deploy(error) => error.into(),
             ServiceError::Db(error) => Self::of_database(is_away(&error)),
