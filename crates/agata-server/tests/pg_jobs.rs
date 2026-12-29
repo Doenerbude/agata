@@ -219,6 +219,50 @@ async fn an_instance_goes_on_behind_each_async_boundary_by_itself() {
     .await;
 }
 
+/// JOB-5, ADR-0066: a job stores its cycle when it is created. A node with another
+/// setting does not change it, and uses its own only for the jobs that it creates.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_keeps_its_cycle_after_a_restart_with_another_default() {
+    with_schema(async |config| {
+        let node = |cycle: &str, max_running| {
+            let server = agata_server::config::Config {
+                default_retry_cycle: cycle.parse().expect("a cycle"),
+                ..Default::default()
+            };
+            let mut node = settings(&config, max_running);
+            node.commands.limits = server.engine().commands.limits;
+            node
+        };
+        let old = node("R5/PT1H", Some(0));
+        let mut first = None;
+        run(config.clone(), old, Limits::default(), async |api| {
+            api.deploy(&choice("")).await;
+            // No flow is chosen, so the job fails.
+            let id = api.start(number(0)).await;
+            assert_eq!(api.waiting(&id).await["job"]["retries"], 5);
+            first = Some(id);
+        })
+        .await;
+        let first = first.expect("an instance");
+
+        let new = node("R2/PT2H", None);
+        run(config.clone(), new, Limits::default(), async |api| {
+            let failed = "retries = 4 AND retry_policy = 'R5/PT1H' \
+                          AND due_at > now() + interval '59 minutes' \
+                          AND due_at < now() + interval '61 minutes'";
+            api.until_jobs(1, failed).await;
+            assert_eq!(api.waiting(&first).await["job"]["retries"], 4);
+            api.start(number(0)).await;
+            let failed = "retries = 1 AND retry_policy = 'R2/PT2H' \
+                          AND due_at > now() + interval '119 minutes'";
+            api.until_jobs(1, failed).await;
+        })
+        .await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn cancel_deletes_the_jobs_also_while_one_runs() {

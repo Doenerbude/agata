@@ -123,7 +123,7 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 ```
 
 - `retries` counts the attempts that are left. With 0, the job has failed, and nobody runs it. `nextAttemptAt` is `null` then, and also while the job runs.
-- By default, a job has 3 attempts, with a pause of 10 seconds and one of a minute. A model can say something else with `camunda:failedJobRetryTimeCycle`: `R5/PT10M` means 5 attempts with pauses of 10 minutes, and `PT1M,PT1H` 3 attempts with these two pauses.
+- By default, a job has 3 attempts, with a pause of 10 seconds and one of a minute. The setting `default_retry_cycle` (`AGATA_DEFAULT_RETRY_CYCLE`) of the server changes that, with the same forms as a model, but no expression; a value that cannot be read stops the start. A job keeps the cycle that it was created with, so set the same on every node. A model can say something else with `camunda:failedJobRetryTimeCycle`, which wins: `R5/PT10M` means 5 attempts with pauses of 10 minutes, and `PT1M,PT1H` 3 attempts with these two pauses.
 - `error` is the one of the last attempt that failed: `execution-failed` or `instance-too-large`, as below; `instance-too-slow`: loading the process instance took too long, and its variables are large; `node-cannot-run`: no server has been able to run this process, because of its version or limits; `lease-lost`: the servers that ran the job were gone or too slow, four times in a row; `internal-error`: the details are in the log of the server.
 - With `busy` or `database`, no attempt has failed. The job could not run several times in a row, because the process instance or the server was busy, or because the database did not answer. It is tried again by itself, after at most a minute.
 

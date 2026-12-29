@@ -597,6 +597,47 @@ fn every_boundary_has_a_job_with_its_retry_cycle() {
     }
 }
 
+/// ADR-0066 point 5: the default of the caller is for elements without a cycle and for
+/// those whose cycle is `null`; that of an element wins.
+#[test]
+fn the_default_cycle_of_the_limits_is_only_for_elements_without_one() {
+    let limits = CommandLimits {
+        default_retry_cycle: "R7/PT1H".parse().expect("a cycle"),
+        ..CommandLimits::default()
+    };
+    for (cycle, expected) in [
+        ("R5/PT1M", (5, "R5/PT1M")),
+        ("= null", (7, "R7/PT1H")),
+        ("${null}", (7, "R7/PT1H")),
+    ] {
+        let definition = definition(&with_cycle("task", BEFORE, cycle));
+        let outcome = try_start(&definition, &limits).expect("it starts");
+        assert_eq!(job(&outcome), expected, "{cycle}");
+    }
+}
+
+/// The default can be long, and every job stores it.
+#[test]
+fn a_default_cycle_counts_in_what_a_command_writes() {
+    let definition = definition(&format!(
+        "{S}{}{}",
+        element("task", "A", BEFORE),
+        flows("S>A")
+    ));
+    let long = ["PT1M"; 200].join(",");
+    let limits = |cycle: &str| CommandLimits {
+        default_retry_cycle: cycle.parse().expect("a cycle"),
+        max_written: 1_000,
+        ..CommandLimits::default()
+    };
+    try_start(&definition, &limits("PT1M")).expect("a short one fits");
+    let problem = try_start(&definition, &limits(&long)).expect_err("too much");
+    assert!(
+        format!("{problem:?}").contains("TooMuchWritten"),
+        "{problem:?}"
+    );
+}
+
 /// ADR-0073: when the task is created, not when its path comes to the boundary.
 #[test]
 fn a_name_behind_a_boundary_has_the_variables_of_its_task() {
