@@ -3,21 +3,41 @@ import { useEffect, useId, useLayoutEffect, useRef, type ButtonHTMLAttributes, t
 import { canRepeat, explain } from '../lib/problems.ts'
 import type { Status } from '../lib/states.ts'
 import { formatTime } from '../lib/time.ts'
+import { Icon, type IconName } from './icons.tsx'
 import { StateIcon, type AgataState } from './state-icons.tsx'
 
-const buttonBase = 'inline-flex min-h-control items-center justify-center rounded-md border px-3 py-0.5 text-body-strong transition-colors duration-(--duration-fast) disabled:cursor-not-allowed'
+const buttonBase = 'inline-flex min-h-control items-center justify-center gap-2 rounded-md px-3.5 py-1 text-body-strong transition-colors duration-(--duration-fast) disabled:cursor-not-allowed aria-disabled:cursor-not-allowed'
 const variants = {
-  primary: 'border-transparent bg-action text-on-action enabled:hover:bg-action-hover enabled:active:bg-action-pressed disabled:bg-sunk disabled:text-ink-disabled',
-  secondary: 'border-line-strong bg-surface text-ink enabled:hover:bg-hover disabled:text-ink-disabled',
-  danger: 'border-transparent bg-danger text-on-danger enabled:hover:bg-danger-hover enabled:active:bg-danger-pressed disabled:bg-sunk disabled:text-ink-disabled',
+  primary: 'bg-action text-on-action not-disabled:hover:bg-action-hover not-disabled:active:bg-action-pressed disabled:bg-sunk disabled:text-ink-disabled',
+  secondary: 'bg-sunk text-ink not-disabled:hover:bg-line disabled:text-ink-disabled',
+  ghost: 'text-ink-muted not-disabled:hover:bg-hover not-disabled:hover:text-ink disabled:text-ink-disabled',
+  danger: 'bg-danger text-on-danger not-disabled:hover:bg-danger-hover not-disabled:active:bg-danger-pressed disabled:bg-sunk disabled:text-ink-disabled',
+}
+export type ButtonVariant = keyof typeof variants
+
+/** Also for links that look like a button. */
+// oxlint-disable-next-line react/only-export-components
+export const buttonClass = (variant: ButtonVariant = 'secondary') => `${buttonBase} ${variants[variant]}`
+
+export function Button({ variant, className = '', icon, children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; icon?: IconName }) {
+  return <button type="button" className={`${buttonClass(variant)} ${className}`} {...props}>{icon && <Icon name={icon} />}{children}</button>
 }
 
-export function Button({ variant = 'secondary', className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: keyof typeof variants }) {
-  return <button type="button" className={`${buttonBase} ${variants[variant]} ${className}`} {...props} />
+/** A button with only an icon. The label is also its tooltip. */
+export function IconButton({ label, icon, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; icon: IconName }) {
+  return (
+    <button type="button" aria-label={label} title={label} {...props}
+      className={`inline-flex size-control shrink-0 items-center justify-center rounded-md text-ink-muted transition-colors duration-(--duration-fast) hover:bg-hover hover:text-ink ${className}`}>
+      <Icon name={icon} size={17} />
+    </button>
+  )
 }
 
-export const linkClass = 'text-action underline-offset-2 hover:underline'
-export const inputClass = 'min-h-control w-full rounded-md border border-line-strong bg-surface px-2 text-ink aria-invalid:border-danger'
+export const linkClass = 'rounded-sm font-medium text-action underline-offset-2 hover:underline'
+export const inputClass = 'min-h-control w-full rounded-md border border-line-strong bg-surface px-2.5 text-ink hover:border-ink-muted aria-invalid:border-danger disabled:bg-sunk disabled:text-ink-disabled'
+
+/** Filters and the pages of an area. The chosen one has `aria-current` or `aria-pressed`. */
+export const pillClass = 'inline-flex min-h-[calc(var(--control-h)-6px)] items-center whitespace-nowrap rounded-full px-3 font-medium text-ink-muted transition-colors duration-(--duration-fast) hover:bg-hover hover:text-ink aria-[current]:bg-selection aria-[current]:font-semibold aria-[current]:text-on-selection aria-pressed:bg-selection aria-pressed:font-semibold aria-pressed:text-on-selection'
 
 /** A text from a model or a user: its direction stays inside, and it never becomes HTML. */
 export function Plain({ children, mono = false, className = '' }: { children: string; mono?: boolean; className?: string }) {
@@ -50,19 +70,38 @@ const tones: Record<AgataState, string> = {
   'task-overdue': 'text-task-overdue',
 }
 
-export function StatusBadge({ status: { icon, label } }: { status: Status }) {
+// Only states that need a person are filled, so that problems stand out.
+const filled = new Map<AgataState, string>([
+  ['incident', 'bg-state-incident-soft [--icon-cut:var(--state-incident-soft)]'],
+  ['job-failed', 'bg-job-failed-soft [--icon-cut:var(--job-failed-soft)]'],
+  ['task-overdue', 'bg-task-overdue-soft [--icon-cut:var(--task-overdue-soft)]'],
+])
+
+/** Color, icon and label. `plain` is for headings, where the state needs no background of its own. */
+export function StatusBadge({ status: { icon, label }, plain = false }: { status: Status; plain?: boolean }) {
+  const fill = icon && filled.get(icon)
   return (
-    <span className={`inline-flex items-center gap-1.5 whitespace-nowrap text-label ${icon ? tones[icon] : 'text-ink-muted'}`}>
-      {icon && <StateIcon state={icon} />}
-      <bdi>{label}</bdi>
+    <span className={`inline-flex max-w-full items-center gap-1.5 text-label ${fill && icon ? tones[icon] : ''} ${fill && !plain ? `rounded-full pr-2.25 pl-1.75 leading-[22px] ${fill}` : ''}`}>
+      {icon && <StateIcon state={icon} className={`shrink-0 ${tones[icon]}`} />}
+      <bdi className="truncate">{label}</bdi>
     </span>
   )
 }
 
 let firstPage = true
 
+interface TitleProps {
+  title: string
+  children?: ReactNode
+  /** The way back, or the pages of the area. */
+  above?: ReactNode
+  /** One line about the object. */
+  below?: ReactNode
+  actions?: ReactNode
+}
+
 /** The heading of a page. It takes the focus if the link that led here is gone, but not when the browser opens the UI. */
-export function PageTitle({ title, children, actions }: { title: string; children?: ReactNode; actions?: ReactNode }) {
+export function PageTitle({ title, children, above, below, actions }: TitleProps) {
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
     document.title = `${title} · Agata`
@@ -70,18 +109,27 @@ export function PageTitle({ title, children, actions }: { title: string; childre
     firstPage = false
   }, [title])
   return (
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
-      <h1 ref={heading} tabIndex={-1} className="min-w-0 text-title">{children ?? title}</h1>
-      {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
-    </div>
+    <header className="space-y-1 px-2">
+      {above && <div className="-mx-2">{above}</div>}
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0">
+          <h1 ref={heading} tabIndex={-1} className="rounded-sm text-title tracking-[-0.01em]">{children ?? title}</h1>
+          {below && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-ink-muted">{below}</div>}
+        </div>
+        {actions && <div className="flex flex-wrap gap-1">{actions}</div>}
+      </div>
+    </header>
   )
 }
 
+export const cardClass = 'rounded-lg bg-surface shadow-card'
+
+/** A card with a heading. */
 export function Section({ title, children, actions }: { title: string; children: ReactNode; actions?: ReactNode }) {
   const id = useId()
   return (
-    <section aria-labelledby={id} className="border border-line bg-surface">
-      <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-1">
+    <section aria-labelledby={id} className={cardClass}>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 pt-3 pb-1">
         <h2 id={id} className="text-heading">{title}</h2>
         {actions}
       </div>
@@ -91,7 +139,7 @@ export function Section({ title, children, actions }: { title: string; children:
 }
 
 export const Facts = ({ children }: { children: ReactNode }) => (
-  <dl className="grid grid-cols-[minmax(6rem,auto)_1fr] gap-x-4 gap-y-1 p-4">{children}</dl>
+  <dl className="grid grid-cols-[minmax(6rem,8rem)_minmax(0,1fr)] gap-x-2.5 gap-y-3">{children}</dl>
 )
 
 export const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
@@ -101,22 +149,22 @@ export const Fact = ({ label, children }: { label: string; children: ReactNode }
   </>
 )
 
-export const Page = ({ children }: { children: ReactNode }) => <div className="mx-auto max-w-6xl space-y-4 p-4">{children}</div>
+export const Page = ({ children }: { children: ReactNode }) => <div className="space-y-4 p-4">{children}</div>
 
-export const Loading = ({ what }: { what: string }) => <p role="status" className="p-4 text-ink-muted">Loading {what}…</p>
+export const Loading = ({ what }: { what: string }) => <p role="status" className="px-5 py-4 text-ink-muted">Loading {what}…</p>
 
 /** Says what happened and what to do next. `onRetry` only for requests that change nothing. */
 export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const { what, next, detail } = explain(error)
   const elementId = error instanceof Object && 'elementId' in error && typeof error.elementId === 'string' ? error.elementId : undefined
   return (
-    <div role="alert" className="space-y-1 border-l-3 border-danger bg-surface px-4 py-2">
+    <div role="alert" className="space-y-1 rounded-md bg-state-incident-soft px-3.5 py-2.5 text-ink">
       <p className="font-semibold text-danger"><Plain>{what}</Plain></p>
       <p>{next}</p>
       {elementId !== undefined && <p>Element: <Plain mono>{elementId}</Plain></p>}
       {detail !== undefined && (
         <details>
-          <summary className="cursor-pointer text-ink-muted">Message of the server</summary>
+          <summary className="cursor-pointer rounded-sm">Message of the server</summary>
           <Plain mono>{detail}</Plain>
         </details>
       )}
@@ -146,7 +194,7 @@ export function Dialog({ title, children, onClose, busy = false }: { title: Reac
       }}
       // Browsers do not let a page refuse Escape twice in a row.
       onClose={() => (busy ? dialog.current?.showModal() : onClose())}
-      className="m-auto w-[min(30rem,calc(100vw-2rem))] space-y-4 rounded-lg bg-raised p-4 text-ink shadow-dialog backdrop:bg-scrim"
+      className="m-auto w-[min(30rem,calc(100vw-2rem))] space-y-3.5 rounded-lg bg-raised p-6 text-ink shadow-dialog backdrop:bg-scrim"
     >
       <h2 id={id} className="text-heading">{title}</h2>
       {children}

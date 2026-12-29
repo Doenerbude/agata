@@ -19,14 +19,14 @@ export function ProcessPage({ id }: { id: string }) {
       <PageTitle title="Process"><Plain>{definition.name || definition.key}</Plain></PageTitle>
       {query.error && <Problem error={query.error} />}
       <Section title="Details">
-        <Facts>
+        <div className="px-5 pt-2 pb-4"><Facts>
           <Fact label="Key"><Plain mono>{definition.key}</Plain></Fact>
           <Fact label="Version">{definition.version}</Fact>
           {definition.versionTag && <Fact label="Version tag"><Plain>{definition.versionTag}</Plain></Fact>}
           <Fact label="Deployed"><Time value={definition.createdAt} /></Fact>
           <Fact label="Instances"><Link to="/operate/instances" search={{ definition: id }} className={linkClass}>Show the instances of this version</Link></Fact>
           <Fact label="Model"><a href={`/api/v1${pathOf('process-definitions', id, '/xml')}`} download className={linkClass}>Download the BPMN file</a></Fact>
-        </Facts>
+        </Facts></div>
       </Section>
       <Diagram definition={definition} />
       <Section title="Start an instance">

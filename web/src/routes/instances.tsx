@@ -1,6 +1,7 @@
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useState, type FormEvent } from 'react'
 import { List } from '../components/list.tsx'
+import { OperatePages } from '../components/shell.tsx'
 import { Button, inputClass, PageTitle, Section, Short, StatusBadge, Time } from '../components/ui.tsx'
 import type { InstanceItem } from '../lib/api-types.ts'
 import { useList } from '../lib/queries.ts'
@@ -12,7 +13,7 @@ export function InstancesPage({ search }: { search: InstanceSearch }) {
   const filtered = Object.keys(search).length > 0
   return (
     <>
-      <PageTitle title="Instances" />
+      <PageTitle title="Instances" above={<OperatePages />} />
       <Filters search={search} />
       <Section title={filtered ? 'Matching instances' : 'All instances'} actions={<Button onClick={pages.refresh}>Refresh</Button>}>
         <List

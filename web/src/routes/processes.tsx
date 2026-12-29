@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useRef, useState, type FormEvent } from 'react'
 import { List } from '../components/list.tsx'
+import { OperatePages } from '../components/shell.tsx'
 import { Button, linkClass, PageTitle, Plain, Problem, Section, Short, Time } from '../components/ui.tsx'
 import { postJson } from '../lib/api.ts'
 import type { Deployment, DeploymentRequest, ModelDiagnostic, ProcessDefinition } from '../lib/api-types.ts'
@@ -13,7 +14,7 @@ export function ProcessesPage() {
   const pages = useList<ProcessDefinition>('process-definitions', new URLSearchParams({ latest: 'true' }))
   return (
     <>
-      <PageTitle title="Processes" />
+      <PageTitle title="Processes" above={<OperatePages />} />
       <Deploy />
       <Section title="Latest versions" actions={<Button onClick={pages.refresh}>Refresh</Button>}>
         <List

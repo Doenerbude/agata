@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
 import { More } from '../components/list.tsx'
+import { OperatePages } from '../components/shell.tsx'
 import { Button, linkClass, Loading, PageTitle, Plain, Problem, Section, StatusBadge, Time } from '../components/ui.tsx'
 import { useRetry } from '../components/use-retry.tsx'
 import type { Definition, ExternalTaskItem, InstanceItem, JobItem } from '../lib/api-types.ts'
@@ -20,7 +21,7 @@ export function ProblemsPage() {
   const refresh = () => [tasks, jobs, stuck].forEach((pages) => pages.refresh())
   return (
     <>
-      <PageTitle title="Problems" actions={<Button onClick={refresh}>Refresh</Button>} />
+      <PageTitle title="Problems" above={<OperatePages />} actions={<Button onClick={refresh}>Refresh</Button>} />
       {retry.message}
       <Section title="Failed external tasks">
         <Items pages={tasks} what="external tasks" empty="No external task has failed.">

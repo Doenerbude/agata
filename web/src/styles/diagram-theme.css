@@ -55,11 +55,11 @@
 }
 
 /* ---- Diagrams ---- */
-.djs-container { background: var(--sunk); font-family: var(--font-sans); }
+.djs-container { background: var(--ground); font-family: var(--font-sans); }
 .djs-container marker path { fill: context-stroke !important; stroke: context-stroke !important; }
 
-.djs-connection.ag-done > .djs-visual > path { stroke: var(--ink) !important; stroke-width: 3px !important; }
-.djs-shape.ag-done > .djs-visual > :first-child:not(text) { fill: var(--state-completed-soft) !important; stroke: var(--ink) !important; }
+.djs-connection.ag-done > .djs-visual > path { stroke: var(--diagram-stroke) !important; stroke-width: 2.5px !important; }
+.djs-shape.ag-done > .djs-visual > :first-child:not(text) { stroke: var(--diagram-stroke) !important; }
 .djs-element.ag-idle > .djs-visual > :first-child:not(text),
 .djs-element.ag-idle > .djs-visual > path { stroke: var(--diagram-idle) !important; }
 .djs-connection.ag-idle > .djs-visual > path { stroke-width: 1.5px !important; }
@@ -85,12 +85,13 @@
 .ag-marker {
   display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px;
   font: 650 12px/20px var(--font-sans); font-variant-numeric: tabular-nums; white-space: nowrap;
-  border-radius: var(--radius-sm); color: var(--on-state); background: var(--marker); --icon-cut: var(--marker);
+  border-radius: 10px; color: var(--on-state); background: var(--marker); --icon-cut: var(--marker);
 }
 .ag-marker[data-state="active"] { --marker: var(--state-active); }
 .ag-marker[data-state="incident"] { --marker: var(--state-incident); }
 .ag-marker[data-state="suspended"] { --marker: var(--state-suspended); }
-.ag-marker[data-state="completed"] { --marker: var(--state-completed); }
+/* Finished work is quiet: only the check, on the canvas color. */
+.ag-marker[data-state="completed"] { background: var(--ground); color: var(--ink-muted); }
 .ag-marker[data-state="canceled"] { --marker: var(--state-canceled); }
 .ag-marker:is([data-state="heat"], [data-state="unknown"]) { background: var(--raised); color: var(--ink); border: 1px solid var(--line-strong); }
 
@@ -103,7 +104,7 @@
 .bjs-powered-by-lightbox { color: #404040; }
 
 /* ---- DMN decision tables ---- */
-.dmn-js-parent { background: var(--surface); font-family: var(--font-sans); font-size: 13px; }
+.dmn-js-parent { background: var(--surface); font-family: var(--font-sans); font-size: 14px; }
 .dmn-decision-table-container { font-family: var(--font-sans) !important; color: var(--ink); background: var(--surface); }
 .dmn-decision-table-container .tjs-table { background: var(--surface); }
 .dmn-decision-table-container tbody td { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -112,7 +113,7 @@
 .dmn-decision-table-container tr.ag-rule-hit > td { background: var(--selection) !important; color: var(--on-selection); }
 
 /* ---- form-js ---- */
-.fjs-container { background: var(--surface); --font-family: var(--font-sans); --font-size-base: 14px; --font-size-label: 12px; --letter-spacing-base: 0; --letter-spacing-input: 0; --letter-spacing-label: 0; --form-field-height: var(--control-h); }
+.fjs-container { background: var(--surface); --font-family: var(--font-sans); --font-size-base: 15px; --font-size-label: 13px; --letter-spacing-base: 0; --letter-spacing-input: 0; --letter-spacing-label: 0; --form-field-height: var(--control-h); }
 .fjs-container .fjs-form-field-label { color: var(--ink); font-weight: 600; }
 .fjs-container .fjs-inline-label .fjs-form-field-label, .fjs-container .fjs-inline-label { font-weight: 400; font-size: 14px; }
 .fjs-container .fjs-form-field-description { color: var(--ink-muted); }

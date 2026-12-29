@@ -61,13 +61,13 @@ export function InstancePage({ id }: { id: string }) {
       {query.error && <Problem error={query.error} />}
       {retry.message}
       <Section title="Details">
-        <Facts>
+        <div className="px-5 pt-2 pb-4"><Facts>
           <Fact label="State"><span role="status"><StatusBadge status={instanceStatus(instance, failed)} /></span></Fact>
           <Fact label="Process"><Link to="/operate/processes/$id" params={{ id: instance.definition.id }} className={linkClass}><Plain>{instance.definition.key}</Plain>, version {instance.definition.version}</Link></Fact>
           <Fact label="ID"><Plain mono>{instance.id}</Plain></Fact>
           <Fact label="Started"><Time value={instance.startedAt} /></Fact>
           {instance.endedAt && <Fact label="Ended"><Time value={instance.endedAt} /></Fact>}
-        </Facts>
+        </Facts></div>
         {instance.stuck && <p className="border-t border-line px-4 py-2">This instance can never go on: only parallel joins wait, and no path can reach them. Cancel it, then correct the model.</p>}
       </Section>
       <Diagram definition={instance.definition} marks={marks} selected={selected} onSelect={setSelected} onDrawn={onDrawn} list={instance.endedAt == null ? waitingList : endedList} />

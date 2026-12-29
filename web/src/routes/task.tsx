@@ -36,7 +36,7 @@ export function TaskPage({ id }: { id: string }) {
     <>
       <PageTitle title="Task"><Plain>{task.name || task.elementId}</Plain></PageTitle>
       <Section title="Details">
-        <Facts>
+        <div className="px-5 pt-2 pb-4"><Facts>
           <Fact label="State"><StatusBadge status={taskStatus(task)} /></Fact>
           <Fact label="Process"><Plain>{task.definition.key}</Plain></Fact>
           <Fact label="Instance"><Link to="/operate/instances/$id" params={{ id: task.processInstanceId }} className={linkClass}>Open the instance</Link></Fact>
@@ -47,7 +47,7 @@ export function TaskPage({ id }: { id: string }) {
           {task.dueAt && <Fact label="Due"><Time value={task.dueAt} /></Fact>}
           {task.followUpAt && <Fact label="Follow up"><Time value={task.followUpAt} /></Fact>}
           {task.notSet.length > 0 && <Fact label="Not set"><>The model has no value for <Plain mono>{task.notSet.join(', ')}</Plain></></Fact>}
-        </Facts>
+        </Facts></div>
       </Section>
       <Work task={task} onDone={setDone} />
     </>
