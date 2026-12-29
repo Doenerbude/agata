@@ -834,6 +834,20 @@ impl Now {
             .ok_or(TemporalError::OutOfRange)
     }
 
+    /// First `months` and `days` later on the calendar of the zone, at the same time
+    /// of day, then `nanoseconds` of elapsed time. A day that the month does not have
+    /// is its last one, and a time that the zone skips moves forward (ADR-0035). One
+    /// that comes twice is that with the offset of now, or else the first. `None` if
+    /// that is beyond the calendar.
+    pub fn shifted(&self, months: i64, days: i64, nanoseconds: i128) -> Option<DateTime> {
+        let Self(now) = self;
+        let date = shift_months(now.local.date(), months)?;
+        let date = date.checked_add(Span::new().try_days(days).ok()?).ok()?;
+        let local = date.to_datetime(now.local.time());
+        let shifted = DateTime::resolve(local, now.zone.clone(), now.offset)?;
+        shifted.shift(SignedDuration::try_from_nanos_i128(nanoseconds)?, false)
+    }
+
     /// The instant as its zone shows it.
     pub(crate) fn date_time(&self) -> &DateTime {
         &self.0

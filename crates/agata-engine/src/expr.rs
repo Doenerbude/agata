@@ -26,6 +26,7 @@ use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
 use crate::Clock;
+use crate::due_date;
 use crate::retry::{RetryCycle, RetryCycleError};
 
 /// How to compile and evaluate the expressions of a process.
@@ -674,6 +675,10 @@ impl CompiledExpressions {
     /// ISO 8601 text. A date is its midnight, and a value without an offset
     /// or zone is in the default zone (ADR-0042). `null` is `None` (ADR-0061).
     ///
+    /// Only here, the text can also be a duration such as `P3D`, which counts from
+    /// the time of the clock on the calendar of the default zone, have an offset such
+    /// as `+0100` or `+01`, or a time without seconds (ADR-0047 point 6).
+    ///
     /// # Errors
     ///
     /// [`ExprError::WrongType`] for a result of another type,
@@ -687,9 +692,11 @@ impl CompiledExpressions {
         variables: &dyn Variables,
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Typed<Option<Timestamp>>, ExprError> {
-        let evaluated = self.evaluate(id, variables, evaluation)?;
+        let instant = evaluation.clock.now();
+        let budget = &mut evaluation.budget;
+        let evaluated = self.evaluate_at(id, variables, instant, budget)?;
         unless_null(evaluated, self.missing_key(id), |evaluated| {
-            self.to_timestamp(evaluated, &mut evaluation.budget)
+            self.to_timestamp(evaluated, instant, budget)
         })
     }
 
@@ -728,6 +735,7 @@ impl CompiledExpressions {
         Evaluated {
             value, warnings, ..
         }: Evaluated,
+        instant: Timestamp,
         budget: &mut StepBudget,
     ) -> Result<Typed<Timestamp>, ExprError> {
         let date_time = match &value {
@@ -735,10 +743,7 @@ impl CompiledExpressions {
             Value::Date(date) => Ok(date.midnight()),
             Value::String(text) => {
                 budget.pay_text(text)?;
-                match text.trim() {
-                    text if text.len() > MAX_DATE_LEN => Err(TemporalError::Invalid),
-                    text => text.parse::<DateTime>(),
-                }
+                due_date::read(text, &self.now(instant)?)
             }
             other => return Err(wrong_type("date and time", other, warnings)),
         };
@@ -831,9 +836,6 @@ impl CompiledExpressions {
         }
     }
 }
-
-/// Longer than every date and time, also with a zone name.
-const MAX_DATE_LEN: usize = 256;
 
 /// 0001-01-01T00:00:00Z, the earliest date that is accepted (ADR-0047).
 const YEAR_ONE: Timestamp = Timestamp::constant(-62_135_596_800, 0);
