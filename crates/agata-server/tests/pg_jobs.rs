@@ -1830,10 +1830,10 @@ async fn new_retries_do_not_fire_a_timer_of_tomorrow() {
         api.deploy(&duration("P1D")).await;
         let node = worker(config).await;
         let id = api.start(json!({})).await;
-        let job = api.waiting(&id).await["job"].clone();
-        let set = api
-            .set_retries(&text(&job["id"]), r#"{"retries": 9}"#)
-            .await;
+        // The job has the ID of what waits.
+        let waiting = api.waiting(&id).await;
+        let (job_id, job) = (text(&waiting["id"]), waiting["job"].clone());
+        let set = api.set_retries(&job_id, r#"{"retries": 9}"#).await;
         set.ok(200);
         let after = api.waiting(&id).await["job"].clone();
         assert_eq!(after["retries"], 9);
@@ -1845,9 +1845,7 @@ async fn new_retries_do_not_fire_a_timer_of_tomorrow() {
                  due_at = now() + interval '1 hour'",
         )
         .await;
-        let set = api
-            .set_retries(&text(&job["id"]), r#"{"retries": 1}"#)
-            .await;
+        let set = api.set_retries(&job_id, r#"{"retries": 1}"#).await;
         set.ok(200);
         api.until_at(&id, "U").await;
         stop(node).await;
@@ -1862,7 +1860,7 @@ async fn an_instance_of_a_later_version_is_an_error_that_says_so() {
     with_api(async |_, api| {
         api.deploy(&duration("P1D")).await;
         let id = api.start(json!({})).await;
-        let job = text(&api.waiting(&id).await["job"]["id"]);
+        let job = text(&api.waiting(&id).await["id"]);
         let row = "SELECT hashtext(string_agg(j::text || i::text, ''))::bigint
                    FROM job j, process_instance i";
         api.sql("UPDATE process_instance SET required_format = 99")
@@ -1881,6 +1879,32 @@ async fn an_instance_of_a_later_version_is_an_error_that_says_so() {
             .await;
         api.post(&cancel, &json!({})).await.ok(200);
         assert_eq!(api.jobs("true").await, 0);
+    })
+    .await;
+}
+
+/// ADR-0084 point 4: what an instance writes has the format that the instance needs, which
+/// can be higher than the one of its definition.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn jobs_carry_the_format_of_their_instance() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.start(json!({})).await;
+        assert_eq!(api.jobs("compiled_format < 5").await, 1);
+        api.sql("UPDATE process_instance SET required_format = 5")
+            .await;
+        // The job behind `S` creates the one in front of `A`, which stays.
+        api.sql(
+            "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 NEW.suspended = true; RETURN NEW;
+             END $$;
+             CREATE TRIGGER wait BEFORE INSERT ON job FOR EACH ROW EXECUTE FUNCTION wait()",
+        )
+        .await;
+        let node = worker(config).await;
+        api.until_jobs(1, "suspended AND compiled_format = 5").await;
+        stop(node).await;
     })
     .await;
 }

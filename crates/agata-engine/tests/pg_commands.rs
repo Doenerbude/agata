@@ -2069,7 +2069,7 @@ async fn an_instance_of_a_later_version_is_left_alone_also_by_a_cancel() {
         ] {
             let definition = test.deploy(TWO_KINDS).await;
             let instance = node.started(definition, number("x", 1)).await;
-            let task = test.tasks(instance).await["U"];
+            let task = test.tasks(instance).await["X"];
             let change = async |statement| {
                 let done = sqlx::query(statement).execute(&test.pool).await;
                 done.expect(statement);
@@ -2081,7 +2081,9 @@ async fn an_instance_of_a_later_version_is_left_alone_also_by_a_cancel() {
             for commands in [&node.commands, &other.commands] {
                 for refused in [
                     commands.cancel(instance).await,
-                    commands.complete_user_task(task, none()).await,
+                    commands
+                        .complete_external_task(task, WORKER.into(), none(), none())
+                        .await,
                 ] {
                     assert!(
                         matches!(

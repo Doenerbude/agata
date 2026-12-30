@@ -120,7 +120,10 @@ struct Waiting {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Job {
+    /// Of a timer.
+    due_at: Option<String>,
     #[serde(default)]
     retries: i64,
     error: Option<JobError>,
@@ -360,6 +363,9 @@ fn read_instance(args: &InstanceArgs) -> Result<Report, Stop> {
         );
         if let Some(topic) = &waiting.topic {
             line += &format!(", topic '{topic}'");
+        }
+        if let Some(due) = waiting.job.as_ref().and_then(|job| job.due_at.as_ref()) {
+            line += &format!(", due {due}");
         }
         if let Some(job) = &waiting.job {
             let retries = if job.retries == 1 { "retry" } else { "retries" };

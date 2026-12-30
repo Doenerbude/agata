@@ -48,11 +48,11 @@ export type InstancePage = { items: Array<InstanceItem>; next?: string }
 
 export type InstanceRequest = { businessKey?: string | null; definitionId?: string | null; definitionKey?: string | null; definitionVersion?: number | null; variables?: Record<string, NewVariable> | null }
 
-export type Job = { error?: JobError | null; nextAttemptAt?: string | null; priority: number; retries: number }
+export type Job = { dueAt?: string; error?: JobError | null; kind: string; nextAttemptAt?: string | null; priority: number; retries: number }
 
 export type JobError = { code: string; message: string }
 
-export type JobItem = { error?: JobError | null; nextAttemptAt?: string | null; priority: number; retries: number } & { createdAt: string; definition?: Definition | null; elementId?: string | null; id: string; processInstanceId?: string | null }
+export type JobItem = { dueAt?: string; error?: JobError | null; kind: string; nextAttemptAt?: string | null; priority: number; retries: number } & { createdAt: string; definition?: Definition | null; elementId?: string | null; id: string; processInstanceId?: string | null }
 
 export type JobPage = { items: Array<JobItem>; next?: string }
 

@@ -115,6 +115,7 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
   "elementType": "exclusiveGateway",
   "waitsFor": "job",
   "job": {
+    "kind": "async",
     "retries": 0,
     "nextAttemptAt": null,
     "error": { "code": "execution-failed", "message": "…" }
@@ -127,6 +128,16 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - By default, a job has 3 attempts, with a pause of 10 seconds and one of a minute. The setting `default_retry_cycle` (`AGATA_DEFAULT_RETRY_CYCLE`) of the server changes that, with the same forms as a model, but no expression; a value that cannot be read stops the start. A job keeps the cycle that it was created with, so set the same on every node. A model can say something else with `camunda:failedJobRetryTimeCycle`, which wins: `R5/PT10M` means 5 attempts with pauses of 10 minutes, and `PT1M,PT1H` 3 attempts with these two pauses.
 - `error` is the one of the last attempt that failed: `execution-failed` or `instance-too-large`, as below; `instance-too-slow`: loading the process instance took too long, and its variables are large; `node-cannot-run`: no server has been able to run this process, because of its version or limits; `lease-lost`: the servers that ran the job were gone or too slow, four times in a row; `internal-error`: the details are in the log of the server.
 - With `busy` or `database`, no attempt has failed. The job could not run several times in a row, because the process instance or the server was busy, or because the database did not answer. It is tried again by itself, after at most a minute.
+
+**A timer** (an intermediate catch event with `timeDate` or `timeDuration`) is a job, too. Its element has `"waitsFor": "timer"`, and its `job` the `kind` `timer` and `dueAt`, when it fires:
+
+```json
+{ "kind": "timer", "dueAt": "2026-12-31T08:00:00Z", "retries": 3, "nextAttemptAt": "2026-12-31T08:00:00Z" }
+```
+
+- The time is computed once, when the process arrives at the timer, with the time zone of the process definition. A time in the past fires at once.
+- A timer never fires early, but later if all servers are busy or down. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
+- New retries do not fire a timer of tomorrow. A timer that has failed is tried again at once.
 
 `GET /jobs?failed=true` lists the failed jobs of all process instances. The next section says how to start one again.
 

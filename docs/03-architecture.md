@@ -61,7 +61,7 @@ fn execute(state: InstanceState, cmd: Command, ctx: &Ctx /* clock, ids, defs */)
 ```
 
 - `InstanceState` holds the process instance row, its active element instances (the token/scope tree) and its variables.
-- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, … *(Planned for M5: timers, messages, BPMN errors and ended calls are `FireTimer`, `ReceiveMessage`, `ThrowError` and `CallEnded`.)*
+- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, … *(A timer is `FireTimer`. Planned for M5: messages, BPMN errors and ended calls are `ReceiveMessage`, `ThrowError` and `CallEnded`.)*
 - `Outcome` holds the new state, the changes (rows to write, for example a job, an external task, a user task or a subscription; an outbox event; the start of a child instance) and the history events in order.
 
 The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then writes changes and history in **one PostgreSQL transaction**.
@@ -133,6 +133,7 @@ RETURNING *;
 **Wake-up.**
 - An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*
 - The loop also sleeps until the next known `due_at`, with a maximum poll interval of 5 s as a safety net.
+- A timer is a job that is due later. Nobody hears of one that is due after the poll interval, because every node looks before *(ADR-0077)*.
 - This gives latency in milliseconds instead of Camunda's backoff polling.
 
 **Execution.**

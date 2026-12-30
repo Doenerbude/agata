@@ -20,13 +20,16 @@ export function instanceStatus({ state, stuck }: Pick<InstanceItem, 'state' | 's
   return instanceStates.get(state) ?? { icon: undefined, label: state }
 }
 
+/** Whether the server does it with a job, which can fail. */
+export const isJob = ({ waitsFor }: Pick<Waiting, 'waitsFor'>): boolean => waitsFor === 'job' || waitsFor === 'timer'
+
 const waiting: Status = { icon: 'job-waiting', label: 'Waiting' }
 /** An external task that is not loaded: it can have failed. */
 const unknown: Status = { label: 'Unknown' }
 
-export function waitingStatus({ waitsFor, job }: Waiting, task?: Pick<ExternalTaskItem, 'retries'>, stuck = false): Status {
+export function waitingStatus({ waitsFor, job }: Pick<Waiting, 'waitsFor' | 'job'>, task?: Pick<ExternalTaskItem, 'retries'>, stuck = false): Status {
   if (stuck && waitsFor === 'paths') return { icon: 'incident', label: 'Stuck' }
-  const work = waitsFor === 'job' ? job : waitsFor === 'worker' ? task : undefined
+  const work = isJob({ waitsFor }) ? job : waitsFor === 'worker' ? task : undefined
   if (work?.retries === 0) return { icon: 'job-failed', label: 'Failed' }
   if (waitsFor === 'worker' && !task) return unknown
   if (waitsFor === 'worker') return work?.retries == null ? waiting : { icon: 'job-retrying', label: 'Retrying' }

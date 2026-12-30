@@ -2,7 +2,7 @@
 // Texts from models, workers and the server stay in fields of their own, so that a page can isolate them.
 import type { ExternalTaskItem, Instance, JobItem, Waiting } from './api-types.ts'
 import type { RetryKind } from './retry.ts'
-import { instanceStatus, waitingStatus, type Status } from './states.ts'
+import { instanceStatus, isJob, waitingStatus, type Status } from './states.ts'
 
 export interface RetryTarget {
   kind: RetryKind
@@ -88,6 +88,7 @@ function waitingStory(waiting: Waiting, task: ExternalTaskItem | undefined): Omi
     case 'user': return { element, title: 'A person has to do a task', why: 'The process goes on when the task is completed.', action: { kind: 'task', id } }
     case 'worker': return { element, title: 'A worker does the next step', why: 'The process goes on when a worker has completed it.', topic }
     case 'job': return { element, title: 'The server does the next step', why: 'It goes on by itself.', ...(job?.nextAttemptAt && { at: { label: 'Next attempt', time: job.nextAttemptAt } }) }
+    case 'timer': return { element, title: 'A timer waits for its time', why: 'Then the process goes on by itself.', ...(job?.dueAt && { at: { label: 'Time', time: job.dueAt } }) }
     case 'paths': return { element, title: 'A join waits for its other paths', why: 'It goes on when they arrive.' }
     default: return { element, title: 'This instance waits', why: 'This version of the UI does not know what it waits for.' }
   }
@@ -96,8 +97,8 @@ function waitingStory(waiting: Waiting, task: ExternalTaskItem | undefined): Omi
 /** The smaller, the more a person wants to know it. */
 function urgency(waiting: Waiting, task: ExternalTaskItem | undefined): number {
   if (waitingStatus(waiting, task).icon === 'job-retrying') return 0
-  const at = ['user', 'worker', 'job', 'paths'].indexOf(waiting.waitsFor)
-  return at < 0 ? 5 : at + 1
+  const at = ['user', 'worker', 'job', 'timer', 'paths'].indexOf(waiting.waitsFor)
+  return at < 0 ? 6 : at + 1
 }
 
 const others = (count: number, one: string, many: string) => (count === 0 ? [] : [count === 1 ? `One more element ${one}.` : `${count} more elements ${many}.`])
@@ -118,7 +119,7 @@ export function instanceStory(instance: Instance, tasks: ExternalTaskItem[] | un
   const shownFailures = waiting.flatMap((w) => {
     const task = byId.get(w.id)
     if (waitingStatus(w, task).icon !== 'job-failed') return []
-    return [w.waitsFor === 'job' ? failedJob({ id: w.id, error: w.job?.error }, w.elementId) : failedTask({ ...task!, topic: w.topic ?? task!.topic })]
+    return [isJob(w) ? failedJob({ id: w.id, error: w.job?.error }, w.elementId) : failedTask({ ...task!, topic: w.topic ?? task!.topic })]
   })
   // Also one that is too far down for the list of what waits.
   const failures = [...shownFailures, ...(tasks ?? []).filter((task) => task.retries === 0 && !shown.has(task.id)).map(failedTask)]

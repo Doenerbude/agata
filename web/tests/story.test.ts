@@ -28,7 +28,7 @@ test('a failed external task: the message of the worker, and "Try again"', () =>
 
 test('a failed job: the message of the server with its code', () => {
   const error = { code: 'expression-failed', message: 'x is not a number' }
-  const story = instanceStory(instance([{ waitsFor: 'job', job: { priority: 0, retries: 0, error } }]), [])
+  const story = instanceStory(instance([{ waitsFor: 'job', job: { kind: 'async', priority: 0, retries: 0, error } }]), [])
   expect(story).toMatchObject({
     element: 'E0', title: 'The server could not go on', message: { text: 'x is not a number', code: 'expression-failed' },
     action: { kind: 'retry', target: { kind: 'jobs', id: 'w0', element: 'E0' } },
@@ -38,7 +38,7 @@ test('a failed job: the message of the server with its code', () => {
 })
 
 test('several failures: the first one, and how many more', () => {
-  const failed = { waitsFor: 'job', job: { priority: 0, retries: 0 } }
+  const failed = { waitsFor: 'job', job: { kind: 'async', priority: 0, retries: 0 } }
   expect(instanceStory(instance([failed, {}, failed, failed]), []).rest).toBe('2 more elements have failed. One more element waits.')
 })
 
@@ -67,14 +67,18 @@ test('what runs normally says who is next', () => {
   expect(one({ waitsFor: 'worker', topic: 'pay' }, [task('w0', { retries: 2, errorMessage: 'HTTP 503' })])).toMatchObject({
     title: 'An attempt has failed', why: '2 attempts are left, so a worker can try it again.', message: { text: 'HTTP 503' },
   })
-  expect(one({ waitsFor: 'job', job: { priority: 0, retries: 1, error: { code: 'c', message: 'm' }, nextAttemptAt: 't' } })).toMatchObject({
+  expect(one({ waitsFor: 'job', job: { kind: 'async', priority: 0, retries: 1, error: { code: 'c', message: 'm' }, nextAttemptAt: 't' } })).toMatchObject({
     title: 'An attempt has failed', why: '1 attempt is left, so it goes on by itself.', at: { label: 'Next attempt', time: 't' },
   })
-  expect(one({ waitsFor: 'job', job: { priority: 0, retries: 3 } }).title).toBe('The server does the next step')
+  expect(one({ waitsFor: 'job', job: { kind: 'async', priority: 0, retries: 3 } }).title).toBe('The server does the next step')
   expect(one({ waitsFor: 'paths' }).title).toBe('A join waits for its other paths')
   expect(one({ waitsFor: 'moon' }).title).toBe('This instance waits')
+  const timer = { kind: 'timer', priority: 0, retries: 3, dueAt: '2026-12-31T08:00:00Z' }
+  expect(one({ waitsFor: 'timer', job: timer })).toMatchObject({ title: 'A timer waits for its time', at: { label: 'Time', time: timer.dueAt } })
+  // It has a job, not an external task.
+  expect(one({ waitsFor: 'timer', job: { ...timer, retries: 0 } })).toMatchObject({ title: 'The server could not go on', action: { kind: 'retry', target: { kind: 'jobs', id: 'w0' } } })
   expect(instanceStory(instance([]), []).title).toBe('Nothing waits right now')
-  for (const kind of ['worker', 'job', 'paths', 'moon']) expect(one({ waitsFor: kind }, [task('w0')]).action).toBeUndefined()
+  for (const kind of ['worker', 'job', 'timer', 'paths', 'moon']) expect(one({ waitsFor: kind }, [task('w0')]).action).toBeUndefined()
 })
 
 test('a retry with the last lock of a worker does not promise more than is known', () => {

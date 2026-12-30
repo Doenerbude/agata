@@ -287,6 +287,47 @@ fn check_translates_juel() {
     );
 }
 
+/// ADR-0077, ADR-0085: a wrong timer is an error here, as in a deployment. JUEL without a
+/// translation is one also without `--strict-expressions`.
+#[test]
+fn check_finds_wrong_timers() {
+    for (definition, problem) in [
+        ("<bpmn:timeDuration>PT5M</bpmn:timeDuration>", None),
+        (
+            "<bpmn:timeDuration>5 minutes</bpmn:timeDuration>",
+            Some("PT5M"),
+        ),
+        (
+            "<bpmn:timeDate>${calendar.next(id)}</bpmn:timeDate>",
+            Some("JUEL"),
+        ),
+        (
+            "<bpmn:timeCycle>R3/PT5M</bpmn:timeCycle>",
+            Some("planned: M5"),
+        ),
+    ] {
+        let path = file(
+            "timers",
+            "timer.bpmn",
+            format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" targetNamespace="t">
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"/><bpmn:intermediateCatchEvent id="T"><bpmn:timerEventDefinition>{definition}</bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+<bpmn:sequenceFlow id="f" sourceRef="S" targetRef="T"/></bpmn:process></bpmn:definitions>"#
+            ),
+        );
+        let output = agata().arg("check").arg(path).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(problem.is_some())),
+            "{text}"
+        );
+        if let Some(problem) = problem {
+            assert!(text.contains(problem) && text.contains("'T'"), "{text}");
+        }
+    }
+}
+
 /// `unchecked` counts only JUEL without a translation: not the text, which is
 /// translated with a warning, and not the syntax error, which was found.
 #[test]

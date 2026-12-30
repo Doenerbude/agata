@@ -18,6 +18,12 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 6. **Schema:** new columns can be `NULL` or have a default, so the statements of older nodes keep working. `event_subscription` can change freely, because no version has written it.
 7. **Running instances never change their definition,** and a definition never changes its behavior with a later feature. What a feature cannot do yet is refused at the deployment, and accepted later only in a new deployment (ADR-0063).
 
+**Decided during the implementation, reported to the owner on 2026-12-30** (#196):
+
+- **The answer is `503 node-cannot-run`** for every command on an instance with a higher format. A job goes back without losing an attempt.
+- **Setting retries, more time, giving back and reporting a failure** get the same answer if the format of the task or job, or the kind of the job, is not known. They change nothing.
+- **Timers have the format 5.** `required_format` stays `NULL` until a process can call another one.
+
 ## Consequences
 
 - From the first release of M5 on, later upgrades protect instances, jobs and external tasks without a rule for people.

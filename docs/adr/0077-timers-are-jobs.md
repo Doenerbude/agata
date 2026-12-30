@@ -42,6 +42,15 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 
 **Limits:** 256 bytes of text; a repetition comes after 1 s at the earliest, with a warning if the model wants less; a cron without a time in the next 50 years is an error.
 
+**Decided during the implementation, reported to the owner on 2026-12-30** (#196):
+
+- **`timeDate` also takes a duration as text,** and `timeDuration` only a duration, as in Camunda 7. FEEL dates are allowed in both, FEEL durations only in `timeDuration`. `null` is an error, because a process that waits for nothing or not at all is a mistake.
+- **A literal is computed at the deployment for a fixed day,** so whether a model can be deployed does not depend on the day.
+- **`job.planned_at` keeps the time of the timer,** and `due_at` is the time of the next attempt. A time in the past stays in `planned_at`, but the job is due from now on. Otherwise a timer of last year would pass all jobs that have really waited.
+- **Priority and retry cycle of a timer see its inputs,** unlike those of an async boundary, which is in front of them.
+- **A timer counts as an element that waits** in the limit for one instance.
+- **The interval that decides about a message** (point 13) is that of the node that writes the timer, so set the same on every node.
+
 ## Consequences
 
 - Jobs, their lists, retries and crash tests cover timers without a second mechanism.

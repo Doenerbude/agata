@@ -2469,12 +2469,18 @@
       },
       "Job": {
         "type": "object",
-        "description": "The job that goes on behind an async boundary.",
+        "description": "The job that goes on behind an async boundary, or when a timer fires.",
         "required": [
+          "kind",
           "retries",
           "priority"
         ],
         "properties": {
+          "dueAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Of a timer: when it fires. This time stays, also if the attempt fails and is\nrepeated later. It can be in the past."
+          },
           "error": {
             "oneOf": [
               {
@@ -2485,6 +2491,10 @@
                 "type": "null"
               }
             ]
+          },
+          "kind": {
+            "type": "string",
+            "description": "`async` or `timer`. There can be more in later versions."
           },
           "nextAttemptAt": {
             "type": [
@@ -2527,12 +2537,18 @@
         "allOf": [
           {
             "type": "object",
-            "description": "The job that goes on behind an async boundary.",
+            "description": "The job that goes on behind an async boundary, or when a timer fires.",
             "required": [
+              "kind",
               "retries",
               "priority"
             ],
             "properties": {
+              "dueAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Of a timer: when it fires. This time stays, also if the attempt fails and is\nrepeated later. It can be in the past."
+              },
               "error": {
                 "oneOf": [
                   {
@@ -2543,6 +2559,10 @@
                     "type": "null"
                   }
                 ]
+              },
+              "kind": {
+                "type": "string",
+                "description": "`async` or `timer`. There can be more in later versions."
               },
               "nextAttemptAt": {
                 "type": [
@@ -3109,13 +3129,13 @@
           "id": {
             "type": "string",
             "format": "uuid",
-            "description": "If it waits for a `worker`, `user` or `job`, also the ID of the task or job."
+            "description": "If it waits for a `worker`, `user`, `job` or `timer`, also the ID of the task or job."
           },
           "job": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Job",
-                "description": "If it waits for a `job`."
+                "description": "If it waits for a `job` or a `timer`."
               },
               {
                 "type": "null"
@@ -3148,7 +3168,7 @@
           },
           "waitsFor": {
             "type": "string",
-            "description": "`worker`, `user`, `job`, or `paths` that have not arrived yet at a parallel join.\nThere can be more in later versions."
+            "description": "`worker`, `user`, `job`, `timer`, or `paths` that have not arrived yet at a parallel join.\nThere can be more in later versions."
           }
         }
       },

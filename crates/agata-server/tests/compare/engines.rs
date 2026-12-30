@@ -37,7 +37,6 @@ pub struct Job {
     pub element: String,
     pub retries: i64,
     pub due: Option<Timestamp>,
-    pub has_failed: bool,
 }
 
 impl Job {
@@ -45,7 +44,7 @@ impl Job {
     /// is a pause of 1 second in Agata and none in Camunda 7.
     fn rests(&self) -> bool {
         let soon = Timestamp::now() + SignedDuration::from_secs(5);
-        self.retries == 0 || (self.has_failed && self.due.is_some_and(|due| due > soon))
+        self.retries == 0 || self.due.is_some_and(|due| due > soon)
     }
 
     /// The engines do not calculate the pause at the same time, so only hours count.
@@ -83,7 +82,7 @@ pub trait Api {
     async fn state(&self, instance: &str) -> String;
     /// Each element that ran, with the state of each run.
     async fn elements(&self, instance: &str) -> Vec<(String, String)>;
-    /// The jobs of async boundaries.
+    /// The jobs of async boundaries and timers.
     async fn jobs(&self, instance: &str) -> Vec<Job>;
     /// Sets the attempts that a job has left, and makes it due.
     async fn set_retries(&self, job: &str, retries: i64) -> Done;
@@ -238,7 +237,8 @@ impl<A: Api> Run<'_, A> {
 
     /// Waits until no job runs or is due, and keeps those that have failed.
     async fn see_jobs(&mut self, at: usize, instance: &str) {
-        if !self.case.nodes.contains("camunda:async") {
+        let has_job = |mark| self.case.nodes.contains(mark);
+        if !has_job("camunda:async") && !has_job("timerEventDefinition") {
             return;
         }
         let mut jobs = Vec::new();
@@ -605,7 +605,7 @@ impl Api for Test {
         let instance = self.instance(instance).await;
         let waiting = list(&instance["waiting"]).iter();
         waiting
-            .filter(|waiting| waiting["waitsFor"] == "job")
+            .filter(|waiting| waiting["waitsFor"] == "job" || waiting["waitsFor"] == "timer")
             .map(|waiting| {
                 let job = &waiting["job"];
                 Job {
@@ -613,7 +613,6 @@ impl Api for Test {
                     element: text(&waiting["elementId"]),
                     retries: job["retries"].as_i64().expect("a number"),
                     due: optional_moment(&job["nextAttemptAt"]),
-                    has_failed: job["error"].is_object(),
                 }
             })
             .collect()
@@ -907,7 +906,6 @@ impl Api for Camunda {
                 element: text(&definition["activityId"]),
                 retries: job["retries"].as_i64().expect("a number"),
                 due: optional_moment(&job["dueDate"]),
-                has_failed: job["exceptionMessage"].is_string(),
             });
         }
         jobs

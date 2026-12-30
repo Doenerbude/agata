@@ -203,6 +203,10 @@ Each is one issue and one pull request, and brings its own stored format with a 
 | 21 | event subprocesses, last or in a later milestone (O5) | 6, 8, 9, 20 |
 
 ### Feature 1: timer catch events (ENG-6, ENG-20, ADR-0077, ADR-0084, ADR-0085)
+**Done** (#196). For later features:
+- Feature 10: a called instance has to write its `required_format` when it starts; a root instance writes `NULL`. `execution.processBusinessKey` (ADR-0085 point 2) comes with it, because no field of the features before needs it.
+- Features 2 and 4: `create_job` in `core/tasks.rs` takes a kind and a time, and the statement that stores jobs has both.
+
 `timeDate` and `timeDuration`; the job kind `timer`; sleeping until the next one; `required_format`, and `compiled_format` for external tasks.
 - date, duration and expression, also from a variable; in the past; every form of ADR-0047; a mistake is an error with its element, at the deployment for literals
 - `P1D` and `PT24H` across both changes of the clocks, with the zone of the definition
