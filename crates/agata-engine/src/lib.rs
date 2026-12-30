@@ -13,6 +13,7 @@
 pub mod clock;
 pub mod core;
 mod cron;
+mod cycle;
 mod due_date;
 pub mod expr;
 pub mod id;

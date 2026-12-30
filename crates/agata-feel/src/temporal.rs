@@ -780,6 +780,18 @@ impl fmt::Display for DateTime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultZone(Zone);
 
+impl DefaultZone {
+    /// The same zone for calculations on the calendar.
+    pub fn to_time_zone(&self) -> TimeZone {
+        match &self.0 {
+            // `from_str` never makes a local one.
+            Zone::Local => TimeZone::UTC,
+            Zone::Offset(offset) => offset.to_time_zone(),
+            Zone::Named { zone, .. } => zone.clone(),
+        }
+    }
+}
+
 /// The text that [`FromStr`] reads.
 impl fmt::Display for DefaultZone {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
