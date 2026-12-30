@@ -5,6 +5,7 @@
 //! times, so a job can go on with it without anything else.
 
 use agata_feel::{DateTime, DefaultZone, Now, TemporalError};
+use jiff::tz::Offset;
 use jiff::{SignedDuration, Timestamp, TimestampRound, Unit};
 
 use crate::cron::{Cron, CronError, HORIZON_YEARS};
@@ -12,6 +13,9 @@ use crate::due_date::{self, MAX_LEN, Period};
 
 /// A repetition comes after this at the earliest.
 pub(crate) const LEAST_PAUSE: SignedDuration = SignedDuration::from_secs(1);
+
+/// A shorter duration is refused: Camunda 7 counts in milliseconds, too.
+const LEAST_DURATION: SignedDuration = SignedDuration::from_millis(1);
 
 /// Why a text is no cycle. The messages have nothing of the text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -31,6 +35,8 @@ pub enum CycleError {
     Duration(TemporalError),
     #[error("the duration of the cycle must be longer than zero")]
     NoPause,
+    #[error("the duration of the cycle must be at least a millisecond")]
+    TooShort,
     #[error("the start or end of the cycle is {0}")]
     Time(TemporalError),
     #[error(transparent)]
@@ -84,16 +90,27 @@ impl Cycle {
 
     /// What a model should say in another way.
     pub fn warnings(&self) -> impl Iterator<Item = &'static str> {
-        let warning = match &self.form {
-            Form::Cron(cron) if cron.has_numbered_weekday() => Some(
-                "numbers as days of the week have another meaning than up to Camunda 7.23: Sunday is 0 or 7 and Monday is 1. Names such as MON are clear",
-            ),
-            Form::Cron(_) => None,
-            Form::Forward(steps) | Form::Backward(steps) => steps
-                .is_too_fast()
-                .then_some("a repetition comes after one second at the earliest"),
+        let warnings = match &self.form {
+            Form::Cron(cron) => [
+                cron.has_numbered_weekday().then_some(
+                    "numbers as days of the week have another meaning than up to Camunda 7.23: Sunday is 0 or 7 and Monday is 1. Names such as MON are clear",
+                ),
+                cron.has_last_weekday().then_some(
+                    "L alone as the day of the week is Sunday, but was Saturday up to Camunda 7.23. SUN or SAT is clear",
+                ),
+                cron.has_step_of_name().then_some(
+                    "a step behind a name, such as MON/2, had no effect up to Camunda 7.23. Now it counts: MON/2 is every second day from Monday to Sunday",
+                ),
+            ],
+            Form::Forward(steps) | Form::Backward(steps) => [
+                steps
+                    .is_too_fast()
+                    .then_some("a repetition comes after one second at the earliest"),
+                None,
+                None,
+            ],
         };
-        warning.into_iter()
+        warnings.into_iter().flatten()
     }
 
     /// The first time after `now`. `None` if a cycle of ISO 8601 is over.
@@ -226,11 +243,7 @@ fn iso(text: &str, now: Timestamp, zone: &DefaultZone) -> Result<Form, CycleErro
             let period = if is_duration(second) {
                 period(second)?
             } else {
-                positive(Period {
-                    months: 0,
-                    days: 0,
-                    elapsed: time(second, now, zone)?.duration_since(start),
-                })?
+                between(start, time(second, now, zone)?)?
             };
             Ok(Form::Forward(steps(start, period, 0)?))
         }
@@ -247,8 +260,31 @@ fn period(text: &str) -> Result<Period, CycleError> {
 }
 
 fn positive(period: Period) -> Result<Period, CycleError> {
-    let is_positive = period.months > 0 || period.days > 0 || period.elapsed.is_positive();
-    is_positive.then_some(period).ok_or(CycleError::NoPause)
+    if period.months > 0 || period.days > 0 || period.elapsed >= LEAST_DURATION {
+        Ok(period)
+    } else if period.elapsed.is_positive() {
+        Err(CycleError::TooShort)
+    } else {
+        Err(CycleError::NoPause)
+    }
+}
+
+/// The months, days and hours from `start` to `end`, split as in Camunda 7: from 1970 on, in
+/// UTC (`DurationImpl(long)` of the JDK). So 31 days are a month, and 30 days are 30 days.
+fn between(start: Timestamp, end: Timestamp) -> Result<Period, CycleError> {
+    let elapsed = end.duration_since(start);
+    if !elapsed.is_positive() {
+        return Err(CycleError::NoPause);
+    }
+    let end = Timestamp::UNIX_EPOCH.checked_add(elapsed);
+    let end = end.map_err(|_| CycleError::Duration(TemporalError::OutOfRange))?;
+    let end = Offset::UTC.to_datetime(end);
+    let midnight = end.date().at(0, 0, 0, 0);
+    positive(Period {
+        months: (i64::from(end.year()) - 1970) * 12 + i64::from(end.month()) - 1,
+        days: i64::from(end.day()) - 1,
+        elapsed: end.duration_since(midnight),
+    })
 }
 
 fn time(text: &str, now: Timestamp, zone: &DefaultZone) -> Result<Timestamp, CycleError> {
@@ -341,6 +377,24 @@ mod tests {
         assert_eq!(from("R/PT24H"), "2026-03-29T11:00:00Z 2026-03-30T11:00:00Z");
     }
 
+    /// Camunda 7 does so, and not all hours of a day have passed when the clocks change.
+    #[test]
+    fn the_time_from_a_start_to_an_end_has_months_and_days() {
+        for (span, duration) in [
+            ("2026-01-01T06:00:00Z/2026-02-01T06:00:00Z", "P1M"),
+            ("2026-01-01T06:00:00Z/2027-01-01T06:00:00Z", "P1Y"),
+            ("2026-01-01T06:00:00Z/2026-01-31T06:00:00Z", "P30D"),
+            ("2026-01-01T06:00:00Z/2026-01-02T05:59:59Z", "PT23H59M59S"),
+        ] {
+            let start = "2026-01-01T06:00:00Z";
+            assert_eq!(
+                times(&format!("R/{span}"), start, "Europe/Berlin"),
+                times(&format!("R/{start}/{duration}"), start, "Europe/Berlin"),
+                "{span}"
+            );
+        }
+    }
+
     /// The missed ones count, so the last one stays where it is.
     #[test]
     fn missed_repetitions_are_over() {
@@ -389,6 +443,26 @@ mod tests {
         let numbers = Cycle::read("0 0 9 * * 1", start, &zone("Z")).expect("a cycle");
         assert!(numbers.warnings().all(|w| w.contains("MON")));
         assert_eq!(numbers.warnings().count(), 1);
+        for (text, warning) in [
+            ("0 0 9 * * L", "SAT"),
+            ("0 0 9 * * MON/2", "a step behind a name"),
+            ("0 0 9 * * MON-FRI/2", "a step behind a name"),
+            ("0 0 9 1 JAN/3 *", "a step behind a name"),
+        ] {
+            let cycle = Cycle::read(text, start, &zone("Z")).expect("a cycle");
+            let found: Vec<_> = cycle.warnings().collect();
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+            assert!(found[0].contains(warning), "{text}: {found:?}");
+        }
+        for text in [
+            "0 0 9 L * *",
+            "0 0 9 * * FRIL",
+            "0 0 9 * * */2",
+            "0 0 9 1 */3 *",
+        ] {
+            let cycle = Cycle::read(text, start, &zone("Z")).expect("a cycle");
+            assert_eq!(cycle.warnings().count(), 0, "{text}");
+        }
     }
 
     /// 63 billion repetitions are over, or all that the calendar has.
@@ -400,8 +474,8 @@ mod tests {
             ("R/0001-01-02T00:00:00/PT1S", Some("2026-01-15T12:00:01Z")),
             ("R/0001-01-02T00:00:00/P1D", Some("2026-01-16T00:00:00Z")),
             (
-                "R/0001-01-02T00:00:00/PT0.000001S",
-                Some("2026-01-15T12:00:00.200001Z"),
+                "R/0001-01-02T00:00:00/PT0.001S",
+                Some("2026-01-15T12:00:00.201Z"),
             ),
             ("R/PT1S/9998-01-01T00:00:00", Some("2026-01-15T12:00:01Z")),
             ("R9/0001-01-02T00:00:00/PT1S", None),
@@ -440,6 +514,13 @@ mod tests {
             "R/2026-02-02/2026-02-01",
         ] {
             assert_eq!(error(text), CycleError::NoPause, "{text}");
+        }
+        for text in [
+            "R/PT0.0009S",
+            "R/PT0.000000001S",
+            "R/2026-02-01T00:00:00/2026-02-01T00:00:00.0005",
+        ] {
+            assert_eq!(error(text), CycleError::TooShort, "{text}");
         }
         for text in ["R/P", "R/P-1D", "R/P1M-3D", "R/P5"] {
             assert!(matches!(error(text), CycleError::Duration(_)), "{text}");

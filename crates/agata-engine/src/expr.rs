@@ -94,6 +94,11 @@ impl Default for ExprOptions {
 /// The longest evaluated name of a task in bytes. A longer one is cut (ADR-0073).
 pub const MAX_NAME_LEN: usize = 1024;
 
+/// What looking for the first time of a cycle takes from [`Evaluation::budget`]. A cron
+/// expression that comes rarely needs many looks at the calendar. 1,000 processes, as many as
+/// a deployment has, get along with the default budget.
+const CYCLE_STEPS: u64 = 2_000;
+
 /// The names of all tasks of a command have their own steps: this part of
 /// [`ExprOptions::max_command_steps`], in addition to it (ADR-0073).
 const NAME_STEPS_PART: u64 = 10;
@@ -870,6 +875,7 @@ impl CompiledExpressions {
                     (other, _) => return Err(wrong_type("string", other, warnings)),
                 };
                 budget.pay_text(text)?;
+                budget.pay(CYCLE_STEPS)?;
                 let times = Cycle::read(text, instant, &self.default_zone)
                     .and_then(|cycle| Ok((cycle.first(instant)?, cycle)));
                 let (first, cycle) = match times {
@@ -1367,9 +1373,9 @@ impl<'a> Compiler<'a> {
                         (problem.map(|e| format!("<timeDuration> is {e}")), duration)
                     }
                     (_, Some(StartTimerDef::Cycle(_))) => {
-                        let cycle = Cycle::read(text, day, &self.options.default_zone);
-                        let first = cycle.and_then(|cycle| cycle.first(day));
-                        let problem = first
+                        // Whether it ever comes is seen when the deployment evaluates it,
+                        // within its budget.
+                        let problem = Cycle::read(text, day, &self.options.default_zone)
                             .err()
                             .map(|e| format!("<timeCycle> is not valid: {e}"));
                         (

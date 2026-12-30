@@ -5,7 +5,7 @@ use agata_engine::expr::{
     CompiledExpressions, CycleError, Evaluation, ExprError, ExprOptions, StartTimes, Typed,
     compile_expressions,
 };
-use agata_feel::{Context, TemporalError, Value};
+use agata_feel::{Context, StepBudget, TemporalError, Value};
 use agata_model::model::{Behavior, CompiledProcess, TimerDef};
 use agata_model::{Code, Diagnostic, ParseOptions, Severity, parse_bpmn};
 use jiff::Timestamp;
@@ -383,6 +383,28 @@ fn a_start_timer_sees_no_variables() {
     assert!(matches!(*problem, CycleError::Cron(_)));
 }
 
+/// Looking for the next time costs steps, also if the expression itself has none.
+#[test]
+fn the_search_for_a_time_is_paid_from_the_budget() {
+    let options = ExprOptions::default();
+    let process = start_process("timeCycle", "0 0 9 29 2 *");
+    let (table, _) = compile_expressions(&process, &options);
+    let clock = ManualClock::new(at(NOW));
+    let start = process.element(process.by_id["S"]);
+    let timer = start.behavior.start_timer().expect("a timer");
+    let mut evaluation = Evaluation::new(&clock, &options);
+    let before = evaluation.budget.left();
+    table.start_timer(timer, &mut evaluation).expect("a time");
+    assert!(before - evaluation.budget.left() >= 1_000);
+    evaluation.budget = StepBudget::new(900);
+    let result = table.start_timer(timer, &mut evaluation);
+    assert!(
+        matches!(result, Err(ExprError::Limit(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
 /// It depends on the text alone and not on the day.
 #[test]
 fn a_literal_start_timer_with_a_mistake_is_an_error_at_the_deployment() {
@@ -395,7 +417,6 @@ fn a_literal_start_timer_with_a_mistake_is_an_error_at_the_deployment() {
             "0 9 * * *",
             "of which the first is for the seconds",
         ),
-        ("timeCycle", "0 0 9 30 2 *", "no time in the next 50 years"),
         ("timeCycle", "${dateTime()}", "write a duration"),
     ] {
         let process = start_process(tag, source);

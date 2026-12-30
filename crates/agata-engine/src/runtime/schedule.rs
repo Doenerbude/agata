@@ -58,26 +58,31 @@ pub(super) fn schedule(
     };
     let times = expressions.start_timer(timer, evaluation);
     let times = report.checked("the timer", timer.expression(), times);
-    let priority = start.job_priority.map(|id| {
-        let priority = expressions.priority(id, &nothing, evaluation);
-        report.checked("camunda:jobPriority", id, priority)
-    });
+    // Without a result, it is 0, as in Camunda 7, and not that of the process.
+    let own =
+        start
+            .job_priority
+            .and_then(|id| match expressions.priority(id, &nothing, evaluation) {
+                Ok(priority) => report
+                    .checked("camunda:jobPriority", id, Ok(priority))
+                    .flatten(),
+                Err(error) => {
+                    report.no_priority("the start event", id, &error);
+                    Some(JOB_PRIORITY)
+                }
+            });
     let retry_cycle = start.retry_time_cycle.map(|id| {
         let cycle = expressions.retry_cycle(id, &nothing, evaluation);
         report.checked("camunda:failedJobRetryTimeCycle", id, cycle)
     });
     // That of the process can be meant for the jobs behind the start, which see variables.
-    let own = priority.map(Option::flatten);
-    let priority = match (own.flatten(), process.job_priority) {
+    let priority = match (own, process.job_priority) {
         (Some(priority), _) => Some(priority),
         (None, None) => None,
         (None, Some(id)) => match expressions.priority(id, &nothing, evaluation) {
             Ok(Typed { value, .. }) => value,
             Err(error) => {
-                let text = format!(
-                    "the start by the timer has the priority {JOB_PRIORITY}, because camunda:jobPriority of the process has no result without variables: {error}"
-                );
-                report.add(Severity::Warning, id, text);
+                report.no_priority("the process", id, &error);
                 None
             }
         },
@@ -136,6 +141,13 @@ impl Report<'_> {
                 None
             }
         }
+    }
+
+    fn no_priority(&mut self, whose: &str, id: ExprId, error: &ExprError) {
+        let text = format!(
+            "the start by the timer has the priority {JOB_PRIORITY}, because camunda:jobPriority of {whose} has no result without variables: {error}"
+        );
+        self.add(Severity::Warning, id, text);
     }
 
     fn add(&mut self, severity: Severity, id: ExprId, message: String) {

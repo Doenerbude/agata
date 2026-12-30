@@ -625,6 +625,12 @@ async fn a_start_timer_that_cannot_work_is_an_error() {
             "50 years",
         ),
         (
+            "timeCycle>0 0 9 30 2 *</bpmn:timeCycle>",
+            "",
+            "",
+            "50 years",
+        ),
+        (
             "timeCycle>= \"R/P\"</bpmn:timeCycle>",
             "",
             "",
@@ -635,12 +641,6 @@ async fn a_start_timer_that_cannot_work_is_an_error() {
             "",
             "",
             "<timeCycle> is not valid",
-        ),
-        (
-            good,
-            r#"camunda:jobPriority="${x}""#,
-            "",
-            "camunda:jobPriority",
         ),
         (good, "", &retries("${x}"), "failedJobRetryTimeCycle"),
     ];
@@ -703,6 +703,24 @@ async fn a_start_timer_can_have_warnings_at_the_deployment() {
         }
         assert_accepted(&deploy(deployment(vec![file("f", xml)])).await);
     }
+    // At the start event itself. That of the process does not count then, as in Camunda 7.
+    let xml = with_start(
+        "timeCycle>R/PT1H</bpmn:timeCycle>",
+        r#"camunda:jobPriority="${x}""#,
+        "",
+    );
+    let checked = check_model(&file("f", xml.clone()), &DeploymentOptions::default());
+    let found = checked.expect("checked").diagnostics;
+    let [warning] = &found[..] else {
+        panic!("{found:#?}");
+    };
+    assert_eq!(warning.severity, Severity::Warning);
+    assert!(
+        warning.message.contains("the priority 0"),
+        "{}",
+        warning.message
+    );
+    assert_accepted(&deploy(deployment(vec![file("f", xml)])).await);
 }
 
 /// All timers of a deployment share one budget, however many processes there are.
@@ -722,7 +740,7 @@ async fn the_start_timers_of_a_deployment_share_their_steps() {
         .map(|(k, b)| (k.as_str(), b.as_str()))
         .collect();
     let mut options = DeploymentOptions::default();
-    options.expressions.max_command_steps = 2_000;
+    options.expressions.max_command_steps = 6_000;
     let one = document(&bodies[..1]);
     assert_accepted(&deploy_with(options.clone(), deployment(vec![file("f", one)])).await);
     let files = vec![file("f", document(&bodies))];

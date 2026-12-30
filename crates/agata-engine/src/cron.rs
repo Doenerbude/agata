@@ -47,6 +47,8 @@ pub(crate) struct Cron {
     days: Days,
     months: u64,
     weekdays: Weekdays,
+    /// Whether a name has a step, which had no effect up to Camunda 7.23.
+    has_step_of_name: bool,
 }
 
 /// The days of a month.
@@ -72,6 +74,8 @@ struct Weekdays {
     last: u64,
     /// Whether one was written as a number, which had another meaning up to Camunda 7.23.
     has_number: bool,
+    /// Whether there is an `L` alone, which was Saturday up to Camunda 7.23.
+    has_last: bool,
 }
 
 impl FromStr for Cron {
@@ -104,6 +108,9 @@ impl FromStr for Cron {
             days: Days::read(days).map_err(of("day of the month"))?,
             months: MONTH.read(months).map_err(of("month"))?,
             weekdays: Weekdays::read(weekdays).map_err(of("day of the week"))?,
+            has_step_of_name: [months, weekdays]
+                .iter()
+                .any(|field| has_step_of_name(field)),
         })
     }
 }
@@ -193,6 +200,12 @@ impl Numbers {
         let number = of_name.map(|(number, _)| number).or_else(|| number(text))?;
         (self.least..=self.most).contains(&number).then_some(number)
     }
+}
+
+fn has_step_of_name(field: &str) -> bool {
+    let bases = field.split(',').filter_map(|part| part.split_once('/'));
+    let mut bases = bases.map(|(base, _)| base);
+    bases.any(|base| base.contains(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// At most three digits.
@@ -288,6 +301,7 @@ impl Weekdays {
             if part == "L" {
                 // A Saturday would be usual elsewhere, but Camunda 7 takes the 7.
                 all.every |= bit(0);
+                all.has_last = true;
             } else if let Some((day, nth)) = part.split_once('#') {
                 let nth = number(nth).and_then(|nth| nth.checked_sub(1));
                 let nth = nth.and_then(|nth| all.nth.get_mut(nth as usize));
@@ -296,6 +310,9 @@ impl Weekdays {
                 all.last |= one(day).ok_or(WEEKDAY.problem)?;
             } else {
                 let (from, to, step) = WEEKDAY.range(&part)?;
+                // Before its steps, Camunda 7 takes a 7 alone for the 0.
+                let is_seven = from == 7 && part.contains('/') && !part.contains('-');
+                let from = if is_seven { 0 } else { from };
                 // A range can end with a Sunday.
                 let to = if to == 0 && from > 0 { 7 } else { to };
                 all.every |= if from <= to {
@@ -328,6 +345,16 @@ impl Cron {
     /// Whether a day of the week is written as a number.
     pub fn has_numbered_weekday(&self) -> bool {
         self.weekdays.has_number
+    }
+
+    /// Whether a day of the week is an `L` alone.
+    pub fn has_last_weekday(&self) -> bool {
+        self.weekdays.has_last
+    }
+
+    /// Whether a day of the week or a month is a name with a step.
+    pub fn has_step_of_name(&self) -> bool {
+        self.has_step_of_name
     }
 
     /// The first time after `after`. `None` if there is none in [`HORIZON_YEARS`].
