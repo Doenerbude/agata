@@ -818,7 +818,9 @@ fn changed_rows<'a>(
             }) => {
                 let (kind, planned_at, pause) = match kind {
                     JobKind::Async => (rows::ASYNC_JOB, None, Duration::ZERO),
-                    JobKind::Timer { at, pause } => (rows::TIMER_JOB, Some(*at), *pause),
+                    JobKind::Timer { at, pause } => {
+                        (rows::TIMER_JOB, Some(*at), pause.unsigned_abs())
+                    }
                 };
                 write.new_jobs.push(rows::Job {
                     id: *id,

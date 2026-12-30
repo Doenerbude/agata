@@ -9,19 +9,18 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
 
 use agata_feel::{Variables, Warning, WarningKind};
 use agata_model::expr::ExprId;
 use agata_model::model::{Binding, ElementIdx, ExternalTaskDef, FormDef, TimerDef, UserTaskDef};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use super::changes::{HistoryEvent, RowChange};
 use super::execute::{Cause, Run, warnings_size};
 use super::state::{ElementInstance, Kind, Visible, hidden};
 use crate::expr::{CompiledExpressions, Evaluation, ExprError, Typed};
-use crate::retry::{LEAST_PAUSE, RetryCycle};
+use crate::retry::RetryCycle;
 use crate::variable::{MIN_WRITTEN, Variable};
 
 /// The priority of an external task if neither it nor its process has one, as in
@@ -29,6 +28,8 @@ use crate::variable::{MIN_WRITTEN, Variable};
 const EXTERNAL_TASK_PRIORITY: i32 = 0;
 /// The priority of a job if neither its element nor its process has one, as in Camunda 7.
 const JOB_PRIORITY: i32 = 0;
+/// A timer right after a timer waits at least so long, as in cycles (ADR-0077).
+const TIMER_PAUSE: SignedDuration = SignedDuration::from_secs(1);
 /// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).
 const USER_TASK_PRIORITY: i32 = 50;
 
@@ -103,7 +104,10 @@ pub enum JobKind {
     Async,
     /// Fires a timer. `at` can be in the past. The job is due then, but not before `pause`
     /// is over, counted from now (ADR-0077).
-    Timer { at: Timestamp, pause: Duration },
+    Timer {
+        at: Timestamp,
+        pause: SignedDuration,
+    },
 }
 
 /// A new job. Its key is the ID of the async boundary or of the element that waits
@@ -348,9 +352,9 @@ impl Run<'_> {
             expressions.timer(timer, visible, evaluation)
         })?;
         let pause = if self.fires_timer {
-            LEAST_PAUSE
+            TIMER_PAUSE
         } else {
-            Duration::ZERO
+            SignedDuration::ZERO
         };
         self.create_job(task, JobKind::Timer { at, pause })
     }

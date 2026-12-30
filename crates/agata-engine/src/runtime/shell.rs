@@ -1529,7 +1529,7 @@ fn created(outcome: &Outcome) -> Created {
             JobKind::Async => Duration::ZERO,
             JobKind::Timer { at, pause } => {
                 let until = Duration::try_from(at.duration_since(outcome.at));
-                until.unwrap_or_default().max(pause)
+                until.unwrap_or_default().max(pause.unsigned_abs())
             }
         }),
         RowChange::Update(_) | RowChange::Delete => None,

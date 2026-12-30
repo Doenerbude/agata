@@ -3,7 +3,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use agata_engine::core::{
     Cause, Command, CommandLimits, Definition, ExecutionError, Field, InstanceState, JobKind,
@@ -11,7 +10,7 @@ use agata_engine::core::{
 };
 use agata_engine::variable::{Variable, VariableValue};
 use common::{INSTANCE, NOW, definition, flows, run, run_with, steps};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 const S: &str = r#"<bpmn:startEvent id="S"/>"#;
@@ -60,8 +59,8 @@ fn only(outcome: &Outcome) -> (Uuid, &JobRow) {
 }
 
 /// A job that fires a timer, but not in the next `seconds`.
-fn timer_job(at: Timestamp, seconds: u64) -> JobKind {
-    let pause = Duration::from_secs(seconds);
+fn timer_job(at: Timestamp, seconds: i64) -> JobKind {
+    let pause = SignedDuration::from_secs(seconds);
     JobKind::Timer { at, pause }
 }
 
