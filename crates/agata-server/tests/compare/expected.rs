@@ -261,6 +261,7 @@ pub const EXPECTED: &[Expected] = &[
     entry("job-cycle-wrong-literal", "deploy", "ok", "refused", CYCLES),
     entry("timer-wrong", "deploy", "ok", "refused", TIMERS),
     entry("timer-method", "deploy", "ok", "refused", TIMERS),
+    entry("timer-duration-minus", "deploy", "ok", "refused", TIMERS),
     entry(
         "job-cycle-comma-space",
         "0 job A",
@@ -639,6 +640,13 @@ pub const MEANT: &[Meant] = &[
         "refused",
         By::Agata("invalid-model"),
     ),
+    meant("timer-duration-minus", "start", "refused", By::Camunda),
+    meant(
+        "timer-duration-minus",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
     meant(
         "timer-method",
         "deploy",
@@ -862,6 +870,7 @@ pub const PINS: &[Pin] = &[
         "no attempts left",
     ),
     pin("timer-wrong", Engine::Camunda, "start", "refused"),
+    pin("timer-duration-minus", Engine::Camunda, "start", "refused"),
     pin(
         "timer-method",
         Engine::Camunda,

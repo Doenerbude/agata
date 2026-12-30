@@ -56,7 +56,9 @@ fn fires_in(
         ..ExprOptions::default()
     };
     let process = process(tag, source);
-    let (table, diagnostics) = compile_expressions(&process, &options);
+    let (table, mut diagnostics) = compile_expressions(&process, &options);
+    // It warns of numbers in a text, which only matters for those with a fraction.
+    diagnostics.retain(|diagnostic| diagnostic.code != Code::JuelTextFormat);
     assert!(diagnostics.is_empty(), "{source}: {diagnostics:#?}");
     let clock = ManualClock::new(at(now));
     let variables = Context::new([("x".into(), x.into())]);
@@ -84,8 +86,8 @@ fn every_form_of_a_date_and_a_duration() {
         ("PT15M", "2026-01-15T12:15:00Z"),
         ("P1D", "2026-01-16T12:00:00Z"),
         ("P1Y2M1W3DT4H5M6.5S", "2027-03-25T16:05:06.5Z"),
-        ("PT-1H", "2026-01-15T11:00:00Z"),
         ("PT0S", NOW),
+        ("PT+5M", "2026-01-15T12:05:00Z"),
     ] {
         for tag in TAGS {
             assert_eq!(fires(tag, text, "").unwrap(), at(expected), "{tag} {text}");
@@ -93,6 +95,19 @@ fn every_form_of_a_date_and_a_duration() {
             assert_eq!(fires(tag, "=x", text).unwrap(), at(expected), "{tag}");
         }
     }
+    // Text around an expression, which works in both engines.
+    for (tag, source, expected) in [
+        ("timeDuration", "P${x}D", "2026-01-18T12:00:00Z"),
+        ("timeDate", "P${x}D", "2026-01-18T12:00:00Z"),
+        ("timeDuration", "PT${x * 2}H", "2026-01-15T18:00:00Z"),
+    ] {
+        assert_eq!(fires(tag, source, 3).unwrap(), at(expected), "{source}");
+    }
+    // As in Camunda 7, only a date can be counted back.
+    assert_eq!(
+        fires("timeDate", "PT-1H", "").unwrap(),
+        at("2026-01-15T11:00:00Z")
+    );
     for (text, expected) in [
         ("2027-01-31T09:00:00Z", "2027-01-31T09:00:00Z"),
         ("2027-01-31T09:00:00+0100", "2027-01-31T08:00:00Z"),
@@ -164,6 +179,8 @@ fn what_is_no_time_is_an_error_without_the_value() {
         ("timeDuration", "15 minutes", TemporalError::Invalid),
         ("timeDuration", "", TemporalError::Invalid),
         ("timeDuration", far, TemporalError::OutOfRange),
+        ("timeDuration", "PT-5M", TemporalError::Invalid),
+        ("timeDuration", "P1M-3D", TemporalError::Invalid),
         ("timeDate", "tomorrow", TemporalError::Invalid),
         ("timeDate", "infinity", TemporalError::Invalid),
         (
@@ -177,6 +194,8 @@ fn what_is_no_time_is_an_error_without_the_value() {
             assert_eq!(problem(fires(tag, source, text)), expected, "{tag} {text}");
         }
     }
+    let result = fires("timeDuration", "PT${x}M", -5);
+    assert_eq!(problem(result), TemporalError::Invalid);
     let long = format!("PT{}1S", "0".repeat(300));
     assert_eq!(
         problem(fires("timeDuration", "=x", long.as_str())),
@@ -217,6 +236,7 @@ fn a_literal_with_a_mistake_is_refused() {
         ("timeDuration", "15 minutes", "PT15M"),
         ("timeDuration", "2027-01-31", "PT15M"),
         ("timeDuration", "P999999Y", "PT15M"),
+        ("timeDuration", "PT-5M", "PT15M"),
         ("timeDate", "31.01.2027", "2027-01-31T09:00:00"),
         ("timeDate", "infinity", "2027-01-31T09:00:00"),
     ] {
@@ -225,7 +245,7 @@ fn a_literal_with_a_mistake_is_refused() {
         assert!(error.message.contains(tag), "{}", error.message);
         assert!(error.message.contains(proposal), "{}", error.message);
     }
-    for (tag, source) in [("timeDate", "2001-01-01"), ("timeDuration", "PT-5M")] {
+    for (tag, source) in [("timeDate", "2001-01-01"), ("timeDate", "PT-5M")] {
         assert!(compile(tag, source).1.is_empty(), "{source}");
     }
 }

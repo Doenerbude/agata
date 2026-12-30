@@ -16,7 +16,7 @@ pub(crate) fn read(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
         return Err(TemporalError::Invalid);
     }
     if text.starts_with('P') {
-        return read_duration(text, now);
+        return shift(text, now);
     }
     text.parse().or_else(|error| match written_out(text) {
         Some(text) => text.parse(),
@@ -25,12 +25,17 @@ pub(crate) fn read(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
 }
 
 /// The date and time at the end of the duration `text` from `now` on. A date is no
-/// duration.
+/// duration, and no number has a minus: nobody waits for a time before now.
 pub(crate) fn read_duration(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
     let text = text.trim();
-    if text.len() > MAX_LEN {
+    if text.len() > MAX_LEN || text.contains('-') {
         return Err(TemporalError::Invalid);
     }
+    shift(text, now)
+}
+
+/// `now` and the duration `text`, whose numbers can have signs.
+fn shift(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
     let Period {
         months,
         days,

@@ -276,6 +276,14 @@ fn timers() -> Vec<Case> {
             &[("wait", In::Text("PT5H"))],
             vec![Step::Cancel],
         ),
+        timer(
+            "timer-duration-around",
+            DURATION,
+            "P${days}D",
+            &[("days", In::Int(3))],
+            vec![Step::Cancel],
+        ),
+        timer("timer-duration-minus", DURATION, "PT-5M", &[], vec![]),
         timer("timer-wrong", DURATION, "tomorrow", &[], vec![]),
         timer(
             "timer-wrong-text",
