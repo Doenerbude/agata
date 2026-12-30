@@ -10,6 +10,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **Camunda 7 cannot cancel an instance if an output parameter of a waiting task reads a variable that was never set.** Canceling evaluates the outputs. Use `DELETE /process-instance/{id}?skipIoMappings=true` to clean up (#125).
 - **Killing a node in a test:** start the test binary itself again (`std::env::current_exe()`, `--ignored --exact <name>`) and hold the child with a lock on a table, taken by the test or by a trigger. So it dies at an exact step and not after some time. Its sessions stay in PostgreSQL until they notice, so the test ends them with `pg_terminate_backend`. See `pg_jobs.rs` of the server.
 - **Dependabot: the cooldown does not hold for `Cargo.lock`.** The pull request names a version that is old enough, but `cargo update` writes the newest one that fits. Compare the versions in the lock file with their dates on crates.io before merging.
+- **A test that freezes a node (`kill -STOP`) must not wait for a row that the node can have locked.** The node goes on only after the test, so the test waits until its `statement_timeout`. Change such rows with `FOR UPDATE SKIP LOCKED` (`pg_crash.rs` of the server).
 
 ## PostgreSQL
 
