@@ -1,0 +1,33 @@
+# ADR-0079: Boundary events wait beside their activity, and canceled activities set no outputs
+
+- **Status:** Proposed
+- **Date:** 2026-12-30
+- **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-7; answers what ADR-0058 leaves to M5; ADR-0056, ADR-0067. Checked against the source of Camunda 7.24.0
+
+## Context
+
+A boundary event waits as long as its activity does. An activity can have several, and its completion and a timer can happen at the same moment. In Camunda 7, the outputs of a canceled activity still run unless `skipOutputMappingOnCanceledActivities` is set (`PvmAtomicOperationDeleteCascadeFireActivityEnd`).
+
+## Decision
+
+1. **Every boundary event for a timer or a message is a waiting row of its own** in `element_instance`, with `attached_to` naming its activity. Its job or subscription has the same ID. Error events need no row, because nothing has to be found from outside.
+2. **They begin to wait** when the activity has started, after its inputs, and not at its async boundary before. They go when the activity ends, before the async boundary after it.
+3. **Interrupting:** the activity and everything inside it is canceled, and then the path goes on from the event, in one command.
+4. **Not interrupting:** the activity goes on, and a new path begins beside it. A cycle writes the row of its next repetition, and every other timer fires once. A message event keeps waiting and can receive another message as long as the activity runs.
+5. **The first command wins.** Commands of one instance run one after another. The later one finds its row gone: a timer ends without an attempt, a worker gets `404`, a message looks for another receiver (ADR-0078).
+6. **A worker is not called back** when its task is canceled. It notices when it extends its lock or completes the task.
+7. **Outputs of a canceled activity do not run,** whatever cancels it: a boundary event, a BPMN error, a terminate end event, a completion condition or `Cancel`. Its local variables are gone.
+8. **History:** a boundary event has an entry only when it fires. A canceled activity has the state `canceled`.
+
+## Consequences
+
+- One rule for all canceled work, the same as the owner confirmed for tasks in #144.
+- **Deviation from Camunda 7:** a model that needs an output of the interrupted activity finds the variable not set. The results that a worker sends together with a BPMN error are set (ADR-0080).
+- Boundary events count towards `max_waiting`, because they are rows.
+- An activity with a boundary event has a scope, so it can be found as the parent of what it contains.
+
+## Alternatives considered
+
+- **Keep the events inside the row of the activity:** jobs and subscriptions would need a second kind of key, and one event of several could not be deleted alone.
+- **Run the outputs as in Camunda 7:** they work with half of the data, and a missing variable would stop the timer that should rescue the process.
+- **Tell workers at once:** needs a channel to workers, which only gRPC (EXT-2) will have.
