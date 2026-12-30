@@ -35,7 +35,7 @@ export function HomePage() {
       }
     >
       <Section title="Failed instances" actions={<Link to="/operate/problems" className={linkClass}>All problems</Link>}>
-        <Few pages={failed} what="failed instances" empty="Nothing has failed.">{(i) => <InstanceRow key={i.id} instance={i} failed />}</Few>
+        <Few pages={failed} what="failed instances" empty="No instance has failed.">{(i) => <InstanceRow key={i.id} instance={i} failed />}</Few>
       </Section>
       <Section title="Stuck instances" actions={<Link to="/operate/instances" search={{ show: 'stuck' }} className={linkClass}>All stuck instances</Link>}>
         <Few pages={stuck} what="stuck instances" empty="No instance is stuck.">{(i) => <InstanceRow key={i.id} instance={i} />}</Few>

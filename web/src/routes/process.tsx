@@ -70,7 +70,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinitionD
       {!definition.startable && <p className="rounded-md bg-sunk px-3.5 py-2.5"><strong className="font-semibold">This server cannot start this version.</strong> A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>}
       {definition.removedStarts > 0 && (
         <p className="rounded-md bg-sunk px-3.5 py-2.5">
-          <strong className="font-semibold">Not every start by the timer has worked.</strong> {definition.removedStarts.toLocaleString('en')} {definition.removedStarts === 1 ? 'start that did not work was' : 'starts that did not work were'} removed. The latest failed ones are under <Link to="/operate/problems" className={linkClass}>Problems</Link>.
+          <strong className="font-semibold">Not every start by the timer has worked.</strong> {definition.removedStarts.toLocaleString('en')} {definition.removedStarts === 1 ? 'start that did not work was' : 'starts that did not work were'} removed. The latest failed ones stay under <Link to="/operate/problems" className={linkClass}>Problems</Link> until a later version is deployed.
         </p>
       )}
       {retry.message}
