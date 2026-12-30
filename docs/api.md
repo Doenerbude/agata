@@ -136,7 +136,8 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 ```
 
 - The time is computed once, when the process arrives at the timer, with the time zone of the process definition. A time in the past fires at once.
-- A timer never fires early, but later if all servers are busy or down. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
+- A timer never fires before `dueAt` by the clock of the database, but later if all servers are busy or down. The server that runs the process computes the end of a duration with its own clock. So keep the clocks of all servers and of the database in sync, for example with NTP: if that of a server is 5 seconds behind, `PT1M` ends after 55 seconds.
+- A timer right after a timer, as in a loop, waits at least one second. `dueAt` stays as it was computed, and `nextAttemptAt` is later. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
 - New retries do not fire a timer of tomorrow. A timer that has failed is tried again at once.
 
 `GET /jobs?failed=true` lists the failed jobs of all process instances. The next section says how to start one again.

@@ -23,6 +23,7 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 - **The answer is `503 node-cannot-run`** for every command on an instance with a higher format. A job goes back without losing an attempt.
 - **Setting retries, more time, giving back and reporting a failure** get the same answer if the format of the task or job, or the kind of the job, is not known. They change nothing.
 - **Timers have the format 5.** `required_format` stays `NULL` until a process can call another one.
+- **No index has the format of external tasks.** Fetching reads the tasks by their topic and leaves out those with a higher format one by one. Only during an upgrade can there be any, so an index needs a measurement first.
 
 ## Consequences
 

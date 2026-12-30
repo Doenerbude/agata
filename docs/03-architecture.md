@@ -220,6 +220,7 @@ RETURNING *;
 ## 10. Deployment and operations
 
 - **Configuration** [NFR-9]: `agata.toml` plus `AGATA_*` environment variables (via `figment`). The time zone of dates without an offset is `time_zone`; a definition keeps that of its deployment (ADR-0047).
+- **Clocks:** those of the nodes and of the database have to be in sync, for example with NTP. A node computes when a timer fires, and the clock of the database decides when that time has come (ADR-0077).
 - **Observability** [NFR-6]:
   - `tracing` + OpenTelemetry OTLP, with the trace context passed through jobs and external tasks (`traceparent` stored on the job).
   - `/metrics` in Prometheus format, plus `/health/live` and `/health/ready`.
