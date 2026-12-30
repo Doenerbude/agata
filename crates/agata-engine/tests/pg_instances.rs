@@ -8,6 +8,7 @@ mod random;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use agata_engine::core::{
     Changes, Command, Ctx, Definition, Direction, ElementInstance, Field, Form, FormBinding,
@@ -1232,6 +1233,7 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         id,
         kind: instance::TIMER_JOB,
         planned_at: Some("2026-12-30T12:00:00Z".parse().expect("a time")),
+        pause: Duration::ZERO,
         retries: 5,
         retry_policy: "R5/PT1M",
         priority: 0,
@@ -1757,7 +1759,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 73];
+        let mut going_on = vec!["NULL".to_owned(); 74];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -1986,7 +1988,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 73];
+            let mut values = vec!["NULL".to_owned(); 74];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

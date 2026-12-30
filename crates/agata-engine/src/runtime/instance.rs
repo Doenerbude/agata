@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use agata_model::CompiledProcess;
 use agata_model::diagnostics::quote;
@@ -815,14 +816,15 @@ fn changed_rows<'a>(
                 retry_cycle,
                 priority,
             }) => {
-                let (kind, planned_at) = match kind {
-                    JobKind::Async => (rows::ASYNC_JOB, None),
-                    JobKind::Timer { at } => (rows::TIMER_JOB, Some(*at)),
+                let (kind, planned_at, pause) = match kind {
+                    JobKind::Async => (rows::ASYNC_JOB, None, Duration::ZERO),
+                    JobKind::Timer { at, pause } => (rows::TIMER_JOB, Some(*at), *pause),
                 };
                 write.new_jobs.push(rows::Job {
                     id: *id,
                     kind,
                     planned_at,
+                    pause,
                     retries: i32::try_from(retry_cycle.attempts()).ok()?,
                     retry_policy: retry_cycle.as_str(),
                     priority: *priority,

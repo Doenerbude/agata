@@ -1734,6 +1734,102 @@ async fn a_date_of_the_past_is_due_at_once() {
     .await;
 }
 
+/// ADR-0077: in a loop, a timer that is due at once fires once in a second. The first one
+/// fires at once.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_right_after_a_timer_pauses() {
+    with_api(async |config, api| {
+        api.deploy(
+            r#"<bpmn:startEvent id="S"/>
+            <bpmn:exclusiveGateway id="G"/>
+            <bpmn:intermediateCatchEvent id="T">
+                <bpmn:timerEventDefinition><bpmn:timeDate>${x}</bpmn:timeDate></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="G"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="G" targetRef="T"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="T" targetRef="G"/>"#,
+        )
+        .await;
+        api.start(json!({"x": {"value": "2020-01-01T00:00:00Z"}}))
+            .await;
+        assert_eq!(api.jobs("due_at <= now()").await, 1);
+        let node = worker(config).await;
+        let fired = "SELECT count(*) FROM hist_element_instance
+                     WHERE element_id = 'T' AND ended_at IS NOT NULL";
+        until("two have fired", async || api.number(fired).await >= 2).await;
+        stop(node).await;
+        // The first one has waited for the node.
+        let too_soon = "SELECT count(*) FROM (
+                SELECT ended_at - started_at AS took FROM hist_element_instance
+                WHERE element_id = 'T' AND ended_at IS NOT NULL ORDER BY started_at OFFSET 1) t
+             WHERE took < interval '900 ms'";
+        assert_eq!(api.number(too_soon).await, 0);
+        let waits = "planned_at = '2020-01-01T00:00:00Z' AND due_at >= created_at + interval '900 ms'";
+        assert_eq!(api.jobs(waits).await, 1);
+    })
+    .await;
+}
+
+/// ADR-0077: an attempt that fails moves the next attempt, but not the time of the timer.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_that_fails_keeps_its_time() {
+    with_api(async |config, api| {
+        api.deploy(
+            r#"<bpmn:startEvent id="S"/>
+            <bpmn:intermediateCatchEvent id="T">
+                <bpmn:extensionElements><camunda:failedJobRetryTimeCycle>R2/PT1S</camunda:failedJobRetryTimeCycle></bpmn:extensionElements>
+                <bpmn:timerEventDefinition><bpmn:timeDate>2020-01-01T00:00:00Z</bpmn:timeDate></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:exclusiveGateway id="G"/>
+            <bpmn:userTask id="U"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="T"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="T" targetRef="G"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="G" targetRef="U"><bpmn:conditionExpression>${x > 1}</bpmn:conditionExpression></bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="f4" sourceRef="G" targetRef="U"><bpmn:conditionExpression>${x > 5}</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+        )
+        .await;
+        // Each attempt that has failed: what is left, and whether only the attempt has moved.
+        api.sql(
+            "CREATE TABLE failed (retries integer, is_right boolean);
+             CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO failed VALUES (NEW.retries, NEW.planned_at = OLD.planned_at
+                     AND NEW.due_at >= OLD.due_at + interval '900 ms');
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER note BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.retries < OLD.retries) EXECUTE FUNCTION note()",
+        )
+        .await;
+        let id = api.start(json!({"x": {"value": 1}})).await;
+        let node = worker(config).await;
+        api.until_jobs(1, "retries = 0 AND lock_owner IS NULL").await;
+        for left in [1, 0] {
+            let count =
+                format!("SELECT count(*) FROM failed WHERE retries = {left} AND is_right");
+            assert_eq!(api.number(&count).await, 1, "{left}");
+        }
+        assert_eq!(api.number("SELECT count(*) FROM failed").await, 2);
+
+        let failed = api.get("/jobs?failed=true").await.ok(200);
+        let failed = failed["items"].as_array().expect("a list").clone();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["kind"], "timer");
+        assert_eq!(failed[0]["dueAt"], "2020-01-01T00:00:00Z");
+        assert_eq!(failed[0]["nextAttemptAt"], Value::Null);
+        assert_eq!(failed[0]["error"]["code"], "execution-failed");
+
+        api.sql("UPDATE variable SET value = '2' WHERE name = 'x'")
+            .await;
+        let job = text(&failed[0]["id"]);
+        api.set_retries(&job, r#"{"retries": 1}"#).await.ok(200);
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
 /// The time zone of the definition counts, not the one of the server or the database. In
 /// Berlin, 29 March 2026 has 23 hours and 25 October has 25.
 #[tokio::test]

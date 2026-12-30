@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use agata_feel::{Variables, Warning, WarningKind};
 use agata_model::expr::ExprId;
@@ -20,7 +21,7 @@ use super::changes::{HistoryEvent, RowChange};
 use super::execute::{Cause, Run, warnings_size};
 use super::state::{ElementInstance, Kind, Visible, hidden};
 use crate::expr::{CompiledExpressions, Evaluation, ExprError, Typed};
-use crate::retry::RetryCycle;
+use crate::retry::{LEAST_PAUSE, RetryCycle};
 use crate::variable::{MIN_WRITTEN, Variable};
 
 /// The priority of an external task if neither it nor its process has one, as in
@@ -100,8 +101,9 @@ impl fmt::Debug for UserTaskRow {
 pub enum JobKind {
     /// Goes on behind an async boundary, at once.
     Async,
-    /// Fires a timer. `at` can be in the past (ADR-0077).
-    Timer { at: Timestamp },
+    /// Fires a timer. `at` can be in the past. The job is due then, but not before `pause`
+    /// is over, counted from now (ADR-0077).
+    Timer { at: Timestamp, pause: Duration },
 }
 
 /// A new job. Its key is the ID of the async boundary or of the element that waits
@@ -327,7 +329,8 @@ impl Run<'_> {
     }
 
     /// Lets the element instance `id` wait for its timer. When it fires is computed once,
-    /// now. It and the settings of the job see the inputs of the element (ADR-0077).
+    /// now. It and the settings of the job see the inputs of the element. Right after
+    /// another timer, it waits at least as long as a cycle does (ADR-0077).
     pub(super) fn create_timer(
         &mut self,
         idx: ElementIdx,
@@ -344,7 +347,12 @@ impl Run<'_> {
         let at = self.field(task, field, |expressions, visible, evaluation| {
             expressions.timer(timer, visible, evaluation)
         })?;
-        self.create_job(task, JobKind::Timer { at })
+        let pause = if self.fires_timer {
+            LEAST_PAUSE
+        } else {
+            Duration::ZERO
+        };
+        self.create_job(task, JobKind::Timer { at, pause })
     }
 
     /// The priority of the process is evaluated only if the element has none (ADR-0075).
@@ -389,6 +397,7 @@ impl Run<'_> {
 
     /// Goes on behind the timer `id`.
     pub(super) fn fire_timer(&mut self, id: Uuid) -> Result<(), Cause> {
+        self.fires_timer = true;
         match self.waiting(id)? {
             (idx, Kind::Timer) => self.leave(idx, id),
             _ => Err(Cause::WrongKind {

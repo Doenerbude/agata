@@ -12,6 +12,7 @@
 //! rows make sense, is up to the engine.
 
 use std::future::poll_fn;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use sqlx::postgres::{PgConnection, PgRow};
@@ -304,6 +305,8 @@ pub struct Job<'a> {
     /// When a timer fires. A job without this time, or with one in the past, is due at
     /// once, by the clock of the database.
     pub planned_at: Option<Timestamp>,
+    /// The job is not due before this is over, by the same clock.
+    pub pause: Duration,
     pub retries: i32,
     pub retry_policy: &'a str,
     /// A higher one runs first (ADR-0075).
@@ -501,10 +504,11 @@ macro_rules! write_statement {
              retries, retry_policy, priority, created_at, planned_at, due_at)
         SELECT n.id, n.kind, $1, n.id, $3, ",
     format_of_instance!(),
-    ", n.retries, n.retry_policy, n.priority, $10, n.planned_at, greatest(n.planned_at, now())
+    ", n.retries, n.retry_policy, n.priority, $10, n.planned_at,
+            greatest(n.planned_at, now() + n.pause * interval '1 millisecond')
         FROM UNNEST($66::uuid[], $67::integer[], $68::text[], $71::integer[], $72::text[],
-                    $73::timestamptz[])
-            AS n (id, retries, retry_policy, priority, kind, planned_at)
+                    $73::timestamptz[], $74::bigint[])
+            AS n (id, retries, retry_policy, priority, kind, planned_at, pause)
     )"),
             only_if!($jobs, only_if_not!($new, ", deleted_jobs AS (
         DELETE FROM job WHERE id = ANY($69) AND coalesce(process_instance_id = $1, false)
@@ -820,6 +824,9 @@ async fn write_as(
         .bind(column(&write.new_jobs, |j| j.priority))
         .bind(column(&write.new_jobs, |j| j.kind))
         .bind(column(&write.new_jobs, |j| time(j.planned_at)))
+        .bind(column(&write.new_jobs, |j| {
+            i64::try_from(j.pause.as_millis()).unwrap_or(i64::MAX)
+        }))
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {

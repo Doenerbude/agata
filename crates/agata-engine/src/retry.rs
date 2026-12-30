@@ -9,7 +9,7 @@ use jiff::{Span, civil};
 /// The longest text of a retry cycle.
 const MAX_LEN: usize = 1024;
 const MAX_ATTEMPTS: u32 = 10_000;
-const LEAST_PAUSE: Duration = Duration::from_secs(1);
+pub(crate) const LEAST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// A pause has no date that it starts at, so months and years count from this one: `P1M`
 /// is 31 days, and `P2M` 59.

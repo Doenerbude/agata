@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use agata_engine::core::{
     Cause, Command, CommandLimits, Definition, ExecutionError, Field, InstanceState, JobKind,
@@ -58,6 +59,12 @@ fn only(outcome: &Outcome) -> (Uuid, &JobRow) {
     (*id, row)
 }
 
+/// A job that fires a timer, but not in the next `seconds`.
+fn timer_job(at: Timestamp, seconds: u64) -> JobKind {
+    let pause = Duration::from_secs(seconds);
+    JobKind::Timer { at, pause }
+}
+
 fn fire(element_instance: Uuid) -> Command {
     Command::FireTimer { element_instance }
 }
@@ -74,7 +81,7 @@ fn a_timer_waits_with_a_job_and_goes_on_when_it_fires() {
     assert_eq!(steps(&definition, &first), "start d= +S -S +W");
     let (id, job) = only(&first);
     let fires_at = at("2026-01-15T12:15:00Z");
-    assert_eq!(job.kind, JobKind::Timer { at: fires_at });
+    assert_eq!(job.kind, timer_job(fires_at, 0));
     assert_eq!(first.state.elements[&id].kind, Kind::Timer);
     assert!(first.stuck.is_none());
 
@@ -95,12 +102,7 @@ fn the_time_and_the_job_see_the_inputs() {
     let definition = definition(&format!("{S}{body}{}", flows("S>W")));
     let first = start(&definition);
     let (id, job) = only(&first);
-    assert_eq!(
-        job.kind,
-        JobKind::Timer {
-            at: at("2026-01-15T13:00:00Z")
-        }
-    );
+    assert_eq!(job.kind, timer_job(at("2026-01-15T13:00:00Z"), 0));
     assert_eq!((job.retry_cycle.as_str(), job.priority), ("R7/PT3S", 42));
     let last = run(&definition, first.state, fire(id)).expect("it fires");
     assert_eq!(steps(&definition, &last), "o= - end");
@@ -116,7 +118,7 @@ fn a_timer_between_async_boundaries() {
     while outcome.state.is_running() {
         let (id, job) = only(&outcome);
         let (command, kind) = match outcome.state.elements[&id].kind {
-            Kind::Timer => (fire(id), JobKind::Timer { at: at(NOW) }),
+            Kind::Timer => (fire(id), timer_job(at(NOW), 0)),
             _ => (
                 Command::ContinueAsync {
                     element_instance: id,
@@ -147,6 +149,31 @@ fn a_loop_computes_a_new_time_each_round() {
     assert_eq!(steps(&definition, &second), "- +G -G +W");
     assert_eq!(second.changes.jobs[&id], RowChange::Delete);
     assert_eq!(second.changes.jobs.len(), 2);
+}
+
+/// ADR-0077: a timer right after a timer waits at least one second, as in cycles, but keeps
+/// its time. The first one fires at once.
+#[test]
+fn a_timer_right_after_a_timer_pauses() {
+    let body = format!(
+        r#"{S}<bpmn:exclusiveGateway id="G"/>{}{}"#,
+        timer("", "", "PT0S"),
+        flows("S>G G>W W>G")
+    );
+    let definition = definition(&body);
+    let first = start(&definition);
+    let (id, job) = only(&first);
+    assert_eq!(job.kind, timer_job(at(NOW), 0));
+    let second = run(&definition, first.state, fire(id)).expect("it fires");
+    let new = second
+        .changes
+        .jobs
+        .values()
+        .find_map(|change| match change {
+            RowChange::Insert(row) => Some(row.kind),
+            _ => None,
+        });
+    assert_eq!(new, Some(timer_job(at(NOW), 1)));
 }
 
 #[test]

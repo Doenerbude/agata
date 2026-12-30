@@ -1527,8 +1527,9 @@ fn created(outcome: &Outcome) -> Created {
     let due = jobs.filter_map(|change| match change {
         RowChange::Insert(job) => Some(match job.kind {
             JobKind::Async => Duration::ZERO,
-            JobKind::Timer { at } => {
-                Duration::try_from(at.duration_since(outcome.at)).unwrap_or_default()
+            JobKind::Timer { at, pause } => {
+                let until = Duration::try_from(at.duration_since(outcome.at));
+                until.unwrap_or_default().max(pause)
             }
         }),
         RowChange::Update(_) | RowChange::Delete => None,

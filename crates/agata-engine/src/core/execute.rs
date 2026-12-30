@@ -351,6 +351,8 @@ pub(super) struct Run<'a> {
     canceled: bool,
     /// Whether the command is [`Command::Cancel`].
     is_cancel: bool,
+    /// Whether the command is [`Command::FireTimer`].
+    pub(super) fires_timer: bool,
 }
 
 impl<'a> Run<'a> {
@@ -382,6 +384,7 @@ impl<'a> Run<'a> {
             size,
             canceled: false,
             is_cancel: false,
+            fires_timer: false,
         }
     }
 
