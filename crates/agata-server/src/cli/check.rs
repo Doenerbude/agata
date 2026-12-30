@@ -59,7 +59,7 @@ pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
     } else {
         text(&file.name, &problems, unchecked)
     };
-    Ok(Report { text, valid })
+    Ok(Report::new(text, valid))
 }
 
 fn text(file: &str, problems: &[Problem], unchecked: Option<UncheckedExpressions>) -> String {

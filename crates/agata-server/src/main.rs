@@ -48,6 +48,16 @@ enum Command {
     Check(cli::CheckArgs),
     /// Evaluate a FEEL expression
     Feel(cli::FeelArgs),
+    /// Deploy BPMN files to a server
+    Deploy(cli::DeployArgs),
+    /// Start a process instance on a server
+    Start(cli::StartArgs),
+    /// List the process instances of a server
+    Instances(cli::InstancesArgs),
+    /// Show a process instance and what it waits for
+    Instance(cli::InstanceArgs),
+    /// List the user tasks of a server that wait
+    Tasks(cli::TasksArgs),
 }
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -62,6 +72,12 @@ fn main() -> anyhow::Result<ExitCode> {
         // These need neither a configuration nor a database.
         Some(Command::Check(args)) => Ok(cli::check(&args)),
         Some(Command::Feel(args)) => Ok(cli::feel(&args)),
+        // These use the REST API of a server.
+        Some(Command::Deploy(args)) => Ok(cli::deploy(&args)),
+        Some(Command::Start(args)) => Ok(cli::start(&args)),
+        Some(Command::Instances(args)) => Ok(cli::instances(&args)),
+        Some(Command::Instance(args)) => Ok(cli::instance(&args)),
+        Some(Command::Tasks(args)) => Ok(cli::tasks(&args)),
         Some(Command::Serve(args)) => run_server(&config_file(args, cli.config), true),
         Some(Command::Migrate(args)) => run_server(&config_file(args, cli.config), false),
         None => run_server(&config_file(cli.config, ConfigArgs { config: None }), true),
