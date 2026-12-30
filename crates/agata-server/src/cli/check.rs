@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use agata_engine::expr::{CompiledExpression, ExprOptions, compile_processes};
-use agata_engine::model::expr::Dialect;
-use agata_engine::model::{ParseOptions, Severity, parse_bpmn};
+use agata_engine::expr::ExprOptions;
+use agata_engine::model::Severity;
+use agata_engine::runtime::{DeploymentOptions, Unchecked, check_model};
 use serde::Serialize;
 
 use super::{Failure, JSON_VERSION, Problem, Report, escape, is_valid, name, read, to_json};
@@ -30,25 +30,19 @@ struct Json<'a> {
     problems: &'a [Problem],
 }
 
-/// The expressions of a model that could not be checked.
-#[derive(Clone, Copy, Default)]
-struct Unchecked {
-    /// JUEL without a translation to FEEL (ADR-0039).
-    untranslated: usize,
-    /// FEEL and JUEL behind the limit for all expressions together.
-    skipped: usize,
-    /// How many of `skipped` are JUEL.
-    skipped_juel: usize,
-}
-
 pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
-    let options = ParseOptions::default();
-    let xml = read(&args.file, options.limits.max_bytes)?;
-    let expr_options = ExprOptions {
-        strict_expressions: args.strict_expressions,
-        ..ExprOptions::default()
+    // The rules and limits of a deployment (ADR-0051).
+    let options = DeploymentOptions {
+        expressions: ExprOptions {
+            strict_expressions: args.strict_expressions,
+            ..ExprOptions::default()
+        },
+        ..DeploymentOptions::default()
     };
-    let (problems, unchecked) = problems(&xml, &options, &expr_options);
+    let xml = read(&args.file, options.parse.limits.max_bytes)?;
+    let checked = check_model(xml, &options).map_err(|e| Failure::Io(e.to_string()))?;
+    let problems: Vec<Problem> = checked.diagnostics.into_iter().map(Into::into).collect();
+    let unchecked = checked.unchecked;
     let valid = is_valid(&problems);
     let text = if args.json {
         to_json(&Json {
@@ -62,47 +56,6 @@ pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
         text(&name(&args.file), &problems, unchecked)
     };
     Ok(Report { text, valid })
-}
-
-/// The problems in document order, and what could not be checked. That is `None`
-/// if the parser finds an error, because the expressions are unknown.
-fn problems(
-    xml: &[u8],
-    options: &ParseOptions,
-    expr_options: &ExprOptions,
-) -> (Vec<Problem>, Option<Unchecked>) {
-    let parsed = match parse_bpmn(xml, options) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return (
-                error.diagnostics.into_iter().map(Into::into).collect(),
-                None,
-            );
-        }
-    };
-    let (tables, found) = compile_processes(&parsed.processes, expr_options);
-    let mut problems: Vec<Problem> = parsed
-        .warnings
-        .into_iter()
-        .chain(found)
-        .map(Into::into)
-        .collect();
-    // Those without a position, such as `too-many-diagnostics`, come last.
-    problems.sort_by_key(|p| (p.line.is_none(), p.line, p.column));
-    let mut unchecked = Unchecked::default();
-    for (process, table) in parsed.processes.iter().zip(&tables) {
-        for (expression, entry) in process.expressions.iter().zip(table.iter()) {
-            match entry {
-                CompiledExpression::NotTranslated => unchecked.untranslated += 1,
-                CompiledExpression::Skipped => {
-                    unchecked.skipped += 1;
-                    unchecked.skipped_juel += usize::from(expression.dialect == Dialect::Juel);
-                }
-                _ => {}
-            }
-        }
-    }
-    (problems, Some(unchecked))
 }
 
 fn text(file: &str, problems: &[Problem], unchecked: Option<Unchecked>) -> String {

@@ -176,6 +176,33 @@ fn check_merges_warnings_and_errors() {
     assert_eq!((code, elements), (1, vec!["U", "T", "V"]));
 }
 
+/// What a deployment refuses because of the model alone is an error here, too.
+#[test]
+fn check_reports_what_a_deployment_refuses() {
+    let decision = model("<bpmn:businessRuleTask id=\"T\" agata:decisionRef=\"d\"/>");
+    let path = file("refused", "decision.bpmn", decision);
+    let output = agata()
+        .args(["check", "--json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    prints(
+        &output,
+        1,
+        "{\"version\":1,\"valid\":false,\"unchecked\":0,\"problems\":[{\
+         \"code\":\"unsupported-element\",\"severity\":\"error\",\"element\":\"T\",\
+         \"line\":5,\"column\":null,\
+         \"message\":\"a DMN decision is not supported yet\"}]}\n",
+    );
+
+    let none = user_task("=owner").replace("\"true\"", "\"false\"");
+    let path = file("refused", "none.bpmn", none);
+    let output = agata().arg("check").arg(path).output().unwrap();
+    let (code, stdout, _) = parts(&output);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(stdout.contains("error[no-executable-process]"), "{stdout}");
+}
+
 #[test]
 fn check_translates_juel() {
     let path = file("juel", "good.bpmn", user_task("${owner}"));

@@ -27,6 +27,10 @@ All expressions of a file together may have 1 MiB, with the translations of JUEL
 
 If the structure has errors, no expression is checked, and the output says that too.
 
+`check` reports what a deployment of this file alone would refuse, with the same codes, elements, lines and messages, because both use the same function. That includes what Agata cannot run yet, such as a DMN decision (`unsupported-element`), a document without an executable process (`no-executable-process`) and the limits of a deployment (`limit-size`). Not checked is what needs the other files of the deployment or a database, such as the same process key in two files. A server with other settings than the defaults can differ.
+
+At most 200 problems are listed. If there are more, warnings are left out before errors, and the last problem is `too-many-diagnostics`.
+
 ## `agata feel <expression>`
 
 Evaluates a FEEL expression and prints the result as FEEL, followed by the warnings. Write the expression without the leading `=` that marks FEEL in a model.
@@ -77,8 +81,8 @@ $ agata feel --json '0.1 + 0.2'
 |---|---|---|
 | `version` | both | Version of this format, now 1 |
 | `valid` | both | `true` if no problem is an error |
-| `problems` | both | Every problem. For `check` they are in document order, those without a position last. For `feel` they are in the order of the evaluation |
-| `unchecked` | `check` | Number of JUEL expressions that were not checked, because they have no translation to FEEL or are behind the limit for all expressions together. Translated expressions and those with a syntax error do not count, and neither does FEEL behind the limit: then there is a `feel-limit` error, and only the text output has the full number. `null` if the structure has errors, because then no expression is checked |
+| `problems` | both | The problems. For `check` they are in document order, those without a position last. For `feel` they are in the order of the evaluation |
+| `unchecked` | `check` | Number of JUEL expressions that were not checked, because they have no translation to FEEL or are behind the limit for all expressions together. Translated expressions and those with a syntax error do not count, and neither does FEEL behind the limit: then there is a `feel-limit` error, and only the text output has the full number. `null` if the structure has errors or the file has more than 1,000 executable processes, because then no expression is counted |
 | `type` | `feel` | FEEL type of the result, such as `number`, `date and time` or `context`. Missing if there is no result |
 | `value` | `feel` | The result. Missing if there is no result |
 
