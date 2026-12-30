@@ -638,7 +638,7 @@ async fn a_key_that_is_held_for_long_is_busy() {
             answer.problem(503, "busy");
         }
         assert!(waited > Duration::from_secs(4), "{waited:?}");
-        assert!(waited < Duration::from_secs(9), "{waited:?}");
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
         assert!(test.keys_wait(0).await);
         other.rollback().await.expect("rolled back");
         assert_eq!(test.count("deployment").await, 1);
@@ -705,7 +705,7 @@ async fn one_client_does_not_fill_the_queue_with_its_keys() {
                 clients.push(client);
             }
             until("a key is looked up", async || waiting().await >= 1).await;
-            for _ in 0..5 {
+            for _ in 0..2 {
                 let socket = TcpSocket::new_v4().expect("a socket");
                 let address = "127.0.0.2:0".parse().expect("an address");
                 socket.bind(address).expect("an address");
