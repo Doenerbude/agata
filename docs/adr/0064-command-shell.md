@@ -35,7 +35,7 @@ ADR-0013 locks the instance for each command. A command can take seconds in the 
    - A command that found no room gives back everything, waits in a queue for exactly the room that it needs, and keeps this room for its next attempt. Otherwise, small instances could overtake a large one until its deadline. Nobody who holds a slot waits for this room, so there is no deadlock.
    - The setting for the memory is also the most that loading one instance may need. A command that would leave more fails, unless the instance needed as much before. With 64 MiB, an instance can have about 6 MiB of plain text, and less if its JSON is longer than its text. The limit of 32 MiB (ADR-0065) therefore needs a setting of 320 MiB.
    - Before it writes, a command reserves the memory for that, too.
-   - If the definition of an instance cannot be loaded at all, `Cancel` deletes the instance without it, and the log says so.
+   - If the definition of an instance cannot be loaded at all, `Cancel` deletes the instance without it, and the log says so. *(From M5 on, ADR-0084, confirmed by the project owner on 2026-12-30: only if the node knows the format. A format that is too new is `503`.)*
 
    **Note (2026-12-24, #112):** the owner confirmed on 2026-12-23 that about 6 MiB of variables per instance is the default. The rest was decided during the implementation, reported to the owner on 2026-12-24:
    - The setting (`memory`, 64 MiB) is the most for loading one instance. Writing it may need half as much again, so 96 MiB, because writing variables takes up to almost one and a half times what loading them takes. With one limit for both, an instance could not have 6 MiB.

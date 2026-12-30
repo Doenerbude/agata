@@ -21,7 +21,7 @@ The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-exp
   - warn on `timeCycle` for an interrupting boundary or a catch event;
   - `xs:duration` (`PnW` only on its own, fractional seconds allowed);
   - cycles `R[n]/start/dur`, `R[n]/dur/end`, `R[n]/dur`;
-  - Quartz cron with 6–7 fields *(corrected in the M5 plan: Camunda 7.24.0 uses the rules of Spring 5.3 with six fields, ADR-0077, proposed)*;
+  - Quartz cron with 6–7 fields *(corrected in the M5 plan: Camunda 7.24.0 uses the rules of Spring 5.3 with six fields, ADR-0077)*;
   - `camunda:errorMessage` on `<bpmn:error>`, a text or an expression *(added in the M5 plan, ADR-0080)*;
   - hand-written parser, or a local `chrono` with `default-features = false` (WASM).
 - **Containers:** an embedded subprocess has exactly one none start event, and flows must not cross scopes; event subprocesses are rejected; call activity `calledElement` with binding, version, versionTag and tenant, `camunda:in`/`out` (`all`, `source`/`target`, `sourceExpression`, `local`, `businessKey`), and `variableMappingClass`/`caseRef` rejected.

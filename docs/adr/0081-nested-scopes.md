@@ -1,6 +1,6 @@
 # ADR-0081: Subprocesses are open scopes in the same instance
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-8, VAR-2; ADR-0056, ADR-0057, ADR-0058, ADR-0067. Checked against the source of Camunda 7.24.0
 

@@ -1,6 +1,6 @@
 # ADR-0082: Call activities start, end and cancel the called process through jobs
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-8, ENG-16, INC-1; applies ADR-0013. Checked against the source of Camunda 7.24.0
 

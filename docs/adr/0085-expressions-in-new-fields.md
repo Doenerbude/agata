@@ -1,6 +1,6 @@
 # ADR-0085: Expressions in the new fields of M5 are translated or refused at the deployment
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-21, DEP-5, P8; extends ADR-0039 and ADR-0054. Checked against the source of Camunda 7.24.0 and the Camunda Modeler
 

@@ -1,6 +1,6 @@
 # ADR-0078: A message goes to exactly one receiver
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); MSG-1, MSG-5, ENG-16, API-4; ADR-0013, ADR-0064, ADR-0068. Checked against the source of Camunda 7.24.0
 

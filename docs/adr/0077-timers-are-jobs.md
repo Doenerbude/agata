@@ -1,6 +1,6 @@
 # ADR-0077: Timers are jobs
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-2, ENG-6, ENG-7, ENG-20, JOB-1; extends ADR-0066 and ADR-0075, uses ADR-0047. Checked against the source of Camunda 7.24.0
 

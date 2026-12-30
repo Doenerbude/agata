@@ -1,6 +1,6 @@
 # ADR-0080: BPMN errors: who catches them, and what happens if nobody does
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-3, ENG-7, EXT-3, #145; ADR-0024, ADR-0067. Checked against the source of Camunda 7.24.0
 

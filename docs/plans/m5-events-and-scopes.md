@@ -144,7 +144,7 @@ Hence the index for values in ADR-0078, and no column for "is due" (ADR-0077).
 
 ## 3. Decisions
 
-All are `Proposed`. The feature that needs an ADR builds on it only after the owner has confirmed it. When ADR-0077 is accepted, ADR-0066 gets a note in the same change: points 8 and 11 of ADR-0077 change it.
+All are accepted (2026-12-30). ADR-0066 has a note, because points 8 and 11 of ADR-0077 change it.
 
 | ADR | Question | Decision |
 |---|---|---|
@@ -159,6 +159,8 @@ All are `Proposed`. The feature that needs an ADR builds on it only after the ow
 | [0085](../adr/0085-expressions-in-new-fields.md) | What if JUEL in a new field has no translation? | error at the deployment; the usual texts of calls and error definitions are translated |
 
 ## 4. Decisions for the owner
+
+The project owner agreed with all recommendations on 2026-12-30.
 
 | # | Question and options | Recommendation and consequence |
 |---|---|---|
@@ -198,7 +200,7 @@ Each is one issue and one pull request, and brings its own stored format with a 
 | 18 | event-based gateway and link events | 6, 9 |
 | 19 | a message to all receivers | 7 |
 | 20 | crash test, measurements, comparison | 1 to 19 |
-| 21 | event subprocesses, if O5 says so | 6, 8, 9, 20 |
+| 21 | event subprocesses, last or in a later milestone (O5) | 6, 8, 9, 20 |
 
 ### Feature 1: timer catch events (ENG-6, ENG-20, ADR-0077, ADR-0084, ADR-0085)
 `timeDate` and `timeDuration`; the job kind `timer`; sleeping until the next one; `required_format`, and `compiled_format` for external tasks.
@@ -339,7 +341,7 @@ One called process for each repetition.
 - `camunda:in` and `out` with `all`, parallel and sequential: the counters stay right
 - the completion condition cancels called processes; more calls than the limit of the tree; collected results
 
-### Feature 18: event-based gateway and link events (ENG-4, ENG-6; gateway if O5 (a) is yes)
+### Feature 18: event-based gateway and link events (ENG-4, ENG-6)
 Both are small.
 - the first event wins, the others are gone; a timer against a message, two messages
 - behind it catch events or receive tasks, but not message events and receive tasks together; one incoming flow each
@@ -359,7 +361,7 @@ No new behavior.
 - a real order process with all elements of M5 in both engines
 - the test of feature 10 with a growing tree again, with several nodes
 
-### Feature 21: event subprocesses (ENG-8, if O5 (b) is yes)
+### Feature 21: event subprocesses (ENG-8, last, or in a later milestone: O5)
 Start events for timer, message and error, interrupting or not, in a process and in a subprocess.
 - an error inside the event subprocess is not caught by itself (`isReThrowingErrorEventSubprocess`)
 - it interrupts the scope, but the scope ends normally afterwards; several at once
@@ -371,7 +373,7 @@ Start events for timer, message and error, interrupting or not, in a process and
 ## 6. Deviations
 
 - **M1's notes:** cron has the rules of Spring 5.3 and not those of Quartz: `CronTimer` of 7.24.0 uses `CronType.SPRING53`, six fields without a year. A send task without an implementation is an error in Camunda 7.24.0, not a step that does nothing. A receive task without a message waits there for `signal`, also over REST; Agata refuses it, because a message says more clearly what is expected.
-- **Architecture §6** finds a receiver by a correlation key; ADR-0078 uses the business key and variables. **§3.1** lists `TriggerTimer`, `CorrelateMessage` and `ChildCompleted`; the names become those of section 2.1. Both are marked there as proposed.
+- **Architecture §6** finds a receiver by a correlation key; ADR-0078 uses the business key and variables. **§3.1** lists `TriggerTimer`, `CorrelateMessage` and `ChildCompleted`; the names become those of section 2.1. Both are marked there as planned.
 - **ENG-4 and ENG-8** have the event-based gateway and event subprocesses as S; O5 would take them into M5.
 - **Differences to Camunda 7** that users notice go into the migration guide with their feature. *W* also gives a warning, *E* an error at the deployment.
   - *Timers:* the end of the month in cycles; the least pause (*W*); a failed timer holds its cycle; numbers as weekdays in cron from before 7.24 (*W*); a cron that never comes (*E*).

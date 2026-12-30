@@ -1,6 +1,6 @@
 # ADR-0079: Boundary events wait beside their activity, and canceled activities set no outputs
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-7; answers what ADR-0058 leaves to M5; ADR-0056, ADR-0067. Checked against the source of Camunda 7.24.0
 

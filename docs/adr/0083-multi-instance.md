@@ -1,6 +1,6 @@
 # ADR-0083: Multi-instance: a body with one scope for each repetition
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); ENG-9; ADR-0022, ADR-0024, ADR-0058, ADR-0059. Checked against the source of Camunda 7.24.0
 

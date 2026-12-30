@@ -1,6 +1,6 @@
 # ADR-0084: New elements raise the stored format step by step, and external tasks carry it
 
-- **Status:** Proposed
+- **Status:** Accepted (confirmed by the project owner 2026-12-30)
 - **Date:** 2026-12-30
 - **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); NFR-5, DEP-6; applies ADR-0063, refines ADR-0064
 
