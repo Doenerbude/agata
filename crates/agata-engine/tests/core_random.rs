@@ -76,7 +76,7 @@ proptest! {
 }
 
 /// The random cases are worth something only if they get everywhere. The numbers
-/// are about half of what they reach.
+/// are lower than what they reach, most of them less than half of it.
 #[test]
 fn the_random_cases_reach_everything() {
     let least = [
@@ -92,7 +92,7 @@ fn the_random_cases_reach_everything() {
         ("boundary at a join", 150),
         ("join completed", 60),
         ("join completed again", 12),
-        ("several rounds", 380),
+        ("several rounds", 400),
         ("stuck", 70),
         ("terminate", 120),
         ("terminate cancels an open boundary", 90),

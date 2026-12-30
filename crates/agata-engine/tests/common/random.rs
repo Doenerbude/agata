@@ -1732,7 +1732,7 @@ pub fn run_structured(case: &Structured) -> Checker {
     checker
 }
 
-pub const REACH_CASES: usize = 1_000;
+pub const REACH_CASES: usize = 2_000;
 
 /// Prints the case if a check of it fails: `reach` does not use the runner of
 /// proptest, which does that otherwise.
