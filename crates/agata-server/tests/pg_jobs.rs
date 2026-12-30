@@ -2047,6 +2047,15 @@ impl Test {
         .await;
     }
 
+    /// As if the schedules had begun an hour earlier.
+    async fn an_hour_later(&self) {
+        self.sql(&format!(
+            "UPDATE job SET repeat_from = repeat_from - interval '1 hour',
+                 planned_at = planned_at - interval '1 hour', due_at = now() WHERE {SCHEDULE}"
+        ))
+        .await;
+    }
+
     /// Copies the job of the schedule `count` times as earlier starts without attempts. The
     /// first one is the oldest.
     async fn add_failed_starts(&self, count: i32) {
@@ -2097,29 +2106,105 @@ async fn a_process_with_a_timer_can_be_started_by_hand_too() {
     .await;
 }
 
+/// The node sleeps until each time. It may be late and then leaves a time out, so the end of a
+/// cycle is in the next test.
 #[tokio::test]
-#[ignore = "needs PostgreSQL: AGATA_TEST_DATABASE_URL"]
-async fn a_timer_starts_its_process_at_each_time() {
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_starts_its_process_again_and_again() {
     with_api(async |config, api| {
         let node = worker(config).await;
-        let definition = api.schedule("R2/PT1S").await;
-        let path = format!("/process-definitions/{definition}");
-        let before = api.get(&path).await.ok(200);
-        assert!(before["nextStartAt"].is_string(), "{before}");
-        until("both have started", async || {
-            api.number(INSTANCES).await == 2 && api.jobs("true").await == 0
+        api.schedule("R/PT1S").await;
+        until("two have started", async || {
+            api.number(INSTANCES).await >= 2
         })
         .await;
         stop(node).await;
+        assert_eq!(api.jobs(SCHEDULE).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_cycle_with_a_number_ends() {
+    let log = Log::default();
+    let _guard = log.keep(tracing::Level::INFO);
+    with_api(async |config, api| {
+        let definition = api.schedule("R2/PT1H").await;
+        let path = format!("/process-definitions/{definition}");
+        for round in 1..=2 {
+            let before = api.get(&path).await.ok(200);
+            assert!(before["nextStartAt"].is_string(), "{before}");
+            api.an_hour_later().await;
+            let node = worker(config).await;
+            until("it has started", async || {
+                api.number(INSTANCES).await == round && api.jobs(START).await == 0
+            })
+            .await;
+            stop(node).await;
+        }
+        assert_eq!(api.jobs("true").await, 0);
         let after = api.get(&path).await.ok(200);
         assert_eq!(after["nextStartAt"], Value::Null);
         assert_eq!(after["removedStarts"], 0);
         assert_eq!(after["key"], "P");
-        // They are at the user task, and the second one came a second later.
         assert_eq!(api.number("SELECT count(*) FROM user_task").await, 2);
-        let apart = "SELECT count(*) FROM (SELECT max(started_at) - min(started_at) AS t
-                     FROM process_instance) i WHERE t > interval '500 ms'";
-        assert_eq!(api.number(apart).await, 1);
+    })
+    .await;
+    let log = log.text();
+    let ended = log
+        .lines()
+        .filter(|line| line.contains("schedule has ended"));
+    assert_eq!(ended.count(), 1, "{log}");
+}
+
+/// The lists have the order of the IDs, and whoever reads them goes on behind the last one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_instance_of_a_timer_comes_behind_those_that_started_before_it() {
+    with_api(async |config, api| {
+        api.schedule("R/PT1H").await;
+        let body = json!({"definitionKey": "P"});
+        let by_hand = api.post("/process-instances", &body).await.ok(201);
+        let by_hand = text(&by_hand["id"]);
+        api.make_due().await;
+        let node = worker(config).await;
+        until("it has started", async || api.number(INSTANCES).await == 2).await;
+        stop(node).await;
+        let list = api.get("/process-instances?order=asc").await.ok(200);
+        assert_eq!(text(&list["items"][0]["id"]), by_hand);
+        assert_eq!(list["items"].as_array().map(Vec::len), Some(2), "{list}");
+    })
+    .await;
+}
+
+/// Nobody has started the process, and it goes on in a job of its own.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_starts_a_process_with_an_async_boundary_and_an_initiator() {
+    with_api(async |config, api| {
+        let body = scheduled("P", &cycle("R/PT1H"), USER_TASK)
+            .to_string()
+            .replace(
+                r#"id=\"S\""#,
+                r#"id=\"S\" camunda:asyncBefore=\"true\" camunda:initiator=\"who\""#,
+            );
+        assert!(body.contains("initiator"));
+        let body: Value = serde_json::from_str(&body).expect("JSON");
+        api.post("/deployments", &body).await.ok(201);
+        api.make_due().await;
+        api.note_leases().await;
+        let node = worker(config).await;
+        until("it is at the user task", async || {
+            api.number("SELECT count(*) FROM user_task").await == 1
+        })
+        .await;
+        stop(node).await;
+        let jobs = "SELECT count(DISTINCT instance) FROM leased";
+        assert_eq!(api.number(jobs).await, 2, "the start and the boundary");
+        let who = "SELECT count(*) FROM variable WHERE name = 'who'";
+        assert_eq!(api.number(who).await, 1);
+        assert_eq!(api.jobs("true").await, 1);
     })
     .await;
 }
@@ -2181,10 +2266,13 @@ async fn only_the_latest_version_has_a_schedule() {
     let _guard = log.keep(tracing::Level::WARN);
     with_api(async |_, api| {
         let first = api.schedule("R/PT1H").await;
-        api.add_failed_starts(3).await;
+        api.add_failed_starts(5).await;
         let other = scheduled("Q", &cycle("0 0 9 * * MON"), USER_TASK);
         api.post("/deployments", &other).await.ok(201);
         assert_eq!(api.jobs(SCHEDULE).await, 2);
+        // Two were due, and no server has got to them.
+        api.sql("UPDATE job SET retries = 1 WHERE last_error IN ('n1', 'n2')")
+            .await;
 
         let second = api.schedule("R/PT2H").await;
         let of_second = format!("definition_id = '{second}' AND repeat = 'R/PT2H'");
@@ -2201,10 +2289,11 @@ async fn only_the_latest_version_has_a_schedule() {
     let log = log.text();
     let removed: Vec<_> = log
         .lines()
-        .filter(|line| line.contains("failed starts of timers"))
+        .filter(|line| line.contains("has removed starts of timers"))
         .collect();
     assert_eq!(removed.len(), 1, "{log}");
     assert!(removed[0].contains("failed_starts=3"), "{log}");
+    assert!(removed[0].contains("waiting_starts=2"), "{log}");
 }
 
 /// A node of an earlier version deploys, and does not know of schedules.
@@ -2282,14 +2371,21 @@ async fn deployments_and_starts_on_two_nodes_leave_one_schedule() {
 #[ignore = "needs PostgreSQL"]
 async fn two_nodes_start_each_repetition_once() {
     with_api(async |config, api| {
-        let (one, two) = tokio::join!(worker(config), worker(config));
         for key in ["P", "Q", "R"] {
-            let body = scheduled(key, &cycle("R3/PT1S"), USER_TASK);
+            let body = scheduled(key, &cycle("R3/PT1H"), USER_TASK);
             api.post("/deployments", &body).await.ok(201);
         }
-        api.until_jobs(0, "true").await;
-        stop(one).await;
-        stop(two).await;
+        for round in 1..=3 {
+            api.an_hour_later().await;
+            let (one, two) = tokio::join!(worker(config), worker(config));
+            until("all have started", async || {
+                api.number(INSTANCES).await == 3 * round && api.jobs(START).await == 0
+            })
+            .await;
+            stop(one).await;
+            stop(two).await;
+        }
+        assert_eq!(api.jobs("true").await, 0);
         assert_eq!(api.number(INSTANCES).await, 9);
         assert_eq!(api.number("SELECT count(*) FROM user_task").await, 9);
     })
@@ -2320,11 +2416,6 @@ async fn a_start_that_fails_does_not_stop_the_schedule_and_can_be_tried_again() 
 
         // In vain, and then with success. The schedule stays one.
         let job = text(&failed["id"]);
-        let instance = "SELECT count(*) FROM process_instance WHERE id = (SELECT x FROM chosen)";
-        api.sql(&format!(
-            "CREATE TABLE chosen AS SELECT process_instance_id AS x FROM job WHERE id = '{job}'"
-        ))
-        .await;
         api.note_attempts().await;
         let set = api.set_retries(&job, r#"{"retries": 2}"#).await.ok(200);
         assert_eq!(set["processInstanceId"], Value::Null);
@@ -2337,7 +2428,7 @@ async fn a_start_that_fails_does_not_stop_the_schedule_and_can_be_tried_again() 
         assert_eq!(api.jobs("kind = 'timer_start'").await, 2);
         api.sql("CREATE TABLE works ()").await;
         api.set_retries(&job, r#"{"retries": 1}"#).await.ok(200);
-        until("it has started", async || api.number(instance).await == 1).await;
+        until("it has started", async || api.number(INSTANCES).await == 1).await;
         api.until_jobs(1, "true").await;
         assert_eq!(api.jobs(&next).await, 1);
         assert_eq!(api.number(INSTANCES).await, 1);
@@ -2376,6 +2467,38 @@ async fn a_schedule_keeps_ten_failed_starts_and_counts_the_others() {
         }
     })
     .await;
+}
+
+/// Also if the schedule is over, so no repetition comes that could remove one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_last_start_of_a_schedule_that_fails_removes_the_oldest_one() {
+    let last_error = [
+        ("execution-failed", "SELECT"),
+        (
+            "lease-lost",
+            "UPDATE job SET repeat = NULL, lost_leases = 3, lock_owner = 'x',
+                 lock_expires_at = now() WHERE repeat IS NOT NULL",
+        ),
+    ];
+    for (code, change) in last_error {
+        with_api(async |config, api| {
+            let definition = api.schedule("R1/PT1H").await;
+            api.add_failed_starts(10).await;
+            api.break_starts().await;
+            api.an_hour_later().await;
+            api.sql(change).await;
+            let node = worker(config).await;
+            let removed = "SELECT removed_starts::bigint FROM process_definition";
+            until("one is removed", async || api.number(removed).await == 1).await;
+            stop(node).await;
+            assert_eq!(api.jobs("retries = 0").await, 10, "{code}");
+            assert_eq!(api.jobs("last_error = 'n1'").await, 0, "{code}");
+            let path = format!("/process-definitions/{definition}");
+            assert_eq!(api.get(&path).await.ok(200)["removedStarts"], 1);
+        })
+        .await;
+    }
 }
 
 /// Criterion 6 of #197: before, between and after the two steps.

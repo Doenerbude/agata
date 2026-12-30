@@ -4,7 +4,11 @@
 //! Only the latest version of a process has one. A deployment replaces it, and the job that
 //! is due hands it on to the next one ([`go_on`]). The two exclude each other with a lock on
 //! the row of the definition, which comes before those of the jobs. Who starts an instance
-//! locks only its job.
+//! locks its job and does not wait for another one.
+//!
+//! Such a job has no instance yet. For acquiring, which takes one job of each instance, its
+//! column `process_instance_id` has a random key that no instance ever gets. Nobody may show
+//! it. The instance gets its ID when it starts, because lists are in the order of the IDs.
 
 use jiff::Timestamp;
 use sqlx::Row;
@@ -26,8 +30,6 @@ pub const MAX_WAITING: i32 = 1_000;
 /// No `Debug`: a retry cycle can come from an expression.
 pub struct NewStart<'a> {
     pub id: Uuid,
-    /// The ID that the instance will have.
-    pub instance: Uuid,
     pub definition: Uuid,
     /// The format of the definition.
     pub format: i16,
@@ -49,6 +51,8 @@ pub struct Removed {
     pub schedules: usize,
     /// Starts that had no attempts left.
     pub failed: i64,
+    /// Starts whose time had come, but that had not started an instance yet.
+    pub waiting: i64,
 }
 
 /// The statement that locks the definitions with jobs of [`lock_old`]; public only for
@@ -81,9 +85,10 @@ pub async fn lock_old(
 #[doc(hidden)]
 pub const REMOVE: &str = "WITH removed AS (
          DELETE FROM job WHERE kind = 'timer_start' AND definition_id = ANY($1)
-         RETURNING retries
+         RETURNING retries, planned_at
      )
-     SELECT count(*) FILTER (WHERE retries <= 0) FROM removed";
+     SELECT count(*) FILTER (WHERE retries <= 0),
+         count(*) FILTER (WHERE retries > 0 AND planned_at <= clock_timestamp()) FROM removed";
 
 /// Removes all jobs of these schedules, in a new statement after [`lock_old`]. It waits for
 /// a start that is being stored right now.
@@ -94,13 +99,14 @@ pub async fn remove(
     if definitions.is_empty() {
         return Ok(Removed::default());
     }
-    let failed = sqlx::query_scalar(REMOVE)
+    let (failed, waiting) = sqlx::query_as(REMOVE)
         .bind(definitions)
         .fetch_one(connection)
         .await?;
     Ok(Removed {
         schedules: definitions.len(),
         failed,
+        waiting,
     })
 }
 
@@ -118,17 +124,16 @@ pub async fn insert(
     sqlx::query(
         "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
              planned_at, due_at, repeat, repeat_from, payload, retries, retry_policy, priority)
-         SELECT id, 'timer_start', instance, definition, format,
+         SELECT id, 'timer_start', gen_random_uuid(), definition, format,
              planned_at, greatest(planned_at, now()), cycle, cycle_from,
              jsonb_build_object('zone', zone, 'element', element), retries, policy, priority
-         FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::int2[], $5::timestamptz[],
-                 $6::text[], $7::timestamptz[], $8::text[], $9::text[], $10::int4[], $11::text[],
-                 $12::int4[])
-             AS n (id, instance, definition, format, planned_at, cycle, cycle_from, zone,
+         FROM unnest($1::uuid[], $2::uuid[], $3::int2[], $4::timestamptz[], $5::text[],
+                 $6::timestamptz[], $7::text[], $8::text[], $9::int4[], $10::text[],
+                 $11::int4[])
+             AS n (id, definition, format, planned_at, cycle, cycle_from, zone,
                  element, retries, policy, priority)",
     )
     .bind(column(starts, |s| s.id))
-    .bind(column(starts, |s| s.instance))
     .bind(column(starts, |s| s.definition))
     .bind(column(starts, |s| s.format))
     .bind(column(starts, |s| timestamptz(s.planned_at)))
@@ -188,6 +193,15 @@ pub const DUE: &str = concat!(
      FROM job WHERE id = $1 AND lock_owner = $2 FOR UPDATE"
 );
 
+/// Locks a definition against a deployment, a schedule that goes on, and [`trim`].
+async fn lock(connection: &mut PgConnection, definition: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT FROM process_definition WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(definition)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 /// Locks the definition and its job, on which this node has the lease `token`. `None` if the
 /// lease is lost or the job is gone. It waits for a deployment that replaces the schedule.
 pub async fn due(
@@ -196,10 +210,7 @@ pub async fn due(
     token: &str,
     definition: Uuid,
 ) -> Result<Option<Due>, sqlx::Error> {
-    sqlx::query("SELECT FROM process_definition WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(definition)
-        .execute(&mut *connection)
-        .await?;
+    lock(connection, definition).await?;
     // A new statement sees what was stored before the lock.
     let row = sqlx::query(DUE)
         .bind(job)
@@ -225,35 +236,43 @@ pub async fn due(
 #[derive(Debug, Clone, Copy)]
 pub struct Next {
     pub id: Uuid,
-    pub instance: Uuid,
     pub planned_at: Timestamp,
     pub retries: i32,
 }
 
+/// The statement of [`go_on`] that writes the next job; public only for tests of its plan.
+#[doc(hidden)]
+pub const NEXT: &str = "INSERT INTO job (id, kind, process_instance_id, definition_id, tenant_id,
+         compiled_format, planned_at, due_at, repeat, repeat_from, payload, retries,
+         retry_policy, priority, lost_leases)
+     SELECT $2, j.kind, gen_random_uuid(), j.definition_id, j.tenant_id, j.compiled_format, $3,
+         greatest($3, now()), j.repeat, j.repeat_from, j.payload, $4, j.retry_policy, j.priority,
+         CASE WHEN EXISTS (
+             SELECT FROM job s WHERE s.definition_id = j.definition_id
+                 AND s.kind = 'timer_start' AND s.lost_leases > 0) THEN 1 ELSE 0 END
+     FROM job j WHERE j.id = $1
+     ON CONFLICT (definition_id, planned_at) WHERE kind = 'timer_start' DO NOTHING";
+
 /// Hands the cycle of a job on to `next`, or ends it. A suspect stays one, but its lost
-/// leases count from now on. The caller has called [`due`].
+/// leases count from now on. As long as a start of the schedule is a suspect, `next` is one,
+/// too, and runs alone, until [`works`]. The caller has called [`due`].
+///
+/// Returns whether `next` is written: not if the same time was planned before.
 pub async fn go_on(
     connection: &mut PgConnection,
     job: Uuid,
     next: Option<Next>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
+    let mut is_written = false;
     if let Some(next) = next {
-        sqlx::query(
-            "INSERT INTO job (id, kind, process_instance_id, definition_id, tenant_id,
-                 compiled_format, planned_at, due_at, repeat, repeat_from, payload, retries,
-                 retry_policy, priority)
-             SELECT $2, kind, $3, definition_id, tenant_id, compiled_format, $4,
-                 greatest($4, now()), repeat, repeat_from, payload, $5, retry_policy, priority
-             FROM job WHERE id = $1
-             ON CONFLICT (definition_id, planned_at) WHERE kind = 'timer_start' DO NOTHING",
-        )
-        .bind(job)
-        .bind(next.id)
-        .bind(next.instance)
-        .bind(timestamptz(next.planned_at))
-        .bind(next.retries)
-        .execute(&mut *connection)
-        .await?;
+        let done = sqlx::query(NEXT)
+            .bind(job)
+            .bind(next.id)
+            .bind(timestamptz(next.planned_at))
+            .bind(next.retries)
+            .execute(&mut *connection)
+            .await?;
+        is_written = done.rows_affected() > 0;
     }
     sqlx::query(
         "UPDATE job SET repeat = NULL, repeat_from = NULL, lost_leases = least(lost_leases, 1)
@@ -262,6 +281,27 @@ pub async fn go_on(
     .bind(job)
     .execute(connection)
     .await?;
+    Ok(is_written)
+}
+
+/// The statement of [`works`]; public only for tests of its plan.
+#[doc(hidden)]
+pub const WORKS: &str = "WITH suspect AS MATERIALIZED (
+         SELECT id FROM job
+         WHERE kind = 'timer_start' AND definition_id = $1 AND lost_leases > 0
+             AND (repeat IS NOT NULL OR retries <= 0) AND lock_expires_at IS NULL
+         FOR UPDATE SKIP LOCKED
+     )
+     UPDATE job SET lost_leases = 0 WHERE id = ANY(ARRAY(SELECT id FROM suspect))";
+
+/// A start of this schedule has ended by itself, so the next one can run next to other jobs
+/// again. A start that has lost a lease itself and still waits stays a suspect. Never waits
+/// for a lock, so the caller can have locked a job.
+pub async fn works(connection: &mut PgConnection, definition: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(WORKS)
+        .bind(definition)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 
@@ -288,8 +328,10 @@ pub const TRIM: &str = "WITH starts AS MATERIALIZED (
      WHERE id = $1 AND (SELECT n FROM counted) > 0";
 
 /// Removes the oldest starts above [`MAX_FAILED`] and [`MAX_WAITING`] and counts them. The
-/// caller has called [`due`]. A start that somebody is working on stays until the next time.
+/// caller may have locked a job only after its definition, as [`due`] does. A start that
+/// somebody is working on stays until the next time.
 pub async fn trim(connection: &mut PgConnection, definition: Uuid) -> Result<(), sqlx::Error> {
+    lock(connection, definition).await?;
     sqlx::query(TRIM)
         .bind(definition)
         .bind(MAX_FAILED)
@@ -357,7 +399,7 @@ pub async fn end(connection: &mut PgConnection, job: Uuid) -> Result<(), sqlx::E
 /// The starts of a definition by its timer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Starts {
-    /// When the timer fires next. In the past if no node has got to it yet.
+    /// When the timer fires next. Of a cycle, it is in the past if no node has got to it yet.
     pub next: Option<Timestamp>,
     /// How many starts were removed because of [`MAX_FAILED`] and [`MAX_WAITING`].
     pub removed: i32,

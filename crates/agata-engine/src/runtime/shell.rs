@@ -455,8 +455,6 @@ enum Work {
 #[derive(Clone)]
 pub(crate) struct StartJob {
     pub id: Uuid,
-    /// The ID that the instance gets.
-    pub instance: Uuid,
     pub token: String,
 }
 
@@ -1412,11 +1410,8 @@ impl Node {
         let Some(definition) = known.or_else(|| self.definitions.cached(id)) else {
             return Ok(Step::Definition(id));
         };
-        let instance = match &work.work {
-            Work::Start { job: Some(job), .. } => job.instance,
-            _ => new_id(),
-        };
-        let state = Loaded::Go(InstanceState::new(instance));
+        // Also for a timer: the lists of instances are in the order of the IDs.
+        let state = Loaded::Go(InstanceState::new(new_id()));
         let computed = self.compute(&definition, state, work, 0).await;
         let (outcome, sizes) = computed.inspect_err(|error| self.log_not_compiled(error, id))?;
         let memory = sizes.writing_memory();
@@ -1518,7 +1513,7 @@ impl Node {
             })?;
             let stored = async {
                 if let Work::Start { job: Some(job), .. } = &work.work {
-                    let turn = self.take_start(&mut transaction, job);
+                    let turn = self.take_start(&mut transaction, job, id);
                     if !timeout_of(limit, turn).await?? {
                         return Ok(Some(CommandError::NoSuchJob(job.id)));
                     }
@@ -1554,6 +1549,7 @@ impl Node {
         &self,
         transaction: &mut PgTransaction<'_>,
         job: &StartJob,
+        definition: Uuid,
     ) -> Result<bool, CommandError> {
         let turn = schedules::turn(transaction, job.id, &job.token).await?;
         let may_start = match turn {
@@ -1563,6 +1559,9 @@ impl Node {
             Turned::Busy => return Err(CommandError::Busy),
         };
         schedules::end(transaction, job.id).await?;
+        if may_start {
+            schedules::works(transaction, definition).await?;
+        }
         Ok(may_start)
     }
 }

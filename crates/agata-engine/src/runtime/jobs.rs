@@ -586,8 +586,13 @@ impl Looking {
             id,
             definition,
             stopped,
+            is_start,
         } in look.reclaimed
         {
+            if let (true, true, Some(definition)) = (stopped, is_start, definition) {
+                let runner = self.runner.clone();
+                tokio::spawn(async move { runner.trim(definition).await });
+            }
             let problem = (definition, rows::LEASE_LOST, stopped);
             if !self.runner.logged.is_new(problem) {
                 continue;
@@ -717,6 +722,11 @@ async fn transaction<T>(
     })
 }
 
+/// The definition of a job that starts an instance.
+fn start_of(job: &Acquired) -> Option<Uuid> {
+    job.definition.filter(|_| job.kind == TIMER_START_JOB)
+}
+
 /// Runs single jobs.
 struct Runner {
     commands: Commands,
@@ -781,7 +791,15 @@ impl Reason {
 /// What happened to a schedule when one of its jobs was due.
 enum GoneOn {
     /// It goes on, and this start has its turn. How long until the next one.
-    Next(Option<Duration>),
+    Next(Duration),
+    /// The same, but somebody has planned that time before.
+    Again,
+    /// This start has its turn, and it is the last one.
+    Last {
+        is_cron: bool,
+    },
+    /// This start has its turn. An earlier attempt has gone on with the schedule.
+    Before,
     /// There is nothing to start: another node has the job, or a later version is there.
     Over,
     Damaged,
@@ -900,6 +918,10 @@ impl Runner {
                 Ok(ended) => {
                     if let Some(ended) = ended {
                         self.log(&job, verdict, &error, &ended);
+                        let is_failed = matches!(ended, Ended::Attempts(left) if left <= 0);
+                        if let (true, Some(definition)) = (is_failed, start_of(&job)) {
+                            self.trim(definition).await;
+                        }
                     }
                     let is_busy = verdict == Verdict::NotNow(Reason::Busy);
                     return is_busy.then(|| Reason::Busy.pause());
@@ -927,11 +949,17 @@ impl Runner {
         };
         if job.has_cycle {
             match self.go_on(job.id, definition, token).await {
-                Ok(GoneOn::Next(after)) => {
-                    if let Some(after) = after {
-                        self.commands.wakes().jobs_created(after);
-                    }
+                Ok(GoneOn::Next(after)) => self.commands.wakes().jobs_created(after),
+                Ok(GoneOn::Again) => {
+                    tracing::warn!(job = %job.id, %definition, "the next start of a schedule was planned before");
                 }
+                Ok(GoneOn::Last { is_cron: false }) => {
+                    tracing::info!(job = %job.id, %definition, "a schedule has ended: this is its last start");
+                }
+                Ok(GoneOn::Last { is_cron: true }) => {
+                    tracing::warn!(job = %job.id, %definition, "a schedule has ended, because its cron expression has no later time");
+                }
+                Ok(GoneOn::Before) => {}
                 Ok(GoneOn::Over) => return Ok(()),
                 // Only new retries can help, and they are not for a job that is damaged. But
                 // somebody has to see it.
@@ -951,7 +979,6 @@ impl Runner {
         }
         let start = StartJob {
             id: job.id,
-            instance: job.instance,
             token: token.to_owned(),
         };
         let started = self.commands.start_by_timer(definition, start).await;
@@ -975,9 +1002,10 @@ impl Runner {
                     schedules::end(connection, job).await?;
                     return Ok(GoneOn::Over);
                 }
-                if due.cycle.is_none() {
-                    return Ok(GoneOn::Next(None));
-                }
+                let Some(cycle) = &due.cycle else {
+                    return Ok(GoneOn::Before);
+                };
+                let is_cron = !cycle.trim_start().starts_with('R');
                 let Ok(next) = next_time(&due) else {
                     return Ok(GoneOn::Damaged);
                 };
@@ -985,18 +1013,45 @@ impl Runner {
                 let retry_cycle: RetryCycle = retry_cycle.unwrap_or_default();
                 let job_of = |planned_at| schedules::Next {
                     id: new_id(),
-                    instance: new_id(),
                     planned_at,
                     retries: i32::try_from(retry_cycle.attempts()).unwrap_or(i32::MAX),
                 };
-                schedules::go_on(connection, job, next.map(job_of)).await?;
+                let is_written = schedules::go_on(connection, job, next.map(job_of)).await?;
                 schedules::trim(connection, definition).await?;
-                let after = next.map(|next| Duration::try_from(next.duration_since(due.now)));
-                Ok(GoneOn::Next(after.map(Result::unwrap_or_default)))
+                Ok(match next {
+                    None => GoneOn::Last { is_cron },
+                    Some(_) if !is_written => GoneOn::Again,
+                    Some(next) => {
+                        let after = Duration::try_from(next.duration_since(due.now));
+                        GoneOn::Next(after.unwrap_or_default())
+                    }
+                })
             })
         });
         let _place = self.commands.place().await;
         transaction(connection(self.commands.pool()).await?, work).await
+    }
+
+    /// Removes the oldest failed start above the limit, after another one has failed for good.
+    ///
+    /// It is a transaction of its own, which locks the definition and waits for no job. So it
+    /// is in nobody's way, and a deployment does not keep the failed start from ending its
+    /// lease. If it does not work, the next repetition or failure does it.
+    async fn trim(&self, definition: Uuid) {
+        let work: Work<()> = Box::new(move |connection| {
+            Box::pin(async move {
+                rows::limit_locks(connection, LOCKED).await?;
+                schedules::trim(connection, definition).await
+            })
+        });
+        let _place = self.commands.place().await;
+        let done = match connection(self.commands.pool()).await {
+            Ok(connection) => transaction(connection, work).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = done {
+            tracing::debug!(%definition, %error, "failed starts of a schedule were not removed");
+        }
     }
 
     /// Returns `None` if the lease is lost or the job is gone.
@@ -1026,6 +1081,7 @@ impl Runner {
         };
         let pause = millis(pause);
         let is_slow = matches!(error, CommandError::SlowInstance { .. });
+        let start_of = start_of(job);
         let work: Work<Option<Ended>> = Box::new(move |connection| {
             Box::pin(async move {
                 if is_slow {
@@ -1036,9 +1092,14 @@ impl Runner {
                     message: &text,
                 };
                 Ok(match verdict {
-                    Verdict::Failed => rows::fail(connection, id, &token, failure, pause)
-                        .await?
-                        .map(Ended::Attempts),
+                    Verdict::Failed => {
+                        let left = rows::fail(connection, id, &token, failure, pause).await?;
+                        if let (Some(_), Some(definition)) = (left, start_of) {
+                            // It has not taken the node down.
+                            schedules::works(connection, definition).await?;
+                        }
+                        left.map(Ended::Attempts)
+                    }
                     Verdict::NotHere => rows::put_back_unusable(connection, id, &token, failure)
                         .await?
                         .map(Ended::Attempts),
@@ -1077,16 +1138,18 @@ impl Runner {
             return;
         }
         let definition = job.definition.map(tracing::field::display);
-        let (id, instance) = (job.id, job.instance);
+        let id = job.id;
+        let has_instance = job.kind != TIMER_START_JOB;
+        let instance = has_instance.then(|| tracing::field::display(job.instance));
         match ended {
             _ if is_stopped => {
-                tracing::error!(job = %id, %instance, definition, code, %error, "a job has no attempts left. It runs again when somebody sets its retries");
+                tracing::error!(job = %id, instance, definition, code, %error, "a job has no attempts left. It runs again when somebody sets its retries");
             }
             Ended::Attempts(left) => {
-                tracing::warn!(job = %id, %instance, definition, code, %error, left, "a job has failed and is tried again");
+                tracing::warn!(job = %id, instance, definition, code, %error, left, "a job has failed and is tried again");
             }
             _ => {
-                tracing::warn!(job = %id, %instance, definition, code, %error, "a job was put back several times in a row without an attempt. It pauses longer each time, up to a minute");
+                tracing::warn!(job = %id, instance, definition, code, %error, "a job was put back several times in a row without an attempt. It pauses longer each time, up to a minute");
             }
         }
     }

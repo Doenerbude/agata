@@ -84,13 +84,15 @@ impl From<DefinitionView> for ProcessDefinition {
 struct ProcessDefinitionDetails {
     #[serde(flatten)]
     definition: ProcessDefinition,
-    /// When the timer of the start event fires next. It is in the past if no server has got to
-    /// it yet. `null` if there is no such time: also for every version but the latest one of a
-    /// process.
+    /// When the timer of the start event fires next. Of a cycle, it is in the past if no server
+    /// has got to it yet. `null` if there is no such time: also when the time of a date, a
+    /// duration or the last repetition has come, while the schedule has no attempts left, and
+    /// once a later version has replaced the schedule.
     #[schema(value_type = Option<String>, format = DateTime)]
     next_start_at: Option<Timestamp>,
     /// How many starts by the timer have failed or waited in vain, and were removed because
-    /// there were too many. The latest ones are in the list of jobs.
+    /// there were too many. The latest ones are in the list of jobs until a later version
+    /// is deployed.
     removed_starts: i32,
 }
 

@@ -369,12 +369,13 @@ impl Deployments {
             definitions = deployed.definitions.len(),
             "models deployed"
         );
-        if removed.failed > 0 {
+        if removed.failed > 0 || removed.waiting > 0 {
             tracing::warn!(
                 deployment = %deployed.id,
                 schedules = removed.schedules,
                 failed_starts = removed.failed,
-                "the deployment has removed failed starts of timers of earlier versions"
+                waiting_starts = removed.waiting,
+                "the deployment has removed starts of timers of earlier versions, which had failed or whose time had come"
             );
         }
         Ok(deployed)
@@ -421,7 +422,10 @@ impl Deployments {
         max_wait: Duration,
     ) -> (bool, Result<Stored, DeployError>) {
         let inserted = async {
-            let mut transaction = connection.begin().await?;
+            // As in `agata_store_pg::begin`: a plan from when a table was small must not
+            // read all of it later, while the locks of a deployment are held.
+            let begin = "BEGIN; SET LOCAL enable_seqscan = off";
+            let mut transaction = connection.begin_with(begin).await?;
             let wait = deadline.saturating_duration_since(Instant::now());
             match self.insert(&mut transaction, new, wait).await {
                 Ok(deployed) => Ok((transaction, deployed)),
@@ -542,12 +546,11 @@ impl Deployments {
 /// A deployment, and what it has removed of earlier versions.
 type Stored = (Deployed, schedules::Removed);
 
-/// The job of the first start. Its instance gets its ID now (ADR-0077 point 12).
+/// The job of the first start.
 fn first_job<'a>(row: &rows::Definition<'_>, schedule: &'a Schedule) -> schedules::NewStart<'a> {
     let cycle = schedule.cycle.as_ref();
     schedules::NewStart {
         id: new_id(),
-        instance: new_id(),
         definition: row.id,
         format: row.format,
         planned_at: schedule.first,

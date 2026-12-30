@@ -453,6 +453,7 @@ pub struct Terms<'a> {
 #[derive(Clone, FromRow)]
 pub struct Acquired {
     pub id: Uuid,
+    /// Of a job that starts an instance, only a key; see [`schedule`](crate::schedule).
     #[sqlx(rename = "process_instance_id")]
     pub instance: Uuid,
     #[sqlx(rename = "definition_id")]
@@ -820,7 +821,8 @@ pub const RECLAIM: &str = concat!(
     is_stopped!(),
     " THEN $4 ELSE j.last_error END
      WHERE j.id = ANY(ARRAY(SELECT id FROM expired))
-     RETURNING j.id, j.definition_id, j.retries = 0 AS stopped"
+     RETURNING j.id, j.definition_id, j.retries = 0 AS stopped,
+         j.kind = 'timer_start' AS is_start"
 );
 
 /// A job whose lease has expired.
@@ -831,6 +833,8 @@ pub struct Reclaimed {
     pub definition: Option<Uuid>,
     /// It has lost too many leases, and nobody runs it any more.
     pub stopped: bool,
+    /// It should have started an instance, see [`schedule`](crate::schedule).
+    pub is_start: bool,
 }
 
 /// Ends the leases that have expired, and counts them; at most [`RECLAIMED_AT_ONCE`].

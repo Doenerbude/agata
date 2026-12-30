@@ -2906,12 +2906,12 @@
                   "null"
                 ],
                 "format": "date-time",
-                "description": "When the timer of the start event fires next. It is in the past if no server has got to\nit yet. `null` if there is no such time: also for every version but the latest one of a\nprocess."
+                "description": "When the timer of the start event fires next. Of a cycle, it is in the past if no server\nhas got to it yet. `null` if there is no such time: also when the time of a date, a\nduration or the last repetition has come, while the schedule has no attempts left, and\nonce a later version has replaced the schedule."
               },
               "removedStarts": {
                 "type": "integer",
                 "format": "int32",
-                "description": "How many starts by the timer have failed or waited in vain, and were removed because\nthere were too many. The latest ones are in the list of jobs."
+                "description": "How many starts by the timer have failed or waited in vain, and were removed because\nthere were too many. The latest ones are in the list of jobs until a later version\nis deployed."
               }
             }
           }

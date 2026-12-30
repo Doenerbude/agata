@@ -3,7 +3,7 @@
 
 mod common;
 
-use agata_store_pg::schedule::{DUE, LOCK_OLD, REMOVE, STARTS, TRIM, TURN};
+use agata_store_pg::schedule::{DUE, LOCK_OLD, NEXT, REMOVE, STARTS, TRIM, TURN, WORKS};
 use agata_store_pg::{connect, migrate};
 use common::{Prepared, Small, with_new_plans, with_old_plans, with_schema};
 
@@ -60,6 +60,13 @@ async fn schedules_are_found_by_index() {
         ),
         (TURN, "uuid, text", format!("{job}, 'x'"), 10.0),
         (STARTS, "uuid", first.clone(), 1_100.0),
+        (WORKS, "uuid", first.clone(), 2_200.0),
+        (
+            NEXT,
+            "uuid, uuid, timestamptz, int4",
+            format!("{job}, gen_random_uuid(), 'infinity', 1"),
+            2_200.0,
+        ),
         (
             TRIM,
             "uuid, int4, int4",
