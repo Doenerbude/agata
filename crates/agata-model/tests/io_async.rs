@@ -636,22 +636,38 @@ fn the_retry_cycle_of_fox_is_read() {
     }
 }
 
-/// Step 6 warns about `jobPriority` on tasks; every other element must too,
-/// and only once.
+/// JOB-6, ADR-0075: a value field of every flow node, also without an async boundary.
 #[test]
-fn job_priority_warns() {
+fn the_job_priority_of_an_element_is_kept() {
     let xml = process(
-        r#"<bpmn:exclusiveGateway id="G" camunda:jobPriority="5"/>
-<bpmn:endEvent id="E" camunda:jobPriority="${p}"/>
-<bpmn:serviceTask id="S" camunda:type="external" camunda:topic="t" camunda:jobPriority="1"/>"#,
+        r#"<bpmn:startEvent id="A" camunda:asyncBefore="true" camunda:jobPriority="-3"/>
+<bpmn:exclusiveGateway id="G" camunda:jobPriority="5"/>
+<bpmn:serviceTask id="S" camunda:type="external" camunda:topic="t" camunda:jobPriority="=p + 1"/>
+<bpmn:userTask id="U" camunda:jobPriority=" "/>
+<bpmn:task id="T"/>
+<bpmn:endEvent id="E" camunda:jobPriority="${p}"/>"#,
     );
-    let res = parse(xml);
-    for id in ["G", "E", "S"] {
-        let d = assert_diag(&res, Code::IgnoredExtension, Some(id));
-        assert_eq!(d.severity, Severity::Warning);
-        assert!(d.message.contains("jobPriority"), "{}", d.message);
+    let parsed = parse(xml).unwrap();
+    let codes: Vec<_> = parsed.warnings.iter().map(|d| d.code).collect();
+    assert_eq!(codes, [Code::AmbiguousFeelPrefix]);
+    let process = &parsed.processes[0];
+    for (id, expected) in [
+        ("A", Some((Dialect::Literal, "-3"))),
+        ("G", Some((Dialect::Literal, "5"))),
+        ("S", Some((Dialect::Feel, "p + 1"))),
+        ("U", None),
+        ("T", None),
+        ("E", Some((Dialect::Juel, "${p}"))),
+    ] {
+        let idx = process.by_id[id];
+        let expression = process
+            .element(idx)
+            .job_priority
+            .map(|priority| process.get_expression(priority).expect("an expression"));
+        let found = expression.map(|e| (e.dialect, e.source.as_str()));
+        assert_eq!(found, expected, "{id}");
+        assert!(expression.is_none_or(|e| e.owner == Owner::Element(idx)));
     }
-    assert_eq!(count(&res, Code::IgnoredExtension), 3, "{res:#?}");
 }
 
 /// NFR-15: I/O values and retry cycles count towards `max_expressions`, in

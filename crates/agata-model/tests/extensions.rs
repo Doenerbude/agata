@@ -2,8 +2,8 @@
 
 mod common;
 
-use agata_model::expr::{Dialect, Owner};
-use agata_model::{Code, Severity};
+use agata_model::expr::{Dialect, ExprId, Owner};
+use agata_model::{Code, CompiledProcess, Severity};
 use common::*;
 
 const OPERATON_NS: &str = "http://operaton.org/schema/1.0/bpmn";
@@ -44,7 +44,7 @@ fn same_attribute_in_two_vendor_namespaces_is_conflict() {
 #[test]
 fn unknown_vendor_attribute_warns_foreign_is_ignored() {
     let p = parse(with_attrs(
-        r#"camunda:bogus="x" camunda:jobPriority="5" zeebe:foo="1" modeler:executionPlatform="Camunda""#,
+        r#"camunda:bogus="x" camunda:candidateStarterUsers="5" zeebe:foo="1" modeler:executionPlatform="Camunda""#,
     ))
     .unwrap();
     let got: Vec<_> = p.warnings.iter().map(|d| (d.code, d.severity)).collect();
@@ -59,9 +59,15 @@ fn unknown_vendor_attribute_warns_foreign_is_ignored() {
     assert!(p.warnings[0].message.contains("bogus"));
 }
 
-/// ADR-0062: a value field, which belongs to the process.
+/// ADR-0062 and ADR-0075: value fields, which belong to the process.
 #[test]
-fn the_task_priority_of_a_process_is_kept() {
+fn the_priorities_of_a_process_are_kept() {
+    check_priority("taskPriority", |process| process.task_priority);
+    check_priority("jobPriority", |process| process.job_priority);
+}
+
+fn check_priority(name: &str, of: fn(&CompiledProcess) -> Option<ExprId>) {
+    let with_attrs = |attributes: &str| with_attrs(&attributes.replace("taskPriority", name));
     for (attributes, dialect, source) in [
         (r#"camunda:taskPriority="5""#, Dialect::Literal, "5"),
         (r#"operaton:taskPriority="${p}""#, Dialect::Juel, "${p}"),
@@ -70,7 +76,7 @@ fn the_task_priority_of_a_process_is_kept() {
         let parsed = parse(with_attrs(attributes)).unwrap();
         assert_eq!(parsed.warnings, [], "{attributes}");
         let process = &parsed.processes[0];
-        let priority = process.task_priority.expect("a priority");
+        let priority = of(process).expect("a priority");
         let expression = process.get_expression(priority).expect("an expression");
         assert_eq!(
             (
@@ -84,7 +90,7 @@ fn the_task_priority_of_a_process_is_kept() {
     }
     for attributes in ["", r#"camunda:taskPriority=" ""#] {
         let parsed = parse(with_attrs(attributes)).unwrap();
-        assert_eq!(parsed.processes[0].task_priority, None);
+        assert_eq!(of(&parsed.processes[0]), None);
     }
 
     let parsed = parse(with_attrs(r#"camunda:taskPriority="= p""#)).unwrap();

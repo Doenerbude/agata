@@ -233,12 +233,9 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
             "historyTimeToLive",
             "isStartableInTasklist",
             "taskPriority",
-        ],
-        &[
             "jobPriority",
-            "candidateStarterUsers",
-            "candidateStarterGroups",
         ],
+        &["candidateStarterUsers", "candidateStarterGroups"],
         sink,
     );
     let history_ttl_days = vendor_attr(node, "historyTimeToLive").and_then(|v| {
@@ -281,6 +278,7 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         history_ttl_days,
         startable_in_tasklist,
         task_priority: None,
+        job_priority: None,
         elements: Vec::new(),
         flows: Vec::new(),
         expressions: Vec::new(),
@@ -290,7 +288,8 @@ fn compile_process(node: Node<'_, '_>, ctx: &mut Context<'_>, sink: &mut Sink) -
         line: 0,
     };
 
-    process.task_priority = process_priority(node, ctx, sink, &mut process);
+    process.task_priority = process_priority("taskPriority", node, ctx, sink, &mut process);
+    process.job_priority = process_priority("jobPriority", node, ctx, sink, &mut process);
     let graph = compile_nodes(node, ctx, sink, &mut process);
     compile_flows(&graph, ctx, sink, &mut process);
     validate(at, &graph, sink, &process);

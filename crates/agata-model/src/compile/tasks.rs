@@ -55,9 +55,6 @@ const USER_ATTRS: &[&str] = &[
     "priority",
 ];
 
-/// Everything that is not executed on a task or start event.
-const IGNORED_ATTRS: &[&str] = &["jobPriority"];
-
 /// What a value field holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Content {
@@ -240,7 +237,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
     /// classified by `extensions::compile`.
     fn audit(&mut self, known: &[&[&str]]) {
         let known: Vec<&str> = known.iter().flat_map(|k| k.iter().copied()).collect();
-        audit_attributes(self.node, &known, IGNORED_ATTRS, self.sink);
+        audit_attributes(self.node, &known, &[], self.sink);
     }
 
     /// `camunda:type`, `class`, `delegateExpression` or `expression`
@@ -719,15 +716,16 @@ fn delegate_topic<'t>(attribute: &str, value: &'t str) -> (TopicOrigin, &'t str)
     }
 }
 
-/// `camunda:taskPriority` of a process (ADR-0062).
+/// `camunda:taskPriority` or `camunda:jobPriority` of a process (ADR-0062, ADR-0075).
 pub(super) fn process_priority(
+    name: &str,
     node: Node<'_, '_>,
     ctx: &mut Context<'_>,
     sink: &mut Sink,
     process: &mut CompiledProcess,
 ) -> Option<ExprId> {
     let mut tc = Tc::new(node, Owner::Process, ctx, sink, process);
-    tc.value("taskPriority")
+    tc.value(name)
 }
 
 pub(super) fn compile_start_event(

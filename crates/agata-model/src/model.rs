@@ -41,6 +41,8 @@ pub struct CompiledProcess {
     pub startable_in_tasklist: bool,
     /// `camunda:taskPriority`: that of external tasks without one (ADR-0062).
     pub task_priority: Option<ExprId>,
+    /// `camunda:jobPriority`: that of jobs whose element has none (ADR-0075).
+    pub job_priority: Option<ExprId>,
     pub elements: Vec<Element>,
     /// Sequence flows in document order.
     pub flows: Vec<SequenceFlow>,
@@ -108,6 +110,9 @@ pub struct Element {
     /// `camunda:failedJobRetryTimeCycle` (a value field).
     #[serde(default, skip_serializing_if = "is_default")]
     pub retry_time_cycle: Option<ExprId>,
+    /// `camunda:jobPriority` (a value field, ADR-0075).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub job_priority: Option<ExprId>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub io: IoMapping,
     /// `camunda:properties` in document order.
