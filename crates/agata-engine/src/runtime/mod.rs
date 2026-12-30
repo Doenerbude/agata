@@ -16,6 +16,7 @@ mod history;
 mod instance;
 mod jobs;
 mod logged;
+mod once;
 mod places;
 mod shell;
 mod slots;
@@ -41,6 +42,8 @@ pub use instance::{
 pub(crate) use jobs::Executor;
 pub use jobs::JobOptions;
 pub(crate) use logged::Logged;
+pub(crate) use once::Record;
+pub use once::{Once, RequestKey, StoredAnswer};
 pub(crate) use places::Places;
 #[doc(hidden)]
 pub use shell::Waited;

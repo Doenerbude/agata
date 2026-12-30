@@ -642,35 +642,17 @@ async fn other_websites_and_names_are_refused() {
             .ok(200);
         let preflight = |origin: &str| {
             format!(
-                "OPTIONS /api/v1/deployments HTTP/1.1\r\nConnection: close\r\nHost: localhost\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n"
+                "OPTIONS /api/v1/deployments HTTP/1.1\r\nConnection: close\r\nHost: localhost\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type,idempotency-key\r\n\r\n"
             )
         };
         let allowed = raw(test.address, preflight("https://app.example.com").as_bytes()).await;
         assert_eq!(allowed.status, 200);
         assert!(allowed.head.contains(header), "{allowed:?}");
+        let headers = "access-control-allow-headers: content-type,idempotency-key";
+        assert!(allowed.head.contains(headers), "{allowed:?}");
         raw(test.address, preflight("https://evil.example").as_bytes())
             .await
             .problem(403, "origin-not-allowed");
-    })
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn an_idempotency_key_is_refused_and_nothing_happens() {
-    with_server(async |test| {
-        test.deploy(TASK).await;
-        let body = json!({"definitionKey": "P"}).to_string();
-        let start = "/api/v1/process-instances";
-        let request = request("POST", start, "Idempotency-Key: a\r\n", &body);
-        raw(test.address, request.as_bytes())
-            .await
-            .problem(400, "idempotency-key-not-supported");
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM process_instance")
-            .fetch_one(&test.pool)
-            .await
-            .expect("a count");
-        assert_eq!(count, 0);
     })
     .await;
 }

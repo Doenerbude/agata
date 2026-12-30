@@ -7,7 +7,7 @@ use agata_engine::model::identifier::IdentifierError;
 use agata_engine::runtime::DeploymentOptions;
 use agata_engine::services::{
     DefinitionRef, InstanceFilter, InstanceView, JobState, ListedInstance, NewInstance,
-    READ_MEMORY, States, VariableQuery, WaitingElement, WaitsFor, Which,
+    READ_MEMORY, Started, States, VariableQuery, WaitingElement, WaitsFor, Which,
 };
 use axum::Extension;
 use axum::extract::{Request, State};
@@ -18,6 +18,7 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::idempotency::{KeyOfHead, to_answer};
 use super::lists::{Direction, Paging, Yes, check_filters, check_text, yes};
 use super::types::{Definition, NewVariableSchema, NumbersAs, Reader, VariableSchema, state};
 use super::{Answer, Api, Id, Parameters, changed};
@@ -129,15 +130,17 @@ struct StartedInstance {
 
 /// Starts a process instance.
 ///
-/// It runs until everything in it waits. If the answer is lost, look before you
-/// repeat the request: it would start another instance.
+/// It runs until everything in it waits. If the answer is lost, repeat the request with
+/// the same `Idempotency-Key`. Without a key, look before you repeat it: it would start
+/// another instance.
 #[utoipa::path(
     post, path = "/api/v1/process-instances", operation_id = "startProcessInstance", tag = "process instances",
+    params(("Idempotency-Key" = Option<String>, Header, description = "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters", min_length = 1, max_length = 255)),
     request_body = InstanceRequest,
     responses(
         (status = 201, description = "It has started", body = StartedInstance),
         (status = 404, description = "`no-such-definition`", body = Details, content_type = "application/problem+json"),
-        (status = 422, description = "`execution-failed`: nothing has started", body = Details, content_type = "application/problem+json"),
+        (status = 422, description = "`execution-failed`: nothing has started. `idempotency-key-reused`: the key was used for another request", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]
@@ -148,17 +151,28 @@ pub async fn start(
 ) -> Answer {
     let reader = api.reader();
     let max_len = MaxLen::new(api.services().deployment_options());
-    let parse = move |text: &str, share: &mut Share| parse(text, share, &reader, max_len);
-    let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
-    let started = api.services().start(api.caller(), value, share).await?;
-    let completed = started.completed;
-    let answer = StartedInstance {
-        id: completed.instance,
-        definition_id: started.definition,
-        state: state(completed),
-        stuck: completed.stuck,
+    let key = KeyOfHead::of(&request)?;
+    let parse = move |text: &str, share: &mut Share| {
+        let new = parse(text, share, &reader, max_len)?;
+        Ok((new, key.map(|key| key.with_body(text))))
     };
-    changed(StatusCode::CREATED, &answer)
+    let Parsed {
+        value: (new, key),
+        share,
+    } = api.bodies.read(client, request, parse).await?;
+    let answer = |started: &Started| {
+        let completed = started.completed;
+        let answer = StartedInstance {
+            id: completed.instance,
+            definition_id: started.definition,
+            state: state(completed),
+            stuck: completed.stuck,
+        };
+        to_answer(StatusCode::CREATED, &answer)
+    };
+    let services = api.services();
+    let start = |once| services.start(api.caller(), new, once, share);
+    api.once(client, key, answer, start).await
 }
 
 /// How to cancel a process instance. There is nothing to say yet.

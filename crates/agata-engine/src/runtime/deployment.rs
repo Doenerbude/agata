@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use super::definitions::MAX_DEFINITION_MEMORY;
 use super::guard::Guard;
+use super::once::{NotKept, Record};
 use super::slots::ComputingSlots;
 use crate::Clock;
 use crate::core::{DecodeError, Definition, DefinitionError, EncodeError, MAX_STORED_LEN};
@@ -178,6 +179,9 @@ pub enum DeployError {
     /// Other deployments took too long. Trying again later can help.
     #[error("other deployments are running")]
     Busy,
+    /// Another request with the same idempotency key was faster, so its answer is stored.
+    #[error("the idempotency key was used by another request")]
+    KeyUsed,
     /// The database took too long. Nothing was stored.
     #[error("the database did not store the deployment in time")]
     Timeout,
@@ -218,6 +222,8 @@ pub struct Deployments {
     /// Places for a connection, which others use, too. `None` if nobody limits them.
     connections: Option<Arc<Semaphore>>,
     slots: ComputingSlots,
+    /// Stored with the deployment.
+    record: Option<Arc<Record<Deployed>>>,
     /// Only held: [`run`](Self::run) owns a clone of all this.
     _guard: Option<Guard>,
 }
@@ -233,6 +239,7 @@ impl Deployments {
             turn: Arc::new(Semaphore::new(1)),
             connections: None,
             slots: ComputingSlots::default(),
+            record: None,
             _guard: None,
         }
     }
@@ -244,6 +251,16 @@ impl Deployments {
         Self {
             _guard: Some(guard),
             ..self.clone()
+        }
+    }
+
+    /// The same queue. The one deployment through the result stores this, too, or is
+    /// [`DeployError::KeyUsed`].
+    #[must_use]
+    pub(crate) fn with_record(self, record: Option<Record<Deployed>>) -> Self {
+        Self {
+            record: record.map(Arc::new),
+            ..self
         }
     }
 
@@ -429,13 +446,8 @@ impl Deployments {
             files,
             definitions,
         };
-        let versions = rows::insert(transaction, &row).await.map_err(|error| {
-            if rows::is_timeout(&error) {
-                DeployError::Timeout
-            } else {
-                error.into()
-            }
-        })?;
+        let versions = rows::insert(transaction, &row).await;
+        let versions = versions.map_err(of_statement)?;
         let versions: HashMap<Uuid, i32> = versions.into_iter().collect();
         let definitions = row
             .definitions
@@ -453,11 +465,31 @@ impl Deployments {
         if definitions.len() != new.definitions.len() {
             return Err(DeployError::Lost);
         }
-        Ok(Deployed {
+        let deployed = Deployed {
             id,
             definitions,
             warnings: new.warnings.clone(),
-        })
+        };
+        if let Some(record) = &self.record {
+            // Nothing comes after it, see `Record::keep`.
+            let kept = record.keep(transaction, &deployed).await;
+            kept.map_err(|error| match error {
+                NotKept::Used => DeployError::KeyUsed,
+                NotKept::NoAnswer => DeployError::Lost,
+                NotKept::Busy => DeployError::Busy,
+                NotKept::Db(error) => of_statement(error),
+            })?;
+        }
+        Ok(deployed)
+    }
+}
+
+/// The error of a statement that stores something.
+fn of_statement(error: sqlx::Error) -> DeployError {
+    if rows::is_timeout(&error) {
+        DeployError::Timeout
+    } else {
+        error.into()
     }
 }
 
