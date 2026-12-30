@@ -3,6 +3,7 @@
 
 use agata_store_pg::definition as files;
 use agata_store_pg::list as rows;
+use agata_store_pg::schedule as schedules;
 use uuid::Uuid;
 
 use super::external_tasks::cut;
@@ -12,6 +13,7 @@ use crate::core::is_readable;
 use crate::runtime::{CommandError, LoadError};
 
 pub use agata_store_pg::list::DefinitionFilter;
+pub use agata_store_pg::schedule::Starts;
 
 /// One more character than a name can have tells that it is cut.
 const NAME_CHARS: i32 = MAX_LISTED_NAME as i32 + 1;
@@ -102,7 +104,7 @@ impl Services {
         Ok((page, guard))
     }
 
-    /// One process definition. `guard` stands for [`READ_MEMORY`](super::READ_MEMORY).
+    /// One process definition with its starts by a timer. `guard` stands for [`READ_MEMORY`](super::READ_MEMORY).
     ///
     /// # Errors
     ///
@@ -112,12 +114,17 @@ impl Services {
         _caller: Caller,
         id: Uuid,
         guard: G,
-    ) -> Result<(DefinitionView, G), ServiceError> {
-        let row = self.read(guard, move |connection| {
-            Box::pin(rows::definition(connection, id, NAME_CHARS))
+    ) -> Result<(DefinitionView, Starts, G), ServiceError> {
+        let found = self.read(guard, move |connection| {
+            Box::pin(async move {
+                let row = rows::definition(connection, id, NAME_CHARS).await?;
+                let starts = schedules::starts(connection, id).await?;
+                Ok(row.zip(starts))
+            })
         });
-        let (row, guard) = row.await?;
-        Ok((row.ok_or(ServiceError::NoSuchDefinition)?.into(), guard))
+        let (found, guard) = found.await?;
+        let (row, starts) = found.ok_or(ServiceError::NoSuchDefinition)?;
+        Ok((row.into(), starts, guard))
     }
 
     /// The file of a definition, whose content is not read yet.

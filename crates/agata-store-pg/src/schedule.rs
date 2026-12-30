@@ -353,3 +353,39 @@ pub async fn end(connection: &mut PgConnection, job: Uuid) -> Result<(), sqlx::E
         .await?;
     Ok(())
 }
+
+/// The starts of a definition by its timer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Starts {
+    /// When the timer fires next. In the past if no node has got to it yet.
+    pub next: Option<Timestamp>,
+    /// How many starts were removed because of [`MAX_FAILED`] and [`MAX_WAITING`].
+    pub removed: i32,
+}
+
+/// The statement of [`starts`]; public only for tests of its plan.
+#[doc(hidden)]
+pub const STARTS: &str = "SELECT d.removed_starts, (
+         SELECT j.planned_at FROM job j
+         WHERE j.definition_id = d.id AND j.kind = 'timer_start' AND j.retries > 0
+             AND (j.repeat IS NOT NULL OR j.planned_at > now())
+         ORDER BY j.planned_at LIMIT 1) AS next
+     FROM process_definition d WHERE d.id = $1";
+
+/// `None` if there is no such definition.
+pub async fn starts(
+    connection: &mut PgConnection,
+    definition: Uuid,
+) -> Result<Option<Starts>, sqlx::Error> {
+    let row = sqlx::query(STARTS)
+        .bind(definition)
+        .fetch_optional(connection)
+        .await?;
+    row.map(|row| {
+        Ok(Starts {
+            next: optional_time(&row, "next")?,
+            removed: row.try_get("removed_starts")?,
+        })
+    })
+    .transpose()
+}

@@ -813,7 +813,8 @@ pub struct ListedJob {
 macro_rules! jobs {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $source:tt) => {
         concat!(
-            "SELECT t.id, t.process_instance_id, t.definition_id, d.key, d.version,
+            "SELECT t.id, CASE WHEN t.kind <> 'timer_start' THEN t.process_instance_id
+                    END AS process_instance_id, t.definition_id, d.key, d.version,
                     coalesce(e.element_id, CASE WHEN t.kind = 'timer_start'
                         THEN t.payload ->> 'element' END) AS element_id,
                     t.kind AS job_kind, t.planned_at, t.retries, t.priority, t.due_at,

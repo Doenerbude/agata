@@ -193,14 +193,12 @@ fn a_catch_event_waits_for_exactly_one_timer() {
 #[test]
 fn other_events_with_a_timer_are_refused() {
     let timer = "<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>";
-    for event in [format!(
-        r#"<bpmn:boundaryEvent id="X" attachedToRef="T">{timer}</bpmn:boundaryEvent>"#
-    )] {
-        let errors = errors(parse(process(&format!(r#"<bpmn:task id="T"/>{event}"#))));
-        let found = errors.iter().find(|e| e.1.as_deref() == Some("X"));
-        let (_, _, message) = found.expect("an error with the element");
-        assert!(message.contains("(planned: M5)"), "{message}");
-    }
+    let event =
+        format!(r#"<bpmn:boundaryEvent id="X" attachedToRef="T">{timer}</bpmn:boundaryEvent>"#);
+    let errors = errors(parse(process(&format!(r#"<bpmn:task id="T"/>{event}"#))));
+    let found = errors.iter().find(|e| e.1.as_deref() == Some("X"));
+    let (_, _, message) = found.expect("an error with the element");
+    assert!(message.contains("(planned: M5)"), "{message}");
 }
 
 fn start(attributes: &str, inner: &str) -> String {

@@ -1024,7 +1024,7 @@ pub async fn put_back_unusable(
 /// What [`set_retries`] has found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetRetries {
-    /// With the instance of the job.
+    /// With the instance of the job, if there is one already.
     Done(Option<Uuid>),
     NoSuchJob,
     /// Another transaction is working on the job.
@@ -1042,11 +1042,12 @@ pub const SET_RETRIES: &str = "WITH free AS MATERIALIZED (
      ), changed AS (
          UPDATE job SET retries = $2, due_at = greatest(planned_at, least(due_at, now())),
              lost_leases = 0, unusable_since = NULL, put_backs = 0
-         WHERE id = (SELECT id FROM free) RETURNING process_instance_id
+         WHERE id = (SELECT id FROM free)
+         RETURNING CASE WHEN kind <> 'timer_start' THEN process_instance_id END AS instance
      )
      SELECT (SELECT coalesce(compiled_format <= $3, true) AND kind = ANY($4)
              FROM job WHERE id = $1),
-            EXISTS (SELECT FROM changed), (SELECT process_instance_id FROM changed)";
+            EXISTS (SELECT FROM changed), (SELECT instance FROM changed)";
 
 /// Gives a job so many attempts, and makes it due now, but a timer never before its planned
 /// time (ADR-0077 point 11). It is like a new job then, but keeps its last error. A lease

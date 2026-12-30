@@ -245,11 +245,12 @@ struct Instance {
     more_waiting: bool,
 }
 
-/// The job that goes on behind an async boundary, or when a timer fires.
+/// The job that goes on behind an async boundary, or when a timer fires. In the list of jobs,
+/// also one that starts a process at a time.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
-    /// `async` or `timer`. There can be more in later versions.
+    /// `async`, `timer` or `timer_start`. There can be more in later versions.
     kind: String,
     /// Of a timer: when it fires. This time stays, also if the attempt fails and is
     /// repeated later. It can be in the past.
@@ -273,7 +274,7 @@ pub struct Job {
 #[derive(Serialize, ToSchema)]
 pub struct JobError {
     /// `execution-failed`, `instance-too-large`, `instance-too-slow`, `node-cannot-run`,
-    /// `lease-lost` or `internal-error`. With `busy` or `database`, no attempt has failed,
+    /// `lease-lost`, `schedule-damaged` or `internal-error`. With `busy` or `database`, no attempt has failed,
     /// but the job could not run several times in a row. There can be more in later
     /// versions.
     code: String,
