@@ -87,5 +87,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0082 | [Call activities start, end and cancel the called process through jobs](0082-call-activities.md) | Proposed |
 | 0083 | [Multi-instance: a body with one scope for each repetition](0083-multi-instance.md) | Proposed |
 | 0084 | [New elements raise the stored format step by step, and external tasks carry it](0084-formats-and-upgrades-in-m5.md) | Proposed |
+| 0085 | [Expressions in the new fields of M5 are translated or refused at the deployment](0085-expressions-in-new-fields.md) | Proposed |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

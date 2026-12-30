@@ -11,19 +11,21 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 ## Decision
 
 1. **One format for each feature** that stores something new in a definition, from 5 on. A definition without new elements keeps its format, so older nodes go on with it.
-2. **Rows of running instances need no format of their own.** New kinds of elements, jobs and subscriptions exist only for definitions with a new format, and a node that does not know it answers `503` before it reads them. Nodes acquire only kinds of jobs that they know.
-3. **`external_task` gets `compiled_format`,** from the first feature of M5 on, and a node fetches only tasks whose format it knows. `NULL` means one of the formats before.
-4. **Models with new elements are deployed when all nodes have the new version.** Nodes from before M5 do not check point 3, do not know the timers of an earlier version when they deploy, and do not cancel called processes. The release notes and the migration guide say so.
-5. **Schema:** new columns can be `NULL` or have a default, so the statements of older nodes keep working. `event_subscription` can change freely, because no version has written it.
-6. **Running instances never change their definition.** What is refused today and accepted later needs a new deployment (ADR-0063).
+2. **An instance can need a higher format than its definition.** A called process often has an old definition without anything new, but its end has to be reported to its caller. So `process_instance` gets `required_format`, from the first feature of M5 on. `NULL` means that of the definition. A called instance gets the highest one of its caller, from the definition and from the instance.
+3. **Every node checks it when it locks an instance,** also for `Cancel`, and answers `503` or puts the job back if it does not know the format.
+4. **Jobs and external tasks carry the higher one of both.** `external_task` gets `compiled_format` for this. A node takes only jobs and tasks whose format and kind it knows. `NULL` at a task means one of the formats before M5.
+5. **Models with new elements are deployed when all nodes have the new version.** Nodes from before M5 do not check points 3 and 4, do not know the timers of an earlier version when they deploy, and do not cancel called processes. The release notes and the migration guide say so.
+6. **Schema:** new columns can be `NULL` or have a default, so the statements of older nodes keep working. `event_subscription` can change freely, because no version has written it.
+7. **Running instances never change their definition,** and a definition never changes its behavior with a later feature. What a feature cannot do yet is refused at the deployment, and accepted later only in a new deployment (ADR-0063).
 
 ## Consequences
 
-- From the first release of M5 on, later upgrades protect external tasks without a rule for people.
+- From the first release of M5 on, later upgrades protect instances, jobs and external tasks without a rule for people.
 - Every format stays readable, and each gets a committed sample.
-- Point 4 is a rule that nothing enforces for the first upgrade.
+- Point 5 is a rule that nothing enforces for the first upgrade.
 
 ## Alternatives considered
 
+- **Rows of instances without a format,** because new elements only exist in new definitions: true for everything except called processes.
 - **One format for all of M5:** nodes would claim to read elements that they cannot run yet.
 - **Let nodes report their versions and refuse deployments meanwhile:** nodes from before M5 do not report anything. It can be added for later upgrades.

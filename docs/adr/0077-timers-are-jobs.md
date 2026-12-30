@@ -13,15 +13,32 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 1. **A timer is a job** of the kind `timer` or `timer_start`, due at the time that it fires. It has the attempts, pauses and priority of its element, like every job.
 2. **When it is computed:** once, when its element starts to wait. It sees the variables of the element, inputs included (`PvmExecutionImpl`: inputs, then timers).
 3. **Forms:** the text of a date or duration has the forms of ADR-0047 point 6, so `P1D` keeps the time of day and `PT24H` does not. A date in the past fires at once. An expression may also give a date and time, or in `timeDuration` a FEEL duration, whose day has 24 hours (ADR-0042).
-4. **Cycles** are `R<n>/<duration>`, `R<n>/<start>/<duration>`, `R<n>/<duration>/<end>`, or cron. They are evaluated once, as by default in Camunda 7 (`TimerEntity.preExecute`). Repetition `k` is the start plus `k` durations, and not the last one plus one: a monthly timer from January 31 comes on February 28 and March 31.
-5. **Missed repetitions:** after an outage, the timer fires once and then at the next time in the future. The missed ones count towards `n` (`DurationHelper.getDateAfterRepeat`).
-6. **Cron** has the rules that Camunda 7.24 uses, those of Spring 5.3 (`CronTimer`): six fields that begin with seconds, Sunday is 0 or 7, also `L`, `W`, `#`, `?` and names such as `@daily`. Agata has a parser of its own. If the clocks go forward, a skipped time moves forward; if they go back, a time with a fixed hour fires once.
+4. **Cycles** are evaluated once, as by default in Camunda 7 (`TimerEntity.preExecute`), and have the times of Camunda 7 (`DurationHelper.getDateAfterRepeat`):
+
+   | Form | Fires |
+   |---|---|
+   | `R<n>/<duration>` | `n` times, first after one duration |
+   | `R<n>/<start>/<duration>` | `n` + 1 times, first at the start itself |
+   | `R<n>/<duration>/<end>` | `n` + 1 times, counted back from the end, last at the end |
+   | `R<n>/<start>/<end>` | `n` + 1 times, first at the start; the duration is the time from start to end |
+
+   Without `<n>`, there is no last time. Repetition `k` is the start plus `k` durations, and not the last one plus one: a monthly timer from January 31 comes on February 28 and March 31. The next time is computed by estimate and correction, never step by step from the start.
+5. **Missed repetitions** count towards `n`. After an outage, the timer fires once and then at the next time in the future. A new cycle begins with its next time in the future. If it has none, a catch event reports an error, a boundary event never fires, with a warning in the history, and a start event gives a warning at the deployment.
+6. **Cron** has the rules that Camunda 7.24 uses, those of Spring 5.3 (`CronTimer`): six fields that begin with seconds, Sunday is 0 or 7, also `L`, `W`, `#`, `?` and names such as `@daily`. A seventh field for the year may only be `*`. Numbers as days of the week give a warning at the deployment, because Sunday was 1 up to Camunda 7.23; names such as `MON` do not. Agata has a parser of its own. If the clocks go forward, a skipped time moves forward; if they go back, a time with a fixed hour fires once.
 7. **Zone:** that of the definition (ADR-0063).
-8. **Failure:** the next repetition of a timer start event is written when it has fired, or together with its first failed attempt, so one mistake does not end a schedule. Inside an instance, the next repetition is written only when the timer has fired: a failed one holds the cycle until somebody gives it new retries.
-9. **Setting retries never fires a timer early.** The job keeps the planned time apart from the time of the next attempt. New retries make it due now, but not before the planned time.
-10. **Timer start events** have a job without an instance. Only the latest version of a process has one: a deployment removes those of the earlier version in its transaction (`BpmnDeployer`). Before it starts an instance, the job checks that its version is still the latest one; if not, it only ends. The instance and the next repetition are written in one transaction, so every repetition starts at most one instance.
-11. **Waking up:** a node sleeps until the next due time in the index, at most for `poll_interval`. Nobody has to send a message for a timer that is due later than that.
-12. **No column says "is due".** ADR-0075 passes over jobs of the future by index. In a trial with 500,000 future timers of 5 priorities, a look read 39 pages of 8 KiB.
+8. **Timer start events:** only the latest version of a process has a schedule. A deployment removes the jobs of the earlier versions in its transaction, as in Camunda 7 (`BpmnDeployer`). A due job works in two transactions:
+   1. **Go on with the schedule:** write the job of the next repetition and take the cycle off this one. The job itself carries cycle and zone, so this works without loading the definition.
+   2. **Start the instance** and delete the job.
+
+   Both first check that the version is still the latest one; if not, the job only ends.
+
+   So whatever happens to a start, the schedule goes on. As long as a job carries the cycle, neither lost leases nor a definition that no node can load use up its attempts. A unique index on definition and planned time is the guard against a second chain, also after new retries.
+9. **Failed starts** stay as failed jobs, at most 10 for each schedule. Step 1 removes the oldest one above that and counts it; the API shows the number.
+10. **Inside an instance,** the next repetition is written when the timer has fired. A failed one holds the cycle until somebody gives it new retries.
+11. **Setting retries never fires a timer early.** The job keeps the planned time apart from the time of the next attempt. New retries make it due now, but not before the planned time.
+12. **Every job names an instance:** the one that it changes, or the one that it will start, whose ID is chosen with the job. So acquiring needs no rule for jobs without an instance, and one repetition can start only one instance.
+13. **Waking up:** a node sleeps until the next due time in the index, at most for `poll_interval`. Nobody has to send a message for a timer that is due later than that.
+14. **No column says "is due".** ADR-0075 passes over jobs of the future by index, also with many timers and priorities.
 
 **Limits:** 256 bytes of text; a repetition comes after 1 s at the earliest, with a warning if the model wants less; a cron without a time in the next 50 years is an error.
 
@@ -30,11 +47,14 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 - Jobs, their lists, retries and crash tests cover timers without a second mechanism.
 - **Deviations from Camunda 7:** the end of the month in point 4; the least pause; a failed timer of an instance holds its cycle, where Camunda 7 writes the next one anyway (`TimerEntity`); a cron that never comes is an error, where Camunda 7 fires at once.
 - A timer fires late if all nodes are busy or down, never early by the clock of the database.
-- Models from versions of Camunda 7 with another cron library can mean other days of the week. The migration guide has to say so.
+- Models from Camunda 7.23 and before can mean other days of the week. The warning of point 6 and the migration guide say so.
+- A start that fails again and again is seen in the list of jobs, and the next ones are tried all the same.
 - After an outage many timers are due at once. The turns and the tenth job of ADR-0075 share the nodes among them.
 
 ## Alternatives considered
 
+- **Write the next repetition together with the first failed attempt:** some jobs stop without a failed attempt, for example after lost leases, and new retries would have a first attempt again.
+- **Jobs without an instance for schedules:** every statement that takes one job of each instance would need an exception.
 - **A table of its own for timers:** the same leases, attempts and lists once more.
 - **Fire every missed repetition:** after a weekend, a timer with a pause of a minute would start thousands of instances.
 - **The next time counts from the last one:** small delays would add up, and months would drift.

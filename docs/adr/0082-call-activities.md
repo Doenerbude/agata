@@ -10,27 +10,35 @@ Caller and called process are two instances, and ADR-0013 allows one per transac
 
 ## Decision
 
-1. **Start:** the command of the caller evaluates process, version, business key and `camunda:in`, chooses the ID of the new instance, and writes a `call_start` job with them. The call activity waits with this ID. The job finds the definition (`latest`, `deployment`, `version`, `versionTag`), starts the instance and deletes itself, in one transaction. It never touches the caller, so `parent_instance_id` stays without a foreign key.
-2. **End:** when the called instance ends, its transaction evaluates `camunda:out` with its own variables and writes a `call_end` job for the caller with the results. The mapping comes from the definition of the caller, which never changes. A mistake in it is an error of the last step of the called process, as in Camunda 7 (`PvmAtomicOperationProcessEnd`).
-3. **Cancel of a caller**, or of the call activity by a boundary event: the same transaction deletes the `call_start` job and writes a `call_cancel` job. If the start is just running, deleting its job waits for its end, so the cancel always comes after it. The `call_cancel` job belongs to the called instance, so it is not deleted with the caller, and canceling goes on to its own called instances. If the start has not run, it never will. No instance is left over.
-4. **Lock order:** a start locks its job and creates an instance. Everything else locks its instance first. Nobody waits for a second instance.
-5. **BPMN errors:** a called instance stores which codes its callers catch, given to it at the start, because that never changes. If one of them fits, the called instance ends with the error, `camunda:out` is evaluated as usual (`OutputVariablesPropagator`), and the `call_end` job throws the error at the call activity. If none does, ADR-0080 points 5 and 6 apply in the called process.
-6. **A job for an instance or an element that is gone** ends without effect.
-7. **Only the root can be canceled from outside.** Canceling a called instance is `409 called-instance` with the ID of its caller, unless the caller no longer exists.
-8. **Limits:** at most 50 calls inside each other (`max_call_depth`). What goes over in a job counts as variables of the instance that writes it.
-9. **Links:** both have `parent_instance_id` and `root_instance_id`, also in the history. The API shows them in both directions.
+1. **Start:** the command of the caller evaluates process, version, business key and `camunda:in`, chooses the ID of the new instance, and writes a `call_start` job with them. The job belongs to the new instance and has the ID of the waiting call activity. It finds the definition (`latest`, `deployment`, `version`, `versionTag`), starts the instance and deletes itself, in one transaction. It never changes or locks the caller, so `parent_instance_id` stays without a foreign key.
+2. **Before it starts,** the job reads whether the call activity of the caller and the root still exist. If not, it only ends. So a tree whose root is canceled stops growing at once.
+3. **End:** when the called instance ends, its transaction evaluates `camunda:out` with its own variables and writes a `call_end` job for the caller with the results. The mapping comes from the definition of the caller, which never changes. A mistake in it is an error of the last step of the called process, as in Camunda 7 (`PvmAtomicOperationProcessEnd`).
+4. **Cancel of a caller**, or of the call activity by a boundary event: the same transaction writes a `call_cancel` job for each called instance. This job
+   1. deletes the `call_start` job if it is still there and free. If a start is just running, `call_cancel` is put back and tries again.
+   2. cancels the called instance, if there is one, and with it writes the jobs for its own called instances.
+
+   No transaction waits for another one, and no instance is left over: a start that has not finished finds its caller gone or is found by the next try.
+5. **`call_cancel` comes before every other job:** it has the highest priority there is. It has the format of the called instance and needs no definition.
+6. **BPMN errors:** a called instance stores which codes its callers catch, given to it at the start, because that never changes. If one of them fits, the called instance ends with the error, `camunda:out` is evaluated as usual (`OutputVariablesPropagator`), and the `call_end` job throws the error at the call activity. If none does, ADR-0080 points 5 and 6 apply in the called process.
+7. **A job for an instance or an element that is gone** ends without effect.
+8. **Only the root can be canceled from outside.** Canceling a called instance is `409 called-instance` with the ID of its caller, as long as a call activity there waits for it. If none does, for example because a `call_cancel` job has failed for good, it can be canceled by hand.
+9. **Limits:** at most 50 calls inside each other (`max_call_depth`), and at most 10,000 instances that run in one tree (`max_tree_instances`). `call_start` counts them by `root_instance_id`, reads no more than the limit, and fails above it; new retries go on when others have ended. Starts at the same moment can exceed it by a few. What goes over in a job counts as variables of the instance that writes it.
+10. **Links:** both have `parent_instance_id` and `root_instance_id`, also in the history. The API shows them in both directions.
+11. **Older nodes** never touch a called instance: it carries the format of its caller (ADR-0084).
 
 ## Consequences
 
 - If the called process does not exist or cannot start, the job fails and is tried again. The caller has already moved on to its call activity. **In Camunda 7**, the step of the caller would fail and be undone.
 - The caller goes on some milliseconds after the called process has ended.
 - Many calls of one instance start in parallel, but their ends change the caller one after another.
-- **Open:** a process that calls itself several times can create very many instances within the depth. A limit for the whole tree would need a common counter.
+- Until instances can be modified (ENG-17), a called process that cannot go on can only be removed by canceling the whole tree.
 - Migration to another version (ENG-19) has to update the stored codes of called instances.
 
 ## Alternatives considered
 
 - **Both instances in one transaction:** contradicts ADR-0013.
 - **The caller reads the results from the history:** then no history level could leave them out (HIS-1).
+- **Delete the `call_start` jobs in the transaction of the cancel:** it would have to wait for starts that are running, or try again as long as one is.
+- **A common counter for the tree:** every start and end of a call would change one row.
 - **Cancel by looking for children later:** between two looks, a canceled order would go on.
 - **Canceling a called instance also cancels the call activity,** as in Camunda 7 (`AbstractDeleteProcessInstanceCmd`): the caller then ends or loses a path without having decided it. It can be allowed later, with instance modification (ENG-17).
