@@ -1044,6 +1044,10 @@ mod tests {
             (Field::FormKey, "form_key"),
             (Field::FormRef, "form_ref"),
             (Field::FormVersion, "form_version"),
+            (Field::Name, "name"),
+            (Field::RetryCycle, "retry_cycle"),
+            (Field::JobPriority, "job_priority"),
+            (Field::ProcessJobPriority, "process_job_priority"),
         ] {
             assert_eq!(field_names(&[field]), [name]);
         }
