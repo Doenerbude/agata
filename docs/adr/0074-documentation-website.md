@@ -1,6 +1,6 @@
 # ADR-0074: GitHub Pages for the documentation
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Source:** Project owner, 2026-12-29 (prepare a wiki or GitHub Pages)
 

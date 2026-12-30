@@ -28,6 +28,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 ## 3. Functional requirements
 
 ### 3.1 Modeling & deployment
+
 | ID | Req | Prio |
 |---|---|---|
 | DEP-1 | Deploy BPMN 2.0 XML (and DMN, forms) as a deployment through the API and UI *(M4: BPMN through the API and the UI; DMN and forms are missing)* | M |
@@ -40,6 +41,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | DEP-8 | Embed a BPMN/DMN modeler (bpmn-js/dmn-js) in the web UI with Agata-specific property panels | C |
 
 ### 3.2 BPMN execution engine
+
 | ID | Req | Prio |
 |---|---|---|
 | ENG-1 | Token-based execution model with transactional state in PG and an ACID wait state per step | M |
@@ -65,6 +67,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-20 | Business calendar and time-zone-aware timers (ISO 8601 date, duration, cycle, cron) | M (ISO), S (calendars) |
 
 ### 3.3 Variables
+
 | ID | Req | Prio |
 |---|---|---|
 | VAR-1 | Typed variables: string, number (int/long/double/decimal), boolean, date/time, JSON object, null | M |
@@ -74,6 +77,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | VAR-5 | Encrypt sensitive variables (field-level) and mask them in UI, logs and history | S |
 
 ### 3.4 Messages, signals, correlation
+
 | ID | Req | Prio |
 |---|---|---|
 | MSG-1 | Correlate messages by name with business key and/or variable matches (single or all) | M |
@@ -83,6 +87,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | MSG-5 | Make correlation idempotent with a message ID (deduplication) | S |
 
 ### 3.5 Jobs, timers & scheduler
+
 | ID | Req | Prio |
 |---|---|---|
 | JOB-1 | Persistent job table: timers, async continuations, event handling *(M4: async continuations)* | M |
@@ -94,6 +99,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | JOB-7 | Configurable concurrency (Tokio-based worker pool), backpressure and rate limits *(M4: concurrency and backpressure)* | M |
 
 ### 3.6 External tasks (primary integration model)
+
 | ID | Req | Prio |
 |---|---|---|
 | EXT-1 | Topic-based fetch-and-lock with lock duration and variable filtering | M |
@@ -104,6 +110,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | EXT-6 | Built-in connectors as external workers: HTTP/REST, email, Kafka, webhook callback | S (HTTP), C (others) |
 
 ### 3.7 User tasks & forms
+
 | ID | Req | Prio |
 |---|---|---|
 | UT-1 | Assignee, candidate users and groups, due and follow-up dates, priority *(M1a: model fields)* | M |
@@ -113,6 +120,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | UT-5 | Notifications on assignment, as a webhook or email | C |
 
 ### 3.8 DMN
+
 | ID | Req | Prio |
 |---|---|---|
 | DMN-1 | Decision tables with all standard hit policies (UNIQUE, FIRST, PRIORITY, ANY, COLLECT + aggregators, RULE ORDER, OUTPUT ORDER) | M |
@@ -122,6 +130,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | DMN-5 | Decision history (inputs, outputs, matched rules) | S |
 
 ### 3.9 Incidents & error handling
+
 | ID | Req | Prio |
 |---|---|---|
 | INC-1 | Incidents for failed jobs and external tasks, with stack/error detail and root-cause linking across call activities | M |
@@ -129,6 +138,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | INC-3 | Custom incidents via the API | C |
 
 ### 3.10 History & audit
+
 | ID | Req | Prio |
 |---|---|---|
 | HIS-1 | Configurable history levels: none, activity, audit, full | M |
@@ -139,12 +149,14 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | HIS-6 | Reports: duration, throughput, incidents per definition | S |
 
 ### 3.11 Batch operations
+
 | ID | Req | Prio |
 |---|---|---|
 | BAT-1 | Generic batch framework (chunks, progress, pause, cancel) | S |
 | BAT-2 | Batch actions: delete, suspend, activate, migrate, set retries, set variables, modify, correlate | S |
 
 ### 3.12 Identity, authentication, authorization
+
 | ID | Req | Prio |
 |---|---|---|
 | IAM-1 | **OIDC / OAuth2** as the primary login (Keycloak, Entra ID, Auth0…). Built-in user store only for dev and small setups | M |
@@ -155,6 +167,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | IAM-6 | Read-only LDAP sync | C |
 
 ### 3.13 Multi-tenancy
+
 | ID | Req | Prio |
 |---|---|---|
 | TEN-1 | Tenant ID on deployments and all runtime and history data, with filtering enforced transparently | S |
@@ -162,6 +175,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | TEN-3 | Optional isolation with PostgreSQL Row-Level Security | C |
 
 ### 3.14 API
+
 | ID | Req | Prio |
 |---|---|---|
 | API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code *(M4: the first routes are done, see `api.md`)* | M |
@@ -176,6 +190,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | API-10 | **MCP endpoint** (Model Context Protocol) for AI assistants: read-only tools first, actions only with the rights of the signed-in user | S |
 
 ### 3.15 Web frontend
+
 | ID | Req | Prio |
 |---|---|---|
 | UI-1 | One SPA with areas for **Operate**, **Tasks**, **Decisions** and **Admin**. Role-based navigation *(started: the areas Operate and Tasks are done; roles are missing)* | M |
@@ -192,6 +207,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | UI-12 | Plugin/extension points for custom views | C |
 
 ### 3.16 Adoption & integration ("easy everywhere", P7)
+
 | ID | Req | Prio |
 |---|---|---|
 | ADO-1 | Prebuilt binaries for Linux (x86_64/aarch64, glibc + static musl), macOS (x86_64/arm64) and Windows (x86_64). Multi-arch Docker image (amd64/arm64) | M |
