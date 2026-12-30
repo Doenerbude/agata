@@ -552,7 +552,14 @@ fn every_fixture_stays_the_same() {
         ("zeebe-service-task.bpmn", 0),
     ];
     assert_eq!(found, expected);
-    for process in [order(), small(), complete(), boundaries(), names(), priorities()] {
+    for process in [
+        order(),
+        small(),
+        complete(),
+        boundaries(),
+        names(),
+        priorities(),
+    ] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
 }

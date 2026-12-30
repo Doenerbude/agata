@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 
 use agata_engine::core::{
     Cause, Command, CommandLimits, Definition, ElementInstance, ExecutionError, Field,
-    HistoryEvent,
-    InstanceState, Kind, Outcome, RowChange, Start,
+    HistoryEvent, InstanceState, Kind, Outcome, RowChange, Start,
 };
 use agata_engine::expr::ExprOptions;
 use agata_engine::variable::{Variable, VariableValue};
@@ -840,14 +839,32 @@ fn a_job_has_the_priority_of_its_element_or_else_of_its_process() {
 #[test]
 fn a_mistake_in_the_priority_of_a_job_names_the_element() {
     for (value, message) in [
-        ("= missing", "the expression reads a variable that does not exist"),
-        ("${missing}", "the expression reads a variable that does not exist"),
+        (
+            "= missing",
+            "the expression reads a variable that does not exist",
+        ),
+        (
+            "${missing}",
+            "the expression reads a variable that does not exist",
+        ),
         // The inputs of the element are not there before it starts.
-        ("= inner", "the expression reads a variable that does not exist"),
+        (
+            "= inner",
+            "the expression reads a variable that does not exist",
+        ),
         ("= 1 / 0", "expected a number, but got null"),
-        ("= 1.5", "the priority is not a whole number from -2147483648 to 2147483647"),
-        ("${2147483648}", "the priority is not a whole number from -2147483648 to 2147483647"),
-        ("high", "the priority is not a whole number from -2147483648 to 2147483647"),
+        (
+            "= 1.5",
+            "the priority is not a whole number from -2147483648 to 2147483647",
+        ),
+        (
+            "${2147483648}",
+            "the priority is not a whole number from -2147483648 to 2147483647",
+        ),
+        (
+            "high",
+            "the priority is not a whole number from -2147483648 to 2147483647",
+        ),
     ] {
         let attribute = format!(r#"camunda:jobPriority="{value}""#);
         for (process, own, field) in [

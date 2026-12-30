@@ -65,10 +65,14 @@ macro_rules! next_priority {
         concat!(
             "SELECT p.priority, '-infinity'::timestamptz,
                     '00000000-0000-0000-0000-000000000000'::uuid, t.n + 1
-             FROM ", $tier, " t CROSS JOIN LATERAL (
-                 SELECT priority FROM job WHERE priority < t.priority AND ", by_priority!(),
+             FROM ",
+            $tier,
+            " t CROSS JOIN LATERAL (
+                 SELECT priority FROM job WHERE priority < t.priority AND ",
+            by_priority!(),
             "    ORDER BY priority DESC LIMIT 1
-             ) p WHERE t.n < ", most_priorities!()
+             ) p WHERE t.n < ",
+            most_priorities!()
         )
     };
 }
@@ -78,14 +82,19 @@ macro_rules! next_priority {
 macro_rules! jobs_of_priorities {
     ($tier:literal) => {
         concat!(
-            "SELECT j.* FROM ", $tier, " t CROSS JOIN LATERAL (
+            "SELECT j.* FROM ",
+            $tier,
+            " t CROSS JOIN LATERAL (
                  SELECT id, priority, due_at, process_instance_id, definition_id, kind,
                         compiled_format
                  FROM job
                  WHERE priority = t.priority AND (due_at, id) > (t.due_at, t.id)
-                     AND due_at <= now() AND ", by_priority!(),
-            "    ORDER BY due_at, id LIMIT ", window!(),
-            ") j LIMIT ", window!()
+                     AND due_at <= now() AND ",
+            by_priority!(),
+            "    ORDER BY due_at, id LIMIT ",
+            window!(),
+            ") j LIMIT ",
+            window!()
         )
     };
 }
@@ -95,13 +104,25 @@ macro_rules! jobs_of_priorities {
 macro_rules! end_of_priorities {
     ($tier:literal, $jobs:literal, $also:expr) => {
         concat!(
-            "SELECT * FROM (SELECT priority, due_at, id FROM ", $jobs,
+            "SELECT * FROM (SELECT priority, due_at, id FROM ",
+            $jobs,
             "    ORDER BY priority, due_at DESC, id DESC LIMIT 1) l
-             WHERE (SELECT count(*) FROM ", $jobs, ") >= ", window!(), "
+             WHERE (SELECT count(*) FROM ",
+            $jobs,
+            ") >= ",
+            window!(),
+            "
              UNION ALL
              SELECT * FROM (SELECT priority, now(), 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid
-                 FROM ", $tier, " WHERE ", $also, " ORDER BY n DESC LIMIT 1) l
-             WHERE (SELECT count(*) FROM ", $jobs, ") < ", window!()
+                 FROM ",
+            $tier,
+            " WHERE ",
+            $also,
+            " ORDER BY n DESC LIMIT 1) l
+             WHERE (SELECT count(*) FROM ",
+            $jobs,
+            ") < ",
+            window!()
         )
     };
 }
@@ -277,10 +298,12 @@ pub const ACQUIRE: &str = concat!(
     waiting!(),
     "    ) AS suspects,
             (SELECT (extract(epoch FROM least(
-                 (SELECT due_at FROM job WHERE due_at > now() AND lost_leases = 0 AND ",
+                 (SELECT due_at FROM job
+                  WHERE due_at > now() AND due_at < 'infinity' AND lost_leases = 0 AND ",
     waiting!(),
     "             ORDER BY due_at LIMIT 1),
-                 (SELECT due_at FROM job WHERE due_at > now() AND lost_leases > 0 AND ",
+                 (SELECT due_at FROM job
+                  WHERE due_at > now() AND due_at < 'infinity' AND lost_leases > 0 AND ",
     waiting!(),
     "             ORDER BY due_at LIMIT 1)) - now()) * 1000)::bigint) AS next_ms
      FROM (SELECT) one LEFT JOIN last ON true LEFT JOIN last_old ON true
