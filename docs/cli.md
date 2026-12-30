@@ -76,8 +76,8 @@ task 019b…: 'Approve the order' at 'Approve' of 'order' version 1, instance 01
 | Option of all these commands | Meaning |
 |---|---|
 | `--server <url>` | Address of the server, `http://` or `https://`, also with a path. Or set `AGATA_SERVER`. The default is `http://127.0.0.1:8080` |
-| `--ca-file <file>` | Certificates in PEM form that https trusts, besides the public authorities. Or set `AGATA_CA_FILE`. The certificates of the operating system are not used |
-| `--timeout <seconds>` | How long the command may take, with all repeated requests; 60 by default |
+| `--ca-file <file>` | Certificates in PEM form that https trusts, besides the public authorities. Or set `AGATA_CA_FILE`. The certificates of the operating system are not used. The option needs an `https://` address |
+| `--timeout <seconds>` | How long the server has for its answers, with all repeated requests; 60 by default. Reading files and stdin does not count |
 | `--json` | [JSON for programs](#json-of-the-commands-for-a-server) |
 
 An address with a user or a password is refused and never printed: Agata has no sign-in yet. Redirects are not followed, and proxies (`HTTP_PROXY`) are not used.
@@ -102,7 +102,7 @@ Both can be used together, but each name only once. A name with a colon needs it
 
 ### `agata instances`, `agata instance <id>` and `agata tasks`
 
-`instances` lists process instances, the newest first, also those that have ended. The filters are `--state` (`active`, `completed` or `terminated`), `--key` for a process and `--business-key`. `tasks` lists the user tasks that wait, with the filter `--instance` or `--assignee`. `instance` shows one process instance and what it waits for.
+`instances` lists process instances, the newest first, also those that have ended. The filters are `--state` (`active`, `completed` or `terminated`), `--key` for a process or `--business-key`, but not these two together. `tasks` lists the user tasks that wait, with the filter `--instance` or `--assignee`. `instance` shows one process instance and what it waits for.
 
 A list has at most `--limit` entries, 50 by default and up to 1,000. If there can be more, it says how to go on with `--after`.
 
@@ -120,7 +120,9 @@ $ agata start order --idempotency-key 019b…
 started 019b…: active
 ```
 
-A script that can be stopped itself gives a key of its own from the beginning.
+If that is not possible, look: `agata instances --business-key <name>` shows whether the process instance is there, if it was started with a business key. Without one, `agata instances --key <key>` lists the newest first.
+
+A script that can be stopped itself gives a key of its own from the beginning. An error with such a key says that this run has changed nothing, but that an earlier one may have. `idempotency-key-reused` means that the key has already done something with other files or variables.
 
 ## Exit codes
 
@@ -131,16 +133,16 @@ A script that can be stopped itself gives a key of its own from the beginning.
 | 2 | Wrong usage, also variables that cannot be used: not a valid JSON object, a number with too many digits, or over a limit |
 | 3 | A file cannot be read, the result cannot be written, or Agata has an internal error, so the model was not judged |
 
-Codes 2 and 3 print a message to stderr. Ignore stdout then: it is empty, or incomplete if writing failed halfway, for example because the disk is full. If a command for a server has already changed something, code 3 can also mean that only its output is missing.
+Codes 2 and 3 print a message to stderr. Ignore stdout then: it is empty, or incomplete if writing failed halfway, for example because the disk is full. If a command for a server has already changed something, code 3 can also mean that only its output is missing. After `deploy` and `start`, stderr then says what the server has done, with the ID and the key.
 
 The commands for a server have more codes. Their errors are on stderr, or in the JSON on stdout with `--json`:
 
 | Code | Meaning | What to do |
 |---|---|---|
-| 1 | The server has refused the request, for example because a model has errors or there is no such process instance. Or a file is not UTF-8 or too large. Nothing has changed | correct it |
-| 4 | The server cannot be reached. Nothing has changed | check the address, or try later |
-| 5 | The server cannot do it now, or something else than Agata has answered. Nothing has changed | try later, or check the address |
-| 6 | It is unknown whether something was deployed or started | [run it again with its key](#when-the-connection-breaks) |
+| 1 | The server has refused the request, for example because a model has errors or there is no such process instance. Or a file is not UTF-8 or too large. This run has changed nothing | correct it |
+| 4 | The server cannot be reached. This run has changed nothing | check the address, or try later |
+| 5 | The server cannot do it now, or something else than Agata has answered. This run has changed nothing | try later, or check the address |
+| 6 | It is unknown whether `deploy` or `start` has worked, also after an error in the server (`500`) or in a proxy (`502`, `503`, `504`) | [run it again with its key](#when-the-connection-breaks) |
 
 ## JSON output
 
@@ -202,7 +204,7 @@ Both commands use the codes in the [README of `agata-model`](https://github.com/
 $ agata start order --json
 {"version":1,"error":null,"instance":{"id":"019b…","definitionId":"019b…","state":"active","stuck":false}}
 $ agata instance 019b0000-0000-7000-8000-000000000000 --json
-{"version":1,"error":{"code":"no-such-instance","message":"…","status":404,"elementId":null,"cause":null,"diagnostics":[],"idempotencyKey":null},"instance":null}
+{"version":1,"error":{"code":"no-such-instance","message":"…","status":404,"elementId":null,"cause":null,"diagnostics":[],"omittedDiagnostics":0,"idempotencyKey":null,"earlierRunMayHaveWorked":false},"instance":null}
 ```
 
 | Field | Command | Meaning |
@@ -222,8 +224,10 @@ The results are the objects of the [REST API](api.md), which [openapi.json](open
 | `message` | Explanation for people. The wording may change |
 | `status` | The HTTP status of the last answer, or `null` |
 | `elementId`, `cause` | As in the REST API, or `null` |
-| `diagnostics` | The problems of the models with `invalid-model`, as in the REST API |
+| `diagnostics` | The problems of the models with `invalid-model`, as in the REST API, at most 1,000 |
+| `omittedDiagnostics` | How many more problems the server has sent |
 | `idempotencyKey` | The key that `deploy` or `start` has used, or `null` |
+| `earlierRunMayHaveWorked` | `true` if the key was given with `--idempotency-key`. This run may have changed nothing, but an earlier one with the same key may have |
 
 ## Text from models
 
