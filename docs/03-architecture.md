@@ -61,7 +61,7 @@ fn execute(state: InstanceState, cmd: Command, ctx: &Ctx /* clock, ids, defs */)
 ```
 
 - `InstanceState` holds the process instance row, its active element instances (the token/scope tree) and its variables.
-- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, …
+- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, … *(Proposed for M5: timers, messages, BPMN errors and ended calls are `FireTimer`, `ReceiveMessage`, `ThrowError` and `CallEnded`.)*
 - `Outcome` holds the new state, the changes (rows to write, for example a job, an external task, a user task or a subscription; an outbox event; the start of a child instance) and the history events in order.
 
 The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then writes changes and history in **one PostgreSQL transaction**.
@@ -166,6 +166,7 @@ RETURNING *;
   3. Run `CorrelateMessage`.
   - If there is no match and `ttl > 0`, the message goes into `message_buffer`, and a new subscription checks the buffer when it is created [MSG-2].
   - `message_id` is unique, which makes correlation idempotent [MSG-5].
+  - *Proposed for M5 (ADR-0078):* the receiver is found by name, business key and variables; exactly one gets the message, none or several are an error, and idempotency keys cover MSG-5. `message_buffer` stays unused until MSG-2.
 - **Signals** produce one job per subscriber (fan-out), so a broadcast never holds a lock on many instances.
 
 ## 7. History and retention [HIS-*]
@@ -261,7 +262,7 @@ Platform and packaging decisions:
 | M2 | `agata-feel`: expressions for conditions and I/O mappings, JUEL translation. Built as designed in `docs/plans/m2-feel.md` (five features). **Done** |
 | M3 | Engine core: start/end, sequence flow, exclusive/parallel gateways, user and external tasks. Built as designed in `docs/plans/m3-engine-core.md` (eight features). **Done** |
 | M4 | Store + runtime shell, job executor, external task broker, deploy/start/complete API. Planned in `docs/plans/m4-store-and-api.md` |
-| M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance |
+| M5 | Timers, messages, boundary events, subprocess, call activity, multi-instance. Planned with M1b in `docs/plans/m5-events-and-scopes.md` (proposed) |
 | M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
 | M7 | OIDC/API keys, authorizations, the `/engine-rest` external-task and start shim |
 

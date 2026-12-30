@@ -46,7 +46,7 @@ Processes can wait for a time or a message, react to deadlines and expected erro
 
 ### 2.2 Order inside an activity
 
-As in Camunda 7 (`PvmExecutionImpl.activityInstanceStarting`, `BpmnActivityBehavior`), with ADR-0058 point 5:
+As in Camunda 7 (`PvmExecutionImpl`), with ADR-0058 point 5:
 
 1. async boundary before
 2. scope, inputs, then the boundary events begin to wait
@@ -86,14 +86,14 @@ New migrations, one table each, all columns with a default or `NULL` (ADR-0084).
 - **Acquiring jobs** leaves out jobs without an instance today and takes one job per instance. Schedules (`timer_start`) have no instance, and a `call_start` counts for the called instance, so that many calls start in parallel.
 - **Fetching** external tasks reads the variables of the IDs in `scopes`, and the innermost one wins.
 
-**Measured** for this plan (PostgreSQL 17 in Docker, 2 shared cores, generic plans, sequential scans off):
+**Measured** for this plan (PostgreSQL 17, generic plans, sequential scans off):
 
-| Statement | Time | Pages |
-|---|---|---|
-| message by name and business key, 100,000 instances wait for the name | 0.1 ms | 8 |
-| message by name and one variable, 10,000 wait / 100,000 wait | 66 to 71 ms / 850 ms | 50,000 / 500,000 |
-| due jobs among 500,000 timers of the future with 5 priorities | 0.2 ms | 39 |
-| the next due time | 0.03 ms | 4 |
+| Statement | Pages of 8 KiB |
+|---|---|
+| message by name and business key, 100,000 instances wait for the name | 8 |
+| message by name and one variable, 10,000 wait / 100,000 wait | 50,000 / 500,000 |
+| due jobs among 500,000 timers of the future with 5 priorities | 39 |
+| the next due time | 4 |
 
 Hence the limit of 10,000 in ADR-0078 and no column for "is due" (ADR-0077).
 
@@ -221,6 +221,7 @@ Error boundary event, the request of the worker, `camunda:errorEventDefinition`,
 - stuck: inside while a task waits outside; not with an interrupting timer
 - every boundary event of features 3, 4 and 6 at a subprocess, with tasks, timers and joins inside; an error end event inside
 - `Cancel` of 10,000 rows in nested scopes reads by index
+- UI: a way into a collapsed subprocess of its own, because the module of bpmn-js for it is left out on purpose (ADR-0008); names with markup are shown as text
 
 ### Feature 8: call activities (ENG-8, ENG-16, ADR-0082)
 Start, mappings, end, cancel, history, links. An error event at a call activity is refused until feature 9.

@@ -23,7 +23,7 @@ A message names its receiver by business key, variables or ID. Between looking f
 ## Consequences
 
 - `/engine-rest/message` (M7) can use the same service.
-- Searching by business key reads a few rows. By variables, it reads each instance that waits for the name: 10,000 took about 70 ms in a trial on a small machine. Clients should send the business key.
+- Searching by business key reads a few rows. By variables, it reads each instance that waits for the name, about 5 pages of 8 KiB for each in a trial. Clients should send the business key.
 - **Deviation from Camunda 7:** `all` is not one transaction. An instance can receive the message a moment later than another one, and one that fails does not stop the others.
 - A message that comes before its receiver waits is refused, and the sender tries again. Buffering (MSG-2) can be added with a new field of the request without changing this.
 
