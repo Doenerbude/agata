@@ -168,6 +168,8 @@ impl Executor {
             running: Running::default(),
             cursor: Cursor::default(),
             since_oldest: 0,
+            suspects_since_oldest: 0,
+            missed: Missed::default(),
             suspects: Suspects::None,
             owes_poll: true,
             unheard: Unheard::default(),
@@ -325,6 +327,47 @@ impl LookOn {
     }
 }
 
+/// Whether a job can have appeared in front of the cursor, which the looks have passed
+/// already. Then they go through all jobs once more when they are at the end.
+#[derive(Default)]
+struct Missed {
+    /// When the next job is due.
+    next_due: Option<Instant>,
+    is_possible: bool,
+}
+
+impl Missed {
+    /// Something has happened: there are new jobs, or an instance is free again.
+    fn news(&mut self) {
+        self.is_possible = true;
+    }
+
+    /// A look begins. If it begins with the first job, it misses nothing that was before.
+    fn look(&mut self, is_inside: bool) {
+        if !is_inside {
+            *self = Self::default();
+        }
+    }
+
+    /// A look that began at `begin` has ended. `next`: how long after its beginning the
+    /// next job is due, at the earliest. `is_over`: there is nothing behind it; and
+    /// `is_all`: nor in front. Returns whether the looks have to begin again.
+    fn looked(
+        &mut self,
+        begin: Instant,
+        next: Option<Duration>,
+        is_over: bool,
+        is_all: bool,
+    ) -> bool {
+        // The database may have looked when that job was due already.
+        self.is_possible |= self.next_due.is_some_and(|due| due <= Instant::now());
+        // `next` is rounded.
+        let next = next.map(|next| next.saturating_sub(Duration::from_millis(1)));
+        self.next_due = next.and_then(|next| begin.checked_add(next));
+        is_over && std::mem::take(&mut self.is_possible) && !is_all
+    }
+}
+
 /// Whether a suspect waits, which has to run alone.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suspects {
@@ -348,6 +391,9 @@ struct Looking {
     cursor: Cursor,
     /// Jobs since the last one that ran because it had waited longest (ADR-0075).
     since_oldest: i64,
+    /// The same among suspects, which take turns with the others.
+    suspects_since_oldest: i64,
+    missed: Missed,
     suspects: Suspects,
     /// It is time to look for leases that have expired.
     owes_poll: bool,
@@ -359,6 +405,7 @@ struct Looking {
 
 /// What one look at the database has brought.
 struct Look {
+    begin: Instant,
     /// Of the new leases.
     token: String,
     reclaimed: Vec<Reclaimed>,
@@ -367,7 +414,7 @@ struct Look {
 
 enum Leased {
     Suspect(Option<Acquired>),
-    Jobs(Found),
+    Jobs(Box<Found>),
 }
 
 impl Looking {
@@ -398,8 +445,8 @@ impl Looking {
             tokio::select! {
                 biased;
                 () = &mut closed => break,
-                () = self.running.next() => {}
-                () = self.wakes.next_jobs() => {}
+                () = self.running.next() => self.missed.news(),
+                () = self.wakes.next_jobs() => self.missed.news(),
                 () = sleep_until(next_look.min(next_poll)) => {}
             }
             if Instant::now() >= next_poll {
@@ -422,6 +469,9 @@ impl Looking {
             }
             // Before the look: it may not see jobs that come later.
             let has_created = self.wakes.take_own_jobs();
+            if has_created {
+                self.missed.news();
+            }
             next_look = match self.look().await {
                 Ok(look) => {
                     self.is_failing = false;
@@ -458,12 +508,20 @@ impl Looking {
         let lease_ms = i64::try_from(self.lease.as_millis()).unwrap_or(i64::MAX);
         let limit = self.max_running - self.running.tasks.len();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let busy = self.running.busy.len();
         let instances = self.running.instances();
+        if self.running.busy.len() < busy {
+            self.missed.news();
+        }
+        let is_suspect = self.suspects == Suspects::Waiting;
+        if !is_suspect {
+            self.missed.look(self.cursor.is_inside());
+        }
         let turns = self.running.turns();
         let unheard = self.unheard.tokens();
         let (cursor, owes_poll) = (self.cursor, self.owes_poll);
         let since_oldest = self.since_oldest;
-        let is_suspect = self.suspects == Suspects::Waiting;
+        let suspects_since_oldest = self.suspects_since_oldest;
         let of_lease = token.clone();
         let work: Work<(Vec<Reclaimed>, Leased)> = Box::new(move |connection| {
             Box::pin(async move {
@@ -482,7 +540,7 @@ impl Looking {
                     Vec::new()
                 };
                 let leased = if is_suspect {
-                    let is_time = since_oldest >= rows::EVERY - 1;
+                    let is_time = suspects_since_oldest >= rows::EVERY - 1;
                     Leased::Suspect(rows::acquire_suspect(connection, terms, is_time).await?)
                 } else {
                     let taken = Taken {
@@ -490,7 +548,8 @@ impl Looking {
                         turns: &turns,
                         since_oldest,
                     };
-                    Leased::Jobs(rows::acquire(connection, terms, limit, taken, cursor).await?)
+                    let found = rows::acquire(connection, terms, limit, taken, cursor).await?;
+                    Leased::Jobs(Box::new(found))
                 };
                 Ok((reclaimed, leased))
             })
@@ -505,6 +564,7 @@ impl Looking {
         })?;
         self.unheard.ended(begin);
         Ok(Look {
+            begin,
             token,
             reclaimed,
             leased,
@@ -542,19 +602,24 @@ impl Looking {
                     return Some(self.look_on.pause(false));
                 };
                 self.suspects = Suspects::Runs;
-                self.since_oldest = (self.since_oldest + 1) % rows::EVERY;
+                self.suspects_since_oldest = (self.suspects_since_oldest + 1) % rows::EVERY;
                 self.spawn(job, look.token);
                 return None;
             }
             Leased::Jobs(found) => found,
         };
+        let next = found.next_ms.and_then(|ms| u64::try_from(ms).ok());
+        let next = next.map(Duration::from_millis);
+        let is_over = !found.cursor.is_inside();
+        let begins_again = self.missed.looked(look.begin, next, is_over, found.is_all);
+        let is_more = found.is_more || begins_again;
         self.cursor = found.cursor;
         self.since_oldest = found.since_oldest;
         let is_empty = found.jobs.is_empty();
         for job in found.jobs {
             self.spawn(job, look.token.clone());
         }
-        if has_created && found.is_more {
+        if has_created && is_more {
             self.wakes.tell_of_jobs();
         }
         if !is_empty {
@@ -564,16 +629,15 @@ impl Looking {
             self.suspects = Suspects::Waiting;
             return self.running.tasks.is_empty().then_some(Duration::ZERO);
         }
-        if found.is_more && self.running.tasks.len() < self.max_running {
+        if is_more && self.running.tasks.len() < self.max_running {
             return Some(if is_empty {
                 self.look_on.pause(found.cursor.is_inside())
             } else {
                 Duration::ZERO
             });
         }
-        let next = found.next_ms.and_then(|ms| u64::try_from(ms).ok());
         // Rounded up, so that the job is due then.
-        next.map(|ms| Duration::from_millis(ms.saturating_add(1)))
+        next.map(|next| next.saturating_add(Duration::from_millis(1)))
             .filter(|next| *next < self.poll)
     }
 
@@ -925,7 +989,7 @@ mod tests {
 
     use super::{
         Acquired, JobOptions, LoadError, LookOn, MAX_LEASE, MAX_MESSAGE, MAX_REMEMBERED,
-        MAX_UNHEARD, Running, Turns, Unheard, Verdict, failure,
+        MAX_UNHEARD, Missed, Running, Turns, Unheard, Verdict, failure,
     };
     use crate::core::{Cause, DecodeError, ExecutionError};
     use crate::expr::ExprError;
@@ -938,6 +1002,41 @@ mod tests {
             cause,
         }
         .into()
+    }
+
+    #[tokio::test]
+    async fn looks_begin_again_once_if_they_can_have_missed_a_job() {
+        const LATER: Duration = Duration::from_millis(20);
+        // What happens between the first look, which stops inside, and the second one.
+        for (news, next, begins_again) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(LATER), true),
+            (false, Some(LATER * 1_000), false),
+        ] {
+            let mut missed = Missed::default();
+            // The first look sees what was before.
+            missed.news();
+            missed.look(false);
+            assert!(!missed.looked(Instant::now(), next, false, false));
+            sleep(LATER).await;
+            if news {
+                missed.news();
+            }
+            missed.look(true);
+            assert!(!missed.looked(Instant::now(), None, false, false));
+            missed.look(true);
+            let found = missed.looked(Instant::now(), None, true, false);
+            assert_eq!(found, begins_again, "{news}, {next:?}");
+            // The next pass has nothing to repeat.
+            missed.look(false);
+            assert!(!missed.looked(Instant::now(), None, true, false));
+        }
+        // A look that has read all due jobs has missed none.
+        let mut missed = Missed::default();
+        missed.news();
+        missed.look(true);
+        assert!(!missed.looked(Instant::now(), None, true, true));
     }
 
     #[test]
