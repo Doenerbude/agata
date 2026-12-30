@@ -14,7 +14,7 @@ Agata is an open-source workflow engine in Rust, in early development. The goal 
 | | |
 |---|---|
 | **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks and async boundaries, runs them in PostgreSQL, tries failed jobs again, gives external tasks to workers in any language, repeats requests safely with idempotency keys, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The [web UI](docs/api.md#the-web-ui) deploys models, starts, finds, reads and cancels process instances, completes user tasks, shows where an instance is in its BPMN diagram, and finds failed jobs and tasks and tries them again |
-| **In progress** | Tests of the engine with crashes and under load |
+| **In progress** | Priorities for jobs |
 | **Planned** | Timers, messages and subprocesses. Forms in the UI. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 
@@ -32,7 +32,7 @@ Agata is for teams that move away from Camunda 7, whose Community Edition [reach
 
 ![A user task in the web UI, with the variables of its process](docs/images/task.png)
 
-The goal for size and speed is a start in under a second and less than 100 MB of memory when idle. It is not measured yet.
+A server starts in about 0.1 seconds, or in under half a second with an empty database, and needs about 10 MB of memory when idle. This was [measured, without the web UI,](docs/plans/m4-store-and-api.md#feature-12-crash-tests-and-measurements-nfr-1-nfr-2-nfr-3) on a small machine with two cores.
 
 ### Compared with other engines
 

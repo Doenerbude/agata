@@ -81,7 +81,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
 
-- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so the `fillfactor` keeps its default until feature 12 has measured longer ones. `job` and `external_task` are vacuumed earlier (feature 10), because each lock moves a row in the indexes, and `process_instance` and `user_task` as well (#117), because their rows live as short. `lock_expires_at` of external tasks gets no index, so changing a lock stays cheap.
+- **Hot tables** (`process_instance`, `job`, `external_task`): a lower `fillfactor` and an earlier autovacuum brought nothing in the short runs of feature 6, so the `fillfactor` keeps its default. Longer runs are not measured (feature 12). `job` and `external_task` are vacuumed earlier (feature 10), because each lock moves a row in the indexes, and `process_instance` and `user_task` as well (#117), because their rows live as short. `lock_expires_at` of external tasks gets no index, so changing a lock stays cheap.
 - Each list of the API has an index for the filters that it offers, and for no others.
 - The core counts the length of the ID of the flow for each token at a join, and at least 64 bytes, because the row has these IDs.
 - On loading, `by_id` and `flow_by_id` turn IDs into indexes. An unknown ID, kind or type is the error `damaged-state`, never a panic.
@@ -315,7 +315,7 @@ One completion alone: connection 0.01 to 0.05 ms, `BEGIN` 0.3 to 0.4, lock 0.3 t
   The second row includes the start of each instance. Calculated from both rows, completions alone gain 12 to 13 %, including the query that finds the task. The machine was slower in this series than in the table above, so only the runs taken in turns can be compared. The issue asks for a gain of at least 15 %. That is read as starts and completions together, so the shapes stay (decided during the implementation, reported to the owner on 2026-12-24).
   - Each connection keeps the plans of the shapes that it has used, at most 16. Few models need all of them. A small machine should have fewer connections.
   - Feature 7 adds the history as one more part at the marked place in `write_statement`. If every command writes history, the number of shapes stays the same; a flag of its own would double it.
-- A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them. Longer runs belong to feature 12.
+- A lower `fillfactor` and an earlier autovacuum made no difference in runs of 15 s, so there is no migration for them.
 - Not measured: `lz4` for large values.
 
 ### Feature 7: history (ADR-0070, HIS-2)
@@ -482,6 +482,36 @@ For later features:
 - nodes are killed at random moments under load: every instance ends, no step is lost, every effect is there once
 - the three-step process with workers over HTTP: instances per second and p99 of reads, with one and with two nodes. The numbers go into this plan
 - in long runs, watch `mxid_age(relminmxid)`: starts share a lock on the row of their definition
+
+Done in #118. **The crash test** is `tests/pg_crash.rs` of the server. Two real `agata` processes have 20 s of load from 4 clients that start instances and 8 workers, all over HTTP. At random moments, one node or both are killed, or one is frozen for up to 2 s and then goes on or is killed. Workers forget 3 % of their tasks and are too slow for 2 %. Clients repeat a request with its idempotency key, at any node, until one answers. At the end, the database must have:
+- one completed instance for each start, and each of its 11 elements once in the history
+- the right sum in a variable to which each of 7 steps adds 1
+- the result of each completion that was confirmed, and of none that was refused
+- no instance, element, variable, task or job that is left over
+
+One run takes about 30 s. Three of them had 105 to 142 instances, 11 or 12 kills, 1 to 4 freezes and 17 to 40 lost leases. A run of 130 s had 628 instances, 51 kills, 33 freezes and 151 lost leases, and found nothing either. To see that the test can fail, two things were broken on purpose: without the lock on the instance, it failed in each of 4 runs, and with idempotency keys that are not stored, in the only run: three instances too many.
+
+- **Leases** last 60 s, so the test ends those of dead and frozen nodes itself. It does not test the time.
+- **Not noticed by this test:** a node that ignores that its lease of a job has ended. The lock on the instance and the deleted row of the job still give one effect. `a_node_that_was_too_slow_changes_nothing` in `pg_jobs.rs` tests that check.
+- **Not tested:** a crash of PostgreSQL, and a network that loses packets.
+
+**Measured** with `examples/measure_http.rs` of the server: the process with three external tasks, 32 callers over HTTP that start instances and are workers too, and 4 clients that each read one instance and then pause for 20 ms. The machine has 2 shared cores, with PostgreSQL 17, the nodes and the callers on it. Release build without the web UI, at least 10 s for each number, until the last batch is done, one and two nodes in turns, lowest to highest. **These numbers say nothing about NFR-1**, which asks for 8 cores and PostgreSQL on another machine.
+
+| | one node | two nodes |
+|---|---|---|
+| instances per second, ten tasks per fetch (4 runs) | 60 to 70 | 55 to 62 |
+| reads meanwhile, median / p99 | 9 to 12 ms / 112 to 177 ms | 10 to 16 ms / 212 to 240 ms |
+| instances per second, one task per fetch (3 runs) | 26 to 28 | 29 to 31 |
+| reads meanwhile, median / p99 | 6 to 7 ms / 72 to 77 ms | 7 to 8 ms / 111 to 119 ms |
+| only reads, median / p99 (3 runs, one of them 90 s) | 3 ms / 19 to 35 ms | – |
+
+- A second node brings little here, because both share the same two cores with PostgreSQL. Whether nodes add up needs more machines.
+- 90 s instead of 10 s gave the same: 66 instances per second with one node, and 62 with two.
+
+**NFR-4**, on the same machine: 10 starts with a database that is up to date took 33 to 135 ms until the server was ready (medians of four series: 46 to 77 ms), and one with an empty database, including all migrations, 280 to 409 ms. A node that has been idle for 10 s has 9 to 10 MiB of memory (RSS), and 16 to 20 MiB at the end of the load. The size of the image is not measured.
+
+- **`mxid_age(relminmxid)`** grew by about 48 per second in `process_definition`, at about 65 instances per second. PostgreSQL cleans up by itself at 400 million (`autovacuum_multixact_freeze_max_age`), and the table kept its size of 8 KiB.
+- **The `fillfactor` of `job`** in long runs is not measured. A difference is not expected, because leasing a job changes columns of its indexes, so the new row cannot stay on its page without new entries there (feature 10).
 
 ### Feature 13: idempotency keys (API-4, contract in ADR-0068)
 - the same key again, at once and later: the same answer, one instance; also if the task is already gone
