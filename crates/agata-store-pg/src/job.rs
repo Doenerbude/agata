@@ -7,6 +7,7 @@
 //!
 //! Due times and leases are set and compared with the clock of the database.
 
+use std::cmp::{Ordering, Reverse};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -59,6 +60,30 @@ macro_rules! every {
 /// See `every!`.
 pub const EVERY: i64 = 10;
 
+/// The first time that PostgreSQL has, except for `-infinity`, which `jiff` does not know.
+/// It stands for that in a [`Place`].
+macro_rules! earliest {
+    () => {
+        "'4714-11-24 00:00:00+00 BC'::timestamptz"
+    };
+}
+
+/// See `earliest!`.
+const EARLIEST: Timestamp = Timestamp::constant(-210_866_803_200, 0);
+
+/// The due time of a [`Place`] that is a parameter.
+macro_rules! due_of_place {
+    ($parameter:literal) => {
+        concat!(
+            "coalesce(nullif(",
+            $parameter,
+            "::timestamptz, ",
+            earliest!(),
+            "), '-infinity')"
+        )
+    };
+}
+
 /// A step of a recursive query `$tier`: the next lower priority that has any job.
 macro_rules! next_priority {
     ($tier:literal) => {
@@ -100,11 +125,11 @@ macro_rules! jobs_of_priorities {
 }
 
 /// Where a window of [`jobs_of_priorities`] has stopped: at its last job, or if it is not
-/// full, behind all due jobs of the last priority. `$also` is a condition for the latter.
+/// full, behind all due jobs of the last priority. `is_last`: no due job is behind it.
 macro_rules! end_of_priorities {
-    ($tier:literal, $jobs:literal, $also:expr) => {
+    ($tier:literal, $jobs:literal) => {
         concat!(
-            "SELECT * FROM (SELECT priority, due_at, id FROM ",
+            "SELECT * FROM (SELECT priority, due_at, id, false AS is_last FROM ",
             $jobs,
             "    ORDER BY priority, due_at DESC, id DESC LIMIT 1) l
              WHERE (SELECT count(*) FROM ",
@@ -113,11 +138,11 @@ macro_rules! end_of_priorities {
             window!(),
             "
              UNION ALL
-             SELECT * FROM (SELECT priority, now(), 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid
-                 FROM ",
+             SELECT * FROM (SELECT priority, now(), 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid,
+                     n < ",
+            most_priorities!(),
+            " FROM ",
             $tier,
-            " WHERE ",
-            $also,
             " ORDER BY n DESC LIMIT 1) l
              WHERE (SELECT count(*) FROM ",
             $jobs,
@@ -127,10 +152,67 @@ macro_rules! end_of_priorities {
     };
 }
 
+/// The same for a window of the oldest jobs, which begins behind the place in `$start`.
+macro_rules! end_of_old {
+    ($start:expr, $jobs:literal) => {
+        concat!(
+            "SELECT due_at, id, (SELECT count(*) FROM ",
+            $jobs,
+            ") < ",
+            window!(),
+            " AS is_last
+             FROM (SELECT due_at, id FROM ",
+            $jobs,
+            " UNION ALL ",
+            $start,
+            ") all_places ORDER BY due_at DESC, id DESC LIMIT 1"
+        )
+    };
+}
+
 /// Whether one of the jobs that this statement acquires is the one that has waited longest.
 macro_rules! is_time {
     () => {
         concat!("$15::bigint + $3 >= ", every!())
+    };
+}
+
+/// Whether the statement reads the oldest jobs: also if it has found no other one.
+macro_rules! reads_old {
+    () => {
+        concat!("(", is_time!(), " OR NOT EXISTS (SELECT FROM seen))")
+    };
+}
+
+/// What the two windows `$one` and `$two` have found that this node could run. In the
+/// second one, only what fits to `$also`.
+macro_rules! seen {
+    ($one:literal, $two:literal, $also:literal) => {
+        concat!(
+            "SELECT * FROM (SELECT *, 1 AS part FROM ",
+            $one,
+            " UNION ALL SELECT *, 2 FROM ",
+            $two,
+            " WHERE ",
+            $also,
+            ") windows
+             WHERE kind = ANY($4) AND compiled_format <= $5 AND process_instance_id IS NOT NULL
+                 AND NOT process_instance_id = ANY($8)"
+        )
+    };
+}
+
+/// The highest priority of the jobs in `$seen` whose instances got no lease, for each of
+/// the two windows.
+macro_rules! left {
+    ($seen:literal) => {
+        concat!(
+            "SELECT max(priority) FILTER (WHERE part = 1) AS first,
+                    max(priority) FILTER (WHERE part = 2) AS second
+             FROM ",
+            $seen,
+            " WHERE process_instance_id NOT IN (SELECT process_instance_id FROM acquired)"
+        )
     };
 }
 
@@ -147,17 +229,17 @@ pub const LEASE_LOST: &str = "lease-lost";
 
 /// The statement of [`acquire`]; public only for tests of its plan.
 ///
-/// It reads two windows of due jobs in the order of their priorities: the first ones, and
-/// those behind the cursor. No index has the due jobs of all priorities in this order, so
-/// it goes from one priority to the next and reads the due jobs of each. It takes the
-/// first job of each instance, and among those of the same priority, it goes through the
-/// definitions in turns. The jobs that the node runs already count as turns of their
-/// definitions, and among equals comes first whose last turn was longest ago. What others
-/// are acquiring is skipped.
+/// It reads two windows of due jobs in the order of their priorities, from the places in
+/// [`Pass`]. No index has the due jobs of all priorities in this order, so it goes from
+/// one priority to the next and reads the due jobs of each. It takes the first job of
+/// each instance, and among those of the same priority, it goes through the definitions
+/// in turns. The jobs that the node runs already count as turns of their definitions, and
+/// among equals comes first whose last turn was longest ago. What others are acquiring is
+/// skipped.
 ///
-/// Every tenth job is the one that has waited longest. Only if it is time for one, two
-/// more windows are read: the oldest jobs, and those behind a cursor of their own. They
-/// can also fill the places that are left.
+/// Every tenth job is the one that has waited longest. Only if it is time for one, or if
+/// the two windows have nothing that can run, two more are read: the oldest jobs, by
+/// places of their own. They can also fill the places that are left.
 ///
 /// A connection can keep a plan from when the table was empty. So the statement leaves
 /// only one way to read: it looks up each job of the list by its ID (`LATERAL`, `ANY`),
@@ -166,48 +248,56 @@ pub const LEASE_LOST: &str = "lease-lost";
 #[doc(hidden)]
 pub const ACQUIRE: &str = concat!(
     "WITH RECURSIVE first_tier (priority, due_at, id, n) AS (
-         SELECT * FROM (
-             SELECT priority, '-infinity'::timestamptz,
-                    '00000000-0000-0000-0000-000000000000'::uuid, 1
-             FROM job WHERE priority <= 2147483647 AND ",
-    by_priority!(),
-    "        ORDER BY priority DESC LIMIT 1
-         ) highest
+         SELECT $16::integer, ",
+    due_of_place!("$17"),
+    ", $18::uuid, 1
          UNION ALL ",
     next_priority!("first_tier"),
     "), first AS MATERIALIZED (",
     jobs_of_priorities!("first_tier"),
+    "), end_of_first AS MATERIALIZED (",
+    end_of_priorities!("first_tier", "first"),
     "), start AS MATERIALIZED (
-         SELECT * FROM (",
-    end_of_priorities!("first_tier", "first", "true"),
-    "        UNION ALL SELECT $12::integer, $6::timestamptz, $7::uuid) seen
-         ORDER BY priority, due_at DESC, id DESC LIMIT 1
+         SELECT * FROM (
+             SELECT priority, due_at, id FROM end_of_first WHERE $19::boolean
+             UNION ALL SELECT $12::integer, ",
+    due_of_place!("$6"),
+    ", $7::uuid
+         ) places ORDER BY priority, due_at DESC, id DESC LIMIT 1
      ), further_tier (priority, due_at, id, n) AS (
          SELECT priority, due_at, id, 1 FROM start
          UNION ALL ",
     next_priority!("further_tier"),
     "), further AS MATERIALIZED (",
     jobs_of_priorities!("further_tier"),
-    "), last AS MATERIALIZED (",
-    end_of_priorities!(
-        "further_tier",
-        "further",
-        concat!("n >= ", most_priorities!())
-    ),
+    "), end_of_further AS MATERIALIZED (",
+    end_of_priorities!("further_tier", "further"),
+    "), seen AS MATERIALIZED (",
+    seen!("first", "further", "priority >= $20::integer"),
     "), oldest AS MATERIALIZED (
          SELECT id, priority, due_at, process_instance_id, definition_id, kind, compiled_format
          FROM job
          WHERE ",
-    is_time!(),
-    "        AND due_at <= now() AND lost_leases = 0 AND ",
+    reads_old!(),
+    "        AND (due_at, id) > (",
+    due_of_place!("$21"),
+    ", $22::uuid) AND due_at <= now() AND lost_leases = 0 AND ",
     waiting!(),
     "    ORDER BY due_at, id LIMIT ",
     window!(),
+    "), end_of_oldest AS MATERIALIZED (",
+    end_of_old!(
+        concat!("SELECT ", due_of_place!("$21"), ", $22::uuid"),
+        "oldest"
+    ),
     "), start_of_old AS MATERIALIZED (
-         SELECT due_at, id
-         FROM (SELECT due_at, id FROM oldest UNION ALL SELECT $13::timestamptz, $14::uuid) seen
-         WHERE ",
-    is_time!(),
+         SELECT * FROM (
+             SELECT due_at, id FROM end_of_oldest WHERE $23::boolean
+             UNION ALL SELECT ",
+    due_of_place!("$13"),
+    ", $14::uuid
+         ) places WHERE ",
+    reads_old!(),
     "    ORDER BY due_at DESC, id DESC LIMIT 1
      ), further_old AS MATERIALIZED (
          SELECT f.* FROM start_of_old s CROSS JOIN LATERAL (
@@ -219,15 +309,11 @@ pub const ACQUIRE: &str = concat!(
     "        ORDER BY due_at, id LIMIT ",
     window!(),
     "    ) f
-     ), seen_old AS MATERIALIZED (
-         SELECT * FROM (SELECT * FROM oldest UNION ALL SELECT * FROM further_old) seen
-         WHERE kind = ANY($4) AND compiled_format <= $5 AND process_instance_id IS NOT NULL
-             AND NOT process_instance_id = ANY($8)
-     ), seen AS MATERIALIZED (
-         SELECT * FROM (SELECT * FROM first UNION ALL SELECT * FROM further) seen
-         WHERE kind = ANY($4) AND compiled_format <= $5 AND process_instance_id IS NOT NULL
-             AND NOT process_instance_id = ANY($8)
-     ), waited AS MATERIALIZED (
+     ), end_of_further_old AS MATERIALIZED (",
+    end_of_old!("SELECT due_at, id FROM start_of_old", "further_old"),
+    "), seen_old AS MATERIALIZED (",
+    seen!("oldest", "further_old", "true"),
+    "), waited AS MATERIALIZED (
          SELECT id, process_instance_id, row_number() OVER (ORDER BY due_at, id) AS place
          FROM (
              SELECT DISTINCT ON (process_instance_id) id, due_at, process_instance_id
@@ -283,15 +369,27 @@ pub const ACQUIRE: &str = concat!(
              lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
          WHERE j.id = ANY(ARRAY(SELECT id FROM free))
          RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy
-     ), last_old AS (
-         SELECT due_at, id FROM further_old
-         WHERE (SELECT count(*) FROM further_old) >= ",
-    window!(),
-    "    ORDER BY due_at DESC, id DESC LIMIT 1
-     )
+     ), left_by_priority AS (",
+    left!("seen"),
+    "), left_of_old AS (",
+    left!("seen_old"),
+    ")
      SELECT a.*, a.id IN (SELECT id FROM waited) AS has_waited,
-            last.priority AS last_priority, last.due_at AS last_at, last.id AS last_id,
-            last_old.due_at AS last_old_at, last_old.id AS last_old_id,
+            e1.priority AS end_1_priority, greatest(e1.due_at, ",
+    earliest!(),
+    ") AS end_1_at, e1.id AS end_1_id, e1.is_last AS is_last_1, l.first AS left_1,
+            e2.priority AS end_2_priority, greatest(e2.due_at, ",
+    earliest!(),
+    ") AS end_2_at, e2.id AS end_2_id, e2.is_last AS is_last_2, l.second AS left_2,
+            ",
+    reads_old!(),
+    " AS reads_old,
+            2147483647 AS end_3_priority, greatest(e3.due_at, ",
+    earliest!(),
+    ") AS end_3_at, e3.id AS end_3_id, e3.is_last AS is_last_3, o.first AS left_3,
+            2147483647 AS end_4_priority, greatest(e4.due_at, ",
+    earliest!(),
+    ") AS end_4_at, e4.id AS end_4_id, e4.is_last AS is_last_4, o.second AS left_4,
             (SELECT count(*) FROM ordered) + (SELECT count(*) FROM waited) AS runnable,
             EXISTS (SELECT FROM job WHERE due_at <= now() AND lost_leases > 0
                 AND kind = ANY($4) AND compiled_format <= $5
@@ -307,7 +405,9 @@ pub const ACQUIRE: &str = concat!(
                   WHERE due_at > now() AND due_at < 'infinity' AND lost_leases > 0 AND ",
     waiting!(),
     "             ORDER BY due_at LIMIT 1)) - now()) * 1000)::bigint) AS next_ms
-     FROM (SELECT) one LEFT JOIN last ON true LEFT JOIN last_old ON true
+     FROM left_by_priority l CROSS JOIN left_of_old o
+         LEFT JOIN end_of_first e1 ON true LEFT JOIN end_of_further e2 ON true
+         LEFT JOIN end_of_oldest e3 ON true LEFT JOIN end_of_further_old e4 ON true
          LEFT JOIN acquired a ON true"
 );
 
@@ -365,24 +465,118 @@ pub struct Acquired {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cursor {
     /// Among all jobs, by priority.
-    pub next: Place,
+    pub next: Pass,
     /// Among all jobs, by their due time alone.
-    pub oldest: Place,
+    pub oldest: Pass,
 }
 
 impl Cursor {
-    /// Whether there are jobs by priority that come behind the last look.
+    /// Whether the next look does not begin with the first priority.
     pub fn is_inside(&self) -> bool {
-        self.next != Place::default()
+        self.next.is_inside()
+    }
+}
+
+/// A way through jobs in their order, from the first one on.
+///
+/// Each look reads two windows. The first one begins at a place that stays as long as a
+/// job behind it can run, so nothing overtakes it. The second one alternates: it looks for
+/// jobs that have come or can run again in front of this place, and it goes on behind the
+/// first window. As long as jobs of a priority are left, it stays in this priority and
+/// only finds more definitions, which take turns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Where the first window begins. When the node was there, no job in front of it
+    /// could run.
+    from: Place,
+    /// Where the second window goes on in front of `from`.
+    ahead: Place,
+    /// Where it goes on behind the first window, and the priority of the jobs that it has
+    /// left out. If there is none, it follows the first window.
+    behind: Option<(Place, i32)>,
+    /// Whether the next second window is in front of `from`.
+    is_ahead: bool,
+}
+
+/// What a look has found in one window.
+#[derive(Debug, Clone, Copy, Default)]
+struct Window {
+    /// Where it has stopped, if there can be more jobs behind it.
+    end: Option<Place>,
+    /// The highest priority of its jobs that could run, but had no place.
+    left: Option<i32>,
+}
+
+impl Pass {
+    fn is_inside(&self) -> bool {
+        self.from != Place::default()
+    }
+
+    /// Where the second window begins, or if it is not in front of the first one, before
+    /// which place it does not begin.
+    fn second(&self) -> Place {
+        match self.behind {
+            _ if self.is_ahead => self.ahead,
+            Some((place, _)) => place,
+            None => Place::default(),
+        }
+    }
+
+    /// The lowest priority of the second window: no job may overtake those between the
+    /// two windows.
+    fn least(&self) -> i32 {
+        match self.behind {
+            Some((_, priority)) if !self.is_ahead => priority,
+            _ => i32::MIN,
+        }
+    }
+
+    /// The way after a look. It begins again at the first job if no job behind it can run.
+    /// `has_turns`: definitions take turns among equal priorities.
+    fn after(self, first: Window, second: Window, has_turns: bool) -> Self {
+        let is_ahead = self.is_ahead;
+        let from = if is_ahead && second.left.is_some() {
+            Some(self.ahead)
+        } else if first.left.is_some() {
+            Some(self.from)
+        } else if is_ahead || self.behind.is_some() || second.left.is_some() {
+            // Between the two windows, or in the second one, there can be some.
+            first.end
+        } else {
+            second.end
+        };
+        let Some(from) = from else {
+            return Self::default();
+        };
+        let behind = match first.left {
+            Some(_) if from != self.from => None,
+            Some(_) if is_ahead => self.behind,
+            Some(left) if has_turns => second
+                .end
+                .filter(|end| end.priority >= left)
+                .map(|end| (end, left)),
+            _ => None,
+        };
+        let ahead = if is_ahead {
+            second.end
+        } else {
+            Some(self.ahead)
+        };
+        Self {
+            from,
+            ahead: ahead.filter(|place| *place < from).unwrap_or_default(),
+            behind,
+            is_ahead: !is_ahead && from != Place::default(),
+        }
     }
 }
 
 /// A place between two jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Place {
-    pub priority: i32,
-    pub due_at: Timestamp,
-    pub id: Uuid,
+struct Place {
+    priority: i32,
+    due_at: Timestamp,
+    id: Uuid,
 }
 
 impl Default for Place {
@@ -390,9 +584,22 @@ impl Default for Place {
     fn default() -> Self {
         Self {
             priority: i32::MAX,
-            due_at: Timestamp::UNIX_EPOCH,
+            due_at: EARLIEST,
             id: Uuid::nil(),
         }
+    }
+}
+
+impl Ord for Place {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |place: &Self| (Reverse(place.priority), place.due_at, place.id);
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for Place {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -400,6 +607,8 @@ impl Default for Place {
 pub struct Found {
     pub jobs: Vec<Acquired>,
     pub cursor: Cursor,
+    /// Whether it has read all jobs that are due, so none is in front of the cursor.
+    pub is_all: bool,
     /// Whether other jobs may be due that this node could run now.
     pub is_more: bool,
     /// Whether a job is due that has to run alone.
@@ -422,27 +631,37 @@ pub async fn acquire(
         all.iter().map(of).collect()
     }
     let all = taken.turns;
+    let (next, oldest) = (cursor.next, cursor.oldest);
     let rows = sqlx::query(ACQUIRE)
         .bind(terms.token)
         .bind(terms.lease_ms)
         .bind(limit)
         .bind(terms.kinds)
         .bind(terms.format)
-        .bind(cursor.next.due_at.to_sqlx())
-        .bind(cursor.next.id)
+        .bind(next.second().due_at.to_sqlx())
+        .bind(next.second().id)
         .bind(taken.instances)
         .bind(column(all, |turns| turns.definition))
         .bind(column(all, |turns| turns.running))
         .bind(column(all, |turns| turns.last))
-        .bind(cursor.next.priority)
-        .bind(cursor.oldest.due_at.to_sqlx())
-        .bind(cursor.oldest.id)
+        .bind(next.second().priority)
+        .bind(oldest.second().due_at.to_sqlx())
+        .bind(oldest.second().id)
         .bind(taken.since_oldest)
+        .bind(next.from.priority)
+        .bind(next.from.due_at.to_sqlx())
+        .bind(next.from.id)
+        .bind(!next.is_ahead)
+        .bind(next.least())
+        .bind(oldest.from.due_at.to_sqlx())
+        .bind(oldest.from.id)
+        .bind(!oldest.is_ahead)
         .fetch_all(connection)
         .await?;
     let mut found = Found {
         jobs: Vec::new(),
         cursor,
+        is_all: false,
         is_more: false,
         suspects: false,
         next_ms: None,
@@ -464,41 +683,46 @@ pub async fn acquire(
     let Some(row) = rows.first() else {
         return Ok(found);
     };
-    // What every row says about the jobs that were not acquired. Behind the last job, it
-    // begins again with the first one.
-    let next = place(row, "last_at", "last_id")?;
-    found.cursor.next = match next {
-        Some(place) => Place {
-            priority: row.try_get("last_priority")?,
-            ..place
-        },
-        None => Place::default(),
-    };
-    if taken.since_oldest + limit >= EVERY {
-        found.cursor.oldest = place(row, "last_old_at", "last_old_id")?.unwrap_or_default();
+    // What every row says about the jobs that were not acquired. If there were enough
+    // places, those that are left cannot run now.
+    let acquired = i64::try_from(found.jobs.len()).unwrap_or(i64::MAX);
+    let is_full = acquired >= limit;
+    let window = |number| window(row, number, is_full);
+    found.cursor.next = next.after(window(1)?, window(2)?, true);
+    if row.try_get("reads_old")? {
+        let first = window(3)?;
+        found.is_all = !oldest.is_inside() && first.end.is_none();
+        found.cursor.oldest = oldest.after(first, window(4)?, false);
     }
-    if found.jobs.is_empty() && next.is_some() {
-        // Jobs that cannot run now can be in front of many others. So the next look also
-        // begins with the oldest ones.
-        found.since_oldest = EVERY - 1;
+    if found.is_all {
+        found.cursor = Cursor::default();
     }
     let runnable: i64 = row.try_get("runnable")?;
-    let acquired = i64::try_from(found.jobs.len()).unwrap_or(i64::MAX);
-    found.is_more = next.is_some() || runnable > acquired;
+    found.is_more = found.cursor.is_inside() || runnable > acquired;
     found.suspects = row.try_get("suspects")?;
     found.next_ms = row.try_get("next_ms")?;
     Ok(found)
 }
 
-/// The place in these columns, without its priority.
-fn place(row: &PgRow, due_at: &str, id: &str) -> Result<Option<Place>, sqlx::Error> {
-    let due_at: Option<jiff_sqlx::Timestamp> = row.try_get(due_at)?;
-    let id: Option<Uuid> = row.try_get(id)?;
-    Ok(due_at.zip(id).map(|(due_at, id)| Place {
-        due_at: due_at.to_jiff(),
-        id,
-        ..Place::default()
-    }))
+/// The window with this number. `is_full`: all places are taken.
+fn window(row: &PgRow, number: u8, is_full: bool) -> Result<Window, sqlx::Error> {
+    let column = |name: &str| format!("{name}_{number}");
+    let is_last: Option<bool> = row.try_get(&*column("is_last"))?;
+    let left: Option<i32> = row.try_get(&*column("left"))?;
+    let end = if is_last == Some(false) {
+        let due_at: jiff_sqlx::Timestamp = row.try_get(&*format!("end_{number}_at"))?;
+        Some(Place {
+            priority: row.try_get(&*format!("end_{number}_priority"))?,
+            due_at: due_at.to_jiff(),
+            id: row.try_get(&*format!("end_{number}_id"))?,
+        })
+    } else {
+        None
+    };
+    Ok(Window {
+        end,
+        left: left.filter(|_| is_full),
+    })
 }
 
 /// The statement of [`acquire_suspect`]; public only for tests of its plan. It reads a

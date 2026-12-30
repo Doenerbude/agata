@@ -491,7 +491,7 @@ async fn old_jobs_that_cannot_run_do_not_hide_the_next_one() {
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn future_jobs_of_high_priorities_do_not_hide_due_ones() {
-    for (priorities, most) in [(1, 1), (150, 1), (1_000, 11)] {
+    for (priorities, most) in [(1, 1), (150, 1), (1_000, 1)] {
         with_jobs(async |pool| {
             add_with_priority(&pool, 5_000, &format!("10 + n % {priorities}")).await;
             sql(&pool, "UPDATE job SET due_at = now() + interval '1 hour'").await;
@@ -515,31 +515,244 @@ async fn future_jobs_of_high_priorities_do_not_hide_due_ones() {
     }
 }
 
-/// If a look comes through none of the priorities in front, the next one takes the oldest
-/// jobs, as many as there are places.
+/// If a look comes through none of the priorities in front, it takes the oldest jobs, by
+/// priority. If it has read all that are due, there is nothing to look for.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
-async fn after_a_look_in_vain_the_oldest_jobs_fill_the_places() {
-    with_jobs(async |pool| {
-        add_with_priority(&pool, 1_000, "10 + n").await;
-        sql(&pool, "UPDATE job SET due_at = now() + interval '1 hour'").await;
-        let jobs: Vec<_> = (1..=5).map(|n| (n, n + 10, 100)).collect();
-        add(&pool, &jobs).await;
-        prioritize(&pool, &[(5, 1), (4, 1)]).await;
-        let mut connection = pool.acquire().await.expect("a connection");
-        let connection = &mut *connection;
-        let found = acquire(connection, TERMS, 3, Taken::default(), Cursor::default()).await;
-        let found = found.expect("no error");
-        assert!(found.jobs.is_empty() && found.is_more);
+async fn a_look_that_finds_no_priority_takes_the_oldest_jobs() {
+    for (due, is_all) in [(5, true), (500, false)] {
+        with_jobs(async |pool| {
+            add_with_priority(&pool, 1_000, "10 + n").await;
+            sql(&pool, "UPDATE job SET due_at = now() + interval '1 hour'").await;
+            add_numbered(&pool, 1, due, "0", 2).await;
+            prioritize(&pool, &[(5, 1), (4, 1)]).await;
+            let mut node = Looks::new(&pool);
+            let found = node.next(3).await;
+            assert_eq!(numbers(&found), [1, 4, 5]);
+            assert_eq!((found.is_all, found.is_more), (is_all, true));
+            assert_eq!(found.cursor.is_inside(), !is_all);
+            let found = node.next(3).await;
+            assert_eq!(
+                numbers(&found),
+                if is_all { vec![2, 3] } else { vec![2, 3, 6] }
+            );
+            assert_eq!(found.is_more, !is_all);
+        })
+        .await;
+    }
+}
+
+/// Adds jobs with the numbers from `first` on, each of another instance. They have been
+/// due for `hours`, a lower number a bit longer.
+async fn add_numbered(pool: &Pool, first: u32, count: u32, priority: &str, hours: u32) {
+    sql(
+        pool,
+        &format!(
+            "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+                 due_at, priority)
+             SELECT lpad(to_hex({first} + n), 32, '0')::uuid, 'async', gen_random_uuid(), '{}', 1,
+                 now() - {hours} * interval '1 hour' + n * interval '1 millisecond', {priority}
+             FROM generate_series(0, {count} - 1) n",
+            id(900)
+        ),
+    )
+    .await;
+}
+
+/// A node that looks again and again.
+struct Looks {
+    pool: Pool,
+    busy: Vec<Uuid>,
+    since_oldest: i64,
+    cursor: Cursor,
+}
+
+impl Looks {
+    fn new(pool: &Pool) -> Self {
+        Self {
+            pool: pool.clone(),
+            busy: Vec::new(),
+            since_oldest: 0,
+            cursor: Cursor::default(),
+        }
+    }
+
+    async fn next(&mut self, limit: i64) -> Found {
+        let mut connection = self.pool.acquire().await.expect("a connection");
         let taken = Taken {
-            since_oldest: found.since_oldest,
+            instances: &self.busy,
+            since_oldest: self.since_oldest,
             ..Taken::default()
         };
-        let found = acquire(connection, TERMS, 3, taken, found.cursor).await;
-        // The oldest one, and then by priority.
-        assert_eq!(numbers(&found.expect("jobs")), [1, 4, 5]);
+        let found = acquire(&mut connection, TERMS, limit, taken, self.cursor).await;
+        let found = found.expect("jobs");
+        self.cursor = found.cursor;
+        self.since_oldest = found.since_oldest;
+        found
+    }
+}
+
+/// What is in front of the jobs: priorities that have only jobs of the future, or more
+/// jobs of one busy instance than a window has. The jobs behind it still run in order,
+/// for as long as there are some.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn behind_jobs_that_cannot_run_the_others_keep_their_order() {
+    for is_future in [true, false] {
+        for limit in [1, 3] {
+            with_jobs(async |pool| {
+                let mut node = Looks::new(&pool);
+                if is_future {
+                    add_with_priority(&pool, 120, "100 + n").await;
+                    sql(&pool, "UPDATE job SET due_at = now() + interval '1 hour'").await;
+                } else {
+                    add_with_priority(&pool, 300, "100").await;
+                    let one = format!("UPDATE job SET process_instance_id = '{}'", id(10));
+                    sql(&pool, &one).await;
+                    node.busy.push(id(10));
+                }
+                add_numbered(&pool, 1, 1_000, "0", 3).await;
+                add_numbered(&pool, 10_001, 1_000, "50", 2).await;
+                let (mut all, mut low) = (0, Vec::new());
+                for _ in 0..40 {
+                    let found = node.next(limit).await;
+                    assert_eq!(found.jobs.len() as i64, limit);
+                    all += limit;
+                    low.extend(numbers(&found).into_iter().filter(|n| *n <= 1_000));
+                    let turns = u128::try_from(all / EVERY).expect("a count");
+                    let expected: Vec<_> = (1..=turns).collect();
+                    assert_eq!(low, expected, "{is_future}, {limit}: after {all}");
+                }
+            })
+            .await;
+        }
+    }
+}
+
+/// While a node looks for more definitions among many jobs of one priority, and also at
+/// the end of them, no lower priority overtakes them.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_look_for_other_definitions_does_not_leave_out_jobs() {
+    for blocked in [0, 300] {
+        with_jobs(async |pool| {
+            add_numbered(&pool, 50_000, blocked, "100", 3).await;
+            sql(&pool, "UPDATE job SET compiled_format = 2").await;
+            add_numbered(&pool, 1, 2_000, "5", 2).await;
+            add_numbered(&pool, 10_001, 500, "0", 4).await;
+            // The last one of this priority is of a definition that the node does not know.
+            let other = format!("UPDATE job SET definition_id = '{}'", id(200));
+            sql(&pool, &format!("{other} WHERE id = '{}'", id(2_000))).await;
+            let had = [turns(900, 3, 1)];
+            let mut node = Looks::new(&pool);
+            let (mut all, mut found_at) = (0, None);
+            while all < 2_000 {
+                let mut connection = pool.acquire().await.expect("a connection");
+                let taken = Taken {
+                    turns: &had,
+                    ..Taken::default()
+                };
+                let found = acquire(&mut connection, TERMS, 7, taken, node.cursor).await;
+                let found = found.expect("jobs");
+                node.cursor = found.cursor;
+                let numbers = numbers(&found);
+                let low = numbers.iter().filter(|n| **n > 10_000).count();
+                assert!(low == 0 || all + 7 > 2_000, "{blocked}: after {all}");
+                if numbers.contains(&2_000) {
+                    found_at.get_or_insert(all / 7);
+                }
+                all += numbers.len();
+            }
+            let found_at = found_at.expect("the other definition");
+            assert!(found_at <= 24, "{blocked}: {found_at}");
+        })
+        .await;
+    }
+}
+
+/// The same for the turns of the job that has waited longest.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn behind_old_jobs_that_cannot_run_the_others_keep_their_order() {
+    with_jobs(async |pool| {
+        add_numbered(&pool, 50_000, 300, "0", 4).await;
+        sql(&pool, "UPDATE job SET compiled_format = 2").await;
+        add_numbered(&pool, 1, 1_000, "0", 3).await;
+        add_with_priority(&pool, 1_000, "5").await;
+        let mut node = Looks::new(&pool);
+        for expected in 1..=30 {
+            node.since_oldest = 9;
+            assert_eq!(numbers(&node.next(1).await), [expected]);
+        }
+        // One in front of them can run now.
+        let change = format!(
+            "UPDATE job SET compiled_format = 1 WHERE id = '{}'",
+            id(50_250)
+        );
+        sql(&pool, &change).await;
+        let mut found = Vec::new();
+        for _ in 0..6 {
+            node.since_oldest = 9;
+            found.extend(numbers(&node.next(1).await));
+        }
+        assert!(found.contains(&50_250), "{found:?}");
     })
     .await;
+}
+
+/// Lower priorities have jobs all the time. A new job between priorities in front, which
+/// a look does not read each time, does not wait for the end of them.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn new_jobs_in_front_of_the_cursor_are_found_soon() {
+    with_jobs(async |pool| {
+        add_with_priority(&pool, 1_000, "100 + n").await;
+        sql(&pool, "UPDATE job SET due_at = now() + interval '1 hour'").await;
+        add_numbered(&pool, 1, 2_000, "50", 3).await;
+        let mut node = Looks::new(&pool);
+        for _ in 0..30 {
+            node.since_oldest = 0;
+            assert_eq!(node.next(1).await.jobs.len(), 1);
+        }
+        for (number, priority) in [(90_001, 2_000), (90_002, 600), (90_003, 101)] {
+            add_numbered(&pool, number, 1, &priority.to_string(), 1).await;
+            for look in 1.. {
+                node.since_oldest = 0;
+                if numbers(&node.next(1).await) == [u128::from(number)] {
+                    break;
+                }
+                assert!(look < 24, "{priority}");
+            }
+        }
+    })
+    .await;
+}
+
+/// More than two windows of them.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn many_jobs_that_are_due_since_ever_do_not_stop_a_node() {
+    for since_oldest in [0, 9] {
+        with_jobs(async |pool| {
+            add_numbered(&pool, 1_000, 500, "0", 1).await;
+            sql(&pool, "UPDATE job SET due_at = '-infinity'").await;
+            let mut node = Looks::new(&pool);
+            node.since_oldest = since_oldest;
+            assert_eq!(node.next(3).await.jobs.len(), 3);
+            // They cannot run, and one behind them can.
+            sql(&pool, "UPDATE job SET compiled_format = 2").await;
+            add(&pool, &[(1, 10, 100)]).await;
+            let mut node = Looks::new(&pool);
+            node.since_oldest = since_oldest;
+            for look in 1.. {
+                if numbers(&node.next(3).await) == [1] {
+                    break;
+                }
+                assert!(look < 4);
+            }
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -701,13 +914,13 @@ async fn an_instance_with_many_jobs_does_not_hide_others() {
             looks += 1;
             if !found.jobs.is_empty() {
                 assert_eq!(numbers(&found), [86_000]);
-                assert_eq!(found.cursor, Cursor::default(), "it begins again");
+                assert!(!found.cursor.is_inside(), "it begins again");
                 break;
             }
             assert!(found.is_more);
             cursor = found.cursor;
         }
-        assert_eq!(looks, 5, "the first one reads two windows");
+        assert!(looks <= 5, "each look reads two windows, some in front");
     })
     .await;
 }
@@ -888,6 +1101,14 @@ async fn acquiring_checks_again_what_others_have_just_changed() {
                         .bind(jiff_sqlx::Timestamp::from(jiff::Timestamp::UNIX_EPOCH))
                         .bind(Uuid::nil())
                         .bind(0_i64)
+                        .bind(i32::MAX)
+                        .bind(jiff_sqlx::Timestamp::from(jiff::Timestamp::UNIX_EPOCH))
+                        .bind(Uuid::nil())
+                        .bind(true)
+                        .bind(i32::MIN)
+                        .bind(jiff_sqlx::Timestamp::from(jiff::Timestamp::UNIX_EPOCH))
+                        .bind(Uuid::nil())
+                        .bind(true)
                         .fetch_all(&pool)
                         .await;
                     let rows = rows.expect("an answer");
@@ -1028,7 +1249,13 @@ async fn a_job_that_no_node_can_run_waits_longer_and_stops_after_a_day() {
 
 /// The types of the parameters of [`ACQUIRE`].
 const ACQUIRE_TYPES: &str = "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[],
-    uuid[], bigint[], bigint[], integer, timestamptz, uuid, bigint";
+    uuid[], bigint[], bigint[], integer, timestamptz, uuid, bigint, integer, timestamptz, uuid,
+    boolean, integer, timestamptz, uuid, boolean";
+
+/// The last parameters of a node that begins with the first job, by priority and by age.
+const FROM_THE_START: &str = "2147483647, '4714-11-24 00:00:00+00 BC',
+    '00000000-0000-0000-0000-000000000000', true, -2147483648, '4714-11-24 00:00:00+00 BC',
+    '00000000-0000-0000-0000-000000000000', true";
 
 /// The numbers that a plan has after this label.
 fn counts(plan: &str, label: &str) -> Vec<f64> {
@@ -1062,6 +1289,12 @@ async fn jobs_that_cannot_run_are_not_read() {
              FROM generate_series(1, 41000) n",
         )
         .await;
+        let acquire = format!(
+            "'t', 60000, 8, '{{async}}', 1, '1970-01-01', \
+                     '00000000-0000-0000-0000-000000000000', '{{}}', \
+                     '{{00000000-0000-0000-0000-000000000001}}', '{{3}}', '{{7}}', 2147483647, \
+                     '1970-01-01', '00000000-0000-0000-0000-000000000000', 9, {FROM_THE_START}"
+        );
         for analyzed in [false, true] {
             if analyzed {
                 sql(&pool, "ANALYZE job").await;
@@ -1076,10 +1309,7 @@ async fn jobs_that_cannot_run_are_not_read() {
                 (
                     ACQUIRE_TYPES,
                     ACQUIRE,
-                    "'t', 60000, 8, '{async}', 1, '1970-01-01', \
-                     '00000000-0000-0000-0000-000000000000', '{}', \
-                     '{00000000-0000-0000-0000-000000000001}', '{3}', '{7}', 2147483647, \
-                     '1970-01-01', '00000000-0000-0000-0000-000000000000', 9",
+                    acquire.as_str(),
                     // Dead rows of the first transaction count, too.
                     &[
                         ("job_priority", 200),
@@ -1138,8 +1368,9 @@ async fn jobs_that_cannot_run_are_not_read() {
                     continue;
                 }
                 // Only the row for the definition that the node knows, and the job that has
-                // waited longest, in both kinds of windows.
-                assert!(removed.iter().sum::<f64>() <= 3.0, "{text}");
+                // waited longest, in both kinds of windows. And the 8 new leases, when it
+                // looks in both for jobs that are left.
+                assert!(removed.iter().sum::<f64>() <= 19.0, "{text}");
             }
             transaction.rollback().await.expect("free");
         }
@@ -1170,7 +1401,7 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
         format!(
             "'t', 60000, 8, '{{async}}', 1, '1970-01-01', '00000000-0000-0000-0000-000000000000',
              '{{}}', '{{}}', '{{}}', '{{}}', 2147483647, '1970-01-01',
-             '00000000-0000-0000-0000-000000000000', {since_oldest}"
+             '00000000-0000-0000-0000-000000000000', {since_oldest}, {FROM_THE_START}"
         )
     };
     let (acquire, acquire_oldest) = (acquire(0), acquire(9));
