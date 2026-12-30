@@ -199,6 +199,7 @@ impl<'a> Stored<'a> {
                 element_instance,
                 variables,
             },
+            Kind::Timer => Command::FireTimer { element_instance },
             _ => Command::ContinueAsync { element_instance },
         };
         self.run(command).await;
@@ -1227,6 +1228,8 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
     };
     let job = |id| instance::Job {
         id,
+        kind: instance::TIMER_JOB,
+        planned_at: Some("2026-12-30T12:00:00Z".parse().expect("a time")),
         retries: 5,
         retry_policy: "R5/PT1M",
         priority: 0,

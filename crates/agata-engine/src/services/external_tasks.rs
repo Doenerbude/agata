@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use super::variables::{Bare, Needs, append, entry_memory, len};
 use super::{Caller, DefinitionRef, READ_LIMIT, ServiceError, Services, Statement};
+use crate::core::STORED_FORMAT;
 use crate::runtime::{CommandError, Completed, Once, Woken};
 use crate::variable::{Numbers, Variable};
 
@@ -370,7 +371,8 @@ impl Services {
                 false,
                 move |connection, _| {
                     Box::pin(async move {
-                        let changed = rows::change(connection, task, wanted.row()).await?;
+                        let changed =
+                            rows::change(connection, task, wanted.row(), STORED_FORMAT).await?;
                         Ok(End::Commit(changed))
                     })
                 },
@@ -395,6 +397,7 @@ impl Services {
                 Changed::NoSuchTask => Err(ServiceError::NoSuchTask(task)),
                 Changed::NotLocked => Err(ServiceError::NotLocked(task)),
                 Changed::Expired => Err(ServiceError::LockExpired(task)),
+                Changed::TooNew => Err(ServiceError::NotOnThisNode),
                 Changed::Busy if Instant::now() + PAUSE < deadline => {
                     sleep(PAUSE).await;
                     continue;
@@ -581,7 +584,7 @@ async fn take(
     let topics: Vec<_> = query.topics.iter().map(|t| t.topic.clone()).collect();
     let lock_ms: Vec<_> = query.topics.iter().map(|t| millis(t.lock)).collect();
     let most = i64::try_from(query.max_tasks).unwrap_or(i64::MAX);
-    let mut free = rows::choose(connection, &topics, &lock_ms, most).await?;
+    let mut free = rows::choose(connection, &topics, &lock_ms, most, STORED_FORMAT).await?;
     let found = free.len();
     if found == 0 {
         let nothing = Taken {

@@ -82,6 +82,7 @@ fn the_random_cases_reach_everything() {
     let least = [
         ("started", 500),
         ("went on", 1_500),
+        ("timer fired", 100),
         ("ended by itself", 180),
         ("ended with an unchanged variable", 140),
         ("ended with a changed variable", 70),
@@ -91,7 +92,7 @@ fn the_random_cases_reach_everything() {
         ("boundary at a join", 150),
         ("join completed", 60),
         ("join completed again", 12),
-        ("several rounds", 400),
+        ("several rounds", 380),
         ("stuck", 70),
         ("terminate", 120),
         ("terminate cancels an open boundary", 90),

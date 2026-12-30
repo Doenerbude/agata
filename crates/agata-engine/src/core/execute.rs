@@ -8,7 +8,8 @@ use agata_feel::Warning;
 use agata_model::diagnostics::quote;
 use agata_model::identifier::{self, IdentifierError};
 use agata_model::model::{
-    Behavior, BusinessRule, Element, ElementIdx, EndResult, FlowIdx, GatewayKind, StartEventDef,
+    Behavior, BusinessRule, CatchEvent, Element, ElementIdx, EndResult, FlowIdx, GatewayKind,
+    StartEventDef,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -53,6 +54,9 @@ pub enum Command {
         /// The ID of the boundary, which is not that of the element.
         element_instance: Uuid,
     },
+    /// Goes on behind a timer. Whether its time has come is not checked: the job is due
+    /// by the clock of the database.
+    FireTimer { element_instance: Uuid },
     /// Ends the instance at once: nothing that waits goes on. The history names
     /// each element that was waiting.
     Cancel,
@@ -279,6 +283,7 @@ pub fn execute(
             BTreeMap::new(),
         ),
         Command::ContinueAsync { element_instance } => run.continue_async(element_instance),
+        Command::FireTimer { element_instance } => run.fire_timer(element_instance),
         Command::Cancel => {
             run.cancel();
             Ok(())
@@ -476,6 +481,9 @@ impl<'a> Run<'a> {
                 self.create_external_task(idx, id, def, &scopes)
             }
             Behavior::UserTask(def) => self.create_user_task(idx, id, def, &scopes),
+            Behavior::IntermediateCatchEvent(CatchEvent::Timer(timer)) => {
+                self.create_timer(idx, id, timer, &scopes)
+            }
             _ => self.leave(idx, id),
         }
     }
@@ -522,7 +530,7 @@ impl<'a> Run<'a> {
                     let element = instance.element;
                     (*id, HistoryEvent::BoundaryCanceled { id: *id, element })
                 }
-                Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask => {
+                Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
                     (*id, HistoryEvent::ElementCanceled { id: *id })
                 }
             })
@@ -732,6 +740,7 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         | Behavior::EndEvent(EndResult::None | EndResult::Terminate)
         | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Parallel)
         | Behavior::IntermediateThrowEvent
+        | Behavior::IntermediateCatchEvent(CatchEvent::Timer(_))
         | Behavior::ServiceTask(_)
         | Behavior::BusinessRuleTask(BusinessRule::External(_))
         | Behavior::UserTask(_)

@@ -73,8 +73,8 @@ use super::turns::{Turn, Turns};
 use super::wakes::Wakes;
 use crate::Clock;
 use crate::core::{
-    Cause, Command, CommandLimits, Ctx, Definition, ExecutionError, InstanceState, MappingError,
-    Outcome, RowChange, Start, execute,
+    Cause, Command, CommandLimits, Ctx, DecodeError, Definition, ExecutionError, InstanceState,
+    JobKind, MappingError, Outcome, RowChange, STORED_FORMAT, Start, execute,
 };
 use crate::expr::ExprError;
 use crate::id::new_id;
@@ -438,6 +438,8 @@ enum Work {
     Cancel(Uuid),
     Job {
         id: Uuid,
+        /// Otherwise it goes on behind an async boundary.
+        is_timer: bool,
         /// Of the lease that this node has.
         token: String,
     },
@@ -535,10 +537,15 @@ impl Work {
                 variables: variables.clone(),
             },
             Self::Cancel(_) => Command::Cancel,
-            // A job has the ID of its boundary.
-            Self::Job { id, .. } => Command::ContinueAsync {
-                element_instance: *id,
-            },
+            // A job has the ID of what waits for it.
+            Self::Job { id, is_timer, .. } => {
+                let element_instance = *id;
+                if *is_timer {
+                    Command::FireTimer { element_instance }
+                } else {
+                    Command::ContinueAsync { element_instance }
+                }
+            }
         }
     }
 }
@@ -596,7 +603,8 @@ struct Slot {
 struct Created {
     /// The topics of external tasks, each one once.
     topics: HashSet<String>,
-    jobs: bool,
+    /// How long after the command the first new job is due.
+    jobs: Option<Duration>,
 }
 
 /// What the core works on.
@@ -759,7 +767,8 @@ impl Commands {
     }
 
     /// Ends an instance at once. This needs no room for variables, and works with
-    /// every damaged instance, also if its definition cannot be loaded.
+    /// every damaged instance, also if its definition cannot be loaded. Only one of a
+    /// later version is left to the nodes that know it (ADR-0084).
     ///
     /// # Errors
     ///
@@ -768,10 +777,20 @@ impl Commands {
         self.run(Work::Cancel(instance)).await
     }
 
-    /// Goes on behind an async boundary, if this node has the lease `token` on its job.
-    /// The job is deleted in the same transaction.
-    pub(crate) async fn run_job(&self, id: Uuid, token: String) -> Result<Completed, CommandError> {
-        self.run(Work::Job { id, token }).await
+    /// Goes on behind a timer or an async boundary, if this node has the lease `token` on
+    /// its job. The job is deleted in the same transaction.
+    pub(crate) async fn run_job(
+        &self,
+        id: Uuid,
+        is_timer: bool,
+        token: String,
+    ) -> Result<Completed, CommandError> {
+        let work = Work::Job {
+            id,
+            is_timer,
+            token,
+        };
+        self.run(work).await
     }
 
     /// Refuses new commands and stops those that wait.
@@ -1224,6 +1243,12 @@ impl Node {
         if !work.is_cancel() && self.turns.goes_after_others(instance.id, has_turn) {
             return Ok(Err(Step::Locked(instance.id)));
         }
+        if let Some(format) = instance.format().filter(|format| *format > STORED_FORMAT) {
+            // Also for a `Cancel`: it would leave behind what it does not know (ADR-0084).
+            let id = instance.definition();
+            let cause = Arc::new(DecodeError::Format { format });
+            return Err(LoadError::Unusable { id, cause }.into());
+        }
         if let Work::ExternalTask { id, worker, .. } = work {
             match external_task::hold(transaction, *id, worker).await? {
                 Some(true) => {}
@@ -1235,7 +1260,7 @@ impl Node {
                 None => return Err(work.not_found()),
             }
         }
-        if let Work::Job { id, token } = work {
+        if let Work::Job { id, token, .. } = work {
             match job_rows::hold(transaction, *id, token).await? {
                 Some(true) => {}
                 Some(false) => return Err(CommandError::LeaseLost(*id)),
@@ -1286,8 +1311,8 @@ impl Node {
         if matches!(stored, Ok(()) | Err(CommandError::UnknownResult)) {
             self.wakes
                 .created(created.topics.iter().map(String::as_str));
-            if created.jobs {
-                self.wakes.jobs_created();
+            if let Some(after) = created.jobs {
+                self.wakes.jobs_created(after);
             }
         }
     }
@@ -1498,7 +1523,16 @@ fn completed(outcome: &Outcome) -> Completed {
 
 /// What a command has created for workers and for the job executor.
 fn created(outcome: &Outcome) -> Created {
-    let mut jobs = outcome.changes.jobs.values();
+    let jobs = outcome.changes.jobs.values();
+    let due = jobs.filter_map(|change| match change {
+        RowChange::Insert(job) => Some(match job.kind {
+            JobKind::Async => Duration::ZERO,
+            JobKind::Timer { at } => {
+                Duration::try_from(at.duration_since(outcome.at)).unwrap_or_default()
+            }
+        }),
+        RowChange::Update(_) | RowChange::Delete => None,
+    });
     let tasks = outcome.changes.external_tasks.values();
     let new = tasks.filter_map(|change| match change {
         RowChange::Insert(task) => Some(task.topic.clone()),
@@ -1506,7 +1540,7 @@ fn created(outcome: &Outcome) -> Created {
     });
     Created {
         topics: new.collect(),
-        jobs: jobs.any(|change| matches!(change, RowChange::Insert(_))),
+        jobs: due.min(),
     }
 }
 

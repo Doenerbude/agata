@@ -23,7 +23,8 @@ use uuid::Uuid;
 use super::history;
 use crate::core::{
     Changes, Ctx, Definition, ElementInstance, End, ExecutionError, ExternalTaskRow, Field, Form,
-    FormBinding, InstanceState, JobRow, Kind, Outcome, RowChange, UserTaskRow, cancel, check_joins,
+    FormBinding, InstanceState, JobKind, JobRow, Kind, Outcome, RowChange, UserTaskRow, cancel,
+    check_joins,
 };
 use crate::id::new_id;
 use crate::variable::{JsonError, Variable};
@@ -112,6 +113,12 @@ impl LockedInstance {
     /// The ID of its process definition.
     pub fn definition(&self) -> Uuid {
         self.row.definition_id
+    }
+
+    /// The oldest format that a node must know to change the instance. `None` if its
+    /// definition is missing.
+    pub(super) fn format(&self) -> Option<i16> {
+        self.row.format
     }
 
     /// The most memory that [`load`] takes at once for the variables, the loaded
@@ -317,7 +324,7 @@ fn element(process: &CompiledProcess, row: LoadedElement) -> Result<ElementInsta
                 arrivals: arrivals.collect::<Result<_, _>>()?,
             }
         }
-        kind @ (Kind::ExternalTask | Kind::UserTask) => kind,
+        kind @ (Kind::ExternalTask | Kind::UserTask | Kind::Timer) => kind,
     };
     let expected = process.get_element(element).map(|e| type_name(&e.behavior));
     if expected != Some(&element_type) {
@@ -352,6 +359,7 @@ fn element_to_cancel(
         },
         EXTERNAL_TASK => Kind::ExternalTask,
         USER_TASK => Kind::UserTask,
+        TIMER => Kind::Timer,
         _ => {
             let kind = row.kind.clone();
             return Err(Damage::UnknownKind { id, kind });
@@ -452,6 +460,7 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
             Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(BusinessRule::External(_))
         ),
         Kind::UserTask => matches!(element.behavior, Behavior::UserTask(_)),
+        Kind::Timer => element.behavior.timer().is_some(),
     }
 }
 
@@ -802,14 +811,23 @@ fn changed_rows<'a>(
     for (id, change) in jobs {
         match change {
             RowChange::Insert(JobRow {
+                kind,
                 retry_cycle,
                 priority,
-            }) => write.new_jobs.push(rows::Job {
-                id: *id,
-                retries: i32::try_from(retry_cycle.attempts()).ok()?,
-                retry_policy: retry_cycle.as_str(),
-                priority: *priority,
-            }),
+            }) => {
+                let (kind, planned_at) = match kind {
+                    JobKind::Async => (rows::ASYNC_JOB, None),
+                    JobKind::Timer { at } => (rows::TIMER_JOB, Some(*at)),
+                };
+                write.new_jobs.push(rows::Job {
+                    id: *id,
+                    kind,
+                    planned_at,
+                    retries: i32::try_from(retry_cycle.attempts()).ok()?,
+                    retry_policy: retry_cycle.as_str(),
+                    priority: *priority,
+                });
+            }
             RowChange::Update(_) => return None,
             RowChange::Delete => write.deleted_jobs.push(*id),
         }
@@ -840,7 +858,7 @@ fn element_row<'a>(
     let (flow, arrivals) = match &instance.kind {
         Kind::AsyncBefore { arrived_by: flow } | Kind::AsyncAfter { flow } => (*flow, None),
         Kind::Join { arrivals } => (None, Some(arrivals)),
-        Kind::ExternalTask | Kind::UserTask => (None, None),
+        Kind::ExternalTask | Kind::UserTask | Kind::Timer => (None, None),
     };
     Some(rows::Element {
         id,
@@ -948,6 +966,7 @@ const ASYNC_AFTER: &str = "async_after";
 const JOIN: &str = "join";
 const EXTERNAL_TASK: &str = "external_task";
 const USER_TASK: &str = "user_task";
+const TIMER: &str = "timer";
 
 fn kind_name(kind: &Kind) -> &'static str {
     match kind {
@@ -956,6 +975,7 @@ fn kind_name(kind: &Kind) -> &'static str {
         Kind::Join { .. } => JOIN,
         Kind::ExternalTask => EXTERNAL_TASK,
         Kind::UserTask => USER_TASK,
+        Kind::Timer => TIMER,
     }
 }
 
@@ -966,6 +986,7 @@ pub(super) fn type_name(behavior: &Behavior) -> &'static str {
         Behavior::StartEvent(_) => "startEvent",
         Behavior::EndEvent(_) => "endEvent",
         Behavior::IntermediateThrowEvent => "intermediateThrowEvent",
+        Behavior::IntermediateCatchEvent(_) => "intermediateCatchEvent",
         Behavior::Gateway(GatewayKind::Exclusive) => "exclusiveGateway",
         Behavior::Gateway(GatewayKind::Parallel) => "parallelGateway",
         Behavior::Gateway(GatewayKind::Inclusive) => "inclusiveGateway",
@@ -1008,6 +1029,8 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::RetryCycle => "retry_cycle",
         Field::JobPriority => "job_priority",
         Field::ProcessJobPriority => "process_job_priority",
+        Field::TimerDate => "timer_date",
+        Field::TimerDuration => "timer_duration",
     }
 }
 
@@ -1028,6 +1051,7 @@ mod tests {
             (Kind::Join { arrivals: vec![] }, "join"),
             (Kind::ExternalTask, "external_task"),
             (Kind::UserTask, "user_task"),
+            (Kind::Timer, "timer"),
         ] {
             assert_eq!(kind_name(&kind), name);
         }
@@ -1048,6 +1072,8 @@ mod tests {
             (Field::RetryCycle, "retry_cycle"),
             (Field::JobPriority, "job_priority"),
             (Field::ProcessJobPriority, "process_job_priority"),
+            (Field::TimerDate, "timer_date"),
+            (Field::TimerDuration, "timer_duration"),
         ] {
             assert_eq!(field_names(&[field]), [name]);
         }

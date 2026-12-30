@@ -368,7 +368,8 @@ pub const ACQUIRE: &str = concat!(
          UPDATE job j SET lock_owner = $1,
              lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
          WHERE j.id = ANY(ARRAY(SELECT id FROM free))
-         RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy
+         RETURNING j.id, j.process_instance_id, j.definition_id, j.kind, j.retries,
+             j.retry_policy
      ), left_by_priority AS (",
     left!("seen"),
     "), left_of_old AS (",
@@ -456,6 +457,8 @@ pub struct Acquired {
     pub instance: Uuid,
     #[sqlx(rename = "definition_id")]
     pub definition: Option<Uuid>,
+    /// One of [`Terms::kinds`].
+    pub kind: String,
     /// With the attempt that begins now.
     pub retries: i32,
     pub retry_policy: Option<String>,
@@ -751,7 +754,8 @@ pub const ACQUIRE_SUSPECT: &str = concat!(
      UPDATE job j SET lock_owner = $1,
          lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
      WHERE j.id = (SELECT id FROM suspect)
-     RETURNING j.id, j.process_instance_id, j.definition_id, j.retries, j.retry_policy"
+     RETURNING j.id, j.process_instance_id, j.definition_id, j.kind, j.retries,
+             j.retry_policy"
 );
 
 /// Leases one job that has lost a lease before: the one with the highest priority, or if
@@ -1011,35 +1015,47 @@ pub enum SetRetries {
     NoSuchJob,
     /// Another transaction is working on the job.
     Busy,
+    /// This node does not know its format or its kind.
+    TooNew,
 }
 
 /// The statement of [`set_retries`]; public only for tests of its plan.
 #[doc(hidden)]
 pub const SET_RETRIES: &str = "WITH free AS MATERIALIZED (
-         SELECT id FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED
+         SELECT id FROM job
+         WHERE id = $1 AND coalesce(compiled_format <= $3, true) AND coalesce(kind = ANY($4), false)
+         FOR UPDATE SKIP LOCKED
      ), changed AS (
-         UPDATE job SET retries = $2, due_at = least(due_at, now()), lost_leases = 0,
-             unusable_since = NULL, put_backs = 0
+         UPDATE job SET retries = $2, due_at = greatest(planned_at, least(due_at, now())),
+             lost_leases = 0, unusable_since = NULL, put_backs = 0
          WHERE id = (SELECT id FROM free) RETURNING process_instance_id
      )
-     SELECT EXISTS (SELECT FROM job WHERE id = $1), EXISTS (SELECT FROM changed),
-            (SELECT process_instance_id FROM changed)";
+     SELECT (SELECT coalesce(compiled_format <= $3, true) AND kind = ANY($4)
+             FROM job WHERE id = $1),
+            EXISTS (SELECT FROM changed), (SELECT process_instance_id FROM changed)";
 
-/// Gives a job so many attempts, and makes it due now. It is like a new job then, but
-/// keeps its last error. A lease goes on.
+/// Gives a job so many attempts, and makes it due now, but a timer never before its planned
+/// time (ADR-0077 point 11). It is like a new job then, but keeps its last error. A lease
+/// goes on.
 pub async fn set_retries(
     connection: &mut PgConnection,
     job: Uuid,
     retries: i32,
+    kinds: &[&str],
+    format: i16,
 ) -> Result<SetRetries, sqlx::Error> {
-    let (exists, is_done, instance): (bool, bool, Option<Uuid>) = sqlx::query_as(SET_RETRIES)
-        .bind(job)
-        .bind(retries)
-        .fetch_one(connection)
-        .await?;
-    Ok(match (is_done, exists) {
+    let (is_known, is_done, instance): (Option<bool>, bool, Option<Uuid>) =
+        sqlx::query_as(SET_RETRIES)
+            .bind(job)
+            .bind(retries)
+            .bind(format)
+            .bind(kinds)
+            .fetch_one(connection)
+            .await?;
+    Ok(match (is_done, is_known) {
         (true, _) => SetRetries::Done(instance),
-        (false, true) => SetRetries::Busy,
-        (false, false) => SetRetries::NoSuchJob,
+        (false, Some(true)) => SetRetries::Busy,
+        (false, Some(false)) => SetRetries::TooNew,
+        (false, None) => SetRetries::NoSuchJob,
     })
 }

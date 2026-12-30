@@ -1,4 +1,4 @@
-//! The text of a due or follow-up date (ADR-0047 points 4 and 6). It has more forms than
+//! The text of a due or follow-up date and of a timer (ADR-0047 points 4 and 6, ADR-0077). It has more forms than
 //! a date and time of FEEL: those that Camunda 7.24.0 accepts and its models use.
 
 use std::str::FromStr;
@@ -16,19 +16,28 @@ pub(crate) fn read(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
         return Err(TemporalError::Invalid);
     }
     if text.starts_with('P') {
-        let Period {
-            months,
-            days,
-            elapsed,
-        } = text.parse()?;
-        return now
-            .shifted(months, days, elapsed.as_nanos())
-            .ok_or(TemporalError::OutOfRange);
+        return read_duration(text, now);
     }
     text.parse().or_else(|error| match written_out(text) {
         Some(text) => text.parse(),
         None => Err(error),
     })
+}
+
+/// The date and time at the end of the duration `text` from `now` on. A date is no
+/// duration.
+pub(crate) fn read_duration(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
+    let text = text.trim();
+    if text.len() > MAX_LEN {
+        return Err(TemporalError::Invalid);
+    }
+    let Period {
+        months,
+        days,
+        elapsed,
+    } = text.parse()?;
+    now.shifted(months, days, elapsed.as_nanos())
+        .ok_or(TemporalError::OutOfRange)
 }
 
 /// `text` with the seconds of `10:00`, and with the colon and minutes of the offsets

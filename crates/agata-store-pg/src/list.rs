@@ -810,13 +810,17 @@ macro_rules! jobs {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $source:tt) => {
         concat!(
             "SELECT t.id, t.process_instance_id, t.definition_id, d.key, d.version, e.element_id,
-                    t.retries, t.priority, t.due_at, t.lock_expires_at IS NOT NULL AS is_leased, t.error_code,
-                    t.last_error, t.created_at
-             FROM ", source!($next, $bound, $dir, "job", $source), " ",
+                    t.kind AS job_kind, t.planned_at, t.retries, t.priority, t.due_at,
+                    t.lock_expires_at IS NOT NULL AS is_leased, t.error_code, t.last_error,
+                    t.created_at
+             FROM ",
+            source!($next, $bound, $dir, "job", $source),
+            " ",
             definition_of_row!(),
             " LEFT JOIN LATERAL (SELECT e.element_id FROM element_instance e
                   WHERE e.id = t.element_instance_id LIMIT 1) e ON true
-             ORDER BY t.id ", $dir
+             ORDER BY t.id ",
+            $dir
         )
     };
 }

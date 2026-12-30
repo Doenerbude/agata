@@ -6,10 +6,10 @@ use std::collections::HashSet;
 use roxmltree::Node;
 
 use super::content::{check_names, is_foreign, reject_child};
-use super::extensions;
 use super::process::{Context, count_flow_element, required_id};
 use super::tasks;
 use super::{Sink, to_u32};
+use super::{events, extensions};
 use crate::diagnostics::{Code, Severity, quote};
 use crate::model::{Behavior, CompiledProcess, Element, ElementIdx, EndResult, GatewayKind};
 use crate::ns;
@@ -107,18 +107,15 @@ const NODE_ATTRS: &[&str] = &[
     "parallelMultiple",
 ];
 
-const PLANNED_M1B: &str = "planned: M1b";
+pub(super) const PLANNED_M5: &str = "planned: M5";
 const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
 
 /// Rejected flow nodes and their hints.
 fn rejected_element(local: &str) -> Option<Option<&'static str>> {
     match local {
-        "intermediateCatchEvent"
-        | "boundaryEvent"
-        | "receiveTask"
-        | "sendTask"
-        | "subProcess"
-        | "callActivity" => Some(Some(PLANNED_M1B)),
+        "boundaryEvent" | "receiveTask" | "sendTask" | "subProcess" | "callActivity" => {
+            Some(Some(PLANNED_M5))
+        }
         "scriptTask" | "complexGateway" | "transaction" | "adHocSubProcess" => Some(None),
         _ => None,
     }
@@ -248,45 +245,49 @@ fn classify<'a>(
         NODE_ATTRS,
         Severity::Warning,
     );
-    let mut result = Some(match local {
-        "startEvent" => tasks::compile_start_event(node, idx, ctx, sink, process),
-        "endEvent" => Behavior::EndEvent(EndResult::None),
-        "intermediateThrowEvent" => Behavior::IntermediateThrowEvent,
-        "exclusiveGateway" => Behavior::Gateway(GatewayKind::Exclusive),
-        "parallelGateway" => Behavior::Gateway(GatewayKind::Parallel),
-        "inclusiveGateway" | "eventBasedGateway" => {
-            let (kind, name) = if local == "inclusiveGateway" {
-                (GatewayKind::Inclusive, "<inclusiveGateway>")
-            } else {
-                (GatewayKind::EventBased, "<eventBasedGateway>")
-            };
-            // Parsed (so flows resolve) but rejected.
-            reject(
-                sink,
-                Code::UnsupportedElement,
-                node,
-                name,
-                Some(PLANNED_ENG4),
-            );
-            Behavior::Gateway(kind)
-        }
-        "task" => Behavior::Task,
-        "manualTask" => Behavior::ManualTask,
-        "userTask" | "serviceTask" | "businessRuleTask" => {
-            tasks::compile_task(local, node, idx, ctx, sink, process)
-        }
-        _ => {
-            // Unreachable while `FLOW_ELEMENTS` and this match agree.
-            reject(
-                sink,
-                Code::UnsupportedElement,
-                node,
-                &format!("<{}>", quote(local)),
-                None,
-            );
-            return None;
-        }
-    });
+    let mut result = if local == "intermediateCatchEvent" {
+        events::compile_catch_event(node, idx, ctx, sink, process)
+    } else {
+        Some(match local {
+            "startEvent" => tasks::compile_start_event(node, idx, ctx, sink, process),
+            "endEvent" => Behavior::EndEvent(EndResult::None),
+            "intermediateThrowEvent" => Behavior::IntermediateThrowEvent,
+            "exclusiveGateway" => Behavior::Gateway(GatewayKind::Exclusive),
+            "parallelGateway" => Behavior::Gateway(GatewayKind::Parallel),
+            "inclusiveGateway" | "eventBasedGateway" => {
+                let (kind, name) = if local == "inclusiveGateway" {
+                    (GatewayKind::Inclusive, "<inclusiveGateway>")
+                } else {
+                    (GatewayKind::EventBased, "<eventBasedGateway>")
+                };
+                // Parsed (so flows resolve) but rejected.
+                reject(
+                    sink,
+                    Code::UnsupportedElement,
+                    node,
+                    name,
+                    Some(PLANNED_ENG4),
+                );
+                Behavior::Gateway(kind)
+            }
+            "task" => Behavior::Task,
+            "manualTask" => Behavior::ManualTask,
+            "userTask" | "serviceTask" | "businessRuleTask" => {
+                tasks::compile_task(local, node, idx, ctx, sink, process)
+            }
+            _ => {
+                // Unreachable while `FLOW_ELEMENTS` and this match agree.
+                reject(
+                    sink,
+                    Code::UnsupportedElement,
+                    node,
+                    &format!("<{}>", quote(local)),
+                    None,
+                );
+                return None;
+            }
+        })
+    };
     for child in node.children().filter(|n| n.is_element()) {
         let name = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
@@ -323,7 +324,7 @@ fn classify<'a>(
                     Code::UnsupportedElement,
                     child_of(node, child),
                     "<multiInstanceLoopCharacteristics>",
-                    Some(PLANNED_M1B),
+                    Some(PLANNED_M5),
                 );
                 result = None;
             }
@@ -338,7 +339,9 @@ fn classify<'a>(
                 result = None;
             }
             _ if name.ends_with("EventDefinition") => {
-                if let Some(hint) = event_definition_rejection(local, name) {
+                if local == "intermediateCatchEvent" {
+                    // `events` has read or refused it.
+                } else if let Some(hint) = event_definition_rejection(local, name) {
                     reject(
                         sink,
                         Code::UnsupportedEventDefinition,
@@ -374,5 +377,5 @@ fn event_definition_rejection(event: &str, definition: &str) -> Option<Option<&'
         ("endEvent", "terminateEventDefinition") => return None,
         _ => false,
     };
-    Some(planned.then_some(PLANNED_M1B))
+    Some(planned.then_some(PLANNED_M5))
 }

@@ -27,6 +27,18 @@ macro_rules! ready {
     };
 }
 
+/// Whether this node knows the format of the instance of task `t` (ADR-0084 point 4). A
+/// task without one is older than this rule.
+macro_rules! known {
+    ($format:literal) => {
+        concat!(
+            "coalesce(t.compiled_format <= ",
+            $format,
+            "::smallint, true)"
+        )
+    };
+}
+
 /// How many expired locks of a topic a fetch reads at least, if there are as many.
 /// Those that expired first come first, so a fetch does not read all of them if very
 /// many expire at once. The priority decides among those that it has read.
@@ -59,12 +71,16 @@ pub const CHOOSE: &str = concat!(
              (SELECT t.id, t.priority, t.created_at FROM external_task t
               WHERE t.topic = w.topic AND t.lock_expires_at IS NULL AND ",
     ready!(),
+    " AND ",
+    known!("$5"),
     "         ORDER BY t.priority DESC, t.created_at LIMIT $4)
              UNION ALL
              (SELECT e.id, e.priority, e.created_at FROM (
                   SELECT t.id, t.priority, t.created_at FROM external_task t
                   WHERE t.topic = w.topic AND t.lock_expires_at <= now() AND ",
     ready!(),
+    " AND ",
+    known!("$5"),
     "             ORDER BY t.lock_expires_at LIMIT greatest($4, ",
     expired!(),
     ")) e
@@ -78,6 +94,8 @@ pub const CHOOSE: &str = concat!(
              WHERE t.id = c.id
                  AND coalesce((t.lock_expires_at IS NULL OR t.lock_expires_at <= now()) AND ",
     ready!(),
+    " AND ",
+    known!("$5"),
     "            , false)
              LIMIT 1 FOR UPDATE SKIP LOCKED) t
          LIMIT $3
@@ -146,12 +164,13 @@ impl FreeTask {
 
 /// Locks the rows of at most `limit` free tasks: the highest priority first, then the
 /// oldest. `lock_ms` has the length of the lock for each topic; [`lock`] sets it. Each
-/// topic may be there only once.
+/// topic may be there only once. Tasks with a higher format than `format` stay for others.
 pub async fn choose(
     connection: &mut PgConnection,
     topics: &[String],
     lock_ms: &[i64],
     limit: i64,
+    format: i16,
 ) -> Result<Vec<FreeTask>, sqlx::Error> {
     let mut tasks = Vec::new();
     for in_work in IN_WORK {
@@ -161,6 +180,7 @@ pub async fn choose(
             .bind(lock_ms)
             .bind(limit)
             .bind(most)
+            .bind(format)
             .fetch_all(&mut *connection)
             .await?;
         let mut candidates = 0;
@@ -411,6 +431,8 @@ pub enum Changed {
     NotLocked,
     /// It has ended, and only a lock that has not can be extended.
     Expired,
+    /// This node does not know the format of its instance.
+    TooNew,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,18 +453,22 @@ pub struct ChangedTask {
 /// failure, but not if it should end later. A plan from when the table was empty also
 /// finds the row by its ID: there is nothing that it could compare all rows with.
 macro_rules! change_statement {
-    ($needed:literal, $holds:literal, $valid:literal, $set:literal) => {
+    ($format:literal, $needed:literal, $holds:literal, $valid:literal, $set:literal) => {
         concat!(
             "WITH seen AS (
                  SELECT process_instance_id, topic, lock_expires_at, retries, ",
             $needed,
-            " AS needed FROM external_task WHERE id = $1
+            " AS needed, ",
+            known!($format),
+            " AS known FROM external_task t WHERE id = $1
              ), task AS (
                  SELECT id, ",
             $holds,
             " AS holds, ",
             $valid,
-            " AS valid FROM external_task WHERE id = $1 AND ",
+            " AS valid FROM external_task t WHERE id = $1 AND ",
+            known!($format),
+            " AND ",
             $needed,
             " FOR UPDATE SKIP LOCKED
              ), changed AS (
@@ -455,7 +481,7 @@ macro_rules! change_statement {
                  SELECT process_instance_id, topic, lock_expires_at, retries FROM seen
                  WHERE NOT needed
              )
-             SELECT seen.needed, task.holds, task.valid, result.*,
+             SELECT seen.needed, seen.known, task.holds, task.valid, result.*,
                     coalesce(result.lock_expires_at <= clock_timestamp(), true) AS free
              FROM (SELECT) one LEFT JOIN seen ON true LEFT JOIN task ON true
              LEFT JOIN result ON true"
@@ -466,6 +492,7 @@ macro_rules! change_statement {
 /// The statements of [`change`]; public only for tests of their plans.
 #[doc(hidden)]
 pub const EXTEND: &str = change_statement!(
+    "$4",
     "true",
     "coalesce(worker_id = $2, false)",
     "coalesce(lock_expires_at > clock_timestamp(), false)",
@@ -475,6 +502,7 @@ pub const EXTEND: &str = change_statement!(
 /// Without a pause, the task has no lock at all then, like a new one.
 #[doc(hidden)]
 pub const FAIL: &str = change_statement!(
+    "$7",
     "true",
     "coalesce(worker_id = $2, false)",
     "true",
@@ -485,6 +513,7 @@ pub const FAIL: &str = change_statement!(
 
 #[doc(hidden)]
 pub const UNLOCK: &str = change_statement!(
+    "$2",
     "(worker_id IS NOT NULL OR lock_expires_at IS NOT NULL)",
     "true",
     "true",
@@ -492,13 +521,15 @@ pub const UNLOCK: &str = change_statement!(
 );
 
 #[doc(hidden)]
-pub const SET_RETRIES: &str = change_statement!("true", "true", "true", "retries = $2");
+pub const SET_RETRIES: &str = change_statement!("$3", "true", "true", "true", "retries = $2");
 
-/// Changes the lock of a task, if its row is free and `change` is allowed.
+/// Changes the lock of a task, if its row is free, its format is at most `format`, and
+/// `change` is allowed.
 pub async fn change(
     connection: &mut PgConnection,
     task: Uuid,
     change: Change<'_>,
+    format: i16,
 ) -> Result<Changed, sqlx::Error> {
     let query = match change {
         Change::Extend { worker, lock_ms } => {
@@ -520,10 +551,13 @@ pub async fn change(
         Change::Unlock => sqlx::query(UNLOCK).bind(task),
         Change::SetRetries(retries) => sqlx::query(SET_RETRIES).bind(task).bind(retries),
     };
-    let row = query.fetch_one(connection).await?;
+    let row = query.bind(format).fetch_one(connection).await?;
     let Some(is_needed) = row.try_get::<Option<bool>, _>("needed")? else {
         return Ok(Changed::NoSuchTask);
     };
+    if row.try_get::<Option<bool>, _>("known")? == Some(false) {
+        return Ok(Changed::TooNew);
+    }
     let holds: Option<bool> = row.try_get("holds")?;
     let valid: Option<bool> = row.try_get("valid")?;
     Ok(match (holds, valid) {
@@ -551,22 +585,28 @@ pub const TOPICS_WITH_TASKS: &str = concat!(
              (SELECT t.id FROM external_task t
               WHERE t.topic = w.topic AND t.lock_expires_at IS NULL AND ",
     ready!(),
+    " AND ",
+    known!("$2"),
     "         ORDER BY t.priority DESC, t.created_at LIMIT 1)
              UNION ALL
              (SELECT t.id FROM external_task t
               WHERE t.topic = w.topic AND t.lock_expires_at <= now() AND ",
     ready!(),
+    " AND ",
+    known!("$2"),
     "         ORDER BY t.lock_expires_at LIMIT 1)) f
          LIMIT 1) t"
 );
 
-/// Those of the topics that have a free task.
+/// Those of the topics that have a free task of at most this format.
 pub async fn topics_with_tasks(
     connection: &mut PgConnection,
     topics: &[String],
+    format: i16,
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(TOPICS_WITH_TASKS)
         .bind(topics)
+        .bind(format)
         .fetch_all(connection)
         .await
 }

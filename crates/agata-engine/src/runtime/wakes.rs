@@ -12,8 +12,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until};
@@ -50,6 +51,8 @@ struct Inner {
     /// Of them, this node has created some since its last look began. It has not told the
     /// others yet, because most of the time it runs them itself.
     own_jobs: AtomicBool,
+    /// How often every node looks for jobs, in milliseconds.
+    poll_ms: AtomicU64,
     /// Whether other nodes are heard; only for tests.
     listening: AtomicBool,
 }
@@ -131,6 +134,7 @@ impl Wakes {
             has_checks: Notify::new(),
             has_jobs: Notify::new(),
             own_jobs: AtomicBool::new(false),
+            poll_ms: AtomicU64::new(u64::MAX),
             listening: AtomicBool::new(false),
         }))
     }
@@ -236,8 +240,19 @@ impl Wakes {
         self.heard_of_jobs();
     }
 
-    /// This node has stored jobs, or made some due.
-    pub fn jobs_created(&self) {
+    /// Every node looks for jobs at least this often.
+    pub fn set_poll(&self, poll: Duration) {
+        let ms = u64::try_from(poll.as_millis()).unwrap_or(u64::MAX);
+        self.0.poll_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// This node has stored jobs, or made some due. `after` is how long that is from now
+    /// for the first one. If every node looks for jobs before, nobody has to hear of it
+    /// (ADR-0077 point 13).
+    pub fn jobs_created(&self, after: Duration) {
+        if after.as_millis() > u128::from(self.0.poll_ms.load(Ordering::Relaxed)) {
+            return;
+        }
         self.0.own_jobs.store(true, Ordering::Release);
         self.0.has_jobs.notify_one();
     }

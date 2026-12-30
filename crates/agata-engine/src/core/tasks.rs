@@ -12,7 +12,7 @@ use std::fmt;
 
 use agata_feel::{Variables, Warning, WarningKind};
 use agata_model::expr::ExprId;
-use agata_model::model::{Binding, ElementIdx, ExternalTaskDef, FormDef, UserTaskDef};
+use agata_model::model::{Binding, ElementIdx, ExternalTaskDef, FormDef, TimerDef, UserTaskDef};
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -95,10 +95,20 @@ impl fmt::Debug for UserTaskRow {
     }
 }
 
-/// A new job, which goes on behind an async boundary. Its key is the ID of the
-/// boundary (ADR-0066).
+/// What a job does when it is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    /// Goes on behind an async boundary, at once.
+    Async,
+    /// Fires a timer. `at` can be in the past (ADR-0077).
+    Timer { at: Timestamp },
+}
+
+/// A new job. Its key is the ID of the async boundary or of the element that waits
+/// (ADR-0066).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRow {
+    pub kind: JobKind,
     /// [`CommandLimits::default_retry_cycle`](super::CommandLimits) if the model has
     /// none, or if it is `null`.
     pub retry_cycle: RetryCycle,
@@ -174,6 +184,10 @@ pub enum Field {
     JobPriority,
     /// The priority of a job that comes from the process.
     ProcessJobPriority,
+    /// When a timer fires, from `timeDate`.
+    TimerDate,
+    /// The same, from `timeDuration`.
+    TimerDuration,
 }
 
 impl fmt::Display for Field {
@@ -194,6 +208,8 @@ impl fmt::Display for Field {
             Self::RetryCycle => "retry cycle",
             Self::JobPriority => "job priority",
             Self::ProcessJobPriority => "job priority of the process",
+            Self::TimerDate => "date of the timer",
+            Self::TimerDuration => "duration of the timer",
         })
     }
 }
@@ -305,13 +321,37 @@ impl Run<'_> {
     /// Creates the job of the async boundary `id`. Its priority and its retry cycle are
     /// those of the element, before and after it. They see only the variables of the
     /// instance: the element has not started yet, or has ended with its local variables.
-    /// The priority of the process is evaluated only if the element has none (ADR-0075).
-    pub(super) fn create_job(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
-        self.charge(0)?;
+    pub(super) fn create_async_job(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
         let scopes = [self.state.id];
-        let task = &mut Task::new(id, idx, &scopes);
+        self.create_job(&mut Task::new(id, idx, &scopes), JobKind::Async)
+    }
+
+    /// Lets the element instance `id` wait for its timer. When it fires is computed once,
+    /// now. It and the settings of the job see the inputs of the element (ADR-0077).
+    pub(super) fn create_timer(
+        &mut self,
+        idx: ElementIdx,
+        id: Uuid,
+        timer: &TimerDef,
+        scopes: &[Uuid],
+    ) -> Result<(), Cause> {
+        self.wait(idx, id, Kind::Timer)?;
+        let task = &mut Task::new(id, idx, scopes);
+        let field = match timer {
+            TimerDef::Date(_) => Field::TimerDate,
+            TimerDef::Duration(_) => Field::TimerDuration,
+        };
+        let at = self.field(task, field, |expressions, visible, evaluation| {
+            expressions.timer(timer, visible, evaluation)
+        })?;
+        self.create_job(task, JobKind::Timer { at })
+    }
+
+    /// The priority of the process is evaluated only if the element has none (ADR-0075).
+    fn create_job(&mut self, task: &mut Task<'_>, kind: JobKind) -> Result<(), Cause> {
+        self.charge(0)?;
         let process = self.definition.process();
-        let element = process.element(idx);
+        let element = process.element(task.element);
         let (cycle, own, of_process) = (
             element.retry_time_cycle,
             element.job_priority,
@@ -339,11 +379,22 @@ impl Run<'_> {
             }
         };
         let row = JobRow {
+            kind,
             retry_cycle,
             priority: priority.unwrap_or(JOB_PRIORITY),
         };
-        RowChange::Insert(row).add_to(&mut self.changes.jobs, id);
+        RowChange::Insert(row).add_to(&mut self.changes.jobs, task.id);
         Ok(())
+    }
+
+    /// Goes on behind the timer `id`.
+    pub(super) fn fire_timer(&mut self, id: Uuid) -> Result<(), Cause> {
+        match self.waiting(id)? {
+            (idx, Kind::Timer) => self.leave(idx, id),
+            _ => Err(Cause::WrongKind {
+                expected: "a timer",
+            }),
+        }
     }
 
     /// Sets the result of a task and leaves it. The result comes before the
@@ -423,7 +474,7 @@ impl Run<'_> {
         match instance.kind {
             Kind::ExternalTask => RowChange::Delete.add_to(&mut self.changes.external_tasks, id),
             Kind::UserTask => RowChange::Delete.add_to(&mut self.changes.user_tasks, id),
-            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
+            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } | Kind::Timer => {
                 RowChange::Delete.add_to(&mut self.changes.jobs, id);
             }
             Kind::Join { .. } => {}

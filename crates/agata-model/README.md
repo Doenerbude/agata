@@ -41,7 +41,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `id-too-long` | An `id` is longer than `max_id_len`. |
 | `value-too-long` | A topic, name, key or literal value is longer than the limit. |
 | `unresolved-reference` | `sourceRef`, `targetRef` or `default` names no element of the same process. |
-| `unsupported-element` | The element is not supported (`planned: M1b` in the message if it is coming). Includes `camunda:connector` and `camunda:script`, and elements or text where BPMN does not allow them, such as a second `conditionExpression`, and `eventDefinitionRef`. W: a performer that assigns nobody, and a `<process>` outside of the namespace of BPMN, which is ignored. |
+| `unsupported-element` | The element is not supported (`planned: M5` in the message if it is coming). Includes `camunda:connector` and `camunda:script`, and elements or text where BPMN does not allow them, such as a second `conditionExpression`, and `eventDefinitionRef`. W: a performer that assigns nobody, and a `<process>` outside of the namespace of BPMN, which is ignored. |
 | `unsupported-event-definition` | The event definition is not supported on this event. |
 | `unsupported-expression-language` | The `language` of a condition or performer is not FEEL or JUEL, or does not fit the text of the performer. |
 | `conflicting-extension` | The same attribute is set in two vendor namespaces, or `failedJobRetryTimeCycle` is set twice. |

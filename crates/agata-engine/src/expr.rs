@@ -14,14 +14,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use agata_feel::{
-    CompileError, CompileErrorKind, DefaultZone, EvalContext, Evaluated, Expr, LimitExceeded,
-    Limits, MAX_WARNINGS, Names, Now, StepBudget, TemporalError, Value, Variables, Warning,
-    WarningKind, juel,
+    CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
+    LimitExceeded, Limits, MAX_WARNINGS, Names, Now, StepBudget, TemporalError, Value, Variables,
+    Warning, WarningKind, juel,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{Behavior, MapKey, MappingValue};
+use agata_model::model::{Behavior, MapKey, MappingValue, TimerDef};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -123,6 +123,10 @@ pub enum CompiledExpression {
 
 /// How a warning begins if a name is no expression (ADR-0073).
 const NAME_STAYS: &str = "the name of the task stays as it is written";
+
+/// What to write instead of a method call in a timer (ADR-0085 point 4).
+const TIMER_PROPOSAL: &str =
+    "write a duration such as P1D, or a FEEL expression, which begins with '='";
 
 /// One entry per [`CompiledProcess::expressions`], indexed by [`ExprId`].
 #[derive(Debug, Clone)]
@@ -770,6 +774,51 @@ impl CompiledExpressions {
         })
     }
 
+    /// Evaluates when a timer fires, which can be in the past (ADR-0077 point 3).
+    ///
+    /// A date and time is one in both kinds of timers. A text has the forms of
+    /// [`timestamp`](Self::timestamp), but only a duration is one in a `timeDuration`.
+    /// Only there, the result can be a duration of FEEL.
+    ///
+    /// # Errors
+    ///
+    /// As for [`timestamp`](Self::timestamp). `null` is an error, too: nothing would
+    /// ever fire.
+    pub fn timer(
+        &self,
+        timer: &TimerDef,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<Timestamp>, ExprError> {
+        let instant = evaluation.clock.now();
+        let budget = &mut evaluation.budget;
+        let mut evaluated = self.evaluate_at(timer.expression(), variables, instant, budget)?;
+        if let (Value::Null, Some(warning)) = (&evaluated.value, evaluated.unknown_variable.take())
+        {
+            return Err(ExprError::UnknownVariable(Box::new(warning)));
+        }
+        let date_time = match (&evaluated.value, timer) {
+            (Value::String(text), TimerDef::Duration(_)) => {
+                budget.pay_text(text)?;
+                due_date::read_duration(text, &self.now(instant)?)
+            }
+            (
+                duration @ (Value::DaysTimeDuration(_) | Value::YearsMonthsDuration(_)),
+                TimerDef::Duration(_),
+            ) => {
+                let end = self.now(instant)?.after(duration);
+                end.ok_or(TemporalError::OutOfRange)
+            }
+            (Value::DateTime(_) | Value::Date(_), _) | (_, TimerDef::Date(_)) => {
+                return self.to_timestamp(evaluated, instant, budget);
+            }
+            (other, TimerDef::Duration(_)) => {
+                return Err(wrong_type("duration", other, evaluated.warnings));
+            }
+        };
+        self.to_instant(date_time, evaluated.warnings)
+    }
+
     /// Evaluates the retry cycle of a job (ADR-0066). `null` is `None` (ADR-0061).
     /// What [`RetryCycle::changes`] has for the result of an expression is a
     /// warning; the deployment warns of a literal.
@@ -831,6 +880,14 @@ impl CompiledExpressions {
             }
             other => return Err(wrong_type("date and time", other, warnings)),
         };
+        self.to_instant(date_time, warnings)
+    }
+
+    fn to_instant(
+        &self,
+        date_time: Result<DateTime, TemporalError>,
+        warnings: Vec<Warning>,
+    ) -> Result<Typed<Timestamp>, ExprError> {
         let timestamp = date_time.and_then(|date_time| {
             date_time
                 .unix_time(&self.default_zone)
@@ -1124,6 +1181,16 @@ pub(crate) fn load_expressions(
     (expressions, compiler.report.finish())
 }
 
+/// Whether the expression says when a timer fires.
+fn is_timer(process: &CompiledProcess, expression: &Expression) -> bool {
+    let Owner::Element(idx) = expression.owner else {
+        return false;
+    };
+    let timer = process.get_element(idx).and_then(|e| e.behavior.timer());
+    let time = timer.and_then(|timer| process.get_expression(timer.expression()));
+    time.is_some_and(|time| std::ptr::eq(time, expression))
+}
+
 struct Compiler<'a> {
     options: &'a ExprOptions,
     names: Names,
@@ -1148,14 +1215,15 @@ impl<'a> Compiler<'a> {
 
     fn compile(&mut self, process: &CompiledProcess) -> CompiledExpressions {
         self.check_retry_cycles(process);
+        self.check_timers(process);
         self.table(process, |compiler, _, expression| {
             compiler.juel(process, expression)
         })
     }
 
     /// Reports literal retry cycles that no job could have (JOB-5), and what is changed
-    /// in the others. Without an async boundary, an element has no job, and nobody
-    /// would notice the mistake.
+    /// in the others. Without an async boundary or a timer, an element has no job, and
+    /// nobody would notice the mistake.
     fn check_retry_cycles(&mut self, process: &CompiledProcess) {
         for element in &process.elements {
             let id = element.retry_time_cycle;
@@ -1174,7 +1242,9 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Err(problem) => {
-                    let has_job = element.asynchrony.before || element.asynchrony.after;
+                    let has_job = element.asynchrony.before
+                        || element.asynchrony.after
+                        || element.behavior.timer().is_some();
                     let severity = if has_job {
                         Severity::Error
                     } else {
@@ -1184,6 +1254,38 @@ impl<'a> Compiler<'a> {
                     let message = format!("failedJobRetryTimeCycle is not valid: {problem}");
                     self.report.add(process, expression, kind, &message, 0);
                 }
+            }
+        }
+    }
+
+    /// Reports literal times that no timer could have. Whether a duration is beyond the
+    /// calendar depends on the day, so that is seen from a fixed one.
+    fn check_timers(&mut self, process: &CompiledProcess) {
+        let Ok(now) = Now::new(1_767_225_600, 0, &self.options.default_zone) else {
+            return;
+        };
+        for timer in process.elements.iter().filter_map(|e| e.behavior.timer()) {
+            let expression = process.get_expression(timer.expression());
+            let Some(expression) = expression.filter(|e| e.dialect == Dialect::Literal) else {
+                continue;
+            };
+            let text = &expression.source;
+            let (result, name, proposal) = match timer {
+                TimerDef::Date(_) => (
+                    due_date::read(text, &now),
+                    "timeDate",
+                    "a date and time such as 2027-01-31T09:00:00",
+                ),
+                TimerDef::Duration(_) => (
+                    due_date::read_duration(text, &now),
+                    "timeDuration",
+                    "a duration such as PT15M or P1D",
+                ),
+            };
+            if let Err(problem) = result {
+                let message = format!("<{name}> is {problem}: write {proposal}");
+                let kind = (Severity::Error, Code::InvalidAttribute);
+                self.report.add(process, expression, kind, &message, 0);
             }
         }
     }
@@ -1333,9 +1435,13 @@ impl<'a> Compiler<'a> {
                     let at = error.span.start;
                     return self.text(process, expression, Code::FeelLimit, &error.message, at);
                 }
-                let (severity, code, entry) = self.untranslated(error.reason);
+                let is_timer = is_timer(process, expression);
+                let (severity, code, entry) = self.untranslated(error.reason, is_timer);
                 let message = match error.reason {
                     juel::Reason::Internal => format!("a mistake in Agata: {}", error.message),
+                    _ if is_timer && code == Code::JuelUntranslatable => {
+                        format!("{}: {TIMER_PROPOSAL}", error.message)
+                    }
                     _ => error.message,
                 };
                 let kind = (severity, code);
@@ -1347,8 +1453,13 @@ impl<'a> Compiler<'a> {
     }
 
     /// How to report JUEL without a translation, and its entry in the table.
-    /// Syntax errors and limits do not depend on the options (ADR-0054).
-    fn untranslated(&self, reason: juel::Reason) -> (Severity, Code, CompiledExpression) {
+    /// Syntax errors and limits do not depend on the options (ADR-0054). A field that is
+    /// new since M5 is always `strict` (ADR-0085).
+    fn untranslated(
+        &self,
+        reason: juel::Reason,
+        strict: bool,
+    ) -> (Severity, Code, CompiledExpression) {
         match reason {
             juel::Reason::Syntax => (
                 Severity::Error,
@@ -1357,7 +1468,7 @@ impl<'a> Compiler<'a> {
             ),
             juel::Reason::Limit => (Severity::Error, Code::FeelLimit, CompiledExpression::Failed),
             _ => {
-                let severity = if self.options.strict_expressions {
+                let severity = if strict || self.options.strict_expressions {
                     Severity::Error
                 } else {
                     Severity::Warning

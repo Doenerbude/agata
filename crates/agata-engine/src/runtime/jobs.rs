@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agata_store_pg::external_task::limit_statements;
+use agata_store_pg::instance::{ASYNC_JOB, TIMER_JOB};
 use agata_store_pg::job::{
     self as rows, Acquired, Cursor, Failure, Found, Reclaimed, Taken, Terms, Turns,
 };
@@ -40,7 +41,7 @@ use crate::id::new_id;
 use crate::retry::RetryCycle;
 
 /// The kinds of jobs that this version runs. It leaves all others alone.
-const KINDS: &[&str] = &[agata_store_pg::instance::ASYNC_JOB];
+pub(crate) const KINDS: &[&str] = &[ASYNC_JOB, TIMER_JOB];
 
 /// How long the database can take to lease jobs, or to end one lease.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -153,6 +154,8 @@ impl Executor {
     ) -> Result<Self, CommandOptionsError> {
         let max_running = options.check(commands.database_slots(), commands.max_wait())?;
         let (stop, stopped) = watch::channel(false);
+        let poll = poll.clamp(Duration::from_millis(1), MAX_POLL);
+        commands.wakes().set_poll(poll);
         let runner = Arc::new(Runner {
             commands: commands.clone(),
             logged: Logged::again_after(LOG_AGAIN),
@@ -162,7 +165,7 @@ impl Executor {
             runner,
             places,
             node,
-            poll: poll.clamp(Duration::from_millis(1), MAX_POLL),
+            poll,
             lease: options.lease,
             max_running: max_running as usize,
             running: Running::default(),
@@ -852,7 +855,9 @@ fn is_locked(error: &StoreError) -> bool {
 impl Runner {
     async fn run(self: Arc<Self>, job: Acquired, token: String, lease: Duration) -> After {
         let deadline = Instant::now() + lease;
-        let Err(error) = self.commands.run_job(job.id, token.clone()).await else {
+        let is_timer = job.kind == TIMER_JOB;
+        let done = self.commands.run_job(job.id, is_timer, token.clone());
+        let Err(error) = done.await else {
             return None;
         };
         let mut verdict = Verdict::of(&error);
@@ -1140,6 +1145,7 @@ mod tests {
 
     fn job(instance: Uuid, definition: Uuid) -> Acquired {
         Acquired {
+            kind: super::ASYNC_JOB.to_owned(),
             id: Uuid::nil(),
             instance,
             definition: Some(definition),

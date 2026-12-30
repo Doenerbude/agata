@@ -137,6 +137,9 @@ pub enum ServiceError {
     /// nothing. [`Services::answer_of`] has the answer.
     #[error("the idempotency key was used meanwhile")]
     KeyUsed,
+    /// It belongs to a process that only nodes of a later version know (ADR-0084).
+    #[error("this node does not know the format of the process")]
+    NotOnThisNode,
     /// Trying again later can help. Nothing was changed.
     #[error("the engine is busy")]
     Busy,
@@ -244,6 +247,8 @@ pub enum WaitsFor {
     User,
     /// An async boundary. `None` if it has no job, which is a mistake in the rows.
     Job(Option<JobState>),
+    /// The time of a timer. `None` as for an async boundary.
+    Timer(Option<JobState>),
     /// Other paths. `None` if the missing ones are not known: too many have arrived,
     /// or this node cannot use the definition.
     Paths { missing: Option<MissingFlows> },
@@ -251,9 +256,13 @@ pub enum WaitsFor {
     Unknown,
 }
 
-/// The job of an async boundary.
+/// A job that waits, runs or has failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobState {
+    /// `async` or `timer`; later versions have more.
+    pub kind: String,
+    /// When a timer fires, also if that has failed and is tried again later.
+    pub planned_at: Option<Timestamp>,
     /// With 0, it has failed, and nobody runs it until somebody sets its retries.
     pub retries: i32,
     /// A higher one runs first (ADR-0075).
@@ -519,6 +528,7 @@ impl Services {
                     },
                     "user_task" => WaitsFor::User,
                     "async_before" | "async_after" => WaitsFor::Job(waiting.job.map(job_state)),
+                    "timer" => WaitsFor::Timer(waiting.job.map(job_state)),
                     "join" => WaitsFor::Paths {
                         missing: missing.remove(&waiting.id),
                     },
@@ -718,6 +728,8 @@ fn element_name<'a>(definition: &'a Definition, element: &str) -> Option<&'a str
 fn job_state(row: rows::Job) -> JobState {
     let message = row.error;
     JobState {
+        kind: row.kind,
+        planned_at: row.planned_at,
         retries: row.retries,
         priority: row.priority,
         next_attempt_at: (row.retries > 0 && !row.is_leased).then_some(row.due_at),

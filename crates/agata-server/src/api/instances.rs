@@ -245,10 +245,17 @@ struct Instance {
     more_waiting: bool,
 }
 
-/// The job that goes on behind an async boundary.
+/// The job that goes on behind an async boundary, or when a timer fires.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
+    /// `async` or `timer`. There can be more in later versions.
+    kind: String,
+    /// Of a timer: when it fires. This time stays, also if the attempt fails and is
+    /// repeated later. It can be in the past.
+    #[schema(value_type = Option<String>, format = DateTime, nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_at: Option<Timestamp>,
     /// The attempts that are left. With 0, nobody runs the job until its retries are set.
     retries: i32,
     /// Jobs with a higher number run first: `camunda:jobPriority` of the element, else of the
@@ -276,6 +283,8 @@ pub struct JobError {
 impl From<JobState> for Job {
     fn from(job: JobState) -> Self {
         Self {
+            kind: job.kind,
+            due_at: job.planned_at,
             retries: job.retries,
             priority: job.priority,
             next_attempt_at: job.next_attempt_at,
@@ -291,19 +300,19 @@ impl From<JobState> for Job {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct Waiting {
-    /// If it waits for a `worker`, `user` or `job`, also the ID of the task or job.
+    /// If it waits for a `worker`, `user`, `job` or `timer`, also the ID of the task or job.
     id: Uuid,
     element_id: String,
     /// As in BPMN, such as `userTask`.
     element_type: String,
-    /// `worker`, `user`, `job`, or `paths` that have not arrived yet at a parallel join.
+    /// `worker`, `user`, `job`, `timer`, or `paths` that have not arrived yet at a parallel join.
     /// There can be more in later versions.
     #[schema(value_type = String)]
     waits_for: &'static str,
     /// Of an external task.
     #[serde(skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
-    /// If it waits for a `job`.
+    /// If it waits for a `job` or a `timer`.
     #[serde(skip_serializing_if = "Option::is_none")]
     job: Option<Job>,
     /// Of a join: the sequence flows that are still missing, at most 20. Not there if
@@ -327,6 +336,10 @@ impl From<WaitingElement> for Waiting {
             WaitsFor::Job(state) => {
                 job = state.map(Job::from);
                 "job"
+            }
+            WaitsFor::Timer(state) => {
+                job = state.map(Job::from);
+                "timer"
             }
             WaitsFor::Paths { missing: flows } => {
                 missing = flows;
