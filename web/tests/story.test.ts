@@ -34,7 +34,19 @@ test('a failed job: the message of the server with its code', () => {
     action: { kind: 'retry', target: { kind: 'jobs', id: 'w0', element: 'E0' } },
   })
   expect(story.rest).toBeUndefined()
-  expect(failedJob({ id: 'j' }, 'Job').why).toContain('kept no message')
+  expect(failedJob({ id: 'j', kind: 'async' }, 'Job').why).toContain('kept no message')
+})
+
+test('a start by a timer that has failed: no instance waits, and other starts go on', () => {
+  const error = { code: 'execution-failed', message: 'No flow was chosen.' }
+  const story = failedJob({ id: 'j', kind: 'timer_start', dueAt: '2026-01-01T09:00:00Z', error }, 'Every morning')
+  expect(story).toMatchObject({
+    status: { label: 'Failed' }, element: 'Every morning', title: 'A timer could not start the process',
+    at: { label: 'Time', time: '2026-01-01T09:00:00Z' }, message: { text: 'No flow was chosen.', code: 'execution-failed' },
+    action: { kind: 'retry', target: { kind: 'jobs', id: 'j' } },
+  })
+  expect(story.why).toBe('No attempts are left, so this instance was not started.')
+  expect(failedJob({ id: 'j', kind: 'timer_start' }, 'Job').why).toContain('kept no message')
 })
 
 test('several failures: the first one, and how many more', () => {

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import { useRef, useState, type FormEvent } from 'react'
 import { Diagram } from '../components/diagram.tsx'
 import { InstanceList, InstancePreview, NothingChosen } from '../components/instances.tsx'
@@ -10,7 +10,7 @@ import { useSecondView, useSelection } from '../components/use-selection.ts'
 import { VariableEditor } from '../components/variables.tsx'
 import { DetailsCard, DetailsTitle, Workspace } from '../components/workspace.tsx'
 import { getJson, pathOf, postJson } from '../lib/api.ts'
-import type { InstanceItem, ProcessDefinition, StartedInstance } from '../lib/api-types.ts'
+import type { InstanceItem, ProcessDefinition, ProcessDefinitionDetails, StartedInstance } from '../lib/api-types.ts'
 import { useList } from '../lib/queries.ts'
 import { instanceQuery, processSearch, type InstanceSearch, type Show } from '../lib/search.ts'
 import { encodeVariables, type Draft, type DraftError } from '../lib/variables.ts'
@@ -20,12 +20,12 @@ const states: [Show | '', string][] = [['', 'All'], ['active', 'Active'], ['comp
 
 /** One version of a process with its instances, and the form that starts one. */
 export function ProcessPage({ id, search }: { id: string; search: Pick<InstanceSearch, 'show'> }) {
-  const query = useQuery({ queryKey: ['definition', id], queryFn: ({ signal }) => getJson<ProcessDefinition>(pathOf('process-definitions', id), signal) })
+  const query = useQuery({ queryKey: ['definition', id], queryFn: ({ signal }) => getJson<ProcessDefinitionDetails>(pathOf('process-definitions', id), signal) })
   if (query.data) return <Version definition={query.data} error={query.error} search={search} />
   return <Page>{query.error ? <><PageTitle title="Process" above={back} /><Problem error={query.error} onRetry={() => void query.refetch()} /></> : <Loading what="the process" />}</Page>
 }
 
-function Version({ definition, error, search }: { definition: ProcessDefinition; error: unknown; search: Pick<InstanceSearch, 'show'> }) {
+function Version({ definition, error, search }: { definition: ProcessDefinitionDetails; error: unknown; search: Pick<InstanceSearch, 'show'> }) {
   const { id } = definition
   const navigate = useNavigate()
   const pages = useList<InstanceItem>('process-instances', instanceQuery({ ...search, definition: id }))
@@ -40,6 +40,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
             <span>Version {definition.version}{definition.versionTag && <>, <Plain>{definition.versionTag}</Plain></>}</span>
             {definition.name && <Plain mono>{definition.key}</Plain>}
             <span>Deployed <Time value={definition.createdAt} /></span>
+            {definition.nextStartAt && <span>Next start by its timer <Time value={definition.nextStartAt} /></span>}
           </>}
           actions={<>
             <a href={`/api/v1${pathOf('process-definitions', id, '/xml')}`} download className={buttonClass('ghost')}>Download the BPMN file</a>
@@ -67,6 +68,11 @@ function Version({ definition, error, search }: { definition: ProcessDefinition;
     >
       {error != null && <Problem error={error} />}
       {!definition.startable && <p className="rounded-md bg-sunk px-3.5 py-2.5"><strong className="font-semibold">This server cannot start this version.</strong> A newer version of Agata may have stored it, or it belongs to a tenant. Deploy the model again, or update the server.</p>}
+      {definition.removedStarts > 0 && (
+        <p className="rounded-md bg-sunk px-3.5 py-2.5">
+          <strong className="font-semibold">Not every start by the timer has worked.</strong> {definition.removedStarts.toLocaleString('en')} {definition.removedStarts === 1 ? 'start that did not work was' : 'starts that did not work were'} removed. The latest failed ones are under <Link to="/operate/problems" className="underline">Problems</Link>.
+        </p>
+      )}
       {retry.message}
       <Diagram definition={definition} />
       <section aria-label="Instances of this version" className={cardClass}>

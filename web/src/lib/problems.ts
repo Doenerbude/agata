@@ -74,7 +74,7 @@ const problems = new Map<string, [what: string, next: string]>([
   ['no-such-definition', ['This version of the process does not exist.', list]],
   ['no-such-instance', ['This process instance does not exist.', list]],
   ['no-such-task', ['This task is not open any more. Somebody has completed it, or its process was canceled.', list]],
-  ['no-such-job', ['This job does not exist any more. It has run, or its process was canceled.', 'Refresh the page to see how the process went on.']],
+  ['no-such-job', ['This job does not exist any more. It has run, or its process was canceled or replaced by a later version.', 'Refresh the page to see how the process went on.']],
   ['no-such-route', ['The server does not know this request.', reload]],
   ['method-not-allowed', ['The server does not know this request.', reload]],
   ['request-timeout', ['The data came too slowly.', 'Check your connection, then try again.']],

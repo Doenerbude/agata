@@ -38,7 +38,7 @@ export function RetryDialog({ target, onDone, onClose }: { target: RetryTarget; 
     <Dialog title={<>Try <Plain>{element}</Plain> again</>} onClose={() => onClose(gone)} busy={retry.isPending}>
       <form onSubmit={submit} className="space-y-4">
         {gone ? (
-          <p role="alert" className="font-semibold">Nothing is left to try again: somebody was faster and it is done, or its process was canceled.</p>
+          <p role="alert" className="font-semibold">Nothing is left to try again: somebody was faster and it is done, or its process was canceled or replaced by a later version.</p>
         ) : (
           <>
             {kind === 'jobs'
