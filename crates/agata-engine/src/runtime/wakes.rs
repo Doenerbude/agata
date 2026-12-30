@@ -462,6 +462,21 @@ mod tests {
         Instant::now() + Duration::from_secs(60)
     }
 
+    /// ADR-0077 point 13: every node looks before that.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_hears_of_a_timer_that_is_due_after_the_next_look() {
+        let wakes = Wakes::new();
+        wakes.set_poll(Duration::from_secs(5));
+        let is_woken = async || {
+            let next = tokio::time::timeout(Duration::from_millis(1), wakes.next_jobs());
+            (wakes.take_own_jobs(), next.await.is_ok())
+        };
+        for (ms, woken) in [(0, true), (5_000, true), (5_001, false), (u64::MAX, false)] {
+            wakes.jobs_created(Duration::from_millis(ms));
+            assert_eq!(is_woken().await, (woken, woken), "{ms}");
+        }
+    }
+
     /// Whether it is woken without waiting.
     async fn is_woken(ticket: &mut Ticket) -> bool {
         tokio::select! {
