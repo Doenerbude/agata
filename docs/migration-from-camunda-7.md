@@ -262,7 +262,7 @@ The zone, and the forms that Agata does not read, are those of the [dates of use
 - **A minus in a duration,** such as `PT-5M`, is an error in `timeDuration` in both engines, and Agata finds it at the deployment. In `timeDate`, it is allowed.
 - **Long durations:** in `timeDuration`, Camunda 7 turns weeks and days into months of the calendar, so `P5W` can be 1 month and 4 days. In Agata, it is always 35 days (*not compared*).
 - **More than one time or event:** if an event has a timer and a message, or a timer has `timeDate` and `timeDuration`, Camunda 7 takes one of them and does not say so (*not compared*). Agata refuses to deploy the model.
-- **A timer right after a timer,** as in a loop, waits at least one second in Agata, also if its time has passed (*not compared*).
+- **A timer right after a timer,** as in a loop and with no async boundary between them, waits at least one second in Agata, also if its time has passed (*not compared*).
 - **Moving a timer or firing it by hand** is not possible in Agata yet. Camunda 7 has `PUT /job/{id}/duedate`, `POST /job/{id}/duedate/recalculate`, `POST /job/{id}/execute` and a `dueDate` for new retries.
 
 *Why:* a process that waits for the wrong time, or not at all, is noticed late.
