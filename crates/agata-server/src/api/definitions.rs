@@ -82,7 +82,6 @@ impl From<DefinitionView> for ProcessDefinition {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct ProcessDefinitionDetails {
-    #[schema(inline)]
     #[serde(flatten)]
     definition: ProcessDefinition,
     /// When the timer of the start event fires next. It is in the past if no server has got to
