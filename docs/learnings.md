@@ -73,7 +73,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **tokio: `sleep_until` outside of a runtime panics**, also as an argument of `block_on`. Create it inside of an `async` block. Dropping a runtime waits for `spawn_blocking`, and so for a slow search for the address of a host (#55).
 - **A full listen queue is no reliable host that never answers:** some kernels accept the connection after a second. Inject the function that connects, and pause the time of tokio (#55).
 - **PostgreSQL: a partial index with few rows can lose against a wider one under `LIMIT 1`.** The plan of a prepared statement stays when a small table has grown, and then reads millions of rows. An expression as the key, which no other index has, leaves the planner no choice (`job_failed_instance`, #197).
-- **Camunda 7.24.0: short cycles lose starts.** Its job executor can sleep for up to a minute, and the repetitions of that time are gone: `R3/PT1S` started once in the comparison. Compare the next due time of long cycles instead (#197).
+- **Camunda 7.24.0: short cycles lose starts.** Its job executor sleeps at least 5 s when nothing is due, up to a minute when idle, and missed repetitions count, so `R3/PT1S` was over after one start in the comparison (sleep read in the source, settings of the image not verified). Compare the next due time of long cycles instead (#197).
 - **Camunda 7.24.0: cron in timers is not Quartz.** `CronTimer` uses cron-utils with the rules of Spring 5.3: six fields, no year, Sunday is 0 or 7. A send task without an implementation is an error there (#194).
 
 ## Claude Code

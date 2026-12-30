@@ -276,12 +276,15 @@ The zone, and the forms that Agata does not read, are those of the [dates of use
 If a cycle is already over at the deployment, such as `R3/2020-01-01T00:00:00Z/PT1H`, **Camunda 7** refuses the model. **Agata** deploys it with a warning, and the process does not start by itself. A few more differences; the times come from the classes of Camunda 7.24.0, not from this comparison:
 
 - **The end of the month:** `R/2027-01-31T09:00:00/P1M` starts on January 31, February 28 and March 31 in Agata. In Camunda 7, the day stays at 28 after February.
-- **The clocks go forward:** cron at 02:30 starts at 03:30 on that day in Agata. Camunda 7 leaves the day out.
-- **The clocks go back:** in Camunda 7, minutes of a fixed hour such as `0 */15 2 * * *` come twice. In Agata, they come once.
+- **A cycle without repetitions:** `R0/PT5M` and `R-1/PT5M` start the process once at the deployment in Camunda 7. In Agata, `R0/PT5M` never does, with a warning, and `R-1/PT5M` is an error. Write a `timeDate` or start the process by hand.
+- **Weeks in a cycle:** `R/P5W` is 1 month and 4 days in Camunda 7, and always 35 days in Agata.
+- **The clocks go forward:** cron at 02:30 starts at 03:30 on that day in Agata. Camunda 7 leaves the day out. A cycle of days, such as `R/2026-03-01T02:30:00/P1D`, starts at 03:30 on that day in both; afterwards Agata goes back to 02:30, and Camunda 7 stays at another hour.
+- **The clocks go back:** in Camunda 7, several minutes or several fixed hours, such as `0 */15 2 * * *` or `0 30 2,3 * * *`, come twice. In Agata, they come once.
 - **Short pauses:** two starts are at least one second apart in Agata, with a warning if the model wants less.
-- **Cron that never comes,** such as February 30, is an error in Agata, and so are forms whose times in Camunda 7 are a surprise, such as ranges of months that go down.
-- **Days of the week as numbers** mean the same as in Camunda 7.24, where Sunday is 0 or 7. Up to Camunda 7.23, Sunday was 1. Agata warns about such numbers.
-- **A start that fails** never stops the schedule in Agata, and at most 10 failed starts are kept (*not compared*).
+- **Cron that never comes,** such as February 30, is an error in Agata, and so are forms whose times in Camunda 7 are a surprise, such as ranges of months that go down, and `|` or `||` between alternatives. With `31W`, Camunda 7 fails in a month without a 31st, and takes the 31st itself if it is a Sunday; Agata leaves such a month out, and takes the Friday before.
+- **Days of the week as numbers** mean the same as in Camunda 7.24, where Sunday is 0 or 7. Up to Camunda 7.23, Sunday was 1. Agata warns about such numbers. It also warns about `L` alone, which was Saturday up to 7.23 and is Sunday now, and about a step behind a name, such as `MON/2`, which had no effect up to 7.23.
+- **A start that fails** does not stop the schedule in either engine. Agata pauses between its attempts, and keeps at most 10 failed starts (*not compared*).
+- **The same model again:** a new deployment always replaces the schedule in Agata, and `R/PT1H` counts again from there. Camunda 7 Run leaves out files that have not changed, so their schedules go on (*not compared*).
 
 *Why:* a schedule has to go on for years without anybody looking at it.
 

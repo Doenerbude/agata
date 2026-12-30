@@ -221,6 +221,7 @@ Each is one issue and one pull request, and brings its own stored format with a 
 **Done** (#197). For later features:
 - Feature 4: `agata_engine::cycle::Cycle` computes the times of a cycle at a boundary event, too. `timeCycle` at a catch event is still refused.
 - Features 7 and 10: the index `job_failed_instance` leaves out `message_start` and `call_start` already.
+- Features 7 and 10: a job that starts an instance only has a key in `process_instance_id`, and the instance gets its ID when it starts (ADR-0077 point 12, changed). A called process that has to be known before it starts needs a decision about its ID.
 
 Cycles and cron, and jobs that start an instance. Useful alone: processes on a schedule.
 - all four forms of a cycle with the times of Camunda 7: `R4/<start>/PT5M` starts 5 times, `R4/PT5M` 4 times; counted back from an end; a cycle that is over

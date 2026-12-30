@@ -31,7 +31,7 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 
 **Decided during the implementation, reported to the owner on 2026-12-30** (#197):
 
-- **Timer start events have the format 6.** A node that knows only format 5 takes no job of the kind `timer_start`, and shows such a definition as not startable.
+- **Timer start events have the format 6.** A node that knows only format 5 takes no job of the kind `timer_start`, and shows such a definition as not startable. During an upgrade, its list of failed instances can have failed starts, as instances that cannot be read; the instances do not exist, and the list of a node with the new version does not have them.
 
 ## Consequences
 
