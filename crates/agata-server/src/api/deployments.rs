@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Answer, Api, changed};
+use super::idempotency::{KeyOfHead, to_answer};
+use super::{Answer, Api};
 use crate::http::body::{Parsed, at_most, from_json};
 use crate::http::limits::Client;
 use crate::http::problem::{Details, ModelDiagnostic, diagnostics};
@@ -81,10 +82,11 @@ impl From<Deployed> for Deployment {
 /// changed.
 #[utoipa::path(
     post, path = "/api/v1/deployments", operation_id = "createDeployment", tag = "deployments",
+    params(("Idempotency-Key" = Option<String>, Header, description = "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters", min_length = 1, max_length = 255)),
     request_body = DeploymentRequest,
     responses(
         (status = 201, description = "Everything is deployed", body = Deployment),
-        (status = 422, description = "`invalid-model`: a file has errors, which are in `diagnostics`", body = Details, content_type = "application/problem+json"),
+        (status = 422, description = "`invalid-model`: a file has errors, which are in `diagnostics`. `idempotency-key-reused`: the key was used for another request", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]
@@ -93,8 +95,15 @@ pub async fn deploy(
     Extension(client): Extension<Client>,
     request: Request,
 ) -> Answer {
-    let parse = |text: &str, _: &mut _| from_json::<DeploymentRequest>(text);
-    let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
+    let key = KeyOfHead::of(&request)?;
+    let parse = |text: &str, _: &mut _| {
+        let value = from_json::<DeploymentRequest>(text)?;
+        Ok((value, key.map(|key| key.with_body(text))))
+    };
+    let Parsed {
+        value: (value, key),
+        share,
+    } = api.bodies.read(client, request, parse).await?;
     let files = value.files.into_iter().map(|file| ModelFile {
         name: file.name,
         content: file.content.into_bytes(),
@@ -103,9 +112,9 @@ pub async fn deploy(
         name: value.name,
         files: files.collect(),
     };
-    let deployed = api
-        .services()
-        .deploy(api.caller(), deployment, share)
-        .await?;
-    changed(StatusCode::CREATED, &Deployment::from(deployed))
+    let answer =
+        |deployed: &Deployed| to_answer(StatusCode::CREATED, &Deployment::from(deployed.clone()));
+    let services = api.services();
+    let deploy = |once| services.deploy(api.caller(), deployment, once, share);
+    api.once(client, key, answer, deploy).await
 }

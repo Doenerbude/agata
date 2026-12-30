@@ -106,7 +106,7 @@ Numbers have all their digits, so read them as decimals if you need more than a 
 
 ### Codes
 
-Both commands use the codes in the [README of `agata-model`](../crates/agata-model/README.md#diagnostic-codes); for `feel` these are the `feel-…` ones, also `feel-limit` for an evaluation that exceeds a limit, and `too-many-diagnostics`. `feel` adds these warnings:
+Both commands use the codes in the [README of `agata-model`](https://github.com/Doenerbude/agata/blob/dev/crates/agata-model/README.md#diagnostic-codes); for `feel` these are the `feel-…` ones, also `feel-limit` for an evaluation that exceeds a limit, and `too-many-diagnostics`. `feel` adds these warnings:
 
 | Code | Meaning |
 |---|---|

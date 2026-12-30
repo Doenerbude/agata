@@ -18,6 +18,22 @@
         "summary": "Deploys BPMN files: all of them or none.",
         "description": "Every executable process gets the next version of its key, also if it has not\nchanged.",
         "operationId": "createDeployment",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 255,
+              "minLength": 1
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -40,7 +56,7 @@
             }
           },
           "422": {
-            "description": "`invalid-model`: a file has errors, which are in `diagnostics`",
+            "description": "`invalid-model`: a file has errors, which are in `diagnostics`. `idempotency-key-reused`: the key was used for another request",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -236,6 +252,20 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 255,
+              "minLength": 1
+            }
           }
         ],
         "requestBody": {
@@ -280,7 +310,7 @@
             }
           },
           "422": {
-            "description": "`execution-failed`: the process cannot go on. The task still waits, with its lock",
+            "description": "`execution-failed`: the process cannot go on. The task still waits, with its lock. `idempotency-key-reused`: the key was used for another request",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1106,8 +1136,24 @@
           "process instances"
         ],
         "summary": "Starts a process instance.",
-        "description": "It runs until everything in it waits. If the answer is lost, look before you\nrepeat the request: it would start another instance.",
+        "description": "It runs until everything in it waits. If the answer is lost, repeat the request with\nthe same `Idempotency-Key`. Without a key, look before you repeat it: it would start\nanother instance.",
         "operationId": "startProcessInstance",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 255,
+              "minLength": 1
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1140,7 +1186,7 @@
             }
           },
           "422": {
-            "description": "`execution-failed`: nothing has started",
+            "description": "`execution-failed`: nothing has started. `idempotency-key-reused`: the key was used for another request",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1548,6 +1594,20 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 255,
+              "minLength": 1
+            }
           }
         ],
         "requestBody": {
@@ -1588,7 +1648,7 @@
             }
           },
           "422": {
-            "description": "`execution-failed`: the process cannot go on, and the task still waits",
+            "description": "`execution-failed`: the process cannot go on, and the task still waits. `idempotency-key-reused`: the key was used for another request",
             "content": {
               "application/problem+json": {
                 "schema": {

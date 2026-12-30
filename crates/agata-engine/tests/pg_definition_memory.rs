@@ -73,7 +73,10 @@ async fn reading_a_file_takes_at_most_the_memory_that_is_known_before() {
         let caller = Caller::ANONYMOUS;
         let model = document(&[("P", r#"<bpmn:startEvent id="S"/>"#)]);
         let model = deployment(vec![file("p.bpmn", model)]);
-        let deployed = services.deploy(caller, model, ()).await.expect("deployed");
+        let deployed = services
+            .deploy(caller, model, None, ())
+            .await
+            .expect("deployed");
         let id = deployed.definitions[0].id;
         let mut wrong = Vec::new();
         for length in [0, 100, 10_000, 1 << 20, 10 << 20, (16 << 20) + 1] {

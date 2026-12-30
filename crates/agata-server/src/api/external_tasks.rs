@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use agata_engine::model::identifier::{self, IdentifierError};
+use agata_engine::runtime::Completed;
 use agata_engine::services::{
     ChangedLock, Completion, DefinitionRef, ExternalTaskFilter, FetchQuery, ListedExternalTask,
     LockChange, LockedTask, MAX_TASK_RETRIES, TopicQuery,
@@ -22,6 +23,7 @@ use tokio::time::Instant;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::idempotency::{KeyOfHead, to_answer};
 use super::lists::{Direction, Paging, Yes, check_filters, check_text, yes};
 use super::types::{
     ChangedInstance, Definition, NewVariableSchema, NumbersAs, VariableSchema, camel_case,
@@ -388,13 +390,13 @@ struct CompletionBody<'a> {
 /// task.
 #[utoipa::path(
     post, path = "/api/v1/external-tasks/{id}/complete", operation_id = "completeExternalTask", tag = "external tasks",
-    params(("id" = Uuid, Path)),
+    params(("id" = Uuid, Path), ("Idempotency-Key" = Option<String>, Header, description = "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters", min_length = 1, max_length = 255)),
     request_body = ExternalCompletion,
     responses(
         (status = 200, description = "The task is done", body = ChangedInstance),
         (status = 404, description = "`no-such-task`: it never existed, or it is done", body = Details, content_type = "application/problem+json"),
         (status = 409, description = "`task-not-locked`: another worker has the lock, or nobody", body = Details, content_type = "application/problem+json"),
-        (status = 422, description = "`execution-failed`: the process cannot go on. The task still waits, with its lock", body = Details, content_type = "application/problem+json"),
+        (status = 422, description = "`execution-failed`: the process cannot go on. The task still waits, with its lock. `idempotency-key-reused`: the key was used for another request", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]
@@ -405,21 +407,29 @@ pub async fn complete(
     request: Request,
 ) -> Answer {
     let reader = api.reader();
+    let key = KeyOfHead::of(&request)?;
     let parse = move |text: &str, share: &mut _| {
         let body: CompletionBody<'_> = from_json(text)?;
         name("workerId", &body.worker_id, MAX_WORKER)?;
         let objects = [body.variables, body.local_variables];
         let [variables, local_variables] = reader.read_all(objects, body.worker_id.len(), share)?;
-        Ok(Completion {
+        let completion = Completion {
             worker: body.worker_id,
             variables,
             local_variables,
-        })
+        };
+        Ok((completion, key.map(|key| key.with_body(text))))
     };
-    let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
+    let Parsed {
+        value: (completion, key),
+        share,
+    } = api.bodies.read(client, request, parse).await?;
+    let answer =
+        |completed: &Completed| to_answer(StatusCode::OK, &ChangedInstance::from(*completed));
     let services = api.services();
-    let completed = services.complete_external_task(api.caller(), id, value, share);
-    changed(StatusCode::OK, &ChangedInstance::from(completed.await?))
+    let complete =
+        |once| services.complete_external_task(api.caller(), id, completion, once, share);
+    api.once(client, key, answer, complete).await
 }
 
 /// The task after a change of its lock.

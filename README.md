@@ -2,14 +2,19 @@
 
 Agata is an open-source workflow engine in Rust, in early development. The goal is an alternative to Camunda 7 and Operaton that runs BPMN 2.0 processes and DMN decisions, needs nothing but PostgreSQL, and comes with a modern web UI. Existing Camunda 7 models and external-task workers should keep working.
 
-> **Agata cannot run processes yet** and is not ready for production.
+> **Agata is not ready for production.** It runs processes with user tasks, external tasks, and exclusive and parallel gateways, but timers, messages, subprocesses and sign-in are missing.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/instance-dark.png">
+  <img src="docs/images/instance.png" alt="A process instance in the web UI: its BPMN diagram with the failed step, the message of the worker, the variables and a button to try again">
+</picture>
 
 ## Status
 
 | | |
 |---|---|
-| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks and async boundaries, runs them in PostgreSQL, tries failed jobs again, gives external tasks to workers in any language, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The [web UI](docs/api.md#the-web-ui) deploys models, starts, finds, reads and cancels process instances, completes user tasks, shows where an instance is in its BPMN diagram, and finds failed jobs and tasks and tries them again |
-| **In progress** | The engine: tests with crashes and under load. Idempotency keys in the REST API |
+| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks and async boundaries, runs them in PostgreSQL, tries failed jobs again, gives external tasks to workers in any language, repeats requests safely with idempotency keys, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The [web UI](docs/api.md#the-web-ui) deploys models, starts, finds, reads and cancels process instances, completes user tasks, shows where an instance is in its BPMN diagram, and finds failed jobs and tasks and tries them again |
+| **In progress** | Tests of the engine with crashes and under load |
 | **Planned** | Timers, messages and subprocesses. Forms in the UI. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 
@@ -17,11 +22,31 @@ Changes are listed in the [changelog](CHANGELOG.md), and the detailed roadmap is
 
 ## Why Agata?
 
-Agata is for teams that move away from Camunda 7, whose Community Edition [reached its end of life in October 2025](https://forum.camunda.io/t/important-update-camunda-7-community-edition-end-of-life-announced/50921), and for new projects that want a small workflow engine. These are the goals behind it:
+Agata is for teams that move away from Camunda 7, whose Community Edition [reached its end of life in October 2025](https://forum.camunda.io/t/important-update-camunda-7-community-edition-end-of-life-announced/50921), and for new projects that want a small workflow engine. What it offers:
 
-- **Small and quick to start:** one program without a Java runtime. The target is a start in under a second and less than 100 MB of memory when idle.
-- **PostgreSQL is all it needs:** it stores the data, distributes the work and wakes up the servers. There is no message broker or search cluster to run.
-- **Any language:** the code for a task runs in its own worker and talks to the engine over HTTP, whether it is written in Java, Python, TypeScript or something else.
+- **One program and one database.** Agata needs no Java runtime, message broker or search cluster. PostgreSQL stores the data, distributes the work and wakes up the servers.
+- **Your code in any language.** The code for a task runs in its own worker and talks to the engine over HTTP, whether it is written in Java, Python, TypeScript or something else. A crash there does not stop the engine.
+- **Your Camunda 7 models.** Agata reads their extensions and translates the common JUEL expressions to FEEL. A [comparison with Camunda 7.24.0](docs/migration-from-camunda-7.md) runs the same processes in both and lists what differs. Workers still need changes, because the Camunda 7 API for them is planned.
+- **Mistakes show up early.** Deployment names the element and the line of a problem. `agata check` finds most problems without a database, for example in CI.
+- **Problems are easy to find.** The web UI shows the failed step in the diagram, says why it failed, and tries it again.
+
+![A user task in the web UI, with the variables of its process](docs/images/task.png)
+
+The goal for size and speed is a start in under a second and less than 100 MB of memory when idle. It is not measured yet.
+
+### Compared with other engines
+
+| | Agata | [Operaton](https://operaton.org/) | [Camunda 8](https://docs.camunda.io/) (self-managed) | [Flowable](https://www.flowable.com/open-source) (open source) |
+|---|---|---|---|---|
+| **Ready for production** | no, early development | yes | yes | yes |
+| **License** | AGPL-3.0 | Apache 2.0 | Camunda License; production needs a [paid edition](https://docs.camunda.io/docs/reference/licenses/) | Apache 2.0 |
+| **Runs on** | one binary | Java | [Java](https://docs.camunda.io/docs/reference/supported-environments/) | Java |
+| **Stores data in** | PostgreSQL | H2, PostgreSQL, MySQL, MariaDB, Oracle, SQL Server, DB2 | its own store, with Elasticsearch, OpenSearch or a relational database next to it | [H2, PostgreSQL, MySQL, Oracle, SQL Server, DB2](https://www.flowable.com/open-source/docs/bpmn/ch03-Configuration) |
+| **Camunda 7 models** | run if they use [what works today](#status); the rest gives an error or a warning, and some things [behave differently](docs/migration-from-camunda-7.md) | [run unchanged](https://github.com/operaton/operaton), says the project | have to be [converted](https://docs.camunda.io/docs/guides/migrating-from-camunda-7/migration-tooling/) | we found no documented path |
+| **Java code inside the engine** | no | yes | [no](https://docs.camunda.io/docs/guides/migrating-from-camunda-7/conceptual-differences/) | yes |
+| **DMN decisions** | not yet | yes | yes | yes |
+
+From the public documentation of these projects, December 2026. Please open an issue if something is wrong.
 
 **What Agata will not do:**
 
@@ -30,7 +55,7 @@ Agata is for teams that move away from Camunda 7, whose Community Edition [reach
 - **Invent its own modeler or format.** Models are standard BPMN, for example from Camunda Modeler or bpmn.io.
 - **Support CMMN**, the standard for case management.
 
-**When something else fits better:** [Operaton](https://github.com/operaton/operaton) continues Camunda 7 as open source and works today. Choose it if you need an engine now, if your Java code has to run inside the engine, or if you use another database.
+**When something else fits better:** today, that is most cases. [Operaton](https://github.com/operaton/operaton) continues Camunda 7 as open source and works today. Choose it if you need an engine now, if your Java code has to run inside the engine, or if you use another database.
 
 ## Quick start
 
@@ -53,7 +78,7 @@ You need Rust 1.94 or newer, Node.js 22 or newer, and Docker for PostgreSQL.
    npm run dev
    ```
 
-3. Open <http://localhost:5173>. Under **Operate**, choose [order.bpmn](docs/examples/order.bpmn), deploy it and start it with a variable `amount` of 1500. Its task is then under **Tasks**.
+3. Open <http://localhost:5173>. Under **Operate**, choose [order.bpmn](docs/examples/order.bpmn), deploy it and start it with a variable `amount` of the type **Number** and the value 1500. Its task is then under **Tasks**.
 
 **One binary with the UI:** build the UI first, then the server, and open <http://localhost:8080>:
 
