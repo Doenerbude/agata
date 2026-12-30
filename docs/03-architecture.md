@@ -224,11 +224,13 @@ RETURNING *;
 - **Observability** [NFR-6]:
   - `tracing` + OpenTelemetry OTLP, with the trace context passed through jobs and external tasks (`traceparent` stored on the job).
   - `/metrics` in Prometheus format, plus `/health/live` and `/health/ready`.
-- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock), or explicitly with `agata db migrate`.
+- **Migrations** [NFR-5]: `sqlx::migrate!` runs at startup (only one node at a time, via advisory lock), or explicitly with `agata migrate`.
   - They run on a connection of their own without limits for statements and locks. A node that stops in between loses it after 60 s, and with it the lock. A node that waits for another one logs a warning.
   - **Poolers:** Agata sets `search_path`, the isolation level and its time limits with the startup parameter `options`, and the lock belongs to the session. So a pooler needs session mode and must pass `options` on. Agata stops with an error at startup if `search_path` is lost. No pooler has been tested yet.
   - Migrations only move forward.
   - Schema changes are expand → contract across two minor versions, so rolling upgrades work.
+  - **An older node** starts if the applied migrations that it does not know are all newer than its own. It changes no tables and logs one warning. It judges under the lock, so never while another node migrates. It stops with an error if an unknown migration is older than its newest one, if one of its own is missing in a newer database, or if one has changed or failed (ADR-0017).
+  - Only consecutive minor versions work together. A node cannot tell how much newer the database is, see [Upgrades](api.md#upgrades).
 - **Artifacts**: a static musl binary and a distroless image [NFR-4, NFR-8].
 
 ## 10a. Adoption everywhere (P7, ADO-*)

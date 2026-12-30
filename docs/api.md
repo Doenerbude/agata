@@ -331,3 +331,13 @@ The limits are for the whole server, so they add up to about the most memory tha
 | Connections | 32, and up to 1 for each answer of a deployment until it is received |
 
 With two cores, that is about 650 MiB. Plan 1 GiB, and 64 MiB more for each further core. In normal use, the server needs far less.
+
+## Upgrades
+
+Nodes of two consecutive minor versions work together on one database, so you can update one node after the other.
+
+- **The first new node changes the tables** when it starts, or `agata migrate` of the new version does it before. Older nodes go on.
+- **Older nodes can also start again** after that, for example on another machine. They change no tables and log one warning: `a newer version of Agata has migrated the database`. Versions from before this rule stop with `was previously applied but is missing` instead, so do not restart them during an upgrade.
+- **Deploy models with new elements only when all nodes are new.** A node leaves alone what needs a later version, and answers `503 node-cannot-run`.
+- **Rolling back** means starting the version before again. The tables stay as they are, because migrations only move forward. Instances, jobs and external tasks that need the new version wait until a node of it runs again.
+- **Do not skip a minor version, and do not go back by more than one.** A later version can remove what an older one needs. A node does not find this out: it starts with the same warning, and its requests can fail.
