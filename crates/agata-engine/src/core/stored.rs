@@ -28,7 +28,7 @@ use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::model::{
     Async, Behavior, Binding, BusinessRule, CatchEvent, Element, ElementIdx, EndResult,
     ExternalTaskDef, FlowIdx, FormDef, GatewayKind, IoMapping, IoParam, MapKey, MappingValue,
-    SequenceFlow, StartEventDef, TimerDef, TopicOrigin, UserTaskDef,
+    SequenceFlow, StartEventDef, StartTimerDef, TimerDef, TopicOrigin, UserTaskDef,
 };
 use agata_model::{CompiledProcess, Diagnostic};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// | 3 | expressions in the names of user tasks |
 /// | 4 | priorities of jobs, which an older node would ignore |
 /// | 5 | intermediate catch events with a timer |
-pub const STORED_FORMAT: i16 = 5;
+/// | 6 | start events with a timer |
+pub const STORED_FORMAT: i16 = 6;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -593,7 +594,24 @@ impl Uses {
             self.mapping(value);
         }
         match behavior {
-            Behavior::StartEvent(StartEventDef { initiator: _, form }) => self.form(form.as_ref()),
+            Behavior::StartEvent(StartEventDef {
+                initiator: _,
+                form,
+                timer,
+            }) => {
+                self.form(form.as_ref());
+                match timer {
+                    Some(
+                        StartTimerDef::Date(time)
+                        | StartTimerDef::Duration(time)
+                        | StartTimerDef::Cycle(time),
+                    ) => {
+                        self.format(6);
+                        self.expressions.push(*time);
+                    }
+                    None => {}
+                }
+            }
             Behavior::EndEvent(result) => self.format(match result {
                 EndResult::None | EndResult::Terminate => 1,
             }),
