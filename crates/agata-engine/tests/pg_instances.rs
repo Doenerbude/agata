@@ -1355,15 +1355,80 @@ async fn whole_reads(connection: &mut PgConnection) -> i64 {
     .expect("the statistics")
 }
 
+/// The combinations of lists with and without rows to test, for a new instance or not.
+fn combinations(is_new: bool) -> impl Iterator<Item = u32> {
+    (0..1 << LISTS).filter(move |lists| {
+        if is_new {
+            lists & !NEW_ROWS == 0
+        } else {
+            // Jobs have a part of the statement for themselves, so some of the
+            // combinations with them are enough. All shapes are among them.
+            lists >> 10 == 0 || lists % (1 << 10) % 7 == 0
+        }
+    })
+}
+
+fn shapes(combinations: impl Iterator<Item = (bool, u32)>) -> Vec<Shape> {
+    let mut shapes = Vec::new();
+    for (is_new, lists) in combinations {
+        let shape = Shape::of(&some_rows(is_new, lists));
+        if !shapes.contains(&shape) {
+            shapes.push(shape);
+        }
+    }
+    shapes
+}
+
+/// Makes one test of each part. They run at the same time.
+macro_rules! parts {
+    ($($name:ident: $part:literal,)+) => {
+        const PART_NUMBERS: &[usize] = &[$($part),+];
+        $(
+            #[tokio::test]
+            #[ignore = "needs PostgreSQL"]
+            async fn $name() {
+                every_shape_writes_the_same($part).await;
+            }
+        )+
+    };
+}
+
+parts! {
+    every_shape_writes_what_the_statement_with_all_parts_writes_0: 0,
+    every_shape_writes_what_the_statement_with_all_parts_writes_1: 1,
+    every_shape_writes_what_the_statement_with_all_parts_writes_2: 2,
+    every_shape_writes_what_the_statement_with_all_parts_writes_3: 3,
+}
+
+const PARTS: usize = PART_NUMBERS.len();
+
+/// Those of the combinations that belong to one part.
+fn combinations_of_part(is_new: bool, part: usize) -> impl Iterator<Item = u32> {
+    combinations(is_new).skip(part).step_by(PARTS)
+}
+
+#[test]
+fn the_parts_have_every_combination_and_every_shape() {
+    for is_new in [true, false] {
+        let mut parts: Vec<u32> = PART_NUMBERS
+            .iter()
+            .flat_map(|&part| combinations_of_part(is_new, part))
+            .collect();
+        parts.sort_unstable();
+        assert!(parts.into_iter().eq(combinations(is_new)));
+    }
+    let all = [true, false]
+        .into_iter()
+        .flat_map(|is_new| combinations(is_new).map(move |lists| (is_new, lists)));
+    assert_eq!(shapes(all).len(), 32);
+}
+
 /// Every combination of lists with and without rows, and so every shape: it
 /// writes the same as the statement with all parts, reads no whole table, and is
 /// prepared once.
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
+async fn every_shape_writes_the_same(part: usize) {
     with_store(async |pool| {
         let mut connection = pool.acquire().await.expect("a connection");
-        let mut shapes = Vec::new();
         for is_new in [true, false] {
             if !is_new {
                 write(&mut connection, &some_rows(true, NEW_ROWS))
@@ -1371,20 +1436,9 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                     .expect("the rows to change and delete");
             }
             let before = rows(&mut connection).await;
-            for lists in 0..1 << LISTS {
-                if is_new && lists & !NEW_ROWS != 0 {
-                    continue;
-                }
-                // Jobs have a part of the statement for themselves, so some of the
-                // combinations with them are enough. All shapes are among them.
-                if !is_new && lists >> 10 != 0 && lists % (1 << 10) % 7 != 0 {
-                    continue;
-                }
+            for lists in combinations_of_part(is_new, part) {
                 let changes = some_rows(is_new, lists);
                 let shape = Shape::of(&changes);
-                if !shapes.contains(&shape) {
-                    shapes.push(shape);
-                }
 
                 let mut transaction = begin(&mut connection).await.expect("a transaction");
                 // The numbers also have those of earlier transactions.
@@ -1451,14 +1505,19 @@ async fn every_shape_writes_what_the_statement_with_all_parts_writes() {
                 assert_eq!(changed(&written[2], "value", 3.into()), list(8));
             }
         }
-        assert_eq!(shapes.len(), 32);
+        let tested = [true, false].into_iter().flat_map(|is_new| {
+            combinations_of_part(is_new, part).map(move |lists| (is_new, lists))
+        });
+        // The rows to change and delete were written, too.
+        let tested = tested.chain([(true, NEW_ROWS)]);
+        let shapes = i64::try_from(shapes(tested).len()).expect("a few shapes");
         let prepared: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'WITH instance%'",
         )
         .fetch_one(&mut *connection)
         .await
         .expect("a count");
-        assert_eq!(prepared, 32, "each shape is prepared once");
+        assert_eq!(prepared, shapes, "each shape is prepared once");
     })
     .await;
 }

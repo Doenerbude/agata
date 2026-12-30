@@ -70,6 +70,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- CI is faster with the same tests (NFR-7, ADR-0030, #217): it builds without debug information, only pushes write the Rust caches, the test databases do not wait for the disk, and the slowest test runs in four parts.
 - `CLAUDE.md` says that the crash tests exist and that only job priorities are missing in M4 (#118).
 - The model compiler and the FEEL tests have less repeated code; nothing behaves differently (#177).
 - The web UI and the documentation website have an icon of their own, a plain "A" until there is a logo. All tables of the requirements are shown on the website (#186).
