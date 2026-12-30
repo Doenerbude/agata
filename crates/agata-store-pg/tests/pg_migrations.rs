@@ -2,14 +2,17 @@
 
 mod common;
 
+use std::borrow::Cow;
+use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agata_store_pg::{
     Pool, StoreConfig, StoreError, connect, migrate, migration_connection, migrations,
 };
 use common::{forward, plain_connection, schema_exists, with_options, with_schema};
-use sqlx::migrate::{Migrate, MigrateError};
+use sqlx::migrate::{Migrate, MigrateError, Migration, MigrationType, Migrator};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection};
 use tokio::net::TcpListener;
 
@@ -665,6 +668,211 @@ async fn the_version_without_idempotency_keys_gets_their_columns() {
         ];
         assert_eq!(options.unwrap_or_default(), expected);
         pool.close().await;
+    })
+    .await;
+}
+
+/// Applied by a later version of Agata than this one.
+const NEWER: [i64; 2] = [99990101000001, 99990101000002];
+
+/// The migrations of a later version: all of this one, and two more.
+fn migrations_of_the_next_version() -> Migrator {
+    let newer = [
+        // Slow, so that the others can look at what is there in between.
+        "ALTER TABLE node ADD COLUMN later text; SELECT pg_sleep(0.5)",
+        "ALTER TABLE job ADD COLUMN later text; SELECT pg_sleep(0.5)",
+    ];
+    let newer = NEWER.into_iter().zip(newer).map(|(version, sql)| {
+        Migration::new(
+            version,
+            Cow::Borrowed("later"),
+            MigrationType::Simple,
+            sqlx::SqlStr::from_static(sql),
+            false,
+        )
+    });
+    Migrator::with_migrations(migrations().iter().cloned().chain(newer).collect())
+}
+
+/// What the next version does when it starts, with the same lock.
+async fn migrate_as_the_next_version(config: &StoreConfig) {
+    let mut connection = migration_connection(config, Duration::from_secs(30))
+        .await
+        .expect("a connection");
+    connection.lock().await.expect("the lock for migrations");
+    let mut next = migrations_of_the_next_version();
+    next.set_locking(false);
+    next.create_schema(config.schema.clone());
+    next.run(&mut connection).await.expect("the next version");
+    connection.close().await.expect("closed");
+}
+
+/// Adds a row to the list of applied migrations, without changing any table.
+async fn pretend(connection: &mut PgConnection, schema: &str, version: i64, success: bool) {
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {schema}._sqlx_migrations
+             (version, description, success, checksum, execution_time)
+         VALUES ($1, 'pretended', $2, '', 1)"
+    )))
+    .bind(version)
+    .bind(success)
+    .execute(connection)
+    .await
+    .expect("a row");
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the log").extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// During a rolling upgrade, a node of the version before can start again, for example on
+/// another machine. It changes nothing and says once that the database is newer.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_older_node_starts_after_a_newer_one_has_migrated() {
+    with_schema(async |config| {
+        migrate_as_the_next_version(&config).await;
+        let mut connection = plain_connection().await;
+        let before = applied(&mut connection, &config.schema).await;
+        assert_eq!(before.len(), migrations().iter().count() + NEWER.len());
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        migrate(&config).await.expect("the older node");
+        drop(guard);
+
+        assert_eq!(applied(&mut connection, &config.schema).await, before);
+        let text = String::from_utf8(log.0.lock().expect("the log").clone()).expect("text");
+        assert_eq!(text.matches("WARN").count(), 1, "{text}");
+        assert!(text.contains("newer version of Agata"), "{text}");
+        assert!(text.contains(&NEWER[1].to_string()), "{text}");
+        assert!(!text.contains("database migrations applied"), "{text}");
+        connect(&config).await.expect("a pool").close().await;
+    })
+    .await;
+}
+
+/// The older node waits for the lock, so it never sees a part of the migrations.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_older_node_can_start_while_a_newer_one_migrates() {
+    with_schema(async |config| {
+        let older = async {
+            let mut connection = plain_connection().await;
+            let start = std::time::Instant::now();
+            let list = format!("{}._sqlx_migrations", config.schema);
+            // Until the newer node is between its two own migrations.
+            loop {
+                let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                    .bind(&list)
+                    .fetch_one(&mut connection)
+                    .await
+                    .expect("an answer");
+                if exists {
+                    let done = applied(&mut connection, &config.schema).await;
+                    if done.last().is_some_and(|(version, _)| *version == NEWER[0]) {
+                        break;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "it never comes");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            migrate(&config).await.expect("the older node");
+            applied(&mut connection, &config.schema).await
+        };
+        let ((), seen) = tokio::join!(migrate_as_the_next_version(&config), older);
+        assert_eq!(seen.last().map(|(version, _)| *version), Some(NEWER[1]));
+    })
+    .await;
+}
+
+/// Newer migrations hide nothing that is wrong with those that this node knows.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_older_node_still_refuses_what_does_not_fit() {
+    with_schema(async |config| {
+        let schema = &config.schema;
+        migrate(&config).await.expect("the tables");
+        let mut connection = plain_connection().await;
+        let change = async |connection: &mut PgConnection, sql: &str| {
+            let sql = sql.replace("LIST", &format!("{schema}._sqlx_migrations"));
+            connection.execute(AssertSqlSafe(sql)).await.expect("done");
+        };
+        let refused = async || match migrate(&config).await {
+            Err(StoreError::Migrate(error)) => error,
+            other => panic!("{other:?}"),
+        };
+        let newest = migrations().iter().map(|m| m.version).max().expect("one");
+
+        // One in between that this node does not know, without and with a newer one.
+        let between = 20261221000002;
+        pretend(&mut connection, schema, between, true).await;
+        let error = refused().await;
+        assert!(matches!(error, MigrateError::VersionMissing(v) if v == between));
+        pretend(&mut connection, schema, NEWER[0], true).await;
+        let error = refused().await;
+        assert!(matches!(error, MigrateError::VersionMissing(v) if v == between));
+        change(
+            &mut connection,
+            &format!("DELETE FROM LIST WHERE version = {between}"),
+        )
+        .await;
+        migrate(&config).await.expect("only a newer one is left");
+
+        // A changed one.
+        change(
+            &mut connection,
+            "UPDATE LIST SET checksum = '' WHERE version = 20261221000001",
+        )
+        .await;
+        let error = refused().await;
+        assert!(matches!(
+            error,
+            MigrateError::VersionMismatch(20261221000001)
+        ));
+        change(
+            &mut connection,
+            &format!(
+                "UPDATE LIST SET checksum = decode('{INIT_CHECKSUM}', 'hex')
+                 WHERE version = 20261221000001"
+            ),
+        )
+        .await;
+
+        // One that has failed, also if it is newer.
+        pretend(&mut connection, schema, NEWER[1], false).await;
+        let error = refused().await;
+        assert!(matches!(error, MigrateError::Dirty(v) if v == NEWER[1]));
+        change(&mut connection, "DELETE FROM LIST WHERE NOT success").await;
+
+        // One of this node that the newer version has never applied. It is not applied now.
+        change(
+            &mut connection,
+            &format!("DELETE FROM LIST WHERE version = {newest}"),
+        )
+        .await;
+        let before = applied(&mut connection, schema).await;
+        let error = refused().await;
+        assert!(
+            matches!(error, MigrateError::VersionTooOld(a, b) if (a, b) == (newest, NEWER[0])),
+            "{error:?}"
+        );
+        assert_eq!(applied(&mut connection, schema).await, before);
     })
     .await;
 }
