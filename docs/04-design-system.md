@@ -272,7 +272,7 @@ Nothing loads from a CDN at runtime.
 
 ### Open questions
 
-1. Is there a logo planned? The current favicon is the default from the Vite template and should be replaced.
+1. Is there a logo planned? The favicon is a plain "A" in `action` until there is one.
 2. Should people be able to undo a bulk suspend from the toast?
 3. Can incidents be assigned to a person? That would add a column and a filter to the incident inbox.
 4. How long do live updates pause while rows are selected: until the selection is cleared, or for a set time?
