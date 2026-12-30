@@ -25,6 +25,10 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 - **Timers have the format 5.** `required_format` stays `NULL` until a process can call another one.
 - **No index has the format of external tasks.** Fetching reads the tasks by their topic and leaves out those with a higher format one by one. Only during an upgrade can there be any, so an index needs a measurement first.
 
+**Decided during the implementation, reported to the owner on 2026-12-30** (#219):
+
+- **A node of the version before can also start during an upgrade,** not only go on, and so an upgrade can be rolled back without changing the database (ADR-0017). What needs a later format then waits for a node that knows it.
+
 ## Consequences
 
 - From the first release of M5 on, later upgrades protect instances, jobs and external tasks without a rule for people.

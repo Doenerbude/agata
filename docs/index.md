@@ -25,6 +25,7 @@ The first build takes a while. Then open <http://localhost:8080>. Under **Operat
 | compare Agata with other engines | [README](https://github.com/Doenerbude/agata/blob/dev/README.md#compared-with-other-engines) |
 | run a first process with `curl` | [A first process](api.md#a-first-process) |
 | write a program that uses Agata | [REST API](api.md) |
+| update a server, or go back to the version before | [Upgrades](api.md#upgrades) |
 | move models and workers from Camunda 7 | [Moving from Camunda 7](migration-from-camunda-7.md) |
 | check models and expressions in a terminal or in CI | [Command line](cli.md) |
 | deploy, start and look up processes in a terminal or a script | [Commands for a server](cli.md#commands-for-a-server) |

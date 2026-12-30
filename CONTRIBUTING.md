@@ -75,6 +75,8 @@ scripts/test-pg.sh migration   # only tests with this in their name
 
 **Crash test:** `crates/agata-server/tests/pg_crash.rs` kills and freezes real servers at random moments, with 20 seconds of load. `AGATA_CRASH_SECONDS=600` makes it longer, and `AGATA_CRASH_SEED` repeats the random numbers that a run has printed. The plan is then the same, but not the step at which each server is hit.
 
+**New migrations** are newer than every migration that is already in `dev` and in the last release. If another branch was merged first, give your migration a new timestamp before the merge. Otherwise a node of the version before cannot start next to a newer one ([ADR-0017](docs/adr/0017-dedicated-schema-auto-migrations.md)).
+
 **Comparison with Camunda 7:** `scripts/compare-camunda.sh` runs the cases in `crates/agata-server/tests/compare/cases.rs` in both engines, see [the migration guide](docs/migration-from-camunda-7.md#how-the-list-is-checked). It is not part of CI. A deliberate difference needs an entry in `expected.rs` and a section in the guide. A failure that a case is about needs an entry in `MEANT` there, and a start that only one engine refuses needs a `PINS` entry with what the other one does. Without Camunda 7, this runs all cases in Agata and shows the results:
 
 ```sh

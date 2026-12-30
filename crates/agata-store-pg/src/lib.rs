@@ -11,6 +11,7 @@ pub mod job;
 pub mod list;
 pub mod read;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::pin::pin;
 use std::str::FromStr;
@@ -305,24 +306,45 @@ async fn warn_if_slow<T>(future: impl Future<Output = T>, limit: Duration, schem
 
 /// Creates the schema if needed and applies pending migrations.
 ///
-/// Both happen under the advisory lock of sqlx, so nodes can start at once.
+/// Both happen under the advisory lock of sqlx, so nodes can start at once. If a later
+/// version of Agata has migrated the database, nothing is changed and a warning is logged,
+/// so that nodes of two versions can work together during an upgrade (ADR-0017).
+///
+/// # Errors
+///
+/// Among others, if an applied migration has failed, has changed, or is unknown and not
+/// newer than all of this version, or if one of this version is missing in a newer database.
 pub async fn migrate(cfg: &StoreConfig) -> Result<(), StoreError> {
     let mut connection = migration_connection(cfg, CONNECT_LIMIT).await?;
     let result = migrate_on(&mut connection, &cfg.schema).await;
     // This also frees the lock.
     let _ = connection.close().await;
-    result?;
-    tracing::info!(schema = cfg.schema, "database migrations applied");
+    match result? {
+        None => tracing::info!(schema = cfg.schema, "database migrations applied"),
+        Some(newest) => tracing::warn!(
+            schema = cfg.schema,
+            newest_migration = newest,
+            "a newer version of Agata has migrated the database: this node works on and changes no tables, but only consecutive minor versions work together, so update it soon"
+        ),
+    }
     Ok(())
 }
 
-async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), StoreError> {
+/// Returns the newest applied migration if it is of a later version of Agata.
+async fn migrate_on(
+    connection: &mut PgConnection,
+    schema: &str,
+) -> Result<Option<i64>, StoreError> {
     check_settings(connection, schema).await?;
     warn_if_slow(connection.lock(), QUIET_WAIT, schema).await?;
     let mut migrator = migrations();
     migrator.set_locking(false);
     // sqlx puts the name into its SQL as it is: `options` has checked it.
     migrator.create_schema(schema.to_owned());
+    // Nobody else migrates until this connection ends, so this stays true.
+    let newest = newer_migration(connection, &migrator).await?;
+    // The others are checked already. sqlx still checks the checksums, and that none has failed.
+    migrator.set_ignore_missing(newest.is_some());
     sqlx::query(TABLE_WAIT).execute(&mut *connection).await?;
     for _ in 1..TABLE_TRIES {
         match migrator.run(&mut *connection).await {
@@ -331,10 +353,43 @@ async fn migrate_on(connection: &mut PgConnection, schema: &str) -> Result<(), S
                 tracing::warn!(schema, "a migration waits until nobody uses its table");
                 tokio::time::sleep(TABLE_PAUSE).await;
             }
-            result => return Ok(result?),
+            result => return Ok(result.map(|()| newest)?),
         }
     }
-    Ok(migrator.run(connection).await?)
+    migrator.run(connection).await?;
+    Ok(newest)
+}
+
+/// The newest applied migration, if it is newer than all that this version knows. sqlx
+/// refuses every migration that it does not know. Here, only newer ones are fine, and only if
+/// nothing else is unknown and this version has nothing to add: it must not change tables
+/// that a later version has made.
+async fn newer_migration(
+    connection: &mut PgConnection,
+    migrator: &Migrator,
+) -> Result<Option<i64>, StoreError> {
+    let list = "_sqlx_migrations";
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(list)
+        .fetch_one(&mut *connection)
+        .await?;
+    if !exists {
+        return Ok(None);
+    }
+    let applied = connection.list_applied_migrations(list).await?;
+    let applied: BTreeSet<i64> = applied.iter().map(|migration| migration.version).collect();
+    let known: BTreeSet<i64> = migrator.iter().map(|migration| migration.version).collect();
+    let Some(&newest) = applied.last().filter(|newest| Some(*newest) > known.last()) else {
+        return Ok(None);
+    };
+    let is_older = |version: &&i64| Some(*version) < known.last();
+    if let Some(&unknown) = applied.difference(&known).find(is_older) {
+        return Err(MigrateError::VersionMissing(unknown).into());
+    }
+    if let Some(&pending) = known.difference(&applied).next() {
+        return Err(MigrateError::VersionTooOld(pending, newest).into());
+    }
+    Ok(Some(newest))
 }
 
 /// It has waited for too long, or PostgreSQL has ended a deadlock. Both can go well next time.
