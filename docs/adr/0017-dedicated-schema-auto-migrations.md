@@ -17,6 +17,7 @@ All tables live in one configurable PostgreSQL schema (default `agata`), set as 
 - **A node starts on a database that a later version has migrated,** also with `agata migrate`. All applied migrations that it does not know must be newer than its own newest one. It applies nothing and logs one warning instead of the usual message.
 - **Everything else stays an error:** an unknown migration in between, one that has changed or failed, and one of this node that a newer database does not have. The last one would change tables that a later version has made.
 - **The list is read under the advisory lock,** which the node holds until it has finished. If a newer node dies between two of its migrations, an older one can start with those that are there: each of them has to work with the version before.
+- **A new migration is newer than every one in `dev` and in the last release** (CONTRIBUTING.md). Otherwise it would be an unknown one in between for the version before.
 - **A node does not check how much newer the database is.** The list of migrations has no versions of Agata. The warning and the documentation say that only consecutive minor versions work together.
 
 ## Consequences

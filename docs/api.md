@@ -337,7 +337,8 @@ With two cores, that is about 650 MiB. Plan 1 GiB, and 64 MiB more for each furt
 Nodes of two consecutive minor versions work together on one database, so you can update one node after the other.
 
 - **The first new node changes the tables** when it starts, or `agata migrate` of the new version does it before. Older nodes go on.
-- **Older nodes can also start again** after that, for example on another machine. They change no tables and log one warning: `a newer version of Agata has migrated the database`. Versions from before this rule stop with `was previously applied but is missing` instead, so do not restart them during an upgrade.
+- **Older nodes can also start again** after that, for example on another machine. They change no tables and log one warning: `a newer version of Agata has migrated the database`. Versions from before this rule stop with `was previously applied but is missing` instead, so do not restart them during an upgrade. With `auto_migrate = false`, a node checks nothing and logs no warning.
+- **If a node stops** with `was previously applied but is missing` or `is older than the latest applied migration`, another line of versions has changed the database. Use a version that has all migrations of both.
 - **Deploy models with new elements only when all nodes are new.** A node leaves alone what needs a later version, and answers `503 node-cannot-run`.
 - **Rolling back** means starting the version before again. The tables stay as they are, because migrations only move forward. Instances, jobs and external tasks that need the new version wait until a node of it runs again.
 - **Do not skip a minor version, and do not go back by more than one.** A later version can remove what an older one needs. A node does not find this out: it starts with the same warning, and its requests can fail.
