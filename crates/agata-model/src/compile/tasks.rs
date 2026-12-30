@@ -192,7 +192,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
     }
 
     /// A vendor attribute that is a value field (literal or expression).
-    fn value(&mut self, name: &str) -> Option<ExprId> {
+    pub(super) fn value(&mut self, name: &str) -> Option<ExprId> {
         let (attr, vendor) = vendor_attribute(self.node, name)?;
         self.classify(
             Content::Identifier,

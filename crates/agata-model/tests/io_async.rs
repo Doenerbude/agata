@@ -645,10 +645,12 @@ fn the_job_priority_of_an_element_is_kept() {
 <bpmn:serviceTask id="S" camunda:type="external" camunda:topic="t" camunda:jobPriority="=p + 1"/>
 <bpmn:userTask id="U" camunda:jobPriority=" "/>
 <bpmn:task id="T"/>
-<bpmn:endEvent id="E" camunda:jobPriority="${p}"/>"#,
+<bpmn:endEvent id="E" camunda:jobPriority="${p}"/>
+<bpmn:sequenceFlow id="F" sourceRef="G" targetRef="E"/>"#,
     );
     let parsed = parse(xml).unwrap();
-    let codes: Vec<_> = parsed.warnings.iter().map(|d| d.code).collect();
+    let codes = parsed.warnings.iter().map(|d| d.code);
+    let codes: Vec<_> = codes.filter(|code| *code != Code::Unreachable).collect();
     assert_eq!(codes, [Code::AmbiguousFeelPrefix]);
     let process = &parsed.processes[0];
     for (id, expected) in [

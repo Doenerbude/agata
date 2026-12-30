@@ -485,7 +485,7 @@ async fn check_other_rows(connection: &mut PgConnection) {
             (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind LIKE 'async%')
             IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM job
                 WHERE element_instance_id = id AND kind = 'async' AND retries = 3
-                    AND retry_policy = 'PT10S,PT1M' AND compiled_format = 2
+                    AND priority = 0 AND retry_policy = 'PT10S,PT1M' AND compiled_format = 2
                     AND definition_id = (SELECT definition_id FROM process_instance)
                     AND lock_owner IS NULL AND due_at <= now())
          UNION ALL SELECT 'sums' WHERE
@@ -1229,6 +1229,7 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         id,
         retries: 5,
         retry_policy: "R5/PT1M",
+        priority: 0,
     };
     let step = |id, state| Step {
         id,

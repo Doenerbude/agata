@@ -297,6 +297,8 @@ pub struct Job<'a> {
     pub id: Uuid,
     pub retries: i32,
     pub retry_policy: &'a str,
+    /// A higher one runs first (ADR-0075).
+    pub priority: i32,
 }
 
 /// The kind of a [`Job`] in its row.
@@ -475,11 +477,12 @@ macro_rules! write_statement {
             only_if!($jobs, ", new_jobs AS (
         INSERT INTO job
             (id, kind, process_instance_id, element_instance_id, definition_id, compiled_format,
-             retries, retry_policy, created_at)
+             retries, retry_policy, priority, created_at)
         SELECT n.id, 'async', $1, n.id, $3,
                (SELECT compiled_format FROM process_definition WHERE id = $3),
-               n.retries, n.retry_policy, $10
-        FROM UNNEST($66::uuid[], $67::integer[], $68::text[]) AS n (id, retries, retry_policy)
+               n.retries, n.retry_policy, n.priority, $10
+        FROM UNNEST($66::uuid[], $67::integer[], $68::text[], $71::integer[])
+            AS n (id, retries, retry_policy, priority)
     )"),
             only_if!($jobs, only_if_not!($new, ", deleted_jobs AS (
         DELETE FROM job WHERE id = ANY($69) AND coalesce(process_instance_id = $1, false)
@@ -792,6 +795,7 @@ async fn write_as(
         .bind(&write.deleted_jobs)
         // $70
         .bind(column(&write.new_user_tasks, |t| t.name))
+        .bind(column(&write.new_jobs, |j| j.priority))
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {

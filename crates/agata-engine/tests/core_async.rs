@@ -5,12 +5,14 @@ mod common;
 use std::collections::BTreeMap;
 
 use agata_engine::core::{
-    Cause, Command, CommandLimits, Definition, ElementInstance, ExecutionError, HistoryEvent,
+    Cause, Command, CommandLimits, Definition, ElementInstance, ExecutionError, Field,
+    HistoryEvent,
     InstanceState, Kind, Outcome, RowChange, Start,
 };
+use agata_engine::expr::ExprOptions;
 use agata_engine::variable::{Variable, VariableValue};
 use agata_model::model::FlowIdx;
-use common::{INSTANCE, definition, flows, run, run_with, steps};
+use common::{INSTANCE, definition, flows, parse_process, run, run_with, steps};
 use uuid::Uuid;
 
 const S: &str = r#"<bpmn:startEvent id="S"/>"#;
@@ -759,4 +761,125 @@ fn a_retry_cycle_sees_only_the_variables_of_the_instance() {
     let error = try_start(&definition, &CommandLimits::default());
     // `i` is unknown, which FEEL compares as `null`.
     assert_eq!(job(&error.expect("it starts")), (2, "R2/PT1M"));
+}
+
+/// Starts `S`, then `A` with a boundary before and after it. `process` and `own` are
+/// attributes of the process and of `A`.
+fn start_with_priorities(process: &str, own: &str) -> Result<Outcome, ExecutionError> {
+    let input = io_input("inner", "= 1");
+    let body = format!(
+        r#"{S}<bpmn:task id="A" {BOTH} {own}>{input}</bpmn:task>{}"#,
+        flows("S>A")
+    );
+    let (definition, _) =
+        Definition::new(parse_process(process, &body), &ExprOptions::default()).expect("valid");
+    let first = try_start(&definition, &CommandLimits::default())?;
+    let last = resume(&definition, &first.state, only(&first.state));
+    // It is evaluated again for each job, with the variables of the instance.
+    assert_eq!(priority(&first), priority(&last));
+    Ok(last)
+}
+
+fn io_input(name: &str, value: &str) -> String {
+    format!(
+        r#"<bpmn:extensionElements><camunda:inputOutput><camunda:inputParameter name="{name}">{value}</camunda:inputParameter></camunda:inputOutput></bpmn:extensionElements>"#
+    )
+}
+
+/// That of the only new job.
+fn priority(outcome: &Outcome) -> i32 {
+    let mut new = outcome.changes.jobs.values().filter_map(|job| match job {
+        RowChange::Insert(job) => Some(job.priority),
+        _ => None,
+    });
+    let priority = new.next().expect("a new job");
+    assert_eq!(new.next(), None);
+    priority
+}
+
+fn not_set(outcome: &Outcome) -> Vec<Field> {
+    let fields = outcome.history.iter().filter_map(|event| match event {
+        HistoryEvent::FieldNotSet { field, .. } => Some(*field),
+        _ => None,
+    });
+    fields.collect()
+}
+
+/// JOB-6, ADR-0075: as in Camunda 7.24.0 (`DefaultPriorityProvider.determinePriority`),
+/// but `null` falls back to the process, and there to 0.
+#[test]
+fn a_job_has_the_priority_of_its_element_or_else_of_its_process() {
+    const OWN: Field = Field::JobPriority;
+    const PROCESS: Field = Field::ProcessJobPriority;
+    for (process, own, expected, fields) in [
+        (None, None, 0, &[][..]),
+        (Some("7"), None, 7, &[]),
+        (Some("7"), Some("3"), 3, &[]),
+        (None, Some("-2147483648"), i32::MIN, &[]),
+        (None, Some("= n + 1"), 6, &[]),
+        (None, Some("${n}"), 5, &[]),
+        (Some("${n * 2}"), None, 10, &[]),
+        (Some("= n"), Some("= null"), 5, &[OWN]),
+        (Some("7"), Some("${null}"), 7, &[OWN]),
+        (None, Some("= null"), 0, &[OWN]),
+        (Some("= null"), None, 0, &[PROCESS]),
+        (Some("${null}"), Some("= null"), 0, &[OWN, PROCESS]),
+        // It is not evaluated if the element has a priority.
+        (Some("= missing"), Some("3"), 3, &[]),
+    ] {
+        let attribute = |value: Option<&str>| {
+            value.map_or_else(String::new, |v| format!(r#"camunda:jobPriority="{v}""#))
+        };
+        let outcome = start_with_priorities(&attribute(process), &attribute(own))
+            .unwrap_or_else(|error| panic!("{process:?}, {own:?}: {error}"));
+        assert_eq!(priority(&outcome), expected, "{process:?}, {own:?}");
+        assert_eq!(not_set(&outcome), fields, "{process:?}, {own:?}");
+    }
+}
+
+#[test]
+fn a_mistake_in_the_priority_of_a_job_names_the_element() {
+    for (value, message) in [
+        ("= missing", "the expression reads a variable that does not exist"),
+        ("${missing}", "the expression reads a variable that does not exist"),
+        // The inputs of the element are not there before it starts.
+        ("= inner", "the expression reads a variable that does not exist"),
+        ("= 1 / 0", "expected a number, but got null"),
+        ("= 1.5", "the priority is not a whole number from -2147483648 to 2147483647"),
+        ("${2147483648}", "the priority is not a whole number from -2147483648 to 2147483647"),
+        ("high", "the priority is not a whole number from -2147483648 to 2147483647"),
+    ] {
+        let attribute = format!(r#"camunda:jobPriority="{value}""#);
+        for (process, own, field) in [
+            ("", attribute.as_str(), "job priority"),
+            (attribute.as_str(), "", "job priority of the process"),
+        ] {
+            let error = start_with_priorities(process, own).expect_err(value);
+            assert_eq!(
+                error.to_string(),
+                format!("element 'A': the {field} cannot be used: {message}")
+            );
+        }
+    }
+}
+
+/// ADR-0059: a priority is work like any other field.
+#[test]
+fn the_priority_of_a_job_counts_for_the_limits_of_a_command() {
+    let start = |own: &str, max_command_steps| {
+        let task = element("task", "A", &format!("{BEFORE} {own}"));
+        let options = ExprOptions {
+            max_command_steps,
+            ..ExprOptions::default()
+        };
+        let process = parse_process("", &format!("{S}{task}{}", flows("S>A")));
+        let (definition, _) = Definition::new(process, &options).expect("valid");
+        try_start(&definition, &CommandLimits::default())
+    };
+    let own = r#"camunda:jobPriority="= count(for i in 1..1000 return i)""#;
+    start("", 500).expect("without a priority, it fits");
+    let error = start(own, 500).expect_err("too much work");
+    assert_eq!(error.element.as_deref(), Some("A"));
+    let outcome = start(own, 1_000_000).expect("it fits");
+    assert_eq!(priority(&outcome), 1000);
 }
