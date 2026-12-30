@@ -156,7 +156,8 @@ pub const LEASE_LOST: &str = "lease-lost";
 /// are acquiring is skipped.
 ///
 /// Every tenth job is the one that has waited longest. Only if it is time for one, two
-/// more windows are read: the oldest jobs, and those behind a cursor of their own.
+/// more windows are read: the oldest jobs, and those behind a cursor of their own. They
+/// can also fill the places that are left.
 ///
 /// A connection can keep a plan from when the table was empty. So the statement leaves
 /// only one way to read: it looks up each job of the list by its ID (`LATERAL`, `ANY`),
@@ -218,7 +219,7 @@ pub const ACQUIRE: &str = concat!(
     "        ORDER BY due_at, id LIMIT ",
     window!(),
     "    ) f
-     ), seen_old AS (
+     ), seen_old AS MATERIALIZED (
          SELECT * FROM (SELECT * FROM oldest UNION ALL SELECT * FROM further_old) seen
          WHERE kind = ANY($4) AND compiled_format <= $5 AND process_instance_id IS NOT NULL
              AND NOT process_instance_id = ANY($8)
@@ -238,7 +239,7 @@ pub const ACQUIRE: &str = concat!(
     every!(),
     "), runnable AS (
          SELECT DISTINCT ON (process_instance_id) id, priority, due_at, definition_id
-         FROM seen
+         FROM (SELECT * FROM seen UNION ALL SELECT * FROM seen_old) every_one
          WHERE process_instance_id NOT IN (SELECT process_instance_id FROM waited)
          ORDER BY process_instance_id, priority DESC, due_at, id
      ), ordered AS MATERIALIZED (
@@ -361,7 +362,7 @@ pub struct Acquired {
 }
 
 /// Where the next [`acquire`] goes on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cursor {
     /// Among all jobs, by priority.
     pub next: Place,
@@ -391,15 +392,6 @@ impl Default for Place {
             priority: i32::MAX,
             due_at: Timestamp::UNIX_EPOCH,
             id: Uuid::nil(),
-        }
-    }
-}
-
-impl Default for Cursor {
-    fn default() -> Self {
-        Self {
-            next: Place::default(),
-            oldest: Place::default(),
         }
     }
 }
@@ -484,6 +476,11 @@ pub async fn acquire(
     };
     if taken.since_oldest + limit >= EVERY {
         found.cursor.oldest = place(row, "last_old_at", "last_old_id")?.unwrap_or_default();
+    }
+    if found.jobs.is_empty() && next.is_some() {
+        // Jobs that cannot run now can be in front of many others. So the next look also
+        // begins with the oldest ones.
+        found.since_oldest = EVERY - 1;
     }
     let runnable: i64 = row.try_get("runnable")?;
     let acquired = i64::try_from(found.jobs.len()).unwrap_or(i64::MAX);

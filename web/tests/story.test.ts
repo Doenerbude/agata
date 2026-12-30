@@ -38,7 +38,7 @@ test('a failed job: the message of the server with its code', () => {
 })
 
 test('several failures: the first one, and how many more', () => {
-  const failed = { waitsFor: 'job', job: { retries: 0 } }
+  const failed = { waitsFor: 'job', job: { priority: 0, retries: 0 } }
   expect(instanceStory(instance([failed, {}, failed, failed]), []).rest).toBe('2 more elements have failed. One more element waits.')
 })
 

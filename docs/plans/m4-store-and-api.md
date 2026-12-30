@@ -76,7 +76,7 @@ New migrations only. No version of Agata has ever written these tables, so unuse
 | `external_task`, `event_subscription` | index on `process_instance_id`, for deleting an instance |
 | `user_task` | `form_ref`, `form_binding`, `form_version`, `form_version_tag`: the reference as evaluated |
 | `variable` | new `size` (`Variable::written`) and `json_size` (`Variable::json_len`, the bytes of `value::text`), to add up without loading |
-| `job` | new `compiled_format`, `lost_leases`, `error_code`, `unusable_since`, `put_backs`; an index each for jobs that wait, for suspects and for leases, in place of `job_acquire` |
+| `job` | new `compiled_format`, `lost_leases`, `error_code`, `unusable_since`, `put_backs`; an index each for jobs that wait, for suspects and for leases, in place of `job_acquire`; one for priorities (Feature 15) |
 | `idempotency_key` | key (`principal`, `key`); new `request_hash`; index on `expires_at`; since #119 `status` and `answer` (text) instead of `response` |
 | `hist_element_instance` | `state` also `canceled`; index (`process_instance_id`, `id`); index on `id` for the elements that have not ended, in place of the one on `root_instance_id` |
 | `hist_variable`, `hist_warning` | new, partitioned like the others, each with its `_open` partition; no index on `root_instance_id` |
@@ -407,7 +407,7 @@ Done in #116. The decisions of the implementation are notes in ADR-0066. The exe
 - **Definitions with an async boundary have format 2** (ADR-0063 point 2), the others stay at 1. The stored form looks the same, but older nodes would not create the jobs.
 - **Feature 11 (done in #117):** the list of failed jobs has indexes for `retries <= 0`. Setting retries is in `services/jobs.rs`.
 - **Feature 12:** nodes that are killed at random, and the `fillfactor` of `job` in long runs.
-- **Feature 15:** the priority has to go into `job_due` and into the order of a round.
+- **Feature 15 (done in #121):** the priority has an index of its own, and `job_due` stays for the jobs that have waited longest.
 - **M5, timers:** a job that is due later needs no message; a node sleeps until the next one that it has seen, and at most for `poll_interval`. Kinds that a node runs are in `KINDS` in `runtime/jobs.rs`.
 - **All features:** statements of short transactions that begin with `limit_statements` may read only by index, so that a plan for a small table never reads a large one.
 - **M6:** a job with `retries = 0` becomes an incident where `job::fail`, `reclaim` and `put_back_unusable` stop it.
@@ -536,8 +536,25 @@ For later features:
 - **Deleting definitions:** a page that would begin after a deleted one is `invalid-cursor` for `key` and `latest`.
 
 ### Feature 15: `camunda:jobPriority` (JOB-6)
-On activities and processes, by the rules of ADR-0061 and ADR-0062. It changes ADR-0024 point 4, so it brings its own ADR. Until then all jobs have priority 0 and the parser warns.
+On activities and processes, by the rules of ADR-0061 and ADR-0062. It changes ADR-0024 point 4, so it brings its own ADR.
 - order of execution; activity before process; `null`, a typo, no number
+
+Done in #121. The decisions are in ADR-0075. The migration only adds the index `job_priority`.
+
+**A look for 8 jobs among 200,000**, PostgreSQL 17 in Docker on 2 shared cores, generic plan, median of 40 on a table after a VACUUM. "Tenth" is a look that also takes the job that has waited longest:
+
+| Jobs | before #121 | a look | tenth |
+|---|---|---|---|
+| all with priority 0 | 3.8 ms, 182 buffers | 5.1 ms, 218 | 7.4 ms, 272 |
+| 5 priorities | 2.4 ms, 182 | 3.9 ms, 296 | 9.0 ms, 390 |
+| each with another priority | 3.0 ms, 182 | 5.9 ms, 1,615 | 9.3 ms, 1,643 |
+| half of them in the future, with 25 higher priorities | 3.2 ms, 201 | 5.2 ms, 596 | 9.2 ms, 751 |
+| half of them in the future, with 100,000 higher priorities | 3.0 ms, 200 | 2.7 ms, 1,219 | 5.9 ms, 1,440 |
+
+In the last row, a look finds no job: it goes through about 200 priorities, none of which has one that is due. The next look then takes the oldest jobs. Plans that were made for 0 to 1,000 jobs read only by index, too (`tests/pg_jobs.rs` of the store).
+
+For later features:
+- **M5, timers:** many timers with many different priorities make the last row real. If that happens, more priorities for each look help, or a column for jobs that are due.
 
 ## 6. Deviations
 

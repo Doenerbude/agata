@@ -515,6 +515,33 @@ async fn future_jobs_of_high_priorities_do_not_hide_due_ones() {
     }
 }
 
+/// If a look comes through none of the priorities in front, the next one takes the oldest
+/// jobs, as many as there are places.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn after_a_look_in_vain_the_oldest_jobs_fill_the_places() {
+    with_jobs(async |pool| {
+        add_with_priority(&pool, 1_000, "10 + n").await;
+        sql(&pool, "UPDATE job SET due_at = now() + interval '1 hour'").await;
+        let jobs: Vec<_> = (1..=5).map(|n| (n, n + 10, 100)).collect();
+        add(&pool, &jobs).await;
+        prioritize(&pool, &[(5, 1), (4, 1)]).await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        let connection = &mut *connection;
+        let found = acquire(connection, TERMS, 3, Taken::default(), Cursor::default()).await;
+        let found = found.expect("no error");
+        assert!(found.jobs.is_empty() && found.is_more);
+        let taken = Taken {
+            since_oldest: found.since_oldest,
+            ..Taken::default()
+        };
+        let found = acquire(connection, TERMS, 3, taken, found.cursor).await;
+        // The oldest one, and then by priority.
+        assert_eq!(numbers(&found.expect("jobs")), [1, 4, 5]);
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn jobs_of_many_priorities_run_in_order() {
@@ -1111,8 +1138,8 @@ async fn jobs_that_cannot_run_are_not_read() {
                     continue;
                 }
                 // Only the row for the definition that the node knows, and the job that has
-                // waited longest.
-                assert!(removed.iter().sum::<f64>() <= 2.0, "{text}");
+                // waited longest, in both kinds of windows.
+                assert!(removed.iter().sum::<f64>() <= 3.0, "{text}");
             }
             transaction.rollback().await.expect("free");
         }

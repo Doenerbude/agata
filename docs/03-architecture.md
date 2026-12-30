@@ -129,7 +129,7 @@ WHERE id IN (
 RETURNING *;
 ```
 
-*(ADR-0066, simplified here: at most one job of each instance and as many as the node can run at once; process definitions take turns; priorities follow with JOB-6. A statement of its own frees leases that have expired.)*
+*(ADR-0066, simplified here: at most one job of each instance and as many as the node can run at once; process definitions take turns among jobs of equal priority. ADR-0075: about every tenth job is the one that has waited longest, whatever its priority. A statement of its own frees leases that have expired.)*
 
 **Wake-up.**
 - An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*

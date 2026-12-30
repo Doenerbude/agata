@@ -209,6 +209,16 @@ Also good to know about jobs:
 - **Setting the retries** makes the job due at once in Agata. In Camunda 7, a failed job has a due date that is one pause ahead, also after its last attempt, and keeps it: with `R1/PT1H`, new retries start the job only after the rest of the hour, unless the request has a `dueDate` (*not compared*).
 - **`camunda:exclusive="false"`** has no effect: Agata runs the jobs of one process instance one after another.
 
+### Priorities of jobs always count
+
+**Camunda 7** observes `camunda:jobPriority` only with the setting `jobExecutorAcquireByPriority`. **Agata** always does: jobs with a higher number run first, in all processes. About every tenth job is the one that has waited longest, whatever its priority (*not compared*).
+
+If the priority is an expression that gives `null`, Agata uses that of the process, and else 0. In Camunda 7, it is an error. A value that is no whole number is an error in Agata when the job is created, and the error names the element.
+
+*Why:* the model says which work is important, so the order must not depend on a setting. The tenth job keeps unimportant work from waiting forever.
+
+*What to do:* nothing, or remove priorities that had no effect so far. ([ADR-0075](adr/0075-job-priorities.md))
+
 ### A mistake in a retry cycle is an error
 
 If `camunda:failedJobRetryTimeCycle` cannot be read, such as `R3/often`, **Camunda 7** ignores it and tries the job three times without a pause. In a list, it notices a mistake only when it gets there: with `PT1M,often`, it pauses for a minute first, and falls back to its default at the second failure (*not compared*). **Agata** refuses to deploy the model if the element has an async boundary. Without one, the cycle has no effect, and the mistake is only a warning. If the cycle is an expression, the process does not go on to the async boundary, and the error names the element.

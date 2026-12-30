@@ -1096,6 +1096,9 @@ async fn jobs_run_in_the_order_of_their_priority_and_every_tenth_by_its_age() {
         assert_eq!(priorities, [json!(-7), json!(1), json!(10)]);
         let waiting = api.waiting(&started[0]).await;
         assert_eq!(waiting["job"]["priority"], -7);
+        let not_set = "SELECT count(*) FROM hist_warning
+            WHERE source = 'field_not_set' AND name = 'job_priority' AND expression = '${x}'";
+        assert_eq!(api.number(not_set).await, 1);
 
         api.note_leases().await;
         let node = Engine::start(settings(config, Some(1))).await;
