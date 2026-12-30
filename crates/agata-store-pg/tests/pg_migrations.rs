@@ -592,6 +592,60 @@ async fn the_version_without_timers_goes_on_with_the_new_tables() {
     .await;
 }
 
+/// The same for the version before timers could start processes. Its statements deploy, and
+/// write and list jobs.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_version_without_start_timers_goes_on_with_the_new_tables() {
+    with_schema(async |config| {
+        tables_of(&config, 20261230000004).await;
+        let pool = connect(&config).await.expect("a pool");
+        let mut node = pool.acquire().await.expect("a connection");
+        sqlx::raw_sql(
+            "INSERT INTO deployment (id, name) VALUES (gen_random_uuid(), 'd');
+             INSERT INTO resource (id, deployment_id, name, content, sha256)
+             SELECT gen_random_uuid(), id, 'r', '', '' FROM deployment",
+        )
+        .execute(&pool)
+        .await
+        .expect("a deployment");
+        let statements = [
+            "INSERT INTO process_definition (id, key, version, deployment_id, resource_id, compiled,
+                 compiled_format)
+             SELECT gen_random_uuid(), 'P' || $1, 1, d.id, r.id, '', 5 FROM deployment d, resource r",
+            "INSERT INTO job (id, kind, process_instance_id, retries, compiled_format, planned_at)
+             SELECT gen_random_uuid(), 'timer', gen_random_uuid(), 0, 5, now()
+             FROM generate_series(1, $1)",
+            "UPDATE job SET retries = 0 WHERE retries <= 0 AND process_instance_id IN (
+                 SELECT process_instance_id FROM job WHERE retries <= 0 LIMIT $1)",
+        ];
+        for (n, is_new) in [(1_i32, false), (1, true)] {
+            if is_new {
+                migrate(&config).await.expect("migrated");
+            }
+            for statement in statements {
+                let n = n + i32::from(is_new && statement.contains("'P'"));
+                let done = sqlx::query(statement).bind(n).execute(&mut *node).await;
+                assert_eq!(done.expect(statement).rows_affected(), 1);
+            }
+        }
+        let new: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM process_definition WHERE removed_starts = 0),
+                    (SELECT count(*) FROM job WHERE repeat_from IS NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("counted");
+        assert_eq!(new, (2, 2));
+        for index in ["job_schedule", "job_failed_instance"] {
+            assert!(has_index(&pool, index).await, "{index}");
+        }
+        drop(node);
+        pool.close().await;
+    })
+    .await;
+}
+
 /// If a migration and somebody else wait for each other, PostgreSQL ends one of them. That
 /// is no reason for a node not to start.
 #[tokio::test]

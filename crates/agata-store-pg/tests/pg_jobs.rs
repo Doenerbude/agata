@@ -10,7 +10,7 @@ use agata_store_pg::job::{
     RECLAIMED_AT_ONCE, RELEASE, SET_RETRIES, SetRetries, Taken, Terms, Turns, acquire,
     acquire_suspect, fail, give_back, hold, put_back, put_back_unusable, reclaim, release,
 };
-use agata_store_pg::{Pool, begin, connect, migrate};
+use agata_store_pg::{Pool, begin, connect, migrate, schedule};
 use common::{Done, Prepared, Small, with_old_plans, with_schema};
 use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
@@ -1621,6 +1621,176 @@ async fn many_timers_of_the_future_are_not_read() {
                 );
             }
         }
+    })
+    .await;
+}
+
+// ---- Schedules (ADR-0077 points 8 and 9) ----
+
+/// A definition with `number` and one job that carries its cycle, which `n/1` has leased.
+async fn add_schedule(pool: &Pool, number: u32) {
+    let (id, job) = (id(number), id(number + 1));
+    sql(
+        pool,
+        &format!(
+            "INSERT INTO deployment (id, name) VALUES ('{id}', 'd');
+             INSERT INTO resource VALUES ('{id}', '{id}', 'r', '', '');
+             INSERT INTO process_definition (id, key, version, deployment_id, resource_id,
+                 compiled, compiled_format) VALUES ('{id}', 'k{number}', 1, '{id}', '{id}', '', 1);
+             INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+                 planned_at, repeat, repeat_from, retries, retry_policy, payload, lock_owner,
+                 lock_expires_at)
+             VALUES ('{job}', 'timer_start', '{job}', '{id}', 1, '2026-01-01T00:00:00Z',
+                 'R/PT1H', '2025-12-31T23:00:00Z', 1, 'R3/PT1M', '{{\"zone\": \"Z\"}}', 'n/1',
+                 now() + interval '1 hour')"
+        ),
+    )
+    .await;
+}
+
+/// The guard of ADR-0077: a job that writes the next one twice begins no second chain.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_repetition_is_planned_once() {
+    with_jobs(async |pool| {
+        add_schedule(&pool, 1).await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        let due = schedule::due(&mut connection, id(2), "n/1", id(1)).await;
+        let due = due.expect("a row").expect("a job");
+        assert!(due.is_latest);
+        assert_eq!(due.cycle.as_deref(), Some("R/PT1H"));
+        assert_eq!(due.zone.as_deref(), Some("Z"));
+        let other = schedule::due(&mut connection, id(2), "n/2", id(1)).await;
+        assert!(other.expect("no error").is_none(), "another lease");
+
+        let next = |n| schedule::Next {
+            id: id(n),
+            instance: id(n),
+            planned_at: "2026-01-01T01:00:00Z".parse().expect("a time"),
+            retries: 3,
+        };
+        for n in [10, 11] {
+            // As if the cycle were still there.
+            sql(
+                &pool,
+                &format!(
+                    "UPDATE job SET repeat = 'R/PT1H', lost_leases = 7 WHERE id = '{}'",
+                    id(2)
+                ),
+            )
+            .await;
+            let done = schedule::go_on(&mut connection, id(2), Some(next(n))).await;
+            done.expect("no error");
+        }
+        let count = "SELECT count(*) FROM job";
+        let count: i64 = sqlx::query_scalar(count)
+            .fetch_one(&pool)
+            .await
+            .expect("jobs");
+        assert_eq!(count, 2);
+        let is_right = "retries = 3 AND repeat = 'R/PT1H' AND lost_leases = 0
+            AND repeat_from = '2025-12-31T23:00:00Z' AND payload ->> 'zone' = 'Z'
+            AND lock_owner IS NULL AND due_at <= now() AND due_at > planned_at";
+        assert_eq!(
+            field(&pool, id(10), is_right).await.as_deref(),
+            Some("true")
+        );
+        let is_right = "repeat IS NULL AND lost_leases = 1 AND lock_owner = 'n/1'";
+        assert_eq!(field(&pool, id(2), is_right).await.as_deref(), Some("true"));
+    })
+    .await;
+}
+
+/// The next time of a cycle that nobody can finish must not fill the table.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn starts_that_wait_in_vain_are_removed_and_counted_too() {
+    with_jobs(async |pool| {
+        add_schedule(&pool, 1).await;
+        let add = |from: i32, to: i32, retries: i32| {
+            format!(
+                "INSERT INTO job (id, kind, process_instance_id, definition_id, planned_at, retries)
+                 SELECT gen_random_uuid(), 'timer_start', gen_random_uuid(), '{}',
+                     timestamptz '2020-01-01T00:00:00Z' + n * interval '1 second', {retries}
+                 FROM generate_series({from}, {to}) n",
+                id(1)
+            )
+        };
+        sql(&pool, &add(1, 1_005, 1)).await;
+        sql(&pool, &add(2_001, 2_012, 0)).await;
+        // Somebody works on the first two of the oldest five, and those stay.
+        let of = |n: i32| format!("planned_at = '2020-01-01T00:00:0{n}Z'");
+        sql(
+            &pool,
+            &format!("UPDATE job SET lock_owner = 'y', lock_expires_at = now() WHERE {}", of(1)),
+        )
+        .await;
+        let mut other = pool.begin().await.expect("a transaction");
+        let lock = format!("SELECT FROM job WHERE {} FOR UPDATE", of(2));
+        sqlx::query(AssertSqlSafe(lock)).execute(&mut *other).await.expect("locked");
+        let mut connection = pool.acquire().await.expect("a connection");
+        schedule::trim(&mut connection, id(1)).await.expect("no error");
+        let counts: (i64, i64, i32) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE retries > 0 AND repeat IS NULL),
+                 count(*) FILTER (WHERE retries = 0), (SELECT removed_starts FROM process_definition)
+             FROM job",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("counts");
+        assert_eq!(counts, (1_002, 10, 5));
+        other.rollback().await.expect("free");
+        // The number has a limit, and the cycle itself is never removed.
+        sql(&pool, "UPDATE process_definition SET removed_starts = 2147483647").await;
+        schedule::trim(&mut connection, id(1)).await.expect("no error");
+        let kept = field(&pool, id(2), "repeat").await;
+        assert_eq!(kept.as_deref(), Some("R/PT1H"));
+    })
+    .await;
+}
+
+/// ADR-0084: nodes of the version before ask only for the kinds that they know.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_earlier_version_leaves_schedules_alone() {
+    with_jobs(async |pool| {
+        add_schedule(&pool, 1).await;
+        sql(
+            &pool,
+            "UPDATE job SET lock_expires_at = now() - interval '1 hour'",
+        )
+        .await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        let row = "md5(job::text)";
+        let before = field(&pool, id(2), row).await;
+        let known = ["async", "timer"];
+        let reclaimed = reclaim(&mut connection, &known, 9, "lost").await;
+        assert!(reclaimed.expect("no error").is_empty());
+        sql(
+            &pool,
+            "UPDATE job SET lock_owner = NULL, lock_expires_at = NULL",
+        )
+        .await;
+        let before_free = field(&pool, id(2), row).await;
+        assert_ne!(before, before_free);
+        let terms = Terms {
+            kinds: &known,
+            format: 9,
+            ..TERMS
+        };
+        let (taken, cursor) = (Taken::default(), Cursor::default());
+        let found = acquire(&mut connection, terms, 9, taken, cursor).await;
+        assert!(found.expect("no error").jobs.is_empty());
+        let set = set_retries(&mut connection, id(2), 5).await;
+        assert_eq!(set.expect("no error"), SetRetries::TooNew);
+        assert_eq!(field(&pool, id(2), row).await, before_free);
+        // And this one takes it, and says that it has a cycle.
+        let terms = Terms {
+            kinds: &["timer_start"],
+            ..terms
+        };
+        let found = acquire(&mut connection, terms, 9, taken, cursor).await;
+        assert!(found.expect("no error").jobs[0].has_cycle);
     })
     .await;
 }

@@ -409,23 +409,35 @@ macro_rules! stuck {
     };
 }
 
+macro_rules! instance_of_job {
+    () => {
+        "coalesce(j.process_instance_id, '00000000-0000-0000-0000-000000000000')"
+    };
+}
+
 /// The next instance with something that has failed, after `$after`. An instance can have
 /// thousands, so each step looks up only the next instance. The jobs that will start one
-/// are left out. Their condition is that of the index `job_failed_instance`, and fits to no
-/// other one.
+/// are left out. The expression of their instance is that of the index `job_failed_instance`,
+/// and fits to no other one.
 macro_rules! next_failed {
     ($next:literal, $dir:literal, $first:literal, $after:literal) => {
         concat!(
             $first,
-            "((SELECT j.process_instance_id FROM job j
+            "((SELECT ",
+            instance_of_job!(),
+            " FROM job j
                  WHERE coalesce(j.retries <= 0, false)
                      AND j.kind NOT IN ('timer_start', 'call_start', 'message_start')
-                     AND j.process_instance_id ",
+                     AND ",
+            instance_of_job!(),
+            " ",
             $next,
             " ",
             $after,
             "
-                 ORDER BY j.process_instance_id ",
+                 ORDER BY ",
+            instance_of_job!(),
+            " ",
             $dir,
             " LIMIT 1),
                 (SELECT t.process_instance_id FROM external_task t
