@@ -890,6 +890,8 @@ fn an_ipv6_address_works() {
 
 // TLS
 
+/// The certificate and its key are only for these tests, and valid until 2126. The key of
+/// `ca.pem` is not kept, so nobody can make another certificate with it.
 fn tls_file(name: &str) -> PathBuf {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tls");
     tests.join(name)
