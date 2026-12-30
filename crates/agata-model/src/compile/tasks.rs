@@ -738,13 +738,14 @@ pub(super) fn compile_start_event(
     ctx: &mut Context<'_>,
     sink: &mut Sink,
     process: &mut CompiledProcess,
-) -> Behavior {
+) -> StartEventDef {
     let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
     tc.audit(&[ASYNC_ATTRS, FORM_ATTRS, &["initiator"]]);
-    Behavior::StartEvent(StartEventDef {
+    StartEventDef {
         initiator: tc.literal("initiator"),
         form: tc.form(),
-    })
+        timer: None,
+    }
 }
 
 pub(super) fn compile_task(

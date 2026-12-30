@@ -47,7 +47,7 @@ pub(super) fn validate(
     } else if starts > 1 {
         sink.error(
             Code::MultipleNoneStartEvents,
-            format!("the process has {starts} none start events; only one is allowed"),
+            format!("the process has {starts} start events; only one is allowed, with or without a timer"),
             Some(&process.key),
             process_at,
         );

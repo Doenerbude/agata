@@ -209,11 +209,6 @@ fn unsupported_elements_rejected_with_hint() {
             Some(m5),
         ),
         (
-            r#"<bpmn:startEvent id="X"><bpmn:timerEventDefinition/></bpmn:startEvent>"#,
-            Code::UnsupportedEventDefinition,
-            Some(m5),
-        ),
-        (
             r#"<bpmn:startEvent id="X"><bpmn:signalEventDefinition/></bpmn:startEvent>"#,
             Code::UnsupportedEventDefinition,
             None,

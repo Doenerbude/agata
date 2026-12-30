@@ -5,7 +5,7 @@ mod common;
 use agata_model::expr::{ExprId, Owner};
 use agata_model::model::{
     Behavior, Binding, BusinessRule, CatchEvent, CompiledProcess, Element, ElementIdx,
-    ExternalTaskDef, FlowIdx, FormDef, MapKey, MappingValue, TimerDef,
+    ExternalTaskDef, FlowIdx, FormDef, MapKey, MappingValue, StartTimerDef, TimerDef,
 };
 use agata_model::{Code, Severity};
 use common::*;
@@ -93,6 +93,7 @@ fn element_exprs(e: &Element) -> Vec<ExprId> {
         )) => out.push(*x),
         _ => {}
     }
+    out.extend(e.behavior.start_timer().map(StartTimerDef::expression));
     out
 }
 
@@ -245,6 +246,7 @@ fn soup_item() -> impl Strategy<Value = String> {
         "<bpmn:terminateEventDefinition/>",
         "<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>",
         "<bpmn:timerEventDefinition><bpmn:timeDate>${d}</bpmn:timeDate></bpmn:timerEventDefinition>",
+        "<bpmn:timerEventDefinition><bpmn:timeCycle>R/PT1M</bpmn:timeCycle></bpmn:timerEventDefinition>",
         "<bpmn:multiInstanceLoopCharacteristics/>",
         "<bpmn:incoming>F1</bpmn:incoming>",
     ]);

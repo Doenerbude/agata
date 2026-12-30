@@ -212,6 +212,20 @@ impl Behavior {
             _ => None,
         }
     }
+
+    /// The timer that starts the process.
+    pub fn start_timer(&self) -> Option<&StartTimerDef> {
+        match self {
+            Self::StartEvent(start) => start.timer.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The expression that says when a timer fires, of either kind.
+    pub fn time(&self) -> Option<ExprId> {
+        let of_start = || self.start_timer().map(StartTimerDef::expression);
+        self.timer().map(TimerDef::expression).or_else(of_start)
+    }
 }
 
 /// What an intermediate catch event waits for.
@@ -272,6 +286,29 @@ pub struct StartEventDef {
     pub initiator: Option<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub form: Option<FormDef>,
+    /// When the process starts without anybody. It can be started by hand, too.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub timer: Option<StartTimerDef>,
+}
+
+/// When a timer starts a process (ADR-0077 point 8). The deployment evaluates it, without
+/// variables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartTimerDef {
+    /// `timeDate`
+    Date(ExprId),
+    /// `timeDuration`
+    Duration(ExprId),
+    /// `timeCycle`: a cycle of ISO 8601 or cron.
+    Cycle(ExprId),
+}
+
+impl StartTimerDef {
+    pub fn expression(&self) -> ExprId {
+        let (Self::Date(id) | Self::Duration(id) | Self::Cycle(id)) = self;
+        *id
+    }
 }
 
 /// A task handled by external workers, fetched by `topic`.
