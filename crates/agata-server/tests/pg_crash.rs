@@ -10,7 +10,7 @@
 mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
@@ -405,10 +405,12 @@ impl Cluster<'_> {
     }
 
     /// Ends the leases of these nodes. It stands for the minute that they last. A frozen
-    /// node can have locked the row of a job, and only goes on after this.
+    /// node can have locked the row of a job, and only goes on after this. A job gives up
+    /// after four lost leases, which a long run reaches: that is not what this tests.
     async fn expire(&self, nodes: &[String]) {
         sqlx::query(
-            "UPDATE job SET lock_expires_at = now() WHERE id IN
+            "UPDATE job SET lock_expires_at = now(), lost_leases = least(lost_leases, 2)
+             WHERE id IN
                  (SELECT id FROM job
                   WHERE split_part(lock_owner, '/', 1) = ANY($1) AND lock_expires_at > now()
                   FOR UPDATE SKIP LOCKED)",
@@ -446,10 +448,26 @@ impl Cluster<'_> {
         }
     }
 
-    /// One of the nodes, or all of them, dies or stands still for a moment.
+    /// None has ended by itself.
+    fn assert_alive(&mut self) {
+        for node in &mut self.nodes {
+            let ended = node.child.try_wait().expect("a state");
+            assert!(ended.is_none(), "{} has ended: {ended:?}", node.name);
+        }
+    }
+
+    /// One of the nodes, or all of them, dies or stands still for a moment. The first two
+    /// times, one stands still and one dies, so every run has both.
     async fn strike(&mut self, random: &mut Random) {
+        self.assert_alive();
         let index = random.below(self.nodes.len() as u64) as usize;
-        match random.below(100) {
+        let kind = random.below(100);
+        let kind = match (self.chaos.freezes, self.chaos.kills) {
+            (0, _) => 99,
+            (_, 0) => 15,
+            _ => kind,
+        };
+        match kind {
             0..15 => {
                 while !self.nodes.is_empty() {
                     self.kill(0);
@@ -560,6 +578,12 @@ async fn check(pool: &Pool, seen: &Seen) {
     }
 }
 
+/// Tests do not capture this, unlike `eprintln!`: a run that hangs or is killed says its
+/// seed, too.
+fn say(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 fn setting(name: &str) -> Option<u64> {
     let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
     Some(
@@ -574,8 +598,7 @@ fn setting(name: &str) -> Option<u64> {
 async fn every_effect_is_there_once_whenever_nodes_die() {
     let seed = setting(SEED).unwrap_or_else(|| Uuid::now_v7().as_u128() as u64);
     let time = Duration::from_secs(setting(SECONDS).unwrap_or(20));
-    // Not captured: a test that hangs says it, too.
-    eprintln!("{SEED}={seed} {SECONDS}={}", time.as_secs());
+    say(&format!("{SEED}={seed} {SECONDS}={}", time.as_secs()));
     let begin = Instant::now();
     with_schema(async |config| {
         let first = Node::start(&config).await;
@@ -642,7 +665,7 @@ async fn every_effect_is_there_once_whenever_nodes_die() {
         let lost = number(&pool, "SELECT count(*) FROM lost").await;
         let most = "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM lost GROUP BY job) l";
         let most = number(&pool, most).await;
-        eprintln!(
+        say(&format!(
             "{instances} instances, {:?}, {lost} leases lost (at most {most} of one job), \
              {} requests without an answer, {} changes repeated, {} refused, {} tasks forgotten, {:?}",
             cluster.chaos,
@@ -651,7 +674,8 @@ async fn every_effect_is_there_once_whenever_nodes_die() {
             seen.refused.lock().expect("no panic").len(),
             seen.forgotten.load(Relaxed),
             begin.elapsed()
-        );
+        ));
+        cluster.assert_alive();
         check(&pool, seen).await;
         for log in &cluster.logs {
             for line in log.lock().expect("no panic").iter() {
@@ -659,7 +683,9 @@ async fn every_effect_is_there_once_whenever_nodes_die() {
             }
         }
         // Otherwise the test has tested nothing.
-        assert!(cluster.chaos.kills > 0 && instances > 0 && lost > 0);
+        let Chaos { kills, freezes } = cluster.chaos;
+        assert!(kills > 0 && freezes > 0 && instances > 0 && lost > 0);
+        assert!(seen.repeated.load(Relaxed) > 0, "no change was repeated");
         pool.close().await;
     })
     .await;

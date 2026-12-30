@@ -32,7 +32,7 @@ Agata is for teams that move away from Camunda 7, whose Community Edition [reach
 
 ![A user task in the web UI, with the variables of its process](docs/images/task.png)
 
-A server starts in about 0.1 seconds, or in under half a second with an empty database, and needs about 10 MB of memory when idle. This was [measured](docs/plans/m4-store-and-api.md#feature-12-crash-tests-and-measurements-nfr-1-nfr-2-nfr-3) on a small machine with two cores.
+A server starts in about 0.1 seconds, or in under half a second with an empty database, and needs about 10 MB of memory when idle. This was [measured, without the web UI,](docs/plans/m4-store-and-api.md#feature-12-crash-tests-and-measurements-nfr-1-nfr-2-nfr-3) on a small machine with two cores.
 
 ### Compared with other engines
 

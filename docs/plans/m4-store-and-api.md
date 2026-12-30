@@ -492,9 +492,10 @@ Done in #118. **The crash test** is `tests/pg_crash.rs` of the server. Two real 
 One run takes about 30 s. Three of them had 105 to 142 instances, 11 or 12 kills, 1 to 4 freezes and 17 to 40 lost leases. A run of 130 s had 628 instances, 51 kills, 33 freezes and 151 lost leases, and found nothing either. To see that the test can fail, two things were broken on purpose: without the lock on the instance, it failed in each of 4 runs, and with idempotency keys that are not stored, in the only run: three instances too many.
 
 - **Leases** last 60 s, so the test ends those of dead and frozen nodes itself. It does not test the time.
+- **Not noticed by this test:** a node that ignores that its lease of a job has ended. The lock on the instance and the deleted row of the job still give one effect. `a_node_that_was_too_slow_changes_nothing` in `pg_jobs.rs` tests that check.
 - **Not tested:** a crash of PostgreSQL, and a network that loses packets.
 
-**Measured** with `examples/measure_http.rs` of the server: the process with three external tasks, 32 callers over HTTP that start instances and are workers too, and 4 clients that each read one instance and then pause for 20 ms. The machine has 2 shared cores, with PostgreSQL 17, the nodes and the callers on it. Release build without the web UI, 10 s for each number, one and two nodes in turns, lowest to highest. **These numbers say nothing about NFR-1**, which asks for 8 cores and PostgreSQL on another machine.
+**Measured** with `examples/measure_http.rs` of the server: the process with three external tasks, 32 callers over HTTP that start instances and are workers too, and 4 clients that each read one instance and then pause for 20 ms. The machine has 2 shared cores, with PostgreSQL 17, the nodes and the callers on it. Release build without the web UI, at least 10 s for each number, until the last batch is done, one and two nodes in turns, lowest to highest. **These numbers say nothing about NFR-1**, which asks for 8 cores and PostgreSQL on another machine.
 
 | | one node | two nodes |
 |---|---|---|
