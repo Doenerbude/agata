@@ -78,5 +78,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0073 | [Expressions in the names of user tasks](0073-expressions-in-task-names.md) | Accepted |
 | 0074 | [GitHub Pages for the documentation](0074-documentation-website.md) | Accepted |
 | 0075 | [Jobs run in the order of their priority](0075-job-priorities.md) | Accepted |
+| 0076 | [The CLI deploys, starts and queries through the REST API](0076-cli-commands-for-a-server.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

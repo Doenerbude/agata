@@ -1,6 +1,7 @@
 //! What the commands for a server have in common: its address, when a request is sent
 //! again, and errors (ADR-0076).
 
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -209,12 +210,14 @@ pub(super) struct Server {
     tls: Option<Arc<ClientConfig>>,
     timeout: u16,
     deadline: Instant,
-    runtime: Runtime,
+    /// Never dropped: that would wait for the search for the address of a host, which has
+    /// no timeout. The process ends after the command.
+    runtime: ManuallyDrop<Runtime>,
 }
 
 /// What one attempt says about the next one and about the change.
 struct Attempt {
-    error: ServerError,
+    error: Box<ServerError>,
     /// The server may have carried it out.
     maybe_done: bool,
     /// Another attempt can help, after this pause if the server has named one.
@@ -249,7 +252,7 @@ impl Server {
             tls,
             timeout: args.timeout,
             deadline: Instant::now() + Duration::from_secs(args.timeout.into()),
-            runtime,
+            runtime: ManuallyDrop::new(runtime),
         })
     }
 
@@ -322,7 +325,7 @@ impl Server {
                     again: Some(None),
                 },
                 Err(Failed::Unusable(why)) => Attempt {
-                    error: ServerError::new(FAILED, UNUSABLE_CODE, why),
+                    error: Box::new(ServerError::new(FAILED, UNUSABLE_CODE, why)),
                     maybe_done: true,
                     again: None,
                 },
@@ -345,20 +348,20 @@ impl Server {
             let last = format!("{}: {}", error.code, error.message);
             let status = error.status;
             let message = format!("it is unknown whether the server has {what}. {last}");
-            error = ServerError::new(UNKNOWN, UNKNOWN_CODE, message);
+            *error = ServerError::new(UNKNOWN, UNKNOWN_CODE, message);
             error.status = status;
         }
         error.idempotency_key = message.key.clone();
-        Err(Stop::Server(Box::new(error)))
+        Err(Stop::Server(error))
     }
 
-    fn not_reachable(&self, why: &str) -> ServerError {
+    fn not_reachable(&self, why: &str) -> Box<ServerError> {
         let mut message = format!("the server at {} cannot be reached: {why}", self.address);
         if Instant::now() >= self.deadline {
             let s = if self.timeout == 1 { "" } else { "s" };
             message += &format!(" (--timeout is {} second{s})", self.timeout);
         }
-        ServerError::new(NOT_REACHABLE, NOT_REACHABLE_CODE, message)
+        Box::new(ServerError::new(NOT_REACHABLE, NOT_REACHABLE_CODE, message))
     }
 
     fn judge<T: DeserializeOwned>(
@@ -368,7 +371,7 @@ impl Server {
     ) -> Result<(T, usize), Attempt> {
         let status = reply.status;
         let unusable = |why: String, maybe_done, again: bool| Attempt {
-            error: ServerError::new(FAILED, UNUSABLE_CODE, why).with_status(status),
+            error: Box::new(ServerError::new(FAILED, UNUSABLE_CODE, why).with_status(status)),
             maybe_done,
             again: again.then_some(reply.retry_after),
         };
@@ -402,7 +405,7 @@ impl Server {
         error.cause = problem.cause.map(|name| cut(name, MAX_NAME));
         error.diagnostics = problem.diagnostics;
         Err(Attempt {
-            error,
+            error: Box::new(error),
             // Every other 503 says that nothing has changed (ADR-0068).
             maybe_done: status >= 500 && (status != 503 || is_unknown),
             again: (status == 503).then_some(reply.retry_after),
