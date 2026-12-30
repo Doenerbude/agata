@@ -33,10 +33,10 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
    Both first check that the version is still the latest one; if not, the job only ends.
 
    So whatever happens to a start, the schedule goes on. As long as a job carries the cycle, neither lost leases nor a definition that no node can load use up its attempts. A unique index on definition and planned time is the guard against a second chain, also after new retries.
-9. **Failed starts** stay as failed jobs, at most 10 for each schedule. Step 1 removes the oldest one above that and counts it; the API shows the number.
+9. **Failed starts** stay as failed jobs, at most 10 for each schedule. Step 1 removes the oldest one above that and counts it in `process_definition.removed_starts`, because the job of the schedule ends with each repetition; the API shows the number. A deployment also removes the failed starts of the earlier versions, and the log says how many.
 10. **Inside an instance,** the next repetition is written when the timer has fired. A failed one holds the cycle until somebody gives it new retries.
 11. **Setting retries never fires a timer early.** The job keeps the planned time apart from the time of the next attempt. New retries make it due now, but not before the planned time.
-12. **Every job names an instance:** the one that it changes, or the one that it will start, whose ID is chosen with the job. So acquiring needs no rule for jobs without an instance, and one repetition can start only one instance.
+12. **Every job names an instance:** the one that it changes, or the one that it will start, whose ID is chosen with the job. So acquiring needs no rule for jobs without an instance, and one repetition can start only one instance. The list of failed instances leaves out jobs that will start one, by their kind, because their instance does not exist; the list of jobs has them.
 13. **Waking up:** a node sleeps until the next due time in the index, at most for `poll_interval`. Nobody has to send a message for a timer that is due later than that.
 14. **No column says "is due".** ADR-0075 passes over jobs of the future by index, also with many timers and priorities.
 

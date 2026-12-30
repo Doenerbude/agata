@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-30
-- **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); NFR-5, DEP-6; applies ADR-0063
+- **Source:** Plan `docs/plans/m5-events-and-scopes.md` (issue #194); NFR-5, DEP-6; applies ADR-0063, refines ADR-0064
 
 ## Context
 
@@ -11,9 +11,9 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 ## Decision
 
 1. **One format for each feature** that stores something new in a definition, from 5 on. A definition without new elements keeps its format, so older nodes go on with it.
-2. **An instance can need a higher format than its definition.** A called process often has an old definition without anything new, but its end has to be reported to its caller. So `process_instance` gets `required_format`, from the first feature of M5 on. `NULL` means that of the definition. A called instance gets the highest one of its caller, from the definition and from the instance.
-3. **Every node checks it when it locks an instance,** also for `Cancel`, and answers `503` or puts the job back if it does not know the format.
-4. **Jobs and external tasks carry the higher one of both.** `external_task` gets `compiled_format` for this. A node takes only jobs and tasks whose format and kind it knows. `NULL` at a task means one of the formats before M5.
+2. **An instance can need a higher format than its definition.** A called process often has an old definition without anything new, but its end has to be reported to its caller. So `process_instance` gets `required_format`, from the first feature of M5 on. `NULL` means that of the definition. A called instance gets the highest of three: the format of its own definition, that of its caller's definition, and the `required_format` of its caller. **The format of an instance** is the higher one of its `required_format` and the `compiled_format` of its definition.
+3. **Every node checks it when it locks an instance.** The statement that locks returns `greatest(required_format, process_definition.compiled_format)`. If the node does not know this format, it loads nothing, and answers `503` or puts the job back. This also holds for `Cancel`: it ends an instance without its definition (ADR-0064) only if the node knows the format and the definition cannot be loaded for another reason. Otherwise an older node would end a caller without `call_cancel` jobs and leave its called processes behind.
+4. **Jobs and external tasks carry the format of the instance that writes them.** `external_task` gets `compiled_format` for this. A node takes only jobs and tasks whose format and kind it knows. `NULL` at a task means one of the formats before M5.
 5. **Models with new elements are deployed when all nodes have the new version.** Nodes from before M5 do not check points 3 and 4, do not know the timers of an earlier version when they deploy, and do not cancel called processes. The release notes and the migration guide say so.
 6. **Schema:** new columns can be `NULL` or have a default, so the statements of older nodes keep working. `event_subscription` can change freely, because no version has written it.
 7. **Running instances never change their definition,** and a definition never changes its behavior with a later feature. What a feature cannot do yet is refused at the deployment, and accepted later only in a new deployment (ADR-0063).
@@ -21,6 +21,7 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 ## Consequences
 
 - From the first release of M5 on, later upgrades protect instances, jobs and external tasks without a rule for people.
+- During an upgrade, an instance with a newer format can only be canceled through a node that knows it.
 - Every format stays readable, and each gets a committed sample.
 - Point 5 is a rule that nothing enforces for the first upgrade.
 

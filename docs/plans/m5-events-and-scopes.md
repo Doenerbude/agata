@@ -31,7 +31,7 @@ Processes can wait for a time or a message, react to deadlines and expected erro
 
 ### 2.1 One idea for everything that waits
 
-**Everything that waits, and every open scope, is a row in `element_instance`.** What makes it go on has the same ID: an external task, a user task, a job, or a subscription. That is the rule of M4 for tasks and async boundaries. So a command finds and deletes everything by the ID of the element.
+**Everything that waits, and every open scope, is a row in `element_instance`.** What makes it go on has the same ID: an external task, a user task, a job, or a subscription. That is the rule of M4 for tasks and async boundaries. So a command finds and deletes everything by the ID of the element. The jobs between instances are exceptions (ADR-0082): `call_start` has the ID of its call activity, but only `call_cancel` deletes it, so that a cancel never waits for a start; `call_cancel` has the ID of the called instance, and `call_end` a new one from `id::new_id()`. They find nothing and end if their target is gone.
 
 | `kind` | New for | Belongs to it |
 |---|---|---|
@@ -44,7 +44,7 @@ Processes can wait for a time or a message, react to deadlines and expected erro
 
 - **Core:** `Kind` gets these variants, and `ElementInstance` gets `attached_to` for boundary events. New commands: `FireTimer`, `ReceiveMessage`, `ThrowError`, `CallEnded`. `Start` can name a start event.
 - **Changes:** `subscriptions` is a new table in `Changes`. `JobRow` gets a kind, the planned time and the cycle. Two lists are new: called instances to start, and called instances to cancel. The shell writes both as jobs.
-- **Every job names an instance:** the one that it changes, or the one that it will start (`timer_start`, `call_start`, a message to all that starts a process). The ID is chosen with the job. So "one job per instance" holds for all jobs, and acquiring stays as it is.
+- **Every job names an instance:** the one that it changes, or the one that it will start (`timer_start`, `call_start`, and `message_start` for a message to all that starts a process). The ID is chosen with the job. So "one job per instance" holds for all jobs, and acquiring stays as it is. The list of failed instances leaves out these three kinds, because their instance does not exist; a failed `call_start` counts for its caller instead.
 - **Canceling a part** is one function of the core for all cases: it takes a scope or an activity, removes the rows below and attached to it, drops the paths that have not started there, and names every canceled element in the history. Terminate, `Cancel`, interrupting events and completion conditions use it.
 
 ### 2.2 Order inside an activity
@@ -67,7 +67,7 @@ As in Camunda 7 (`PvmExecutionImpl`), with ADR-0058 point 5:
 | two messages for one event | the second one searches again, then `404` or another receiver |
 | two messages, nobody waits, a process starts with this name | two instances. An idempotency key prevents it |
 | a worker holds a task that is canceled | extending its lock and completing give `404`; its result is lost |
-| a called process ends while its caller is canceled | its `call_end` job finds nothing and ends |
+| a called process ends while its caller is canceled | its `call_end` job finds nothing and ends. If the caller is already gone, there is no `call_end`, and `camunda:out` is not evaluated |
 | a call starts while its caller is canceled | nobody waits. The `call_cancel` job tries again until the start has finished, then cancels the new instance (ADR-0082). Tried with two sessions on PostgreSQL 17 |
 | a tree of calls grows while its root is canceled | new starts find the root gone and end; `call_cancel` jobs run before all others |
 | a deployment and a timer start event | the start checks for a newer version; an instance of the earlier version can still start just before. The same holds for message start events |
@@ -80,17 +80,18 @@ New migrations, one table each, all columns with a default or `NULL` (ADR-0084).
 |---|---|
 | `element_instance` | `attached_to` (foreign key with a partial index), `called_instance_id`, a mark for a stuck scope; `loop_counter` exists. `parent_id` changes from `ON DELETE CASCADE` to `NO ACTION`, added as `NOT VALID` and then validated |
 | `process_instance` | `required_format` (feature 1), `call_depth`, `caught_errors`, a mark that a part is stuck; the columns for parent and root exist. An index on `root_instance_id` for called instances |
-| `job` | `planned_at` for timers, `repeat_from` (start of a cycle), `called_instance_id`, `message_id`; `repeat` and `payload` exist. A unique index on `definition_id` and `planned_at` for `timer_start` |
+| `job` | `planned_at` for timers, `repeat_from` (start of a cycle), `caller_instance_id` for `call_start` with a partial index for `retries <= 0`, `message_id` with a partial index; `repeat` and `payload` exist. A unique index on `definition_id` and `planned_at` for `timer_start`. The index for the list of failed instances leaves out the kinds that start an instance |
+| `process_definition` | `removed_starts`, the number of failed starts that its schedule has removed (feature 2) |
 | `event_subscription` | the ID is that of the element instance, or a new one for start events; `definition_key`; indexes for waiting instances (`name`, `id`) and for start events (`name`, unique). The unused `event_subscription_lookup` goes. Autovacuum as for `job` |
 | `variable` | an index on `name` and the hash of the value, for variables of the process with at most 256 bytes (ADR-0078) |
-| `message_to_all` | new, feature 19: a message for many receivers, stored once |
+| `message_to_all` | new, feature 19: a message for many receivers, stored once; a periodic task deletes those without a job |
 | `external_task` | `compiled_format`, `scopes` (the IDs around the task, from the inside), `error_code`, the variables of an error that nobody caught |
 | `hist_element_instance` | `loop_counter`, `is_body`, `called_instance_id` |
 | `hist_process_instance` | a partial index on `parent_instance_id`, where there is one |
 
 - **The statement of a command** (`write_statement`) has 32 shapes. Subscriptions share the flag of the jobs, so there are no more. It already deletes elements while the instance goes on, and writes `canceled` for those of a list. It has to change in two places: the root of an instance is no longer always itself, which also holds for the statements that end an instance and write warnings; a changed job (the next repetition) is a deletion and a new row, because a row cannot be deleted and inserted with one ID in one statement.
-- **Ending an instance** also writes a `call_cancel` job for each `called_instance_id` that it still has, in SQL, so it works without the definition. The job has the format of this instance.
-- **Locking an instance** also reads `required_format`; a node that does not know it leaves the instance alone (ADR-0084).
+- **Ending an instance** also writes a `call_cancel` job for each `called_instance_id` that it still has, in SQL, so it works without the definition. The job has the ID of the called instance and the format of the instance that ends.
+- **Locking an instance** also returns `greatest(required_format, process_definition.compiled_format)`, in the same statement. A node that does not know this format loads nothing and leaves the instance alone, also for `Cancel` (ADR-0084).
 - **Fetching** external tasks reads the variables of the IDs in `scopes`, and the innermost one wins.
 
 **Measured** for this plan (PostgreSQL 17, generic plans, sequential scans off):
@@ -112,10 +113,10 @@ Hence the index for values in ADR-0078, and no column for "is due" (ADR-0077).
 | `POST /messages` | `name`, `businessKey`, `processInstanceId`, `correlationVariables`, `localCorrelationVariables`, `variables`, `localVariables`; later `all`. The answer has `result` (`received`, `started`) and `processInstanceId` |
 | `POST /external-tasks/{id}/bpmn-error` | `workerId`, `errorCode`, `errorMessage`, `variables`; the answer has `caught`, and so has that of completing and of a failure if a definition threw an error |
 | `GET /external-tasks/{id}` | for an error that nobody caught: its code, the variables that came with it, and whether the work was reported as done |
-| `GET /process-instances/{id}` | under `waiting`: timers with `dueAt`, messages with their name, calls with the ID of the instance, open scopes; for all of them `scopeId` and `attachedTo`. `parentInstanceId`, `rootInstanceId`. A stuck part apart from a stuck instance |
+| `GET /process-instances/{id}` | under `waiting`: timers with `dueAt`, messages with their name, calls with the ID of the instance, open scopes; for all of them `scopeId` and `attachedTo`. A call whose start has failed shows it with its job. `parentInstanceId`, `rootInstanceId`. A stuck part apart from a stuck instance |
 | `GET /process-instances` | the filter `parentInstanceId` |
 | `GET /process-definitions/{id}` | the next start of a timer, the number of removed failed starts, and the names of its messages with how many wait |
-| `GET /jobs` | `kind` and `dueAt` of timers; `processInstanceId` is `null` for a job that will start an instance |
+| `GET /jobs` | `kind` and `dueAt` of timers; `processInstanceId` is `null` for a job that will start an instance, and `callerInstanceId` names the caller of a call. The jobs of an instance include the failed starts of its calls |
 
 - Both `POST` accept `Idempotency-Key`. New values and fields are allowed by ADR-0068 point 4.
 - **CLI:** `agata message <name>` with `--business-key`, `--match name=value` and `--var name=value`.
@@ -133,7 +134,7 @@ Hence the index for values in ADR-0078, and no column for "is due" (ADR-0077).
 | Running instances of one tree of calls | `max_tree_instances`, 10,000 | the `call_start` job fails; new retries later |
 | Failed starts that a schedule keeps | 10 | the oldest one goes and is counted |
 | Text of a timer; least pause of a cycle | 256 bytes; 1 s | error; 1 s with a warning |
-| Waiting events that one search reads; receivers of `all` | `max_message_candidates`, 10,000 | `422` |
+| Rows that a search for a message begins with, waiting events or variables; receivers of `all` | `max_message_candidates`, 10,000 | the search begins with something else that the message gives; `422` if all have more |
 | Name of a message | 256 bytes | error at the deployment, at run time or `400` |
 | Codes that the callers of a process catch, together | 1,000 | the `call_start` job fails |
 | Error code; error message | as an ID; 1 KiB | `400`; cut, with a mark |
@@ -143,7 +144,7 @@ Hence the index for values in ADR-0078, and no column for "is due" (ADR-0077).
 
 ## 3. Decisions
 
-All are `Proposed`. The feature that needs an ADR builds on it only after the owner has confirmed it.
+All are `Proposed`. The feature that needs an ADR builds on it only after the owner has confirmed it. When ADR-0077 is accepted, ADR-0066 gets a note in the same change: points 8 and 11 of ADR-0077 change it.
 
 | ADR | Question | Decision |
 |---|---|---|
@@ -193,8 +194,8 @@ Each is one issue and one pull request, and brings its own stored format with a 
 | 14 | sequential multi-instance | 9 |
 | 15 | parallel multi-instance | 14 |
 | 16 | collected results | 15 |
-| 17 | multi-instance call activities | 10, 15 |
-| 18 | event-based gateway and link events | 6 |
+| 17 | multi-instance call activities | 10, 16 |
+| 18 | event-based gateway and link events | 6, 9 |
 | 19 | a message to all receivers | 7 |
 | 20 | crash test, measurements, comparison | 1 to 19 |
 | 21 | event subprocesses, if O5 says so | 6, 8, 9, 20 |
@@ -207,6 +208,7 @@ Each is one issue and one pull request, and brings its own stored format with a 
 - new retries for a timer of tomorrow do not fire it; for a failed one they do at once
 - 100,000 timers of the future with 25 priorities: due jobs are found by index, and other jobs are not slower
 - a node of format 4 leaves the timer and the instance alone; a task or an instance with a higher format is not touched, also by `Cancel`
+- `required_format` is `NULL` and the definition is too new: `Cancel` gets `503` and changes nothing; a definition of a known format that cannot be loaded can still be canceled
 - JUEL without a translation is an error at the deployment, with a proposal
 
 ### Feature 2: timer start events (ENG-2, ENG-20, ADR-0077)
@@ -217,7 +219,8 @@ Cycles and cron, and jobs that start an instance. Useful alone: processes on a s
 - after an outage of five periods: one start, then the next regular one
 - a new version takes over the schedule; two nodes during a deployment; the new version without a timer ends it
 - the schedule goes on when a start fails, when a node is killed before, between and after the two steps, when leases are lost until the start stops, and when no node can load the definition for more than a day
-- new retries for a failed start do not begin a second chain; one repetition never starts two instances; the eleventh failed start removes the oldest one and is counted
+- new retries for a failed start do not begin a second chain; one repetition never starts two instances; the eleventh failed start removes the oldest one, and the count is kept over the next repetitions; a deployment logs how many failed starts it has removed
+- more failed starts than a page has places: the list of failed instances shows none of them, no damaged rows, and all instances that have really failed; the list of jobs shows the starts
 - two schedules and normal jobs are acquired in one look; a schedule after a lost lease
 - none and timer start together, or two timers: refused, as in Camunda 7
 
@@ -249,7 +252,8 @@ Catch event, receive task, boundary message; `POST /messages`, CLI.
 - types: `1`, `1.0` and `"1"`; `null`; a JSON value
 - not interrupting: each message starts a path
 - local variables at a catch event, a receive task and a boundary event; an input with the same name; an expression as the name, `null`, blank and too long
-- 100,000 instances wait for one name: one is found by key and by variable, through the index; a value that very many share meets the limit; values over 256 bytes; an instance ID that does not fit starts nothing
+- 100,000 instances wait for one name: one is found by key and by variable, through the index; values over 256 bytes; an instance ID that does not fit starts nothing
+- a rare and a common variable, in both orders; a common variable with few instances that wait for the name: both find their receiver; `422` only if the name and every value are common
 - the same key twice; the cost of writing variables with the new index is measured
 
 ### Feature 7: message start events (ENG-2, ENG-16, ADR-0078)
@@ -284,12 +288,14 @@ One new scope, and everything so far works inside and at it.
 
 ### Feature 10: call activities (ENG-8, ENG-16, ADR-0082, ADR-0084, ADR-0085)
 The latest version, mappings, end, cancel, limits, history, and the IDs in the API. An error event at a call activity or at any scope around it is refused until feature 13, so no definition changes its behavior then.
-- a process that does not exist, deployed later: new retries start it
+- a process that does not exist, deployed later: new retries start it. Until then the caller is in the list of failed instances, once and not as a damaged row, and the failed `call_start` is among its jobs and in its `waiting` entry
 - `camunda:in` and `out`: `all`, source, expression, `local`; a mistake in each; the largest variables; `businessKey="#{execution.processBusinessKey}"` as the Camunda Modeler writes it
-- cancel before, during and after the start, by `Cancel`, by a timer and by terminate, 1,000 times with killed nodes: no called instance is left over; `call_cancel` runs before, during and after its `call_start`
+- cancel before, during and after the start, by `Cancel`, by a timer and by terminate, 1,000 times with killed nodes: no called instance is left over; `call_cancel` runs before, during and after its `call_start`, also when the start commits between its two steps
 - a process that calls itself several times is canceled while it grows: it ends completely; without a cancel it stops at the limit of the tree
 - the called process has an old definition: a node of an earlier format of M5 does not touch the instance, its jobs or its tasks
-- a called process that ends at once; three levels; the depth limit; a caller that is gone
+- a called process that ends at once; three levels; the depth limit
+- the caller or its call activity is gone: the called process ends without a `call_end` job, also if its `camunda:out` has a mistake
+- three levels, and the one in the middle has the lowest format: the innermost instance gets the highest one of all
 - only the root can be canceled; a called instance for which no call activity waits can be, also while its caller goes on
 - 100 calls of one instance start in parallel; all their ends arrive
 - `variableMappingClass`, `caseRef`, a tenant, and until feature 11 every binding but `latest` are refused
@@ -344,7 +350,7 @@ Both are small.
 `all` in the request and in the CLI.
 - 1,000 receivers with two nodes: each gets it once; one that fails does not stop the others
 - a receiver that is gone; starting a process as well; the limit; a repeated key
-- the largest variables for many receivers are stored once, and gone when the last job is
+- the largest variables for many receivers are stored once, and the periodic task deletes them after the last job: two nodes finish the last two jobs at once; an instance ends and takes its job with it; a failed job keeps its message
 
 ### Feature 20: crash test, measurements, comparison
 No new behavior.
@@ -360,7 +366,7 @@ Start events for timer, message and error, interrupting or not, in a process and
 - an instance is not over while one of them runs; waiting for its start event does not keep an instance open
 - the order of ADR-0080 point 1, also without a code before a boundary event with it; the boundary events of an interrupted subprocess keep waiting; the scope is not stuck; `processVariablesToTriggeredScope`
 
-**Stopping points:** after 4 there are schedules, deadlines and reminders; after 8 most integration processes run; after 17 the M part is complete.
+**Stopping points:** after 4 there are schedules, deadlines and reminders; after 8 most integration processes run; after 19 the M part is complete, because MSG-1 asks for one receiver or all.
 
 ## 6. Deviations
 
