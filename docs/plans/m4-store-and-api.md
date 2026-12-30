@@ -545,16 +545,18 @@ Done in #121. The decisions are in ADR-0075. The migration only adds the index `
 
 | Jobs | before #121 | a look | tenth |
 |---|---|---|---|
-| all with priority 0 | 3.8 ms, 182 buffers | 5.1 ms, 218 | 7.4 ms, 272 |
-| 5 priorities | 2.4 ms, 182 | 3.9 ms, 296 | 9.0 ms, 390 |
-| each with another priority | 3.0 ms, 182 | 5.9 ms, 1,615 | 9.3 ms, 1,643 |
-| half of them in the future, with 25 higher priorities | 3.2 ms, 201 | 5.2 ms, 596 | 9.2 ms, 751 |
-| half of them in the future, with 100,000 higher priorities | 3.0 ms, 200 | 2.7 ms, 1,219 | 5.9 ms, 1,440 |
+| all with priority 0 | 2.5 ms, 185 buffers | 5.6 ms, 203 | 6.9 ms, 219 |
+| 5 priorities | 2.5 ms, 184 | 6.0 ms, 234 | 8.6 ms, 251 |
+| each with another priority | 3.2 ms, 184 | 5.3 ms, 1,592 | 9.2 ms, 1,610 |
+| half of them in the future, with 25 higher priorities | 3.3 ms, 196 | 5.7 ms, 373 | 8.4 ms, 398 |
+| half of them in the future, with 100,000 higher priorities | 2.2 ms, 197 | 8.2 ms, 1,415 | 7.0 ms, 1,415 |
 
-In the last row, a look finds no job: it goes through about 200 priorities, none of which has one that is due. The next look then takes the oldest jobs. Plans that were made for 0 to 1,000 jobs read only by index, too (`tests/pg_jobs.rs` of the store).
+In the last row, a look goes through about 200 priorities, none of which has a job that is due, and then takes the oldest jobs. Plans that were made for 0 to 1,000 jobs read only by index, too (`tests/pg_jobs.rs` of the store).
+
+**Old index entries** cost about three to four times as many reads as before while a long transaction is open: with 100,000 finished jobs of 5 priorities before 1,000 due ones, 2,500 buffers before #121, 8,400 now and 10,700 in the tenth turn; after a VACUUM 180, 248 and 263.
 
 For later features:
-- **M5, timers:** many timers with many different priorities make the last row real. If that happens, more priorities for each look help, or a column for jobs that are due.
+- **M5, timers:** many timers with many different priorities make the last row real. If 200 or more other jobs are due then, the first looks take the oldest ones and not the most important ones. If that matters, more priorities for each look help, or a column for jobs that are due.
 
 ## 6. Deviations
 
