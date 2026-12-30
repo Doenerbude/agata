@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use agata_store_pg::{Pool, StoreConfig, connect};
 use common::database::with_schema;
-use common::{Answer, PATIENT, deployment, document, parse, request, text, until};
+use common::{Answer, PATIENT, deployment, document, parse, request, text};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,15 +44,17 @@ const LOCK: Duration = Duration::from_secs(2);
 const CLIENT_WAITS: Duration = Duration::from_secs(3);
 
 /// The elements that an instance passes, each one once.
-const ELEMENTS: [&str; 9] = ["S", "A", "T", "Fork", "B", "U", "Join", "C", "E"];
+const ELEMENTS: [&str; 11] = [
+    "S", "A", "T", "Fork", "B1", "B2", "U1", "U2", "Join", "C", "E",
+];
 
 /// Those that add 1 to `n`: external tasks with the topic of their name, and tasks that
 /// jobs run.
-const TOPICS: [&str; 3] = ["A", "B", "C"];
-const JOBS: [&str; 2] = ["T", "U"];
+const TOPICS: [&str; 4] = ["A", "B1", "B2", "C"];
+const JOBS: [&str; 3] = ["T", "U1", "U2"];
 
-/// An external task, a job before and after a task, an external task next to a job, and
-/// an external task.
+/// An external task, a task with a job before and after it, two of each at the same time,
+/// which compete for the instance, and an external task.
 fn process() -> String {
     let count = r#"<bpmn:extensionElements><camunda:inputOutput>
         <camunda:outputParameter name="n">${n + 1}</camunda:outputParameter>
@@ -71,10 +73,14 @@ fn process() -> String {
         ("S", "A"),
         ("A", "T"),
         ("T", "Fork"),
-        ("Fork", "B"),
-        ("Fork", "U"),
-        ("B", "Join"),
-        ("U", "Join"),
+        ("Fork", "B1"),
+        ("Fork", "B2"),
+        ("Fork", "U1"),
+        ("Fork", "U2"),
+        ("B1", "Join"),
+        ("B2", "Join"),
+        ("U1", "Join"),
+        ("U2", "Join"),
         ("Join", "C"),
         ("C", "E"),
     ];
@@ -413,6 +419,33 @@ impl Cluster<'_> {
         .expect("SQL");
     }
 
+    /// Fails with what is left if some instances never end.
+    async fn wait_for_the_end(&self, workers: &mut JoinSet<()>) {
+        let begin = Instant::now();
+        while number(self.pool, "SELECT count(*) FROM process_instance").await > 0 {
+            if let Some(ended) = workers.try_join_next() {
+                ended.expect("a worker");
+            }
+            if begin.elapsed() > PATIENT {
+                let left: Vec<String> = sqlx::query_scalar(
+                    "SELECT concat_ws(' ', i.id, e.element_id, e.state, e.join_arrivals::text,
+                         'job', j.retries, j.lost_leases, j.error_code, j.lock_owner,
+                         'task', t.retries, t.worker_id)
+                     FROM process_instance i LEFT JOIN element_instance e ON e.process_instance_id = i.id
+                     LEFT JOIN job j ON j.element_instance_id = e.id
+                     LEFT JOIN external_task t ON t.id = e.id
+                     ORDER BY i.id, e.element_id LIMIT 50",
+                )
+                .fetch_all(self.pool)
+                .await
+                .expect("what is left");
+                panic!("these instances never end:\n{}", left.join("\n"));
+            }
+            self.expire(&self.dead).await;
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// One of the nodes, or all of them, dies or stands still for a moment.
     async fn strike(&mut self, random: &mut Random) {
         let index = random.below(self.nodes.len() as u64) as usize;
@@ -444,7 +477,7 @@ impl Cluster<'_> {
     }
 }
 
-async fn numbers(pool: &Pool, statement: &str) -> i64 {
+async fn number(pool: &Pool, statement: &str) -> i64 {
     sqlx::query_scalar(AssertSqlSafe(statement.to_owned()))
         .fetch_one(pool)
         .await
@@ -461,7 +494,7 @@ async fn check(pool: &Pool, seen: &Seen) {
         "job",
     ];
     for table in tables {
-        let left = numbers(pool, &format!("SELECT count(*) FROM {table}")).await;
+        let left = number(pool, &format!("SELECT count(*) FROM {table}")).await;
         assert_eq!(left, 0, "{table}");
     }
 
@@ -598,12 +631,7 @@ async fn every_effect_is_there_once_whenever_nodes_die() {
         while let Some(ended) = starters.join_next().await {
             ended.expect("a client");
         }
-        until("all instances end", async || {
-            cluster.expire(&cluster.dead).await;
-            sleep(Duration::from_millis(100)).await;
-            numbers(&pool, "SELECT count(*) FROM process_instance").await == 0
-        })
-        .await;
+        cluster.wait_for_the_end(&mut workers).await;
         load.done.store(true, Relaxed);
         while let Some(ended) = workers.join_next().await {
             ended.expect("a worker");
@@ -611,9 +639,9 @@ async fn every_effect_is_there_once_whenever_nodes_die() {
 
         let seen = &load.seen;
         let instances = seen.started.lock().expect("no panic").len();
-        let lost = numbers(&pool, "SELECT count(*) FROM lost").await;
+        let lost = number(&pool, "SELECT count(*) FROM lost").await;
         let most = "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM lost GROUP BY job) l";
-        let most = numbers(&pool, most).await;
+        let most = number(&pool, most).await;
         eprintln!(
             "{instances} instances, {:?}, {lost} leases lost (at most {most} of one job), \
              {} requests without an answer, {} changes repeated, {} refused, {} tasks forgotten, {:?}",
