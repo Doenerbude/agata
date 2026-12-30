@@ -94,6 +94,8 @@ The engine answers at `/health/live`, `/health/ready` and under `/api/v1`, for e
 
 **Check a model** without PostgreSQL: `cargo run --bin agata -- check model.bpmn`, or an expression with `cargo run --bin agata -- feel '1 + 2'`. Options, exit codes and the JSON output are in [docs/cli.md](docs/cli.md).
 
+**Use a server from the terminal:** `agata deploy order.bpmn`, `agata start order --var customer=ada`, `agata instances`, `agata instance <id>` and `agata tasks`, all with `--json` for scripts. See [docs/cli.md](docs/cli.md#commands-for-a-server).
+
 **Engine in Docker:** `docker compose -f deploy/docker-compose.yml --profile full up --build` builds and starts the engine with its UI and PostgreSQL. Then open <http://localhost:8080>.
 
 **Configuration:** copy `agata.example.toml` to `agata.toml`, or set environment variables such as `AGATA_DATABASE_URL`.
@@ -107,7 +109,7 @@ crates/agata-model     BPMN model and parser (pure, no I/O)
 crates/agata-feel      FEEL expressions (pure, no I/O)
 crates/agata-store-pg  PostgreSQL connection + embedded migrations
 crates/agata-engine    engine library (embeddable)
-crates/agata-server    `agata` binary: HTTP server with the REST API and the UI, `check` and `feel`
+crates/agata-server    `agata` binary: HTTP server with the REST API and the UI, command line
 migrations/            SQL schema
 web/                   React + TypeScript + Vite UI
 deploy/                Dockerfile, docker-compose

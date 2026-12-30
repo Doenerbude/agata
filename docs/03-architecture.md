@@ -38,9 +38,8 @@ agata/
 │  ├─ agata-script/           sandboxed JavaScript (rquickjs) [ENG-12]
 │  ├─ agata-engine/           execution core, job executor, ext-task broker, services [ENG-*, JOB-*, EXT-*]
 │  ├─ agata-store-pg/         PostgreSQL persistence + embedded migrations [NFR-5]
-│  ├─ agata-server/           `agata` binary: config, HTTP/gRPC, auth, UI hosting; `check` and `feel` (docs/cli.md) [API-9]
-│  ├─ agata-client/           Rust worker SDK [EXT-5]
-│  └─ agata-cli/              CLI commands for a running engine, `migrate check` [API-9, NFR-14]
+│  ├─ agata-server/           `agata` binary: config, HTTP/gRPC, auth, UI hosting, CLI (docs/cli.md, ADR-0076) [API-9, NFR-14]
+│  └─ agata-client/           Rust worker SDK [EXT-5]
 ├─ migrations/                SQL migrations (embedded into agata-store-pg)
 ├─ web/                       React + TypeScript + Vite SPA [UI-*]
 ├─ clients/typescript/        TS worker SDK [EXT-5]
@@ -266,4 +265,4 @@ Platform and packaging decisions:
 | M6 | History, incidents and retries. UI Operate (diagram overlays) and Tasks (form-js) |
 | M7 | OIDC/API keys, authorizations, the `/engine-rest` external-task and start shim |
 
-The CLI and MCP follow the order in ADR-0051: `agata check` and `agata feel` after the FEEL functions of M2, further commands and read-only MCP tools after M4, MCP tools that change something after M7.
+The CLI and MCP follow the order in ADR-0051: `agata check` and `agata feel` after the FEEL functions of M2, the commands for a server (`deploy`, `start`, `instances`, `instance`, `tasks`; ADR-0076) and read-only MCP tools after M4, MCP tools that change something after M7.

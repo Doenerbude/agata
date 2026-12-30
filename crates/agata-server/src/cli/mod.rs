@@ -1,11 +1,19 @@
-//! Commands that work without a configuration, a database and a running engine
-//! (API-9, ADR-0051). `docs/cli.md` describes their output and exit codes,
-//! which are public interfaces.
+//! Commands without a configuration and a database (API-9, ADR-0051): `check` and
+//! `feel` work alone, the others ask a server through the public REST API (ADR-0076).
+//! `docs/cli.md` describes their output and exit codes, which are public interfaces.
 
+mod address;
+mod answer;
 mod check;
+mod deploy;
+mod exchange;
 mod feel;
+mod query;
+mod server;
+mod start;
 mod variables;
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::File;
@@ -18,7 +26,10 @@ use agata_engine::model::{Diagnostic, Severity};
 use serde::Serialize;
 
 pub use check::CheckArgs;
+pub use deploy::DeployArgs;
 pub use feel::FeelArgs;
+pub use query::{InstanceArgs, InstancesArgs, TasksArgs};
+pub use start::StartArgs;
 
 /// The version of the JSON output. A new field does not change it.
 const JSON_VERSION: u32 = 1;
@@ -34,8 +45,22 @@ const IO: u8 = 3;
 /// What a command prints to stdout.
 struct Report {
     text: String,
-    /// Whether there are no errors.
-    valid: bool,
+    exit: u8,
+    /// What stderr says if the text cannot be written: a server has done something, or
+    /// nobody knows. Each line begins with fixed text.
+    unwritten: Vec<String>,
+}
+
+impl Report {
+    /// What was checked has errors if it is not `valid`.
+    fn new(text: String, valid: bool) -> Self {
+        let exit = u8::from(!valid);
+        Self {
+            text,
+            exit,
+            unwritten: Vec::new(),
+        }
+    }
 }
 
 /// Why a command has no result.
@@ -46,6 +71,8 @@ enum Failure {
     Io(String),
     /// A mistake in Agata, not in the input.
     Internal(String),
+    /// The server has not done it, or nobody knows. Each line begins with fixed text.
+    Server { exit: u8, lines: Vec<String> },
 }
 
 pub fn check(args: &CheckArgs) -> ExitCode {
@@ -56,39 +83,71 @@ pub fn feel(args: &FeelArgs) -> ExitCode {
     finish(feel::run(args))
 }
 
+pub fn deploy(args: &DeployArgs) -> ExitCode {
+    finish(deploy::run(args))
+}
+
+pub fn start(args: &StartArgs) -> ExitCode {
+    finish(start::run(args))
+}
+
+pub fn instances(args: &InstancesArgs) -> ExitCode {
+    finish(query::instances(args))
+}
+
+pub fn instance(args: &InstanceArgs) -> ExitCode {
+    finish(query::instance(args))
+}
+
+pub fn tasks(args: &TasksArgs) -> ExitCode {
+    finish(query::tasks(args))
+}
+
 fn finish(result: Result<Report, Failure>) -> ExitCode {
-    let (code, message) = match result {
+    let (code, message, more) = match result {
         Ok(report) => match io::stdout().lock().write_all(report.text.as_bytes()) {
-            Ok(()) => return ExitCode::from(u8::from(!report.valid)),
+            Ok(()) => return ExitCode::from(report.exit),
             // The reader has seen enough, as in `agata check … | head -1`.
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                return ExitCode::from(u8::from(!report.valid));
+                return ExitCode::from(report.exit);
             }
-            Err(error) => (IO, format!("cannot write the result: {error}")),
+            Err(error) => {
+                let message = format!("cannot write the result: {error}");
+                (IO, message, report.unwritten)
+            }
         },
-        Err(Failure::Usage(message)) => (USAGE, message),
-        Err(Failure::Io(message)) => (IO, message),
-        Err(Failure::Internal(message)) => (IO, format!("internal error: {message}")),
+        Err(Failure::Usage(message)) => (USAGE, message, Vec::new()),
+        Err(Failure::Io(message)) => (IO, message, Vec::new()),
+        Err(Failure::Internal(message)) => (IO, format!("internal error: {message}"), Vec::new()),
+        Err(Failure::Server { exit, lines }) => {
+            lines.iter().for_each(|line| complain(line));
+            return ExitCode::from(exit);
+        }
     };
-    // There is nowhere left to report a closed stderr.
-    let _ = writeln!(io::stderr(), "error: {}", escape(&message));
+    complain(&format!("error: {message}"));
+    more.iter().for_each(|line| complain(line));
     ExitCode::from(code)
+}
+
+/// Writes one line to stderr.
+fn complain(line: &str) {
+    // There is nowhere left to report a closed stderr.
+    let _ = writeln!(io::stderr(), "{}", escape(&words_without_credentials(line)));
 }
 
 /// Reports arguments that clap rejects. Its message repeats them, and only its
 /// own line breaks may reach the output, so it is built again from escaped
 /// arguments.
 pub fn usage_error<C: clap::Parser>(args: &[OsString]) -> ExitCode {
-    let args = args.iter().map(|arg| escape(&arg.to_string_lossy()));
+    let args = args
+        .iter()
+        .map(|arg| escape(&without_credentials(&arg.to_string_lossy())));
     let message = match C::try_parse_from(args) {
         Err(error) if error.use_stderr() => error.to_string(),
         // Escaping has made them valid, for example if they were not UTF-8.
         _ => "error: an argument contains characters that are not allowed".to_owned(),
     };
-    for line in message.lines() {
-        // There is nowhere left to report a closed stderr.
-        let _ = writeln!(io::stderr(), "{}", escape(line));
-    }
+    message.lines().for_each(complain);
     ExitCode::from(USAGE)
 }
 
@@ -106,9 +165,46 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, Failure> {
         Ok(_) => Ok(content),
         Err(error) => Err(Failure::Io(format!(
             "cannot read '{}': {error}",
-            name(path)
+            without_credentials(&name(path))
         ))),
     }
+}
+
+/// An argument without the user and the password of an address, which may be in the
+/// wrong place. Messages repeat arguments, and they can end in a log.
+///
+/// Without a scheme, only a colon tells `user:password@host` from an e-mail address,
+/// which stays as it is.
+fn without_credentials(argument: &str) -> Cow<'_, str> {
+    let Some((before, host)) = argument.rsplit_once('@') else {
+        return argument.into();
+    };
+    // Behind quotes and the name of an option.
+    let mut start = before.len() - before.trim_start_matches(['\'', '"', '`', '(']).len();
+    if before[start..].starts_with('-') {
+        start += before[start..].find('=').map_or(0, |at| at + 1);
+    }
+    let is_scheme = |text: &str| {
+        let is_part = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+        !text.is_empty() && text.chars().all(is_part)
+    };
+    let is_drive = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphabetic()) && text[1..].starts_with(":\\")
+    };
+    match before[start..].split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => start += scheme.len() + 3,
+        // The path of a file on Windows.
+        _ if is_drive(&before[start..]) => return argument.into(),
+        _ if before[start..].contains(':') => {}
+        _ => return argument.into(),
+    }
+    format!("{}…@{host}", &argument[..start]).into()
+}
+
+/// [`without_credentials`] for each word of a text that is more than one argument.
+fn words_without_credentials(text: &str) -> String {
+    let words = text.split_inclusive(char::is_whitespace);
+    words.map(without_credentials).collect()
 }
 
 fn is_stdin(path: &Path) -> bool {
@@ -234,4 +330,37 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{without_credentials, words_without_credentials};
+
+    #[test]
+    fn only_credentials_are_hidden() {
+        for (argument, shown) in [
+            ("http://ada:pw@h:1/x", "http://…@h:1/x"),
+            ("http://pw@h", "http://…@h"),
+            ("ada:pw@h", "…@h"),
+            ("ada:p@w:/ x@h", "…@h"),
+            ("ada:p://w@h", "…@h"),
+            ("http:ada:pw@h", "…@h"),
+            ("--serve=ada:pw@h", "--serve=…@h"),
+            ("--serve=http://ada:p=w@h", "--serve=http://…@h"),
+            ("'http://ada:p'w@h'", "'http://…@h'"),
+            ("ada@example.com", "ada@example.com"),
+            ("http://h:1/x", "http://h:1/x"),
+            ("C:\\p\\@scope\\a.bpmn", "C:\\p\\@scope\\a.bpmn"),
+            ("@\"2026-01-02T03:04:05\"", "@\"2026-01-02T03:04:05\""),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(argument), shown);
+            // Messages are cleaned more than once.
+            assert_eq!(without_credentials(shown), shown);
+        }
+        assert_eq!(
+            words_without_credentials("at 10:30 a@b said 'ada:pw@h'  to http://x/a:b"),
+            "at 10:30 a@b said '…@h'  to http://x/a:b"
+        );
+    }
 }

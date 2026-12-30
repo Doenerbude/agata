@@ -27,6 +27,7 @@ The first build takes a while. Then open <http://localhost:8080>. Under **Operat
 | write a program that uses Agata | [REST API](api.md) |
 | move models and workers from Camunda 7 | [Moving from Camunda 7](migration-from-camunda-7.md) |
 | check models and expressions in a terminal or in CI | [Command line](cli.md) |
+| deploy, start and look up processes in a terminal or a script | [Commands for a server](cli.md#commands-for-a-server) |
 
 ## What works today
 

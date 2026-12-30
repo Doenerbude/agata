@@ -24,16 +24,20 @@ figment.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 jiff = { workspace = true, features = ["serde"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true

@@ -250,7 +250,7 @@ impl From<ServiceError> for Problem {
             ServiceError::KeyReused => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "idempotency-key-reused",
-                "The Idempotency-Key was used for a request with another method, address or body. Nothing has changed.",
+                "The Idempotency-Key was used for a request with another method, address or body. This request has changed nothing.",
             ),
             // The answer of the faster request has expired since then.
             ServiceError::Busy | ServiceError::KeyUsed => Self::busy(),
@@ -284,7 +284,7 @@ impl From<CommandError> for Problem {
             CommandError::TooLarge { .. } => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "instance-too-large",
-                "The process instance would need more memory than the server allows. Nothing has changed.",
+                "The process instance would need more memory than the server allows. This request has changed nothing.",
             ),
             CommandError::Runtime(
                 RuntimeError::Db(error)
@@ -345,7 +345,7 @@ impl From<ExecutionError> for Problem {
                 return Self::internal();
             }
         };
-        let detail = format!("{}. Nothing has changed.", error.cause);
+        let detail = format!("{}. This request has changed nothing.", error.cause);
         let status = StatusCode::UNPROCESSABLE_ENTITY;
         let mut problem = Self::new(status, "execution-failed", detail);
         problem.0.element_id = error.element;

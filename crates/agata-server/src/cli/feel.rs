@@ -71,7 +71,7 @@ pub(super) fn run(args: &FeelArgs) -> Result<Report, Failure> {
         }
     };
     let valid = is_valid(&problems);
-    Ok(Report { text, valid })
+    Ok(Report::new(text, valid))
 }
 
 /// The whole output, or nothing if it is too long.

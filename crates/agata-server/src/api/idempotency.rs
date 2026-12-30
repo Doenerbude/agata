@@ -36,8 +36,7 @@ pub async fn refuse_elsewhere(request: Request, next: Next) -> Response {
         let path = request.extensions().get::<MatchedPath>();
         let accepts = path.is_some_and(|path| ROUTES.contains(&path.as_str()));
         if !accepts || request.method() != Method::POST {
-            let detail =
-                "This request cannot have the header Idempotency-Key. Nothing has changed.";
+            let detail = "This request cannot have the header Idempotency-Key. This request has changed nothing.";
             let code = "idempotency-key-not-supported";
             return Problem::new(StatusCode::BAD_REQUEST, code, detail).into_response();
         }
