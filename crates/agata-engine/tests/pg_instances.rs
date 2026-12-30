@@ -1379,8 +1379,28 @@ fn shapes(combinations: impl Iterator<Item = (bool, u32)>) -> Vec<Shape> {
     shapes
 }
 
-/// The test below has this many parts, which run at the same time.
-const PARTS: usize = 4;
+/// Makes one test of each part. They run at the same time.
+macro_rules! parts {
+    ($($name:ident: $part:literal,)+) => {
+        const PART_NUMBERS: &[usize] = &[$($part),+];
+        $(
+            #[tokio::test]
+            #[ignore = "needs PostgreSQL"]
+            async fn $name() {
+                every_shape_writes_the_same($part).await;
+            }
+        )+
+    };
+}
+
+parts! {
+    every_shape_writes_what_the_statement_with_all_parts_writes_0: 0,
+    every_shape_writes_what_the_statement_with_all_parts_writes_1: 1,
+    every_shape_writes_what_the_statement_with_all_parts_writes_2: 2,
+    every_shape_writes_what_the_statement_with_all_parts_writes_3: 3,
+}
+
+const PARTS: usize = PART_NUMBERS.len();
 
 /// Those of the combinations that belong to one part.
 fn combinations_of_part(is_new: bool, part: usize) -> impl Iterator<Item = u32> {
@@ -1390,8 +1410,9 @@ fn combinations_of_part(is_new: bool, part: usize) -> impl Iterator<Item = u32> 
 #[test]
 fn the_parts_have_every_combination_and_every_shape() {
     for is_new in [true, false] {
-        let mut parts: Vec<u32> = (0..PARTS)
-            .flat_map(|part| combinations_of_part(is_new, part))
+        let mut parts: Vec<u32> = PART_NUMBERS
+            .iter()
+            .flat_map(|&part| combinations_of_part(is_new, part))
             .collect();
         parts.sort_unstable();
         assert!(parts.into_iter().eq(combinations(is_new)));
@@ -1400,30 +1421,6 @@ fn the_parts_have_every_combination_and_every_shape() {
         .into_iter()
         .flat_map(|is_new| combinations(is_new).map(move |lists| (is_new, lists)));
     assert_eq!(shapes(all).len(), 32);
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn every_shape_writes_what_the_statement_with_all_parts_writes_1() {
-    every_shape_writes_the_same(0).await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn every_shape_writes_what_the_statement_with_all_parts_writes_2() {
-    every_shape_writes_the_same(1).await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn every_shape_writes_what_the_statement_with_all_parts_writes_3() {
-    every_shape_writes_the_same(2).await;
-}
-
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn every_shape_writes_what_the_statement_with_all_parts_writes_4() {
-    every_shape_writes_the_same(3).await;
 }
 
 /// Every combination of lists with and without rows, and so every shape: it
