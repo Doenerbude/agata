@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// ADR-0077 point 13: every node looks before that.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn nobody_hears_of_a_timer_that_is_due_after_the_next_look() {
         let wakes = Wakes::new();
         wakes.set_poll(Duration::from_secs(5));

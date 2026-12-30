@@ -861,6 +861,7 @@ pub const PINS: &[Pin] = &[
         "0 job A",
         "no attempts left",
     ),
+    pin("timer-wrong", Engine::Camunda, "start", "refused"),
     pin(
         "timer-method",
         Engine::Camunda,

@@ -295,7 +295,7 @@ fn check_finds_wrong_timers() {
         ("<bpmn:timeDuration>PT5M</bpmn:timeDuration>", None),
         (
             "<bpmn:timeDuration>5 minutes</bpmn:timeDuration>",
-            Some("PT5M"),
+            Some("write a duration such as PT15M"),
         ),
         (
             "<bpmn:timeDate>${calendar.next(id)}</bpmn:timeDate>",
