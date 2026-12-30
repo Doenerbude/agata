@@ -176,6 +176,102 @@ fn check_merges_warnings_and_errors() {
     assert_eq!((code, elements), (1, vec!["U", "T", "V"]));
 }
 
+/// What a deployment refuses because of the model alone is an error here, too.
+#[test]
+fn check_reports_what_a_deployment_refuses() {
+    let decision = model("<bpmn:businessRuleTask id=\"T\" agata:decisionRef=\"d\"/>");
+    let path = file("refused", "decision.bpmn", decision);
+    let output = agata()
+        .args(["check", "--json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    prints(
+        &output,
+        1,
+        "{\"version\":1,\"valid\":false,\"unchecked\":0,\"problems\":[{\
+         \"code\":\"unsupported-element\",\"severity\":\"error\",\"element\":\"T\",\
+         \"line\":5,\"column\":null,\
+         \"message\":\"a DMN decision is not supported yet\"}]}\n",
+    );
+    let output = agata()
+        .current_dir(dir("refused"))
+        .args(["check", "decision.bpmn"])
+        .output()
+        .unwrap();
+    // A deployment knows only the line.
+    prints(
+        &output,
+        1,
+        "error[unsupported-element] at 5 (element 'T'): a DMN decision is not supported yet\n\
+         checked decision.bpmn: 1 error, 0 warnings\n",
+    );
+
+    let none = user_task("=owner").replace("\"true\"", "\"false\"");
+    let path = file("refused", "none.bpmn", none);
+    let output = agata().arg("check").arg(path).output().unwrap();
+    let (code, stdout, _) = parts(&output);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(stdout.contains("error[no-executable-process]"), "{stdout}");
+}
+
+/// Warnings make room for errors, and the last problem says that some are missing.
+#[test]
+fn check_lists_a_limited_number_of_problems() {
+    let mut nodes: String = (0..250)
+        .map(|n| format!("<bpmn:userTask id=\"U{n}\"/>\n"))
+        .collect();
+    nodes += "<bpmn:businessRuleTask id=\"T\" agata:decisionRef=\"d\"/>";
+    let path = file("many", "many.bpmn", model(&nodes));
+    let output = agata()
+        .args(["check", "--json"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let (code, stdout, _) = parts(&output);
+    let report: Value = serde_json::from_str(stdout).unwrap();
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!((code, problems.len()), (1, 201));
+    let code_and_severity = |at: usize| (&problems[at]["code"], &problems[at]["severity"]);
+    assert_eq!(
+        code_and_severity(199),
+        (&json!("unsupported-element"), &json!("error"))
+    );
+    assert_eq!(
+        code_and_severity(200),
+        (&json!("too-many-diagnostics"), &json!("warning"))
+    );
+    assert!(problems[..199].iter().all(|p| p["code"] == "unreachable"));
+}
+
+/// The expressions are not checked then, but the parser has read the file.
+#[test]
+fn check_limits_the_number_of_processes() {
+    let mut processes = "<bpmn:userTask id=\"U\"/>".to_owned();
+    for n in 0..1000 {
+        processes += &format!(
+            "</bpmn:process>\n<bpmn:process id=\"P{n}\" isExecutable=\"true\"><bpmn:startEvent id=\"S{n}\"/>"
+        );
+    }
+    let nodes = format!("<bpmn:userTask id=\"T\"/>{processes}");
+    let path = file("processes", "processes.bpmn", model(&nodes));
+    let output = agata()
+        .args(["check", "--json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let (code, stdout, _) = parts(&output);
+    let report: Value = serde_json::from_str(stdout).unwrap();
+    assert_eq!((code, &report["unchecked"]), (1, &Value::Null));
+    let codes: Vec<_> = report["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["unreachable", "limit-size"]);
+}
+
 #[test]
 fn check_translates_juel() {
     let path = file("juel", "good.bpmn", user_task("${owner}"));

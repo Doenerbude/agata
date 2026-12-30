@@ -11,6 +11,7 @@ use agata_engine::SystemClock;
 use agata_engine::core::MAX_STORED_SOURCE;
 use agata_engine::runtime::{
     DeployError, Deployed, DeploymentOptions, Deployments, FileDiagnostics, NewDeployment,
+    check_model,
 };
 use agata_model::{Code, Severity};
 use models::{body, deployment, document, file, large, simple};
@@ -498,4 +499,81 @@ async fn errors_show_no_content() {
     );
     let result = deploy(deployment(vec![file("f", simple("P"))])).await;
     assert!(!format!("{result:?}").contains("nobody"), "{result:?}");
+}
+
+/// DEP-3: `agata check` uses [`check_model`], so both find the same.
+#[tokio::test]
+async fn checking_a_model_finds_what_its_deployment_finds() {
+    let decision =
+        |n: usize| format!(r#"<bpmn:businessRuleTask id="A{n}" camunda:decisionRef="d"/>"#);
+    let with = |nodes: &str| {
+        let body = format!(r#"<bpmn:startEvent id="S"/>{nodes}"#);
+        document(&[("P", &body)])
+    };
+    let many: String = (0..250).map(decision).collect();
+    let kept = simple("P").replace(
+        "isExecutable=\"true\"",
+        "isExecutable=\"true\" camunda:historyTimeToLive=\"2000000\"",
+    );
+    let cases = [
+        with(&decision(0)),
+        with(r#"<bpmn:inclusiveGateway id="G"/>"#),
+        with(&many),
+        kept,
+        simple("P").replace("\"true\"", "\"false\""),
+        with(r#"<bpmn:userTask id="U" camunda:assignee="${a +}"/>"#),
+        "hello".to_owned(),
+    ];
+    for xml in cases {
+        let options = DeploymentOptions::default();
+        let checked = check_model(&file("f", xml.clone()), &options).expect("checked");
+        let files = rejected(deploy(deployment(vec![file("f", xml.clone())])).await);
+        assert_eq!(files[0].diagnostics, checked.diagnostics, "{xml}");
+    }
+
+    let options = DeploymentOptions::default();
+    let checked = check_model(&file("f", simple("P")), &options).expect("checked");
+    assert_eq!(checked.diagnostics, []);
+    assert_accepted(&deploy(deployment(vec![file("f", simple("P"))])).await);
+}
+
+/// Also the limits that only the compiled form of a process can exceed. Their
+/// errors are in document order, before warnings further down.
+#[tokio::test]
+async fn checking_a_model_applies_the_limits_of_a_deployment() {
+    let xml = document(&[("P", &body("P", "${a.b()}"))]);
+    let options = DeploymentOptions {
+        max_stored_size: 10,
+        ..DeploymentOptions::default()
+    };
+    let checked = check_model(&file("f", xml.clone()), &options).expect("checked");
+    let codes: Vec<_> = checked.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, [Code::LimitSize, Code::JuelUntranslatable]);
+    let files = vec![file("f", xml.clone())];
+    let files = rejected(deploy_with(options, deployment(files)).await);
+    assert_eq!(files[0].diagnostics, checked.diagnostics);
+
+    // The parser finds as many warnings as are listed.
+    let tasks: String = (0..200)
+        .map(|n| format!(r#"<bpmn:userTask id="U{n}"/>"#))
+        .collect();
+    let two = document(&[("P", &(body("P", "x") + &tasks)), ("Q", &body("Q", "x"))]);
+    let options = DeploymentOptions {
+        max_processes: 1,
+        ..DeploymentOptions::default()
+    };
+    let checked = check_model(&file("f", two.clone()), &options).expect("checked");
+    assert_eq!(checked.unchecked, None);
+    let refused = deploy_with(options, deployment(vec![file("f", two)])).await;
+    let refused = refused.expect_err("refused");
+    let mut found = checked.diagnostics.iter().map(|d| (d.code, d.severity));
+    assert_eq!(found.len(), 201);
+    let warnings = found.by_ref().take(199);
+    assert_eq!(warnings.filter(|d| d.0 == Code::Unreachable).count(), 199);
+    let last = [
+        (Code::LimitSize, Severity::Error),
+        (Code::TooManyDiagnostics, Severity::Warning),
+    ];
+    assert_eq!(found.collect::<Vec<_>>(), last);
+    assert_eq!(checked.diagnostics[199].message, refused.to_string());
 }

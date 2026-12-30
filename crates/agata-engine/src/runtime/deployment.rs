@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agata_model::diagnostics::quote;
+use agata_model::expr::Dialect;
 use agata_model::identifier::{self, IdentifierError};
 use agata_model::model::{Behavior, BusinessRule, GatewayKind};
 use agata_model::{
@@ -28,7 +29,9 @@ use super::once::{NotKept, Record};
 use super::slots::ComputingSlots;
 use crate::Clock;
 use crate::core::{DecodeError, Definition, DefinitionError, EncodeError, MAX_STORED_LEN};
-use crate::expr::{CompileBudget, CompiledExpressions, ExprOptions, compile_within};
+use crate::expr::{
+    CompileBudget, CompiledExpression, CompiledExpressions, ExprOptions, compile_within,
+};
 use crate::id::new_id;
 
 /// The most days that the history of a process can be kept, more than 2,700 years.
@@ -55,7 +58,8 @@ pub struct DeploymentOptions {
     /// each of them.
     pub max_processes: usize,
     /// Errors and warnings of all files together; 200 by default. Errors are kept
-    /// before warnings, and `too-many-diagnostics` says that some are missing.
+    /// before warnings, and `too-many-diagnostics` says that some are missing. The
+    /// limit of the parser for one file, in `parse`, keeps the first ones instead.
     pub max_diagnostics: usize,
     /// Size of all compiled processes together as they are stored, in bytes;
     /// 64 MiB by default.
@@ -538,21 +542,73 @@ struct PreparedDefinition {
     json: Vec<u8>,
 }
 
+/// What [`check_model`] finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCheck {
+    /// In document order, those without a position last.
+    pub diagnostics: Vec<Diagnostic>,
+    /// `None` if no expression was checked: the structure has errors, or there are
+    /// too many processes.
+    pub unchecked: Option<UncheckedExpressions>,
+}
+
+/// The expressions of a model that could not be checked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UncheckedExpressions {
+    /// JUEL without a translation to FEEL (ADR-0039).
+    pub untranslated: usize,
+    /// FEEL and JUEL behind the limit for all expressions together.
+    pub skipped: usize,
+    /// How many of `skipped` are JUEL.
+    pub skipped_juel: usize,
+}
+
+/// What a deployment of this one file alone finds in it, without a database
+/// (DEP-3). A file with an error here is refused by [`Deployments::deploy`].
+///
+/// This compiles the file and can take a while.
+///
+/// # Errors
+///
+/// A [`DeployError`] that is not about the model: the settings in `options` do
+/// not allow any deployment, or Agata has a mistake.
+pub fn check_model(
+    file: &ModelFile,
+    options: &DeploymentOptions,
+) -> Result<ModelCheck, DeployError> {
+    let mut batch = Batch::new(options);
+    let unchecked = match batch.add(0, file, &[]) {
+        Ok(unchecked) => unchecked,
+        // A deployment refuses this as a whole, not as a problem of a file.
+        Err(error @ DeployError::TooManyProcesses { .. }) => {
+            batch.report(
+                file,
+                vec![Diagnostic {
+                    severity: Severity::Error,
+                    code: Code::LimitSize,
+                    message: error.to_string(),
+                    element_id: None,
+                    line: None,
+                    column: None,
+                }],
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let diagnostics = batch.reports.finish().into_iter();
+    Ok(ModelCheck {
+        diagnostics: diagnostics.flat_map(|f| f.diagnostics).collect(),
+        unchecked,
+    })
+}
+
 fn prepare(
     deployment: NewDeployment,
     options: &DeploymentOptions,
 ) -> Result<Prepared, DeployError> {
     let NewDeployment { name, files } = deployment;
-    let mut batch = Batch {
-        options,
-        budget: CompileBudget::new(&options.expressions),
-        keys: HashMap::new(),
-        processes_left: options.max_processes,
-        definitions: Vec::new(),
-        stored_left: options.max_stored_size,
-        reports: Reports::new(options.max_diagnostics),
-        failed: false,
-    };
+    let mut batch = Batch::new(options);
     for (index, file) in files.iter().enumerate() {
         batch.add(index, file, &files)?;
     }
@@ -604,6 +660,11 @@ impl Reports {
                 file: file.to_owned(),
                 diagnostics,
             }),
+        }
+        // Those without a position come last.
+        if let Some(last) = self.files.last_mut() {
+            last.diagnostics
+                .sort_by_key(|d| (d.line.is_none(), d.line, d.column));
         }
         for severity in [Severity::Warning, Severity::Error] {
             for at in (0..self.files.len()).rev() {
@@ -677,25 +738,43 @@ struct Batch<'o> {
     failed: bool,
 }
 
-impl Batch<'_> {
+impl<'o> Batch<'o> {
+    fn new(options: &'o DeploymentOptions) -> Self {
+        Self {
+            options,
+            budget: CompileBudget::new(&options.expressions),
+            keys: HashMap::new(),
+            processes_left: options.max_processes,
+            definitions: Vec::new(),
+            stored_left: options.max_stored_size,
+            reports: Reports::new(options.max_diagnostics),
+            failed: false,
+        }
+    }
+
     /// Checks a file and compiles its processes. After an error, the other files
-    /// are only checked.
+    /// are only checked. Says which expressions were not checked, as
+    /// [`ModelCheck::unchecked`].
     fn add(
         &mut self,
         index: usize,
         file: &ModelFile,
         files: &[ModelFile],
-    ) -> Result<(), DeployError> {
-        let (processes, tables) = match parse_bpmn(&file.content, &self.options.parse) {
+    ) -> Result<Option<UncheckedExpressions>, DeployError> {
+        let (processes, tables, unchecked) = match parse_bpmn(&file.content, &self.options.parse) {
             Ok(parsed) => {
                 let ParsedBpmn {
                     processes,
                     warnings: mut diagnostics,
                 } = parsed;
                 let left = self.processes_left.checked_sub(processes.len());
-                self.processes_left = left.ok_or(DeployError::TooManyProcesses {
-                    max: self.options.max_processes,
-                })?;
+                let Some(left) = left else {
+                    // Only for `check_model`: a deployment ends here.
+                    self.report(file, diagnostics);
+                    let max = self.options.max_processes;
+                    return Err(DeployError::TooManyProcesses { max });
+                };
+                self.processes_left = left;
                 let options = &self.options.expressions;
                 let (tables, found) = compile_within(&processes, options, &mut self.budget);
                 diagnostics.extend(found);
@@ -703,14 +782,13 @@ impl Batch<'_> {
                     no_process(&mut diagnostics);
                 }
                 self.check(index, &processes, files, &mut diagnostics);
-                // Those without a position, such as `too-many-diagnostics`, come last.
-                diagnostics.sort_by_key(|d| (d.line.is_none(), d.line, d.column));
                 self.report(file, diagnostics);
-                (processes, tables)
+                let unchecked = count_unchecked(&processes, &tables);
+                (processes, tables, unchecked)
             }
             Err(error) => {
                 self.report(file, error.diagnostics);
-                return Ok(());
+                return Ok(None);
             }
         };
         for (process, table) in processes.into_iter().zip(tables) {
@@ -719,7 +797,7 @@ impl Batch<'_> {
             }
             self.compile(index, file, process, table)?;
         }
-        Ok(())
+        Ok(Some(unchecked))
     }
 
     fn report(&mut self, file: &ModelFile, diagnostics: Vec<Diagnostic>) {
@@ -812,6 +890,26 @@ impl Batch<'_> {
     }
 }
 
+fn count_unchecked(
+    processes: &[CompiledProcess],
+    tables: &[CompiledExpressions],
+) -> UncheckedExpressions {
+    let mut unchecked = UncheckedExpressions::default();
+    for (process, table) in processes.iter().zip(tables) {
+        for (expression, entry) in process.expressions.iter().zip(table.iter()) {
+            match entry {
+                CompiledExpression::NotTranslated => unchecked.untranslated += 1,
+                CompiledExpression::Skipped => {
+                    unchecked.skipped += 1;
+                    unchecked.skipped_juel += usize::from(expression.dialect == Dialect::Juel);
+                }
+                _ => {}
+            }
+        }
+    }
+    unchecked
+}
+
 /// Such a file would be stored without any effect. The parser only warns, and
 /// its warning can be missing behind many others.
 fn no_process(diagnostics: &mut Vec<Diagnostic>) {
@@ -887,7 +985,10 @@ mod tests {
     use agata_model::model::{Behavior, GatewayKind};
     use agata_model::{Code, CompiledProcess, ParseOptions, parse_bpmn};
 
-    use super::{DeployError, DeploymentOptions, Deployments, Prepared, unsupported};
+    use super::{
+        DeployError, DeploymentOptions, Deployments, ModelFile, NewDeployment, Prepared,
+        check_model, prepare, unsupported,
+    };
     use crate::SystemClock;
 
     /// Also from a later parser that would accept them.
@@ -919,6 +1020,28 @@ mod tests {
                 assert_eq!(diagnostic.line, Some(3));
             }
         }
+    }
+
+    /// [`check_model`] shows the warnings that come with a deployment.
+    #[test]
+    fn checking_an_accepted_model_finds_the_warnings_of_its_deployment() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"/>
+<bpmn:userTask id="T" camunda:assignee="${a.b()}"/></bpmn:process></bpmn:definitions>"#;
+        let file = ModelFile {
+            name: "f".into(),
+            content: xml.into(),
+        };
+        let options = DeploymentOptions::default();
+        let checked = check_model(&file, &options).expect("checked");
+        let codes: Vec<_> = checked.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, [Code::Unreachable, Code::JuelUntranslatable]);
+        let deployment = NewDeployment {
+            name: "d".into(),
+            files: vec![file],
+        };
+        let prepared = prepare(deployment, &options).expect("accepted");
+        assert_eq!(prepared.warnings[0].diagnostics, checked.diagnostics);
     }
 
     /// There is no database here, so the next one ends there.

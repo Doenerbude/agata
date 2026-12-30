@@ -27,7 +27,7 @@ Agata is for teams that move away from Camunda 7, whose Community Edition [reach
 - **One program and one database.** Agata needs no Java runtime, message broker or search cluster. PostgreSQL stores the data, distributes the work and wakes up the servers.
 - **Your code in any language.** The code for a task runs in its own worker and talks to the engine over HTTP, whether it is written in Java, Python, TypeScript or something else. A crash there does not stop the engine.
 - **Your Camunda 7 models.** Agata reads their extensions and translates the common JUEL expressions to FEEL. A [comparison with Camunda 7.24.0](docs/migration-from-camunda-7.md) runs the same processes in both and lists what differs. Workers still need changes, because the Camunda 7 API for them is planned.
-- **Mistakes show up early.** Deployment names the element and the line of a problem. `agata check` finds most problems without a database, for example in CI.
+- **Mistakes show up early.** Deployment names the element and the line of a problem. `agata check` finds what a deployment would refuse in a file, without a database, for example in CI.
 - **Problems are easy to find.** The web UI shows the failed step in the diagram, says why it failed, and tries it again.
 
 ![A user task in the web UI, with the variables of its process](docs/images/task.png)
