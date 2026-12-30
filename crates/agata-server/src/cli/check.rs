@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use agata_engine::expr::ExprOptions;
 use agata_engine::model::Severity;
-use agata_engine::runtime::{DeploymentOptions, Unchecked, check_model};
+use agata_engine::runtime::{DeploymentOptions, ModelFile, UncheckedExpressions, check_model};
 use serde::Serialize;
 
 use super::{Failure, JSON_VERSION, Problem, Report, escape, is_valid, name, read, to_json};
@@ -25,7 +25,8 @@ pub struct CheckArgs {
 struct Json<'a> {
     version: u32,
     valid: bool,
-    /// `None` if the errors of the structure hide the expressions.
+    /// `None` if no expression was checked: the structure has errors, or there are
+    /// too many processes.
     unchecked: Option<usize>,
     problems: &'a [Problem],
 }
@@ -39,8 +40,11 @@ pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
         },
         ..DeploymentOptions::default()
     };
-    let xml = read(&args.file, options.parse.limits.max_bytes)?;
-    let checked = check_model(xml, &options).map_err(|e| Failure::Io(e.to_string()))?;
+    let file = ModelFile {
+        name: name(&args.file),
+        content: read(&args.file, options.parse.limits.max_bytes)?,
+    };
+    let checked = check_model(&file, &options).map_err(|e| Failure::Internal(e.to_string()))?;
     let problems: Vec<Problem> = checked.diagnostics.into_iter().map(Into::into).collect();
     let unchecked = checked.unchecked;
     let valid = is_valid(&problems);
@@ -53,12 +57,12 @@ pub(super) fn run(args: &CheckArgs) -> Result<Report, Failure> {
             problems: &problems,
         })?
     } else {
-        text(&name(&args.file), &problems, unchecked)
+        text(&file.name, &problems, unchecked)
     };
     Ok(Report { text, valid })
 }
 
-fn text(file: &str, problems: &[Problem], unchecked: Option<Unchecked>) -> String {
+fn text(file: &str, problems: &[Problem], unchecked: Option<UncheckedExpressions>) -> String {
     let mut text: String = problems.iter().map(Problem::to_text).collect();
     let mut summary = if problems.is_empty() {
         "no problems".to_owned()
@@ -76,7 +80,7 @@ fn text(file: &str, problems: &[Problem], unchecked: Option<Unchecked>) -> Strin
             summary += ", expressions not checked";
         }
         Some(unchecked) => {
-            let Unchecked {
+            let UncheckedExpressions {
                 untranslated,
                 skipped,
                 ..

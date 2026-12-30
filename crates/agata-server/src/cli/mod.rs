@@ -28,6 +28,7 @@ const JSON_VERSION: u32 = 1;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 const USAGE: u8 = 2;
+/// Also for a mistake in Agata: the input was not judged (ADR-0050).
 const IO: u8 = 3;
 
 /// What a command prints to stdout.
@@ -43,6 +44,8 @@ enum Failure {
     Usage(String),
     /// A file cannot be read, or the output cannot be written.
     Io(String),
+    /// A mistake in Agata, not in the input.
+    Internal(String),
 }
 
 pub fn check(args: &CheckArgs) -> ExitCode {
@@ -65,6 +68,7 @@ fn finish(result: Result<Report, Failure>) -> ExitCode {
         },
         Err(Failure::Usage(message)) => (USAGE, message),
         Err(Failure::Io(message)) => (IO, message),
+        Err(Failure::Internal(message)) => (IO, format!("internal error: {message}")),
     };
     // There is nowhere left to report a closed stderr.
     let _ = writeln!(io::stderr(), "error: {}", escape(&message));
@@ -147,8 +151,10 @@ impl Problem {
     /// One escaped line, like the `Display` of [`Diagnostic`].
     fn to_text(&self) -> String {
         let mut line = format!("{}[{}]", self.severity, self.code);
-        if let (Some(at), Some(column)) = (self.line, self.column) {
-            line += &format!(" at {at}:{column}");
+        match (self.line, self.column) {
+            (Some(at), Some(column)) => line += &format!(" at {at}:{column}"),
+            (Some(at), None) => line += &format!(" at {at}"),
+            _ => {}
         }
         if let Some(element) = &self.element {
             line += &format!(" (element '{element}')");

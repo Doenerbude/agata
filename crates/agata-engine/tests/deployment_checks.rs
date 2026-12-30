@@ -526,13 +526,13 @@ async fn checking_a_model_finds_what_its_deployment_finds() {
     ];
     for xml in cases {
         let options = DeploymentOptions::default();
-        let checked = check_model(xml.clone().into_bytes(), &options).expect("checked");
+        let checked = check_model(&file("f", xml.clone()), &options).expect("checked");
         let files = rejected(deploy(deployment(vec![file("f", xml.clone())])).await);
         assert_eq!(files[0].diagnostics, checked.diagnostics, "{xml}");
     }
 
     let options = DeploymentOptions::default();
-    let checked = check_model(simple("P").into_bytes(), &options).expect("checked");
+    let checked = check_model(&file("f", simple("P")), &options).expect("checked");
     assert_eq!(checked.diagnostics, []);
     assert_accepted(&deploy(deployment(vec![file("f", simple("P"))])).await);
 }
@@ -546,26 +546,34 @@ async fn checking_a_model_applies_the_limits_of_a_deployment() {
         max_stored_size: 10,
         ..DeploymentOptions::default()
     };
-    let checked = check_model(xml.clone().into_bytes(), &options).expect("checked");
+    let checked = check_model(&file("f", xml.clone()), &options).expect("checked");
     let codes: Vec<_> = checked.diagnostics.iter().map(|d| d.code).collect();
     assert_eq!(codes, [Code::LimitSize, Code::JuelUntranslatable]);
     let files = vec![file("f", xml.clone())];
     let files = rejected(deploy_with(options, deployment(files)).await);
     assert_eq!(files[0].diagnostics, checked.diagnostics);
 
-    let two = document(&[("P", &body("P", "x")), ("Q", &body("Q", "x"))]);
+    // The parser finds as many warnings as are listed.
+    let tasks: String = (0..200)
+        .map(|n| format!(r#"<bpmn:userTask id="U{n}"/>"#))
+        .collect();
+    let two = document(&[("P", &(body("P", "x") + &tasks)), ("Q", &body("Q", "x"))]);
     let options = DeploymentOptions {
         max_processes: 1,
         ..DeploymentOptions::default()
     };
-    let checked = check_model(two.clone().into_bytes(), &options).expect("checked");
+    let checked = check_model(&file("f", two.clone()), &options).expect("checked");
+    assert_eq!(checked.unchecked, None);
     let refused = deploy_with(options, deployment(vec![file("f", two)])).await;
     let refused = refused.expect_err("refused");
-    let found: Vec<_> = checked
-        .diagnostics
-        .iter()
-        .map(|d| (d.code, d.severity, d.message.clone()))
-        .collect();
-    let expected = (Code::LimitSize, Severity::Error, refused.to_string());
-    assert_eq!(found, [expected]);
+    let mut found = checked.diagnostics.iter().map(|d| (d.code, d.severity));
+    assert_eq!(found.len(), 201);
+    let warnings = found.by_ref().take(199);
+    assert_eq!(warnings.filter(|d| d.0 == Code::Unreachable).count(), 199);
+    let last = [
+        (Code::LimitSize, Severity::Error),
+        (Code::TooManyDiagnostics, Severity::Warning),
+    ];
+    assert_eq!(found.collect::<Vec<_>>(), last);
+    assert_eq!(checked.diagnostics[199].message, refused.to_string());
 }

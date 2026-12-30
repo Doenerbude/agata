@@ -23,7 +23,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `xml-malformed` | The XML is not well-formed. |
 | `xml-dtd-forbidden` | The document has a DTD (XXE and entity expansion are not allowed). |
 | `xml-encoding` | The input is not valid UTF-8. |
-| `limit-size` | The input is larger than `max_bytes`. |
+| `limit-size` | The input is larger than `max_bytes`. A deployment and `agata check` also use it for their own limits, such as the size of the compiled processes. |
 | `limit-depth` | Elements are nested deeper than `max_depth`, or lists and maps in an I/O parameter are nested deeper than 32. |
 | `limit-elements` | More elements than `max_elements`. |
 | `limit-attributes` | Too many attributes on one element or in the document. |
@@ -34,7 +34,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `limit-expressions` | More expressions than `max_expressions` (reported once). |
 | `too-many-diagnostics` | More than `max_diagnostics` diagnostics; the rest were dropped. An error if a dropped one was an error. |
 | `not-bpmn-definitions` | The root element is not `bpmn:definitions`. |
-| `no-executable-process` | W: the document has no executable process. |
+| `no-executable-process` | W: the document has no executable process. An error in a deployment and in `agata check`. |
 | `missing-is-executable` | W: a process has no `isExecutable` and is skipped. |
 | `missing-id` | A flow node or flow has no `id`. |
 | `duplicate-id` | An `id` is used more than once in the document. |

@@ -29,7 +29,7 @@ pub use definitions::{
 };
 pub use deployment::{
     DeployError, Deployed, DeployedDefinition, DeploymentOptions, Deployments, FileDiagnostics,
-    ModelCheck, ModelFile, NewDeployment, Unchecked, check_model,
+    ModelCheck, ModelFile, NewDeployment, UncheckedExpressions, check_model,
 };
 pub use guard::Guard;
 #[doc(hidden)]

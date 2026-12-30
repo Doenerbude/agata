@@ -58,7 +58,8 @@ pub struct DeploymentOptions {
     /// each of them.
     pub max_processes: usize,
     /// Errors and warnings of all files together; 200 by default. Errors are kept
-    /// before warnings, and `too-many-diagnostics` says that some are missing.
+    /// before warnings, and `too-many-diagnostics` says that some are missing. The
+    /// limit of the parser for one file, in `parse`, keeps the first ones instead.
     pub max_diagnostics: usize,
     /// Size of all compiled processes together as they are stored, in bytes;
     /// 64 MiB by default.
@@ -546,13 +547,14 @@ struct PreparedDefinition {
 pub struct ModelCheck {
     /// In document order, those without a position last.
     pub diagnostics: Vec<Diagnostic>,
-    /// `None` if the errors of the structure hide the expressions.
-    pub unchecked: Option<Unchecked>,
+    /// `None` if no expression was checked: the structure has errors, or there are
+    /// too many processes.
+    pub unchecked: Option<UncheckedExpressions>,
 }
 
 /// The expressions of a model that could not be checked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Unchecked {
+pub struct UncheckedExpressions {
     /// JUEL without a translation to FEEL (ADR-0039).
     pub untranslated: usize,
     /// FEEL and JUEL behind the limit for all expressions together.
@@ -571,21 +573,16 @@ pub struct Unchecked {
 /// A [`DeployError`] that is not about the model: the settings in `options` do
 /// not allow any deployment, or Agata has a mistake.
 pub fn check_model(
-    content: Vec<u8>,
+    file: &ModelFile,
     options: &DeploymentOptions,
 ) -> Result<ModelCheck, DeployError> {
-    // The name only tells files apart.
-    let file = ModelFile {
-        name: String::new(),
-        content,
-    };
     let mut batch = Batch::new(options);
-    let unchecked = match batch.add(0, &file, &[]) {
+    let unchecked = match batch.add(0, file, &[]) {
         Ok(unchecked) => unchecked,
         // A deployment refuses this as a whole, not as a problem of a file.
         Err(error @ DeployError::TooManyProcesses { .. }) => {
             batch.report(
-                &file,
+                file,
                 vec![Diagnostic {
                     severity: Severity::Error,
                     code: Code::LimitSize,
@@ -763,7 +760,7 @@ impl<'o> Batch<'o> {
         index: usize,
         file: &ModelFile,
         files: &[ModelFile],
-    ) -> Result<Option<Unchecked>, DeployError> {
+    ) -> Result<Option<UncheckedExpressions>, DeployError> {
         let (processes, tables, unchecked) = match parse_bpmn(&file.content, &self.options.parse) {
             Ok(parsed) => {
                 let ParsedBpmn {
@@ -771,9 +768,13 @@ impl<'o> Batch<'o> {
                     warnings: mut diagnostics,
                 } = parsed;
                 let left = self.processes_left.checked_sub(processes.len());
-                self.processes_left = left.ok_or(DeployError::TooManyProcesses {
-                    max: self.options.max_processes,
-                })?;
+                let Some(left) = left else {
+                    // Only for `check_model`: a deployment ends here.
+                    self.report(file, diagnostics);
+                    let max = self.options.max_processes;
+                    return Err(DeployError::TooManyProcesses { max });
+                };
+                self.processes_left = left;
                 let options = &self.options.expressions;
                 let (tables, found) = compile_within(&processes, options, &mut self.budget);
                 diagnostics.extend(found);
@@ -889,8 +890,11 @@ impl<'o> Batch<'o> {
     }
 }
 
-fn count_unchecked(processes: &[CompiledProcess], tables: &[CompiledExpressions]) -> Unchecked {
-    let mut unchecked = Unchecked::default();
+fn count_unchecked(
+    processes: &[CompiledProcess],
+    tables: &[CompiledExpressions],
+) -> UncheckedExpressions {
+    let mut unchecked = UncheckedExpressions::default();
     for (process, table) in processes.iter().zip(tables) {
         for (expression, entry) in process.expressions.iter().zip(table.iter()) {
             match entry {
@@ -981,7 +985,10 @@ mod tests {
     use agata_model::model::{Behavior, GatewayKind};
     use agata_model::{Code, CompiledProcess, ParseOptions, parse_bpmn};
 
-    use super::{DeployError, DeploymentOptions, Deployments, Prepared, unsupported};
+    use super::{
+        DeployError, DeploymentOptions, Deployments, ModelFile, NewDeployment, Prepared,
+        check_model, prepare, unsupported,
+    };
     use crate::SystemClock;
 
     /// Also from a later parser that would accept them.
@@ -1013,6 +1020,28 @@ mod tests {
                 assert_eq!(diagnostic.line, Some(3));
             }
         }
+    }
+
+    /// [`check_model`] shows the warnings that come with a deployment.
+    #[test]
+    fn checking_an_accepted_model_finds_the_warnings_of_its_deployment() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"/>
+<bpmn:userTask id="T" camunda:assignee="${a.b()}"/></bpmn:process></bpmn:definitions>"#;
+        let file = ModelFile {
+            name: "f".into(),
+            content: xml.into(),
+        };
+        let options = DeploymentOptions::default();
+        let checked = check_model(&file, &options).expect("checked");
+        let codes: Vec<_> = checked.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, [Code::Unreachable, Code::JuelUntranslatable]);
+        let deployment = NewDeployment {
+            name: "d".into(),
+            files: vec![file],
+        };
+        let prepared = prepare(deployment, &options).expect("accepted");
+        assert_eq!(prepared.warnings[0].diagnostics, checked.diagnostics);
     }
 
     /// There is no database here, so the next one ends there.

@@ -268,7 +268,7 @@ Done in #111, without a migration. For later features:
 - `Definitions::get` has no deadline of the caller: whoever gives up just drops it. `LoadError::Unusable` tells an unknown format or time zone (this node cannot) from a damaged definition.
 - The limits of `DeploymentOptions` and the size of the cache are not in the configuration yet; the server gets them with the endpoints (feature 14 and before).
 - Feature 10 removes the error for async boundaries, `unsupported` in `runtime/deployment.rs`.
-- `agata check` does not report what only the deployment refuses: a DMN decision, an async boundary, no executable process (there only a warning).
+- `agata check` did not report what only the deployment refuses, such as a DMN decision or no executable process. Since #178 both use `check_model` in `runtime/deployment.rs`.
 
 ### Feature 6: command shell and first measurement (ADR-0064, NFR-1, NFR-3)
 Start, complete both kinds of tasks, cancel.

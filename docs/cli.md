@@ -27,9 +27,9 @@ All expressions of a file together may have 1 MiB, with the translations of JUEL
 
 If the structure has errors, no expression is checked, and the output says that too.
 
-`check` reports what a deployment of this file alone would refuse, with the same codes, elements, lines and messages, because both use the same function. That includes what Agata cannot run yet, such as a DMN decision (`unsupported-element`), a document without an executable process (`no-executable-process`) and the limits of a deployment (`limit-size`). Not checked is what needs the other files of the deployment or a database, such as the same process key in two files. A server with other settings than the defaults can differ.
+`check` reports what a deployment of this file alone would refuse, with the same codes, elements, lines and messages, because both use the same function. That includes what Agata cannot run yet, such as a DMN decision (`unsupported-element`), a document without an executable process (`no-executable-process`) and the limits of a deployment (`limit-size`). One code differs: `check` reports more than 1,000 executable processes as `limit-size`, but the API refuses the whole deployment with `invalid-deployment` and lists no problems. Not checked is what needs the other files of the deployment or a database, such as the same process key in two files. A server with other settings than the defaults can differ.
 
-At most 200 problems are listed. If there are more, warnings are left out before errors, and the last problem is `too-many-diagnostics`.
+At most 200 problems are listed. If there are more, one more problem at the end, `too-many-diagnostics`, says so. It is an error if an error is missing. If the structure has errors, the first 200 problems in the document are listed, even if they are all warnings. Otherwise warnings are left out before errors.
 
 ## `agata feel <expression>`
 
@@ -62,7 +62,7 @@ warning[feel-type-mismatch] at 1:1: `*` does not accept a null and a number
 | 0 | No errors. There may be warnings |
 | 1 | The model or the expression has errors, or exceeds a limit. A result over 16 MiB of text is also an error (`feel-limit`) and is not printed |
 | 2 | Wrong usage, also variables that cannot be used: not a valid JSON object, a number with too many digits, or over a limit |
-| 3 | A file cannot be read, or the result cannot be written |
+| 3 | A file cannot be read, the result cannot be written, or Agata has an internal error, so the model was not judged |
 
 Codes 2 and 3 print a message to stderr. Ignore stdout then: it is empty, or incomplete if writing failed halfway, for example because the disk is full.
 
