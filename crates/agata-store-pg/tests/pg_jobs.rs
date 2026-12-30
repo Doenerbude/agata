@@ -1592,12 +1592,23 @@ async fn many_timers_of_the_future_are_not_read() {
         statement: ACQUIRE,
         values,
     });
-    let all = [true, false].map(|is_vacuumed| Small {
-        name: format!("vacuumed: {is_vacuumed}"),
-        rows: "SELECT".into(),
-        large: timers.into(),
-        is_vacuumed,
-    });
+    // Nothing is due, and a look does not read more priorities than that.
+    let only_timers = "INSERT INTO job (id, kind, process_instance_id, definition_id,
+             compiled_format, due_at, planned_at, priority)
+         SELECT gen_random_uuid(), 'timer', gen_random_uuid(), gen_random_uuid(), 1,
+             now() + interval '1 hour' + n * interval '1 second',
+             now() + interval '1 hour' + n * interval '1 second', n % 150
+         FROM generate_series(1, 20000) n";
+    let all =
+        [(timers, true), (timers, false), (only_timers, true)].map(|(large, is_vacuumed)| Small {
+            name: format!(
+                "only timers: {}, vacuumed: {is_vacuumed}",
+                large == only_timers
+            ),
+            rows: "SELECT".into(),
+            large: large.into(),
+            is_vacuumed,
+        });
     with_jobs(async |pool| {
         for (small, found) in with_old_plans(&pool, &statements, &["job"], &all).await {
             for done in found {

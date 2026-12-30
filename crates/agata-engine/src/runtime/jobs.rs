@@ -639,9 +639,7 @@ impl Looking {
                 Duration::ZERO
             });
         }
-        // Rounded up, so that the job is due then.
-        next.map(|next| next.saturating_add(Duration::from_millis(1)))
-            .filter(|next| *next < self.poll)
+        next.map(pause_until).filter(|next| *next < self.poll)
     }
 
     fn spawn(&mut self, job: Acquired, token: String) {
@@ -658,6 +656,13 @@ impl Looking {
         }
         self.is_failing = true;
     }
+}
+
+/// How long a node pauses if the next job is due after `next`: one look finds all jobs
+/// that are due within the least pause.
+fn pause_until(next: Duration) -> Duration {
+    // Rounded up, so that the job is due then.
+    next.saturating_add(Duration::from_millis(1)).max(LOOK_ON.0)
 }
 
 /// The error of a job that is stopped because of its lost leases.
@@ -994,7 +999,7 @@ mod tests {
 
     use super::{
         Acquired, JobOptions, LoadError, LookOn, MAX_LEASE, MAX_MESSAGE, MAX_REMEMBERED,
-        MAX_UNHEARD, Missed, Running, Turns, Unheard, Verdict, failure,
+        MAX_UNHEARD, Missed, Running, Turns, Unheard, Verdict, failure, pause_until,
     };
     use crate::core::{Cause, DecodeError, ExecutionError};
     use crate::expr::ExprError;
@@ -1204,6 +1209,16 @@ mod tests {
         assert_eq!(pauses(false, 2), [20, 40]);
         assert_eq!(pauses(true, 1), [20]);
         assert_eq!(pauses(false, 3), [80, 160, 250]);
+    }
+
+    /// Timers that are due one after another share a look.
+    #[test]
+    fn a_look_for_a_job_of_the_future_has_a_least_pause() {
+        for (next, pause) in [(0, 20), (1, 20), (19, 20), (20, 21), (3_000, 3_001)] {
+            let found = pause_until(Duration::from_millis(next));
+            assert_eq!(found, Duration::from_millis(pause), "{next}");
+        }
+        assert_eq!(pause_until(Duration::MAX), Duration::MAX);
     }
 
     #[tokio::test]
