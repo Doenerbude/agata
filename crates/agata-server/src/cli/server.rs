@@ -1,6 +1,7 @@
 //! What the commands for a server have in common: its address, when a request is sent
 //! again, and errors (ADR-0076).
 
+use std::cell::OnceCell;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,9 +17,12 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
 
 use super::address::Address;
-use super::answer::{Diagnostic, Object};
+use super::answer::{AtMost, Diagnostic, Object};
 use super::exchange::{Failed, MAX_ANSWER, Message, Reply, exchange, tls};
-use super::{Failure, JSON_VERSION, MAX_OUTPUT, Report, TooLong, escape, to_json};
+use super::{
+    Failure, JSON_VERSION, MAX_OUTPUT, Report, TooLong, escape, to_json, without_credentials,
+    words_without_credentials,
+};
 
 const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8080";
 
@@ -46,12 +50,20 @@ const MAX_NAME: usize = 256;
 /// one closes the connection, and its answer can get lost with it.
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
-/// The most problems of models that are written as text.
-const MAX_PROBLEMS: usize = 1000;
+/// The most problems of models that are kept.
+pub(super) const MAX_PROBLEMS: usize = 1000;
 
 const NOT_REACHABLE_CODE: &str = "server-not-reachable";
 const UNUSABLE_CODE: &str = "unusable-answer";
 const UNKNOWN_CODE: &str = "unknown-result";
+const KEY_REUSED_CODE: &str = "idempotency-key-reused";
+
+/// Errors that look like a mistake in the request, but come from the way to the server or
+/// from an older node during an upgrade. Nothing has changed, and trying again helps.
+const TRY_AGAIN: [(u16, &str); 2] = [
+    (400, "idempotency-key-not-supported"),
+    (408, "request-timeout"),
+];
 
 /// The environment variables are not read by clap, which would show their values in the
 /// help.
@@ -65,7 +77,8 @@ pub(super) struct ServerArgs {
     /// [env: AGATA_CA_FILE]
     #[arg(long, value_name = "FILE")]
     ca_file: Option<PathBuf>,
-    /// How long the command may take, with all repeated requests
+    /// How long the server has for its answers, with all repeated requests. The time
+    /// begins after files and stdin are read
     #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=3600))]
     timeout: u16,
     /// Print JSON for programs
@@ -93,6 +106,18 @@ impl KeyArgs {
         Err(Failure::Usage(
             "--idempotency-key needs 1 to 255 visible ASCII characters".into(),
         ))
+    }
+
+    /// A given key can be that of an earlier run, whose result this run does not know.
+    pub fn explain<T>(&self, result: Result<T, Stop>) -> Result<T, Stop> {
+        result.map_err(|stop| match (stop, &self.idempotency_key) {
+            (Stop::Server(mut error), Some(key)) => {
+                error.earlier_run_may_have_worked = true;
+                error.idempotency_key = Some(key.clone());
+                Stop::Server(error)
+            }
+            (stop, _) => stop,
+        })
     }
 }
 
@@ -127,8 +152,12 @@ pub(super) struct ServerError {
     element_id: Option<String>,
     cause: Option<String>,
     diagnostics: Vec<Object<Diagnostic>>,
+    /// How many diagnostics are missing.
+    omitted_diagnostics: usize,
     /// To run the same command again.
     idempotency_key: Option<String>,
+    /// This run may have changed nothing, but one before it with the same key.
+    earlier_run_may_have_worked: bool,
 }
 
 impl Serialize for Object<Diagnostic> {
@@ -142,18 +171,25 @@ impl ServerError {
         Self {
             exit,
             code: cut(code.to_owned(), MAX_NAME),
-            message: cut(message.into(), MAX_MESSAGE),
+            message: cut(words_without_credentials(&message.into()), MAX_MESSAGE),
             status: None,
             element_id: None,
             cause: None,
             diagnostics: Vec::new(),
+            omitted_diagnostics: 0,
             idempotency_key: None,
+            earlier_run_may_have_worked: false,
         }
     }
 
     /// Something that is not sent.
     pub fn of_input(code: &str, message: String) -> Stop {
         Stop::Server(Box::new(Self::new(REFUSED, code, message)))
+    }
+
+    /// The answer is not one of Agata, and nothing has changed.
+    pub fn unusable(why: &str) -> Stop {
+        Stop::Server(Box::new(Self::new(FAILED, UNUSABLE_CODE, why)))
     }
 
     fn with_status(mut self, status: u16) -> Self {
@@ -170,15 +206,40 @@ impl ServerError {
             (None, None) => {}
         }
         let mut lines = vec![line + ": " + &self.message];
-        let shown = self.diagnostics.iter().take(MAX_PROBLEMS);
-        lines.extend(shown.map(|diagnostic| cut(diagnostic.value.to_text(), MAX_MESSAGE)));
-        if self.diagnostics.len() > MAX_PROBLEMS {
-            lines.push("note: there are more problems, which --json shows".into());
-        }
-        if let (UNKNOWN, Some(key)) = (self.exit, &self.idempotency_key) {
+        let problems = self.diagnostics.iter();
+        lines.extend(problems.map(|problem| cut(problem.value.to_text(), MAX_MESSAGE)));
+        if self.omitted_diagnostics > 0 {
             lines.push(format!(
-                "note: run the same command again within 24 hours with --idempotency-key {key}: nothing happens twice"
+                "note: more problems that are not listed: {}",
+                self.omitted_diagnostics
             ));
+        }
+        let Some(key) = &self.idempotency_key else {
+            return lines;
+        };
+        // Stderr would show such a key changed, and with another one it happens twice.
+        let is_shown = without_credentials(key) == key.as_str();
+        if self.exit == UNKNOWN {
+            let option = match is_shown {
+                true => format!("with --idempotency-key {key}"),
+                false => "with the same --idempotency-key".to_owned(),
+            };
+            lines.push(format!(
+                "note: run the same command again within 24 hours {option}: nothing happens twice"
+            ));
+        } else if self.earlier_run_may_have_worked {
+            let key = match is_shown {
+                true => format!("the key {key}"),
+                false => "the same key".to_owned(),
+            };
+            lines.push(match &*self.code {
+                KEY_REUSED_CODE => format!(
+                    "note: this run has changed nothing, but {key} has already done something: another request has used it"
+                ),
+                _ => format!(
+                    "note: this run has changed nothing, but an earlier one with {key} may have"
+                ),
+            });
         }
         lines
     }
@@ -202,14 +263,15 @@ struct Problem {
     element_id: Option<String>,
     cause: Option<String>,
     #[serde(default)]
-    diagnostics: Vec<Object<Diagnostic>>,
+    diagnostics: AtMost<Object<Diagnostic>, MAX_PROBLEMS>,
 }
 
 pub(super) struct Server {
     address: Address,
     tls: Option<Arc<ClientConfig>>,
     timeout: u16,
-    deadline: Instant,
+    /// Begins with the first request: until then, files and stdin are read.
+    deadline: OnceCell<Instant>,
     /// Never dropped: that would wait for the search for the address of a host, which has
     /// no timeout. The process ends after the command.
     runtime: ManuallyDrop<Runtime>,
@@ -239,6 +301,10 @@ impl Server {
             .ca_file
             .clone()
             .or_else(|| variable("AGATA_CA_FILE").map(PathBuf::from));
+        if args.ca_file.is_some() && !address.is_tls {
+            let message = "--ca-file needs an address with https://";
+            return Err(Failure::Usage(message.into()));
+        }
         let tls = match address.is_tls {
             true => Some(tls(ca_file.as_deref())?),
             false => None,
@@ -251,7 +317,7 @@ impl Server {
             address,
             tls,
             timeout: args.timeout,
-            deadline: Instant::now() + Duration::from_secs(args.timeout.into()),
+            deadline: OnceCell::new(),
             runtime: ManuallyDrop::new(runtime),
         })
     }
@@ -303,11 +369,12 @@ impl Server {
         success: u16,
         what: &str,
     ) -> Result<(T, usize), Stop> {
+        let deadline = self.deadline();
         let mut maybe_done = false;
         let mut pause = PAUSE;
         let mut left = ATTEMPTS;
         let mut error = loop {
-            let sent = exchange(&self.address, self.tls.as_ref(), message, self.deadline);
+            let sent = exchange(&self.address, self.tls.as_ref(), message, deadline);
             let attempt = match self.runtime.block_on(sent) {
                 Ok(reply) => match self.judge(reply, success) {
                     Ok(value) => return Ok(value),
@@ -337,7 +404,7 @@ impl Server {
             };
             let end =
                 Instant::now() + wanted.map_or(pause, |wanted| wanted.clamp(pause, MAX_PAUSE));
-            if end >= self.deadline {
+            if end >= deadline {
                 break attempt.error;
             }
             let pausing = async { tokio::time::sleep_until(end).await };
@@ -355,9 +422,14 @@ impl Server {
         Err(Stop::Server(error))
     }
 
+    fn deadline(&self) -> Instant {
+        let timeout = Duration::from_secs(self.timeout.into());
+        *self.deadline.get_or_init(|| Instant::now() + timeout)
+    }
+
     fn not_reachable(&self, why: &str) -> Box<ServerError> {
         let mut message = format!("the server at {} cannot be reached: {why}", self.address);
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline() {
             let s = if self.timeout == 1 { "" } else { "s" };
             message += &format!(" (--timeout is {} second{s})", self.timeout);
         }
@@ -399,16 +471,19 @@ impl Server {
             return Err(unusable(why, !(300..500).contains(&status), is_from_proxy));
         };
         let is_unknown = problem.code == UNKNOWN_CODE;
-        let exit = if status < 500 { REFUSED } else { FAILED };
+        let is_for_another_try = TRY_AGAIN.contains(&(status, &*problem.code));
+        let is_refused = status < 500 && !is_for_another_try;
+        let exit = if is_refused { REFUSED } else { FAILED };
         let mut error = ServerError::new(exit, &problem.code, problem.detail).with_status(status);
         error.element_id = problem.element_id.map(|name| cut(name, MAX_NAME));
         error.cause = problem.cause.map(|name| cut(name, MAX_NAME));
-        error.diagnostics = problem.diagnostics;
+        error.diagnostics = problem.diagnostics.kept;
+        error.omitted_diagnostics = problem.diagnostics.omitted;
         Err(Attempt {
             error: Box::new(error),
             // Every other 503 says that nothing has changed (ADR-0068).
             maybe_done: status >= 500 && (status != 503 || is_unknown),
-            again: (status == 503).then_some(reply.retry_after),
+            again: (status == 503 || is_for_another_try).then_some(reply.retry_after),
         })
     }
 }
@@ -454,8 +529,8 @@ pub(super) fn report(
         Err(Stop::Server(error)) => error,
     };
     let exit = error.exit;
+    let lines = error.lines();
     if !json {
-        let lines = error.lines();
         return Err(Failure::Server { exit, lines });
     }
     let text = to_json(&Printed {
@@ -464,7 +539,21 @@ pub(super) fn report(
         next: is_list.then_some(None),
         error: Some(&error),
     })?;
-    Ok(Report { text, exit })
+    Ok(Report {
+        text,
+        exit,
+        unwritten: lines,
+    })
+}
+
+/// What a server has done, for the case that the output cannot be written.
+pub(super) fn done(what: &str, id: &str, key: &str) -> Vec<String> {
+    let id = cut(id.to_owned(), MAX_NAME);
+    let key = match without_credentials(key) == key {
+        true => format!("--idempotency-key {key}"),
+        false => "the given --idempotency-key".to_owned(),
+    };
+    vec![format!("note: the server has {what}: {id}, with {key}")]
 }
 
 /// The text output of a command. Every line begins with fixed text, see [`escape`].

@@ -21,6 +21,8 @@ enum Reply {
     Text(String),
     /// Reads the request and closes the connection.
     Drop,
+    /// Closes the connection without reading the request.
+    HangUp,
     /// Reads the request and says nothing until the client has gone.
     Silence,
     /// Sends this, and then one byte after the other forever, as fast as it can.
@@ -46,7 +48,10 @@ impl Fake {
             let mut replies = replies.into_iter().peekable();
             while let Some(reply) = replies.next() {
                 let (mut stream, _) = listener.as_ref().unwrap().accept().unwrap();
-                let request = read_request(&mut stream);
+                let request = match reply {
+                    Reply::HangUp => String::new(),
+                    _ => read_request(&mut stream),
+                };
                 seen.lock().unwrap().push(request);
                 if replies.peek().is_none() {
                     // Before the answer, so the next connection is refused for sure.
@@ -93,7 +98,7 @@ fn answer(stream: &mut TcpStream, reply: Reply) {
         Reply::Text(text) => {
             let _ = stream.write_all(text.as_bytes());
         }
-        Reply::Drop => {}
+        Reply::Drop | Reply::HangUp => {}
         Reply::Silence => {
             let _ = stream.read_to_end(&mut Vec::new());
         }
@@ -368,7 +373,9 @@ fn variables_that_cannot_be_used_are_named_but_not_shown() {
         ("a:number=\"s3cr3t\"", "'a'"),
         ("a:bool=s3cr3t", "'a'"),
         ("a:json={s3cr3t", "'a'"),
-        ("a:text=s3cr3t", "'a:text'"),
+        ("a:text=s3cr3t", "'a'"),
+        ("ada:s3cr3t=x@127.0.0.1", "'ada'"),
+        ("http://ada:s3cr3t=x@127.0.0.1", "'http'"),
         ("b=s3cr3t", "'b'"),
     ] {
         let args = ["start", "order", "--var", "b=1", "--var", var];
@@ -383,6 +390,15 @@ fn variables_that_cannot_be_used_are_named_but_not_shown() {
         fails(&output, 2, &["the variables"]);
         assert!(!parts(&output).2.contains("s3cr3t"), "{output:?}");
     }
+}
+
+#[test]
+fn a_variable_has_one_value() {
+    let vars = file("twice", "vars.json", r#"{"a": 1}"#);
+    let args = ["start", "p", "--vars-file", &vars, "--var", "a=s3cr3t"];
+    let output = agata("http://127.0.0.1:1", &args);
+    fails(&output, 2, &["two variables", "'a'"]);
+    assert!(!parts(&output).2.contains("s3cr3t"), "{output:?}");
 }
 
 #[test]
@@ -433,6 +449,12 @@ fn instances_are_read_in_pages_until_the_limit() {
             instance("i1")
         ),
     );
+}
+
+#[test]
+fn filters_that_the_server_refuses_together_are_wrong_usage() {
+    let args = ["instances", "--key", "a", "--business-key", "b"];
+    fails(&agata("http://127.0.0.1:1", &args), 2, &["--business-key"]);
 }
 
 #[test]
@@ -515,7 +537,7 @@ fn only_documented_requests_are_sent() {
     let api: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let model = file("documented", "a.bpmn", "<a/>");
     let list = || ok(200, &json!({"items": []}));
-    let commands: [(&[&str], Reply); 5] = [
+    let commands: [(&[&str], Reply); 6] = [
         (&["deploy", &model], ok(201, &json!({"id": ID}))),
         (
             &["start", "p", "--business-key", "b", "--var", "a=b"],
@@ -528,13 +550,12 @@ fn only_documented_requests_are_sent() {
                 "active",
                 "--key",
                 "k",
-                "--business-key",
-                "b",
                 "--after",
                 "c",
             ],
             list(),
         ),
+        (&["instances", "--business-key", "b"], list()),
         (&["instance", ID], ok(200, &instance(ID))),
         (
             &["tasks", "--instance", ID, "--limit", "7", "--after", "c"],
@@ -674,6 +695,250 @@ fn it_says_when_it_is_unknown_whether_something_has_started() {
     // Reading changes nothing, so nothing is unknown.
     let server = Fake::new(vec![Reply::Drop]);
     fails(&server.run(&["tasks"]), 4, &["server-not-reachable"]);
+}
+
+#[test]
+fn with_a_given_key_an_earlier_run_may_have_worked() {
+    let earlier = "this run has changed nothing, but";
+    let model = file("earlier", "binary.bpmn", [0xff]);
+    let reused = || vec![problem(422, "idempotency-key-reused", "It was used.")];
+    let start = &["start", "p"][..];
+    type Case<'a> = (&'a [&'a str], fn() -> Vec<Reply>, i32, &'a str, &'a str);
+    let cases: [Case; 4] = [
+        (start, Vec::new, 4, "server-not-reachable", "may have"),
+        (
+            start,
+            || (0..5).map(|_| problem(503, "busy", "later")).collect(),
+            5,
+            "busy",
+            "may have",
+        ),
+        (
+            start,
+            reused,
+            1,
+            "idempotency-key-reused",
+            "has already done something",
+        ),
+        (&["deploy", &model], Vec::new, 1, "not-utf8", "may have"),
+    ];
+    for (args, replies, exit, code, message) in cases {
+        let run = |more: &[&str]| {
+            let replies = replies();
+            let args = [args, more].concat();
+            match replies.is_empty() {
+                true => agata("http://127.0.0.1:1", &args),
+                false => Fake::new(replies).run(&args),
+            }
+        };
+        let output = run(&["--idempotency-key", "k1"]);
+        fails(&output, exit, &[code, earlier, message, "k1"]);
+        let error = json_error(&run(&["--idempotency-key", "k1", "--json"]), exit, code);
+        assert_eq!(error["earlierRunMayHaveWorked"], true);
+        assert_eq!(error["idempotencyKey"], "k1");
+        // A new key has no earlier run.
+        let output = run(&[]);
+        fails(&output, exit, &[code]);
+        assert!(!parts(&output).2.contains(earlier), "{output:?}");
+        let error = json_error(&run(&["--json"]), exit, code);
+        assert_eq!(error["earlierRunMayHaveWorked"], false);
+    }
+    // A key is never shown changed: with another one, it would happen twice.
+    let server = Fake::new(vec![Reply::Drop]);
+    let output = server.run(&["start", "p", "--idempotency-key", "a:b@c"]);
+    fails(&output, 6, &["with the same --idempotency-key"]);
+}
+
+#[test]
+fn a_node_that_has_not_taken_the_request_is_asked_again() {
+    let old = || problem(400, "idempotency-key-not-supported", "No.");
+    let slow = || problem(408, "request-timeout", "Too slow.");
+    let server = Fake::new(vec![old(), slow(), started()]);
+    prints(
+        &server.run(&["start", "p"]),
+        &format!("started {ID}: active\n"),
+    );
+    assert_eq!(server.requests().len(), 3);
+    let server = Fake::new((0..9).map(|_| old()).collect());
+    let output = server.run(&["start", "p"]);
+    fails(&output, 5, &["error[idempotency-key-not-supported]"]);
+    assert_eq!(server.requests().len(), 5);
+}
+
+#[test]
+fn errors_of_a_proxy_are_asked_again() {
+    let proxy = |status| http(status, "text/html", "", "<html>");
+    let server = Fake::new(vec![proxy(502), proxy(503), proxy(504), started()]);
+    prints(
+        &server.run(&["start", "p"]),
+        &format!("started {ID}: active\n"),
+    );
+    // It may have passed the request on.
+    let check = |status| {
+        let server = Fake::new(vec![proxy(status)]);
+        fails(&server.run(&["start", "p"]), 6, &["unknown-result"]);
+        let server = Fake::new((0..5).map(|_| proxy(status)).collect());
+        fails(&server.run(&["tasks"]), 5, &["error[unusable-answer]"]);
+        assert_eq!(server.requests().len(), 5);
+    };
+    // At the same time, because of the pauses. A panic in one of them fails the test.
+    thread::scope(|scope| {
+        for status in [502, 503, 504] {
+            scope.spawn(move || check(status));
+        }
+    });
+}
+
+#[test]
+fn a_server_chooses_the_pause_but_not_a_long_one() {
+    for (wanted, least, most) in [("1", 1, 4), ("3600", 5, 30)] {
+        let wait = format!("Retry-After: {wanted}\r\n");
+        let busy = http(
+            503,
+            "application/problem+json",
+            &wait,
+            "{\"code\":\"busy\"}",
+        );
+        let begin = Instant::now();
+        let server = Fake::new(vec![busy, ok(200, &json!({"items": []}))]);
+        prints(&server.run(&["tasks"]), "no user tasks\n");
+        let took = begin.elapsed();
+        assert!(took >= Duration::from_secs(least), "{wanted}: {took:?}");
+        assert!(took < Duration::from_secs(most), "{wanted}: {took:?}");
+    }
+}
+
+#[test]
+fn an_answer_can_have_any_form_of_http() {
+    let list = "{\"items\":[]}";
+    let chunked = "HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let whole = format!(
+        "{chunked}5\r\n{}\r\n7\r\n{}\r\n0\r\n\r\n",
+        &list[..5],
+        &list[5..]
+    );
+    let old = format!("HTTP/1.0 200 X\r\nContent-Type: application/json\r\n\r\n{list}");
+    for text in [whole, old] {
+        let server = Fake::new(vec![Reply::Text(text)]);
+        prints(&server.run(&["tasks"]), "no user tasks\n");
+    }
+    // Without the last chunk it is not complete, although it looks like it.
+    let cut = || Reply::Text(format!("{chunked}c\r\n{list}\r\n"));
+    let server = Fake::new(vec![cut(), ok(200, &json!({"items": []}))]);
+    prints(&server.run(&["tasks"]), "no user tasks\n");
+    assert_eq!(server.requests().len(), 2);
+    let server = Fake::new(vec![Reply::Text(
+        "HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"id\"".to_owned(),
+    )]);
+    fails(&server.run(&["start", "p"]), 6, &["unknown-result"]);
+}
+
+#[test]
+fn a_connection_that_closes_while_the_request_is_sent_is_lost() {
+    let model = file("hang-up", "a.bpmn", vec![b' '; 8 * 1024 * 1024]);
+    let server = Fake::new(vec![Reply::HangUp, ok(201, &json!({"id": ID}))]);
+    let output = server.run(&["deploy", &model]);
+    prints(&output, "");
+    assert_eq!(server.requests().len(), 2);
+    let server = Fake::new(vec![Reply::HangUp]);
+    fails(&server.run(&["deploy", &model]), 6, &["unknown-result"]);
+}
+
+#[test]
+fn slow_input_does_not_use_up_the_time_of_the_server() {
+    let server = Fake::new(vec![started()]);
+    let mut child = command()
+        .args(["start", "p", "--vars-file", "-", "--timeout", "1"])
+        .args(["--server", &format!("http://{}", server.address)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    prints(&output, &format!("started {ID}: active\n"));
+    // The address comes first: nobody types all of it for nothing.
+    let output = agata("nowhere", &["start", "p", "--vars-file", "nowhere.json"]);
+    fails(&output, 2, &["address"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_result_that_cannot_be_written_is_told_on_stderr() {
+    let full = |server: &Fake, args: &[&str]| {
+        let mut command = command();
+        command.args(args);
+        command.args(["--server", &format!("http://{}", server.address)]);
+        let disk = fs::OpenOptions::new().write(true).open("/dev/full");
+        command.stdout(disk.unwrap()).output().unwrap()
+    };
+    let model = file("full", "a.bpmn", "<a/>");
+    type Case<'a> = (&'a [&'a str], fn() -> Reply, &'a str);
+    let cases: [Case; 2] = [
+        (&["start", "p"], started, "has started the process instance"),
+        (
+            &["deploy", &model],
+            || {
+                let definition = json!({"id": ID, "key": "p", "version": 1});
+                ok(201, &json!({"id": ID, "definitions": [definition]}))
+            },
+            "has deployed the files",
+        ),
+    ];
+    for (args, reply, done) in cases {
+        for more in [&[][..], &["--json"]] {
+            let args = [args, more, &["--idempotency-key", "k1"]].concat();
+            let output = full(&Fake::new(vec![reply()]), &args);
+            fails(&output, 3, &["cannot write the result", done, ID, "k1"]);
+        }
+    }
+    let output = full(&Fake::new(vec![Reply::Drop]), &["start", "p", "--json"]);
+    fails(&output, 3, &["cannot write the result", "unknown whether"]);
+}
+
+#[test]
+fn long_lists_of_a_server_are_not_kept() {
+    // More than was asked for, and far more.
+    for (limit, count) in [("2", 3), ("1000", 101), ("1000", 1_000_000)] {
+        let items = ["{\"id\":\"\"}"].repeat(count).join(",");
+        let page = format!("{{\"items\":[{items}]}}");
+        let server = Fake::new(vec![http(200, "application/json", "", &page)]);
+        let output = server.run(&["instances", "--limit", limit]);
+        fails(&output, 5, &["error[unusable-answer]"]);
+    }
+    let many = ["{}"].repeat(1_000_000).join(",");
+    let model = file("long", "a.bpmn", "<a/>");
+    let refused = format!("{{\"code\":\"invalid-model\",\"diagnostics\":[{many}]}}");
+    let refused = || http(422, "application/problem+json", "", &refused);
+    let output = Fake::new(vec![refused()]).run(&["deploy", &model]);
+    fails(
+        &output,
+        1,
+        &["note: more problems that are not listed: 999000"],
+    );
+    assert_eq!(parts(&output).2.lines().count(), 1002);
+    let output = Fake::new(vec![refused()]).run(&["deploy", "--json", &model]);
+    let error = json_error(&output, 1, "invalid-model");
+    assert_eq!(error["diagnostics"].as_array().map(Vec::len), Some(1000));
+    assert_eq!(error["omittedDiagnostics"], 999_000);
+
+    // It has worked, so this is no error.
+    let deployed = format!("{{\"id\":\"{ID}\",\"warnings\":[{many}]}}");
+    let server = Fake::new(vec![http(201, "application/json", "", &deployed)]);
+    let output = server.run(&["deploy", &model]);
+    let (code, stdout, _) = parts(&output);
+    assert_eq!((code, stdout.lines().count()), (0, 1001));
+    assert!(stdout.ends_with("note: more warnings that are not listed: 999000\n"));
+
+    let waiting = ["{\"id\":\"w\"}"].repeat(5000).join(",");
+    let shown = format!("{{\"id\":\"{ID}\",\"waiting\":[{waiting}]}}");
+    let server = Fake::new(vec![http(200, "application/json", "", &shown)]);
+    let output = server.run(&["instance", ID]);
+    let (code, stdout, _) = parts(&output);
+    assert_eq!((code, stdout.lines().count()), (0, 1004));
+    assert!(stdout.ends_with("note: more elements wait\n"));
 }
 
 #[test]
@@ -855,12 +1120,36 @@ fn an_address_can_have_a_path_but_no_credentials() {
         &["instance", secret],
         &["deploy", secret],
         &[secret],
+        &["tasks", "ada:s3cr3t@127.0.0.1:1"],
+        &["tasks", "http:ada:s3cr3t@127.0.0.1:1"],
+        &["tasks", "ada:s3cr3t with a space@127.0.0.1:1"],
+        &["tasks", "--serve=ada:s3cr3t@127.0.0.1:1"],
+        &["deploy", "ada:s3cr3t@127.0.0.1"],
+        &["start", "p", "--var", secret],
+        &["start", "p", "--var", "ada:s3cr3t@127.0.0.1"],
+        &["start", "p", "--vars-file", "ada:s3cr3t@127.0.0.1"],
     ] {
         let output = command().args(args).output().unwrap();
         let (code, stdout, stderr) = parts(&output);
         assert!(code == 2 || code == 3, "{stderr}");
         assert!(!stdout.contains("s3cr3t") && !stderr.contains("s3cr3t"));
     }
+    // A server can repeat it.
+    for text in ["ada:s3cr3t@127.0.0.1:1", secret] {
+        let refused = || problem(404, "no-such-definition", &format!("There is no '{text}'."));
+        let output = Fake::new(vec![refused()]).run(&["start", text]);
+        fails(&output, 1, &["…@127.0.0.1:1'."]);
+        assert!(!parts(&output).2.contains("s3cr3t"), "{output:?}");
+        let output = Fake::new(vec![refused()]).run(&["start", text, "--json"]);
+        json_error(&output, 1, "no-such-definition");
+        assert!(!parts(&output).1.contains("s3cr3t"), "{output:?}");
+    }
+    // Other texts stay as they are.
+    let text = "ask ada@example.com at 10:30, see http://example.com/a:b";
+    let output = Fake::new(vec![problem(404, "x", text)]).run(&["instance", ID]);
+    fails(&output, 1, &[text]);
+    let output = command().args(["tasks", "ada@example.com"]).output();
+    fails(&output.unwrap(), 2, &["ada@example.com"]);
     // The path can be a secret, too, and is not repeated.
     let output = agata("http://127.0.0.1:1/s3cr3t", &["tasks"]);
     fails(&output, 4, &["http://127.0.0.1:1"]);
@@ -948,11 +1237,21 @@ fn https_trusts_only_known_certificates() {
         4,
         &["server-not-reachable", "certificate"],
     );
+    // It is only for https, and an option without an effect is a mistake.
+    let output = agata("http://127.0.0.1:1", &["tasks", "--ca-file", ca]);
+    fails(&output, 2, &["--ca-file", "https"]);
+    let server = Fake::new(vec![ok(200, &json!({"items": []}))]);
+    let output = command()
+        .args(["tasks", "--server", &format!("http://{}", server.address)])
+        .env("AGATA_CA_FILE", "nowhere.pem")
+        .output()
+        .unwrap();
+    prints(&output, "no user tasks\n");
     // The certificate is for 127.0.0.1 only.
     let port = tls_server().port();
     let address = format!("https://localhost:{port}");
     let output = agata(&address, &["tasks", "--ca-file", ca]);
-    fails(&output, 4, &["server-not-reachable"]);
+    fails(&output, 4, &["server-not-reachable", "not valid for name"]);
     // A server without TLS.
     let server = Fake::new(vec![ok(200, &json!({"items": []}))]);
     let address = format!("https://{}", server.address);

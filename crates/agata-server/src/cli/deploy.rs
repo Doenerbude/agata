@@ -4,12 +4,19 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::answer::{Diagnostic, Object};
-use super::server::{KeyArgs, Lines, Printed, Server, ServerArgs, ServerError, Stop, report};
+use super::answer::{AtMost, Diagnostic, Object};
+use super::server::{
+    KeyArgs, Lines, MAX_PROBLEMS, Printed, Server, ServerArgs, ServerError, Stop, done, report,
+};
 use super::{Failure, Report, is_stdin, read, to_json};
 
 /// The most that is read of all files together. As JSON, they are longer.
 const MAX_FILES_SIZE: usize = 16 * 1024 * 1024;
+
+/// The most processes that a server deploys at once.
+const MAX_DEFINITIONS: usize = 1000;
+
+const DONE: &str = "deployed the files";
 
 #[derive(clap::Args)]
 pub struct DeployArgs {
@@ -40,12 +47,11 @@ struct File {
 #[derive(Deserialize)]
 struct Deployment {
     /// Something without it is no deployment.
-    #[serde(rename = "id")]
-    _id: String,
+    id: String,
     #[serde(default)]
-    definitions: Vec<Definition>,
+    definitions: AtMost<Definition, MAX_DEFINITIONS>,
     #[serde(default)]
-    warnings: Vec<Diagnostic>,
+    warnings: AtMost<Diagnostic, MAX_PROBLEMS>,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +64,8 @@ struct Definition {
 }
 
 pub(super) fn run(args: &DeployArgs) -> Result<Report, Failure> {
-    report(deploy(args), "deployment", false, args.server.json)
+    let result = args.key.explain(deploy(args));
+    report(result, "deployment", false, args.server.json)
 }
 
 fn deploy(args: &DeployArgs) -> Result<Report, Stop> {
@@ -71,8 +78,13 @@ fn deploy(args: &DeployArgs) -> Result<Report, Stop> {
         files: &files,
     };
     let body = serde_json::to_string(&request).map_err(|e| Failure::Internal(e.to_string()))?;
-    let deployed: Object<Deployment> =
-        server.create("/deployments", key, body, "deployed the files")?;
+    let deployed: Object<Deployment> = server.create("/deployments", key.clone(), body, DONE)?;
+    let mut report = to_report(args, &deployed)?;
+    report.unwritten = done(DONE, &deployed.value.id, &key);
+    Ok(report)
+}
+
+fn to_report(args: &DeployArgs, deployed: &Object<Deployment>) -> Result<Report, Stop> {
     if args.server.json {
         let text = to_json(&Printed {
             name: "deployment",
@@ -83,7 +95,7 @@ fn deploy(args: &DeployArgs) -> Result<Report, Stop> {
         return Ok(Report::new(text, true));
     }
     let mut lines = Lines::default();
-    for definition in &deployed.value.definitions {
+    for definition in &deployed.value.definitions.kept {
         let Definition {
             id,
             key,
@@ -94,8 +106,16 @@ fn deploy(args: &DeployArgs) -> Result<Report, Stop> {
             "deployed '{key}' version {version} from '{file}' (definition {id})"
         ))?;
     }
-    for warning in &deployed.value.warnings {
+    for warning in &deployed.value.warnings.kept {
         lines.push(&warning.to_text())?;
+    }
+    for (omitted, what) in [
+        (deployed.value.definitions.omitted, "processes"),
+        (deployed.value.warnings.omitted, "warnings"),
+    ] {
+        if omitted > 0 {
+            lines.push(&format!("note: more {what} that are not listed: {omitted}"))?;
+        }
     }
     Ok(lines.done())
 }

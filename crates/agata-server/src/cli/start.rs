@@ -7,7 +7,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::answer::Object;
-use super::server::{KeyArgs, Lines, Printed, Server, ServerArgs, Stop, report};
+use super::server::{KeyArgs, Lines, Printed, Server, ServerArgs, Stop, done, report};
 use super::variables::{NewVariable, of_file, of_option};
 use super::{Failure, Report, read, to_json};
 
@@ -15,9 +15,9 @@ use super::{Failure, Report, read, to_json};
 pub struct StartArgs {
     /// ID of the process in its model
     key: String,
-    /// Variable, which is a text. With `name:type=value`, it has another type: number,
-    /// decimal, bool, date, datetime or json. Others on this computer can see it in the
-    /// list of processes, so use --vars-file for secrets
+    /// Variable, which is a text. With `name:type=value`, it has another type: string,
+    /// number, decimal, bool, date, datetime or json. Others on this computer can see it in
+    /// the list of processes, so use --vars-file for secrets
     #[arg(long = "var", value_name = "NAME=VALUE")]
     vars: Vec<String>,
     /// File with more variables as a JSON object, or `-` for stdin
@@ -69,7 +69,8 @@ struct Started {
 }
 
 pub(super) fn run(args: &StartArgs) -> Result<Report, Failure> {
-    report(start(args), "instance", false, args.server.json)
+    let result = args.idempotency.explain(start(args));
+    report(result, "instance", false, args.server.json)
 }
 
 fn start(args: &StartArgs) -> Result<Report, Stop> {
@@ -83,7 +84,13 @@ fn start(args: &StartArgs) -> Result<Report, Stop> {
     };
     let body = serde_json::to_string(&request).map_err(|e| Failure::Internal(e.to_string()))?;
     let what = "started the process instance";
-    let started: Object<Started> = server.create("/process-instances", key, body, what)?;
+    let started: Object<Started> = server.create("/process-instances", key.clone(), body, what)?;
+    let mut report = to_report(args, &started)?;
+    report.unwritten = done(what, &started.value.id, &key);
+    Ok(report)
+}
+
+fn to_report(args: &StartArgs, started: &Object<Started>) -> Result<Report, Stop> {
     if args.server.json {
         let text = to_json(&Printed {
             name: "instance",

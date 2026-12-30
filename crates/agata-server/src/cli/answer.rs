@@ -1,7 +1,10 @@
 //! JSON of a server, which is not trusted (NFR-15). Programs get it as it is, also with
 //! fields that this version does not know. For people, a few fields are read.
 
-use serde::de::{DeserializeOwned, Error};
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::de::{DeserializeOwned, Error, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
@@ -22,6 +25,50 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
         let raw = compact(raw.get()).ok_or_else(|| D::Error::custom("nested too deeply"))?;
         let raw = RawValue::from_string(raw).map_err(D::Error::custom)?;
         Ok(Self { raw, value })
+    }
+}
+
+/// The first `N` entries of a list, and how many more there were. A short text can have
+/// very many entries, which would need far more memory than the text.
+pub(super) struct AtMost<T, const N: usize> {
+    pub kept: Vec<T>,
+    pub omitted: usize,
+}
+
+impl<T, const N: usize> Default for AtMost<T, N> {
+    fn default() -> Self {
+        Self {
+            kept: Vec::new(),
+            omitted: 0,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for AtMost<T, N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct List<T, const N: usize>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for List<T, N> {
+            type Value = AtMost<T, N>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+                let mut result = AtMost::default();
+                while result.kept.len() < N {
+                    let Some(entry) = list.next_element()? else {
+                        return Ok(result);
+                    };
+                    result.kept.push(entry);
+                }
+                while list.next_element::<IgnoredAny>()?.is_some() {
+                    result.omitted += 1;
+                }
+                Ok(result)
+            }
+        }
+        deserializer.deserialize_seq(List(PhantomData))
     }
 }
 

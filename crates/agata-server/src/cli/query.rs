@@ -5,18 +5,22 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use super::answer::Object;
-use super::server::{Lines, Printed, Server, ServerArgs, Stop, add_up, report};
+use super::answer::{AtMost, Object};
+use super::server::{Lines, Printed, Server, ServerArgs, ServerError, Stop, add_up, report};
 use super::{Failure, Report, to_json};
 
 pub(super) const STUCK: &str =
     "note: it can never go on, because only joins wait that nothing can reach";
 
 /// The most entries that a server puts on one page.
-const PAGE: u16 = 100;
+const PAGE: usize = 100;
 
 /// A page can be empty although there are more, so entries alone do not end a list.
 const MAX_PAGES: usize = 100;
+
+/// The most elements of an instance that are shown, and the most missing flows of each. A
+/// server sends fewer elements.
+const MAX_WAITING: usize = 1000;
 
 #[derive(clap::Args)]
 struct ListArgs {
@@ -36,7 +40,7 @@ pub struct InstancesArgs {
     #[arg(long)]
     state: Option<String>,
     /// Only those of this process: its ID in the model
-    #[arg(long)]
+    #[arg(long, conflicts_with = "business_key")]
     key: Option<String>,
     /// Only those with exactly this business key
     #[arg(long, value_name = "NAME")]
@@ -95,7 +99,7 @@ struct Instance {
     #[serde(default)]
     stuck: bool,
     #[serde(default)]
-    waiting: Vec<Waiting>,
+    waiting: AtMost<Waiting, MAX_WAITING>,
     #[serde(default)]
     more_waiting: bool,
 }
@@ -112,7 +116,7 @@ struct Waiting {
     waits_for: String,
     topic: Option<String>,
     job: Option<Job>,
-    missing_flows: Option<Vec<String>>,
+    missing_flows: Option<AtMost<String, MAX_WAITING>>,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +152,7 @@ struct Task {
 #[derive(Deserialize)]
 #[serde(bound = "T: DeserializeOwned")]
 struct Page<T> {
-    items: Vec<Object<T>>,
+    items: AtMost<Object<T>, PAGE>,
     next: Option<String>,
 }
 
@@ -257,13 +261,19 @@ impl<F> List<F> {
         let mut next = args.after.clone();
         let mut size = 0;
         for _ in 0..MAX_PAGES {
-            let left = usize::from(args.limit).saturating_sub(items.len());
+            let left = usize::from(args.limit)
+                .saturating_sub(items.len())
+                .min(PAGE);
             let mut query = filters.clone();
-            query.push(("limit", left.min(PAGE.into()).to_string()));
+            query.push(("limit", left.to_string()));
             query.extend(next.take().map(|next| ("after", next)));
             let (page, bytes): (Page<T>, _) = server.get(self.path, &query)?;
             add_up(&mut size, bytes)?;
-            items.extend(page.items);
+            if page.items.kept.len() + page.items.omitted > left {
+                let why = "the answer has more entries than were asked for";
+                return Err(ServerError::unusable(why));
+            }
+            items.extend(page.items.kept);
             next = page.next;
             if next.is_none() || items.len() >= args.limit.into() {
                 break;
@@ -343,7 +353,7 @@ fn read_instance(args: &InstanceArgs) -> Result<Report, Stop> {
     if let Some(ended) = &instance.ended_at {
         lines.push(&format!("ended: {ended}"))?;
     }
-    for waiting in &instance.waiting {
+    for waiting in &instance.waiting.kept {
         let mut line = format!(
             "waits at '{}' ({}) for {}",
             waiting.element_id, waiting.element_type, waiting.waits_for
@@ -359,11 +369,17 @@ fn read_instance(args: &InstanceArgs) -> Result<Report, Stop> {
         if let Some(error) = waiting.job.as_ref().and_then(|job| job.error.as_ref()) {
             lines.push(&format!("  error[{}]: {}", error.code, error.message))?;
         }
-        if let Some(flows) = waiting.missing_flows.as_ref().filter(|f| !f.is_empty()) {
-            lines.push(&format!("  missing: '{}'", flows.join("', '")))?;
+        if let Some(flows) = &waiting.missing_flows
+            && !flows.kept.is_empty()
+        {
+            let mut line = format!("  missing: '{}'", flows.kept.join("', '"));
+            if flows.omitted > 0 {
+                line += &format!(" and {} more", flows.omitted);
+            }
+            lines.push(&line)?;
         }
     }
-    if instance.more_waiting {
+    if instance.more_waiting || instance.waiting.omitted > 0 {
         lines.push("note: more elements wait")?;
     }
     if instance.stuck {

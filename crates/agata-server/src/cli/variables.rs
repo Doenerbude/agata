@@ -55,9 +55,10 @@ pub(super) fn of_option(option: &str) -> Result<(String, NewVariable), Failure> 
         _ => {
             let kind = TEXTS.into_iter().find(|text| *text == kind);
             let kind = kind.ok_or_else(|| {
-                let name = option.split_once('=').map_or("", |(name, _)| name);
+                // What follows can be a part of a password, as in `user:password@host`.
+                let name = option.split(':').next().unwrap_or_default();
                 usage(format!(
-                    "'{name}' has no known type behind the colon: number, decimal, bool, string, date, datetime or json. A name with a colon needs --vars-file or a type"
+                    "the variable '{name}' has no known type behind the colon: number, decimal, bool, string, date, datetime or json. A name with a colon needs --vars-file or a type"
                 ))
             })?;
             (kind, to_raw_value(value).ok())

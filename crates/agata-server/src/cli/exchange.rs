@@ -3,7 +3,7 @@
 
 use std::future::poll_fn;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
 use url::Host;
@@ -32,6 +32,8 @@ pub(super) const MAX_ANSWER: usize = MAX_OUTPUT - 1024 * 1024;
 
 /// A server that is there accepts a connection sooner.
 const CONNECT: Duration = Duration::from_secs(10);
+
+const TOO_SLOW: &str = "no connection in time";
 
 const MAX_CA_FILE: usize = 1024 * 1024;
 
@@ -109,11 +111,14 @@ pub(super) async fn exchange(
 ) -> Result<Reply, Failed> {
     let request = request(address, message)?;
     let connect_until = deadline.min(Instant::now() + CONNECT);
-    let slow = |_| Failed::NotSent("no connection in time".into());
-    let stream = timeout_at(connect_until, connect(address))
+    let slow = |_| Failed::NotSent(TOO_SLOW.into());
+    let addresses = timeout_at(connect_until, resolve(address))
         .await
         .map_err(slow)?
         .map_err(|error| Failed::NotSent(error.to_string()))?;
+    let stream = first_that_answers(&addresses, connect_until, TcpStream::connect)
+        .await
+        .map_err(Failed::NotSent)?;
     let Some(tls) = tls else {
         return talk(stream, request, deadline).await;
     };
@@ -131,13 +136,33 @@ pub(super) async fn exchange(
     talk(stream, request, deadline).await
 }
 
-async fn connect(address: &Address) -> io::Result<TcpStream> {
+async fn resolve(address: &Address) -> io::Result<Vec<SocketAddr>> {
     let port = address.port;
-    match &address.host {
-        Host::Domain(name) => TcpStream::connect((name.as_str(), port)).await,
-        Host::Ipv4(ip) => TcpStream::connect((*ip, port)).await,
-        Host::Ipv6(ip) => TcpStream::connect((*ip, port)).await,
+    Ok(match &address.host {
+        Host::Domain(name) => lookup_host((name.as_str(), port)).await?.collect(),
+        Host::Ipv4(ip) => vec![(*ip, port).into()],
+        Host::Ipv6(ip) => vec![(*ip, port).into()],
+    })
+}
+
+/// Tries one address after the other. Each gets an equal share of the time that is left, so
+/// one that never answers, such as IPv6 without a route, does not hide the next.
+async fn first_that_answers<T, C: Future<Output = io::Result<T>>>(
+    addresses: &[SocketAddr],
+    until: Instant,
+    connect: impl Fn(SocketAddr) -> C,
+) -> Result<T, String> {
+    let mut why = "the host has no address".to_owned();
+    for (address, left) in addresses.iter().zip((1..=addresses.len()).rev()) {
+        let now = Instant::now();
+        let share = until.saturating_duration_since(now) / u32::try_from(left).unwrap_or(u32::MAX);
+        match timeout_at(now + share, connect(*address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => why = error.to_string(),
+            Err(_) => why = TOO_SLOW.to_owned(),
+        }
     }
+    Err(why)
 }
 
 fn request(address: &Address, message: &Message) -> Result<Request<Body>, Failed> {
@@ -222,4 +247,40 @@ async fn receive(mut body: Incoming) -> Result<Option<Vec<u8>>, hyper::Error> {
         }
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{TOO_SLOW, first_that_answers};
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_does_not_hide_the_next() {
+        // By port: 1 never answers, 2 refuses, and the others answer.
+        let connect = async |port| match port {
+            1 => std::future::pending().await,
+            2 => Err(io::Error::other("refused")),
+            _ => Ok(port),
+        };
+        for (ports, seconds, result) in [
+            (&[1, 3][..], 5, Ok(3)),
+            (&[1, 1, 3], 6, Ok(3)),
+            (&[2, 1, 3], 5, Ok(3)),
+            (&[3, 1], 0, Ok(3)),
+            (&[1, 2], 5, Err("refused")),
+            (&[2, 1], 10, Err(TOO_SLOW)),
+            (&[], 0, Err("the host has no address")),
+        ] {
+            let addresses: Vec<_> = ports.iter().map(|p| ([127, 0, 0, 1], *p).into()).collect();
+            let begin = Instant::now();
+            let until = begin + Duration::from_secs(10);
+            let found = first_that_answers(&addresses, until, |a| connect(a.port())).await;
+            assert_eq!(found, result.map_err(str::to_owned), "{ports:?}");
+            assert_eq!(begin.elapsed().as_secs(), seconds, "{ports:?}");
+        }
+    }
 }

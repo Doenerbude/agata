@@ -46,13 +46,20 @@ const IO: u8 = 3;
 struct Report {
     text: String,
     exit: u8,
+    /// What stderr says if the text cannot be written: a server has done something, or
+    /// nobody knows. Each line begins with fixed text.
+    unwritten: Vec<String>,
 }
 
 impl Report {
     /// What was checked has errors if it is not `valid`.
     fn new(text: String, valid: bool) -> Self {
         let exit = u8::from(!valid);
-        Self { text, exit }
+        Self {
+            text,
+            exit,
+            unwritten: Vec::new(),
+        }
     }
 }
 
@@ -97,28 +104,35 @@ pub fn tasks(args: &TasksArgs) -> ExitCode {
 }
 
 fn finish(result: Result<Report, Failure>) -> ExitCode {
-    let (code, message) = match result {
+    let (code, message, more) = match result {
         Ok(report) => match io::stdout().lock().write_all(report.text.as_bytes()) {
             Ok(()) => return ExitCode::from(report.exit),
             // The reader has seen enough, as in `agata check … | head -1`.
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 return ExitCode::from(report.exit);
             }
-            Err(error) => (IO, format!("cannot write the result: {error}")),
-        },
-        Err(Failure::Usage(message)) => (USAGE, message),
-        Err(Failure::Io(message)) => (IO, message),
-        Err(Failure::Internal(message)) => (IO, format!("internal error: {message}")),
-        Err(Failure::Server { exit, lines }) => {
-            for line in lines {
-                let _ = writeln!(io::stderr(), "{}", escape(&line));
+            Err(error) => {
+                let message = format!("cannot write the result: {error}");
+                (IO, message, report.unwritten)
             }
+        },
+        Err(Failure::Usage(message)) => (USAGE, message, Vec::new()),
+        Err(Failure::Io(message)) => (IO, message, Vec::new()),
+        Err(Failure::Internal(message)) => (IO, format!("internal error: {message}"), Vec::new()),
+        Err(Failure::Server { exit, lines }) => {
+            lines.iter().for_each(|line| complain(line));
             return ExitCode::from(exit);
         }
     };
-    // There is nowhere left to report a closed stderr.
-    let _ = writeln!(io::stderr(), "error: {}", escape(&message));
+    complain(&format!("error: {message}"));
+    more.iter().for_each(|line| complain(line));
     ExitCode::from(code)
+}
+
+/// Writes one line to stderr.
+fn complain(line: &str) {
+    // There is nowhere left to report a closed stderr.
+    let _ = writeln!(io::stderr(), "{}", escape(&words_without_credentials(line)));
 }
 
 /// Reports arguments that clap rejects. Its message repeats them, and only its
@@ -133,10 +147,7 @@ pub fn usage_error<C: clap::Parser>(args: &[OsString]) -> ExitCode {
         // Escaping has made them valid, for example if they were not UTF-8.
         _ => "error: an argument contains characters that are not allowed".to_owned(),
     };
-    for line in message.lines() {
-        // There is nowhere left to report a closed stderr.
-        let _ = writeln!(io::stderr(), "{}", escape(line));
-    }
+    message.lines().for_each(complain);
     ExitCode::from(USAGE)
 }
 
@@ -161,13 +172,34 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, Failure> {
 
 /// An argument without the user and the password of an address, which may be in the
 /// wrong place. Messages repeat arguments, and they can end in a log.
+///
+/// Without a scheme, only a colon tells `user:password@host` from an e-mail address,
+/// which stays as it is.
 fn without_credentials(argument: &str) -> Cow<'_, str> {
-    if let Some((scheme, rest)) = argument.split_once("://")
-        && let Some((_, host)) = rest.rsplit_once('@')
-    {
-        return format!("{scheme}://…@{host}").into();
+    let Some((before, host)) = argument.rsplit_once('@') else {
+        return argument.into();
+    };
+    // Behind quotes and the name of an option.
+    let mut start = before.len() - before.trim_start_matches(['\'', '"', '`', '(']).len();
+    if before[start..].starts_with('-') {
+        start += before[start..].find('=').map_or(0, |at| at + 1);
     }
-    argument.into()
+    let is_scheme = |text: &str| {
+        let is_part = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+        !text.is_empty() && text.chars().all(is_part)
+    };
+    match before[start..].split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => start += scheme.len() + 3,
+        _ if before[start..].contains(':') => {}
+        _ => return argument.into(),
+    }
+    format!("{}…@{host}", &argument[..start]).into()
+}
+
+/// [`without_credentials`] for each word of a text that is more than one argument.
+fn words_without_credentials(text: &str) -> String {
+    let words = text.split_inclusive(char::is_whitespace);
+    words.map(without_credentials).collect()
 }
 
 fn is_stdin(path: &Path) -> bool {
@@ -293,4 +325,36 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{without_credentials, words_without_credentials};
+
+    #[test]
+    fn only_credentials_are_hidden() {
+        for (argument, shown) in [
+            ("http://ada:pw@h:1/x", "http://…@h:1/x"),
+            ("http://pw@h", "http://…@h"),
+            ("ada:pw@h", "…@h"),
+            ("ada:p@w:/ x@h", "…@h"),
+            ("ada:p://w@h", "…@h"),
+            ("http:ada:pw@h", "…@h"),
+            ("--serve=ada:pw@h", "--serve=…@h"),
+            ("--serve=http://ada:p=w@h", "--serve=http://…@h"),
+            ("'http://ada:p'w@h'", "'http://…@h'"),
+            ("ada@example.com", "ada@example.com"),
+            ("http://h:1/x", "http://h:1/x"),
+            ("@\"2026-01-02T03:04:05\"", "@\"2026-01-02T03:04:05\""),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(argument), shown);
+            // Messages are cleaned more than once.
+            assert_eq!(without_credentials(shown), shown);
+        }
+        assert_eq!(
+            words_without_credentials("at 10:30 a@b said 'ada:pw@h'  to http://x/a:b"),
+            "at 10:30 a@b said '…@h'  to http://x/a:b"
+        );
+    }
 }
