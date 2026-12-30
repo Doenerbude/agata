@@ -250,6 +250,18 @@ The differences:
 
 *What to do:* nothing. Where Agata changes a number or a pause, the deployment and `agata check` warn of it. For the result of an expression, the warning is in the history of the instance. ([ADR-0066](adr/0066-job-execution.md))
 
+### A mistake in a timer is found at the deployment
+
+`timeDate` and `timeDuration` of an intermediate catch event work as in Camunda 7: a date, a duration such as `PT5H` or `P1D`, or an expression that gives one. A date in the past fires at once.
+
+If the text cannot be read, such as `tomorrow`, **Camunda 7** deploys the model, and no process gets past the timer. **Agata** refuses to deploy it. It also refuses JUEL that it does not translate, such as `${dateTime().plusHours(24).toDate()}`, which works in Camunda 7. A variable with a wrong text, or one that is `null`, stops the process in front of the timer in both engines.
+
+The zone, and the forms that Agata does not read, are those of the [dates of user tasks](#dates-of-user-tasks). In `timeDuration`, Agata takes only durations and expressions that give a duration or a date and time (*not compared*).
+
+*Why:* a process that waits for the wrong time, or not at all, is noticed late.
+
+*What to do:* run `agata check`, which finds both. Write a duration, such as `PT24H`, or a FEEL expression, such as `= now() + duration("PT24H")`. **During an upgrade from a version without timers,** deploy models with timers only when all servers have the new version: older ones do not know that they must leave such processes alone. Cycles, timer start events and timers at the border of a task are refused until they are supported (planned: M5). ([ADR-0077](adr/0077-timers-are-jobs.md), [ADR-0084](adr/0084-formats-and-upgrades-in-m5.md), [ADR-0085](adr/0085-expressions-in-new-fields.md))
+
 ## How the list is checked
 
 `scripts/compare-camunda.sh` runs the same small processes in Camunda 7.24.0 and in Agata, with the same variables and the same work, over their REST APIs. It compares which elements ran and how they ended, the variables, the state of the instance, what users and workers get, and which requests are refused. It fails if there is a difference that this page does not explain, and also if an explained one no longer occurs.

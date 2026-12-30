@@ -284,6 +284,13 @@ fn timers() -> Vec<Case> {
             &[("wait", In::Text("tomorrow"))],
             vec![],
         ),
+        timer(
+            "timer-method",
+            DATE,
+            "${dateTime().plusHours(24).toDate()}",
+            &[],
+            vec![],
+        ),
         timer("timer-null", DATE, "${at}", &[("at", In::Null)], vec![]),
     ]
 }
