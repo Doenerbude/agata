@@ -39,8 +39,8 @@ pub use instance::writing_memory;
 pub use instance::{
     Damage, LockedInstance, RuntimeError, ToCancel, load, load_to_cancel, lock, store,
 };
-pub(crate) use jobs::Executor;
 pub use jobs::JobOptions;
+pub(crate) use jobs::{Executor, KINDS};
 pub(crate) use logged::Logged;
 pub(crate) use once::Record;
 pub use once::{Once, RequestKey, StoredAnswer};

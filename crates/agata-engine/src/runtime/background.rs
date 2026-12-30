@@ -19,6 +19,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::jobs::Executor;
 use super::wakes::{News, Topic, Wakes};
+use crate::core::STORED_FORMAT;
 use crate::id::new_id;
 
 /// How long the database can take for one step here.
@@ -311,7 +312,7 @@ async fn find(connections: &Connections, names: Vec<String>) -> Result<Vec<Strin
         let mut transaction = begin(&mut connection).await?;
         // After that, nobody waits for the answer.
         external_task::limit_statements(&mut transaction, LIMIT).await?;
-        let found = topics_with_tasks(&mut transaction, &names).await?;
+        let found = topics_with_tasks(&mut transaction, &names, STORED_FORMAT).await?;
         transaction.rollback().await?;
         Ok(found)
     });
@@ -551,11 +552,11 @@ mod tests {
     #[tokio::test]
     async fn other_nodes_hear_of_jobs_that_this_one_leaves() {
         let (wakes, other) = (Wakes::new(), Wakes::new());
-        wakes.jobs_created();
+        wakes.jobs_created(Duration::ZERO);
         assert!(is_woken(&wakes).await);
         assert!(wakes.take_own_jobs());
         // These come while it looks, and it does not see them.
-        wakes.jobs_created();
+        wakes.jobs_created(Duration::ZERO);
         assert!(is_woken(&wakes).await, "it looks again");
         assert!(wakes.take_own_jobs(), "the others may have to hear of them");
         assert!(!wakes.take_own_jobs());

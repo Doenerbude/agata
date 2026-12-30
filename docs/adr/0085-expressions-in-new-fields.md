@@ -16,6 +16,11 @@ JUEL that cannot be translated is a warning at the deployment, and an error when
 4. **Not translated:** all other methods, such as `${dateTime().plusDays(1).toDate()}` in a timer or `${list.elements()}` as a collection. The error names the place and proposes what to write: a duration such as `P1D` or a FEEL expression for the first one, the variable itself for the second one.
 5. **As contexts:** `execution` exists only for translated expressions. `externalTask` exists in `camunda:errorEventDefinition`, for JUEL and FEEL.
 
+**Decided during the implementation, reported to the owner on 2026-12-30** (#196):
+
+- **Timers are strict whatever `strict_expressions` says,** also in `agata check`. A definition that is already stored is loaded without this check, so a later version that translates less cannot stop it.
+- **Point 2 comes with call activities,** the first field that needs it.
+
 ## Consequences
 
 - Call activities from the Camunda Modeler and the error definitions from its manual work without a change.

@@ -194,6 +194,7 @@ pub enum Behavior {
     EndEvent(EndResult),
     /// A none intermediate throw event: passes through (owner decision Q1).
     IntermediateThrowEvent,
+    IntermediateCatchEvent(CatchEvent),
     Gateway(GatewayKind),
     /// An external task; Java delegates map here too (ADR-0025).
     ServiceTask(ExternalTaskDef),
@@ -201,6 +202,41 @@ pub enum Behavior {
     BusinessRuleTask(BusinessRule),
     ManualTask,
     Task,
+}
+
+impl Behavior {
+    /// The timer of an element that waits for one.
+    pub fn timer(&self) -> Option<&TimerDef> {
+        match self {
+            Self::IntermediateCatchEvent(CatchEvent::Timer(timer)) => Some(timer),
+            _ => None,
+        }
+    }
+}
+
+/// What an intermediate catch event waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatchEvent {
+    Timer(TimerDef),
+}
+
+/// When a timer fires (ADR-0077). The engine evaluates it when the element begins to
+/// wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimerDef {
+    /// `timeDate`
+    Date(ExprId),
+    /// `timeDuration`
+    Duration(ExprId),
+}
+
+impl TimerDef {
+    pub fn expression(&self) -> ExprId {
+        let (Self::Date(id) | Self::Duration(id)) = self;
+        *id
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

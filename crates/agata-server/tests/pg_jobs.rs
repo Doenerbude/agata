@@ -1667,3 +1667,340 @@ async fn a_node_that_was_too_slow_changes_nothing() {
     })
     .await;
 }
+
+/// A timer with this event definition, and a user task behind it.
+fn timer(definition: &str) -> String {
+    format!(
+        r#"<bpmn:startEvent id="S"/>
+        <bpmn:intermediateCatchEvent id="T">
+            <bpmn:timerEventDefinition>{definition}</bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:userTask id="U"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="T"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="T" targetRef="U"/>"#
+    )
+}
+
+fn duration(text: &str) -> String {
+    timer(&format!("<bpmn:timeDuration>{text}</bpmn:timeDuration>"))
+}
+
+fn date(text: &str) -> String {
+    timer(&format!("<bpmn:timeDate>{text}</bpmn:timeDate>"))
+}
+
+/// ENG-6, ADR-0077. The node never looks by itself, so it has slept until the timer.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_fires_at_its_time_and_not_before() {
+    with_api(async |config, api| {
+        let node = worker(config).await;
+        api.deploy(&duration("PT1S")).await;
+        let id = api.start(json!({})).await;
+        let waiting = api.waiting(&id).await;
+        assert_eq!(waiting["elementId"], "T");
+        assert_eq!(waiting["waitsFor"], "timer");
+        assert_eq!(waiting["job"]["kind"], "timer");
+        assert_eq!(waiting["job"]["dueAt"], waiting["job"]["nextAttemptAt"]);
+        let begin = Instant::now();
+        api.until_at(&id, "U").await;
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        // By the clock of the database, from the start of the event to its end.
+        let took = "SELECT count(*) FROM hist_element_instance WHERE element_id = 'T'
+                    AND ended_at - started_at BETWEEN interval '900 ms' AND interval '15 s'";
+        assert_eq!(api.number(took).await, 1);
+        assert_eq!(api.jobs("true").await, 0);
+        stop(node).await;
+    })
+    .await;
+}
+
+/// ADR-0077 point 6: a date that has passed is due at once, but keeps its time.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_date_of_the_past_is_due_at_once() {
+    with_api(async |config, api| {
+        api.deploy(&date("${x}")).await;
+        let id = api
+            .start(json!({"x": {"value": "2020-01-01T00:00:00Z"}}))
+            .await;
+        let past = "kind = 'timer' AND planned_at = '2020-01-01T00:00:00Z'
+                    AND due_at BETWEEN now() - interval '1 minute' AND now()";
+        assert_eq!(api.jobs(past).await, 1);
+        let node = worker(config).await;
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// ADR-0077: in a loop, a timer that is due at once fires once in a second. The first one
+/// fires at once.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_right_after_a_timer_pauses() {
+    with_api(async |config, api| {
+        api.deploy(
+            r#"<bpmn:startEvent id="S"/>
+            <bpmn:exclusiveGateway id="G"/>
+            <bpmn:intermediateCatchEvent id="T">
+                <bpmn:timerEventDefinition><bpmn:timeDate>${x}</bpmn:timeDate></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="G"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="G" targetRef="T"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="T" targetRef="G"/>"#,
+        )
+        .await;
+        api.start(json!({"x": {"value": "2020-01-01T00:00:00Z"}}))
+            .await;
+        assert_eq!(api.jobs("due_at <= now()").await, 1);
+        let node = worker(config).await;
+        let fired = "SELECT count(*) FROM hist_element_instance
+                     WHERE element_id = 'T' AND ended_at IS NOT NULL";
+        until("two have fired", async || api.number(fired).await >= 2).await;
+        stop(node).await;
+        // The first one has waited for the node.
+        let too_soon = "SELECT count(*) FROM (
+                SELECT ended_at - started_at AS took FROM hist_element_instance
+                WHERE element_id = 'T' AND ended_at IS NOT NULL ORDER BY started_at OFFSET 1) t
+             WHERE took < interval '900 ms'";
+        assert_eq!(api.number(too_soon).await, 0);
+        let waits = "planned_at = '2020-01-01T00:00:00Z' AND due_at >= created_at + interval '900 ms'";
+        assert_eq!(api.jobs(waits).await, 1);
+    })
+    .await;
+}
+
+/// ADR-0077: an attempt that fails moves the next attempt, but not the time of the timer.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_that_fails_keeps_its_time() {
+    with_api(async |config, api| {
+        api.deploy(
+            r#"<bpmn:startEvent id="S"/>
+            <bpmn:intermediateCatchEvent id="T">
+                <bpmn:extensionElements><camunda:failedJobRetryTimeCycle>R2/PT1S</camunda:failedJobRetryTimeCycle></bpmn:extensionElements>
+                <bpmn:timerEventDefinition><bpmn:timeDate>2020-01-01T00:00:00Z</bpmn:timeDate></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:exclusiveGateway id="G"/>
+            <bpmn:userTask id="U"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="T"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="T" targetRef="G"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="G" targetRef="U"><bpmn:conditionExpression>${x > 1}</bpmn:conditionExpression></bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="f4" sourceRef="G" targetRef="U"><bpmn:conditionExpression>${x > 5}</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+        )
+        .await;
+        // Each attempt that has failed: what is left, and whether only the attempt has moved.
+        api.sql(
+            "CREATE TABLE failed (retries integer, is_right boolean);
+             CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO failed VALUES (NEW.retries, NEW.planned_at = OLD.planned_at
+                     AND NEW.due_at >= OLD.due_at + interval '900 ms');
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER note BEFORE UPDATE ON job FOR EACH ROW
+                 WHEN (NEW.retries < OLD.retries) EXECUTE FUNCTION note()",
+        )
+        .await;
+        let id = api.start(json!({"x": {"value": 1}})).await;
+        let node = worker(config).await;
+        api.until_jobs(1, "retries = 0 AND lock_owner IS NULL").await;
+        for left in [1, 0] {
+            let count =
+                format!("SELECT count(*) FROM failed WHERE retries = {left} AND is_right");
+            assert_eq!(api.number(&count).await, 1, "{left}");
+        }
+        assert_eq!(api.number("SELECT count(*) FROM failed").await, 2);
+
+        let failed = api.get("/jobs?failed=true").await.ok(200);
+        let failed = failed["items"].as_array().expect("a list").clone();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["kind"], "timer");
+        assert_eq!(failed[0]["dueAt"], "2020-01-01T00:00:00Z");
+        assert_eq!(failed[0]["nextAttemptAt"], Value::Null);
+        assert_eq!(failed[0]["error"]["code"], "execution-failed");
+
+        api.sql("UPDATE variable SET value = '2' WHERE name = 'x'")
+            .await;
+        let job = text(&failed[0]["id"]);
+        api.set_retries(&job, r#"{"retries": 1}"#).await.ok(200);
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// The time zone of the definition counts, not the one of the server or the database. In
+/// Berlin, 29 March 2026 has 23 hours and 25 October has 25.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_has_the_time_zone_of_its_definition() {
+    with_zone("Europe/Berlin", async |test| {
+        for (local, utc) in [
+            ("2099-01-10T12:00:00", "2099-01-10T11:00:00Z"),
+            ("2099-07-10T12:00:00", "2099-07-10T10:00:00Z"),
+        ] {
+            test.deploy(&date(local)).await;
+            let id = test.start(json!({})).await;
+            assert_eq!(test.waiting(&id).await["job"]["dueAt"], utc, "{local}");
+        }
+    })
+    .await;
+}
+
+/// JOB-2: each of many timers that are due at once fires once with two nodes.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn two_nodes_fire_each_timer_once() {
+    with_api(async |config, api| {
+        api.deploy(&duration("PT0.3S")).await;
+        api.note_attempts().await;
+        let (one, two) = tokio::join!(worker(config), worker(config));
+        start_many(&api, 200).await;
+        until("all have fired", async || api.jobs("true").await == 0).await;
+        let once = "SELECT count(DISTINCT process_instance_id) FROM user_task";
+        assert_eq!(api.number(once).await, 200);
+        assert_eq!(api.number("SELECT count(*) FROM user_task").await, 200);
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        stop(one).await;
+        stop(two).await;
+    })
+    .await;
+}
+
+/// ADR-0077 point 13: without `NOTIFY`, a timer fires when a node looks.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_that_hears_nothing_fires_timers_by_looking() {
+    with_api(async |config, api| {
+        // Nobody hears of anything.
+        api.sql("CREATE FUNCTION pg_notify(text, text) RETURNS void LANGUAGE sql AS ''")
+            .await;
+        let mut other = settings(config, None);
+        other.poll_interval = Duration::from_millis(200);
+        let node = Engine::start(other).await.expect("a node");
+        api.deploy(&duration("PT0.5S")).await;
+        let begin = Instant::now();
+        let id = api.start(json!({})).await;
+        api.until_at(&id, "U").await;
+        assert!(begin.elapsed() < Duration::from_secs(50));
+        stop(node).await;
+    })
+    .await;
+}
+
+/// JOB-3: whenever a node dies that fires a timer, the next one fires it once.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_timer_of_a_killed_node_fires_once() {
+    for table in ["process_instance", "gate"] {
+        with_api(async |config, api| {
+            api.deploy(&duration("PT0.2S")).await;
+            let id = api.start(json!({})).await;
+            // Before it has begun, and right before its commit.
+            api.gate("DELETE ON job FOR EACH ROW").await;
+            let holder = api.hold(table).await;
+            let node = Node::start(config);
+            until("the node waits", async || api.blocked(table).await == 1).await;
+            api.kill(node, holder).await;
+            assert_eq!(api.jobs("kind = 'timer' AND retries = 3").await, 1);
+            assert_eq!(api.number("SELECT count(*) FROM user_task").await, 0);
+
+            let node = worker(config).await;
+            api.until_at(&id, "U").await;
+            stop(node).await;
+            assert_eq!(api.number("SELECT count(*) FROM user_task").await, 1);
+            assert_eq!(api.jobs("true").await, 0);
+            let fired = "SELECT count(*) FROM hist_element_instance WHERE element_id = 'T'";
+            assert_eq!(api.number(fired).await, 1);
+        })
+        .await;
+    }
+}
+
+/// ADR-0077 point 11, through the API.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn new_retries_do_not_fire_a_timer_of_tomorrow() {
+    with_api(async |config, api| {
+        api.deploy(&duration("P1D")).await;
+        let node = worker(config).await;
+        let id = api.start(json!({})).await;
+        // The job has the ID of what waits.
+        let waiting = api.waiting(&id).await;
+        let (job_id, job) = (text(&waiting["id"]), waiting["job"].clone());
+        let set = api.set_retries(&job_id, r#"{"retries": 9}"#).await;
+        set.ok(200);
+        let after = api.waiting(&id).await["job"].clone();
+        assert_eq!(after["retries"], 9);
+        assert_eq!(after["dueAt"], job["dueAt"]);
+        assert_eq!(after["nextAttemptAt"], job["nextAttemptAt"]);
+        // One that has failed is due at once.
+        api.sql(
+            "UPDATE job SET retries = 0, planned_at = now() - interval '1 hour',
+                 due_at = now() + interval '1 hour'",
+        )
+        .await;
+        let set = api.set_retries(&job_id, r#"{"retries": 1}"#).await;
+        set.ok(200);
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// ADR-0084 points 3 and 4: this node leaves alone what only a later version knows.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_instance_of_a_later_version_is_an_error_that_says_so() {
+    with_api(async |_, api| {
+        api.deploy(&duration("P1D")).await;
+        let id = api.start(json!({})).await;
+        let job = text(&api.waiting(&id).await["id"]);
+        let row = "SELECT hashtext(string_agg(j::text || i::text, ''))::bigint
+                   FROM job j, process_instance i";
+        api.sql("UPDATE process_instance SET required_format = 99")
+            .await;
+        api.sql("UPDATE job SET compiled_format = 99").await;
+        let before = api.number(row).await;
+        let cancel = format!("/process-instances/{id}/cancel");
+        for refused in [
+            api.post(&cancel, &json!({})).await,
+            api.set_retries(&job, r#"{"retries": 1}"#).await,
+        ] {
+            refused.problem(503, "node-cannot-run");
+        }
+        assert_eq!(api.number(row).await, before);
+        api.sql("UPDATE process_instance SET required_format = NULL")
+            .await;
+        api.post(&cancel, &json!({})).await.ok(200);
+        assert_eq!(api.jobs("true").await, 0);
+    })
+    .await;
+}
+
+/// ADR-0084 point 4: what an instance writes has the format that the instance needs, which
+/// can be higher than the one of its definition.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn jobs_carry_the_format_of_their_instance() {
+    with_api(async |config, api| {
+        api.deploy(TASK).await;
+        api.start(json!({})).await;
+        assert_eq!(api.jobs("compiled_format < 5").await, 1);
+        api.sql("UPDATE process_instance SET required_format = 5")
+            .await;
+        // The job behind `S` creates the one in front of `A`, which stays.
+        api.sql(
+            "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 NEW.suspended = true; RETURN NEW;
+             END $$;
+             CREATE TRIGGER wait BEFORE INSERT ON job FOR EACH ROW EXECUTE FUNCTION wait()",
+        )
+        .await;
+        let node = worker(config).await;
+        api.until_jobs(1, "suspended AND compiled_format = 5").await;
+        stop(node).await;
+    })
+    .await;
+}

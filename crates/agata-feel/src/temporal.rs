@@ -848,6 +848,16 @@ impl Now {
         shifted.shift(SignedDuration::try_from_nanos_i128(nanoseconds)?, false)
     }
 
+    /// `duration` after now, or `None` if `duration` is none or that is beyond the
+    /// calendar. A day has 24 hours, while months follow the calendar (ADR-0042).
+    pub fn after(&self, duration: &Value) -> Option<DateTime> {
+        match duration {
+            Value::DaysTimeDuration(DaysTimeDuration(time)) => self.shifted(0, 0, time.as_nanos()),
+            Value::YearsMonthsDuration(YearsMonthsDuration(months)) => self.shifted(*months, 0, 0),
+            _ => None,
+        }
+    }
+
     /// The instant as its zone shows it.
     pub(crate) fn date_time(&self) -> &DateTime {
         &self.0

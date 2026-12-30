@@ -37,6 +37,7 @@ enum NodeKind {
     Task,
     Manual,
     Throw,
+    Timer,
     User,
     External,
     Parallel,
@@ -50,7 +51,7 @@ struct Node {
     kind: NodeKind,
     before: bool,
     after: bool,
-    /// Only used for tasks.
+    /// Only used for tasks and timers.
     parameters: Vec<&'static str>,
 }
 
@@ -132,6 +133,9 @@ impl Node {
             NodeKind::Task => format!("<bpmn:task {attributes}>{io}</bpmn:task>"),
             NodeKind::Manual => format!("<bpmn:manualTask {attributes}>{io}</bpmn:manualTask>"),
             NodeKind::Throw => format!("<bpmn:intermediateThrowEvent {attributes}/>"),
+            NodeKind::Timer => format!(
+                "<bpmn:intermediateCatchEvent {attributes}>{io}<bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>"
+            ),
             NodeKind::User => format!(
                 r#"<bpmn:userTask {attributes} camunda:assignee="demo" camunda:candidateUsers="u1,u2">{io}</bpmn:userTask>"#
             ),
@@ -188,13 +192,13 @@ fn node(kind: impl Strategy<Value = NodeKind>) -> impl Strategy<Value = Node> {
         prop_oneof![3 => Just(Vec::new()), 1 => parameters],
     )
         .prop_map(|(kind, (before, after), parameters)| {
-            use NodeKind::{External, Manual, Task, User};
-            let is_task = matches!(kind, Task | Manual | User | External);
+            use NodeKind::{External, Manual, Task, Timer, User};
+            let has_io = matches!(kind, Task | Manual | Timer | User | External);
             Node {
                 kind,
                 before,
                 after,
-                parameters: if is_task { parameters } else { Vec::new() },
+                parameters: if has_io { parameters } else { Vec::new() },
             }
         })
 }
@@ -206,9 +210,10 @@ pub fn any_model() -> impl Strategy<Value = Model> {
         2 => Just(NodeKind::Task),
         1 => Just(NodeKind::Manual),
         1 => Just(NodeKind::Throw),
+        1 => Just(NodeKind::Timer),
         4 => Just(NodeKind::User),
         4 => Just(NodeKind::External),
-        6 => Just(NodeKind::Parallel),
+        7 => Just(NodeKind::Parallel),
         3 => Just(NodeKind::Exclusive),
         1 => Just(NodeKind::End),
         1 => Just(NodeKind::Terminate),
@@ -269,7 +274,8 @@ pub fn any_model() -> impl Strategy<Value = Model> {
                     leaving.iter().for_each(|f| flows[*f].condition = None);
                     continue;
                 }
-                let can_have_default = !matches!(kind, None | Some(NodeKind::Throw));
+                let can_have_default =
+                    !matches!(kind, None | Some(NodeKind::Throw | NodeKind::Timer));
                 if leaving.len() > 1 && can_have_default && linked[n - 1].1.3 {
                     let default = leaving.remove(next(n) % leaving.len());
                     flows[default].condition = None;
@@ -376,6 +382,7 @@ fn structured_model(with_parameters: bool) -> impl Strategy<Value = (Model, usiz
         NodeKind::User,
         NodeKind::External,
         NodeKind::External,
+        NodeKind::Timer,
     ]);
     // Parameters could change `a` and `b` to something that fails.
     let leaf = node(leaf).prop_map(move |mut node| {
@@ -589,9 +596,9 @@ fn start(a: Small, b: Small) -> Command {
     })
 }
 
-/// The command of a kind from 0 to 2.
+/// The command of a kind from 0 to 3.
 fn command(kind: usize, id: Uuid, values: &Values, local: &Values) -> Command {
-    match kind % 3 {
+    match kind % 4 {
         0 => Command::CompleteExternalTask {
             element_instance: id,
             variables: variables(values),
@@ -601,7 +608,10 @@ fn command(kind: usize, id: Uuid, values: &Values, local: &Values) -> Command {
             element_instance: id,
             variables: variables(values),
         },
-        _ => Command::ContinueAsync {
+        2 => Command::ContinueAsync {
+            element_instance: id,
+        },
+        _ => Command::FireTimer {
             element_instance: id,
         },
     }
@@ -613,6 +623,7 @@ fn command_kind(waiting: &Kind) -> Option<usize> {
         Kind::ExternalTask => Some(0),
         Kind::UserTask => Some(1),
         Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => Some(2),
+        Kind::Timer => Some(3),
         Kind::Join { .. } => None,
     }
 }
@@ -841,6 +852,11 @@ impl Checker {
                     if is_join(&self.definition, *element) {
                         joins.insert(*id);
                     }
+                    if process.element(*element).behavior.timer().is_some() {
+                        begin += 1;
+                        // Its job.
+                        texts += 1;
+                    }
                 }
                 HistoryEvent::ElementEnded { id } => {
                     let element = process.element(elements[id]);
@@ -1042,7 +1058,8 @@ impl Checker {
             | Command::CompleteUserTask {
                 element_instance, ..
             }
-            | Command::ContinueAsync { element_instance } => Some(*element_instance),
+            | Command::ContinueAsync { element_instance }
+            | Command::FireTimer { element_instance } => Some(*element_instance),
             Command::Start(_) | Command::Cancel => None,
         };
         let times = |canceled: &[Uuid], id| canceled.iter().filter(|other| *other == id).count();
@@ -1229,13 +1246,14 @@ impl Checker {
                     assert_eq!(process.flow(*flow).source, row.element);
                 }
                 Kind::AsyncAfter { flow: None } => assert!(element.outgoing.is_empty()),
-                Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask => {
+                Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
                     open.insert(*id, row.element);
                 }
             }
             match (&element.behavior, &row.kind) {
                 (Behavior::ServiceTask(_), Kind::ExternalTask)
                 | (Behavior::UserTask(_), Kind::UserTask)
+                | (Behavior::IntermediateCatchEvent(_), Kind::Timer)
                 | (_, Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. }) => {}
                 (_, Kind::Join { .. }) => assert!(is_join(&self.definition, row.element)),
                 (_, kind) => panic!("{} waits as {kind:?}", element.id),
@@ -1502,6 +1520,9 @@ impl Checker {
                     assert!(possible || is_limit(&cause), "{cause}");
                 } else {
                     self.reached.add("went on");
+                    if kind == 3 {
+                        self.reached.add("timer fired");
+                    }
                 }
             }
             Try::WrongKind(index) => {
@@ -1711,7 +1732,7 @@ pub fn run_structured(case: &Structured) -> Checker {
     checker
 }
 
-pub const REACH_CASES: usize = 1_000;
+pub const REACH_CASES: usize = 2_000;
 
 /// Prints the case if a check of it fails: `reach` does not use the runner of
 /// proptest, which does that otherwise.

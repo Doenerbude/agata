@@ -136,7 +136,7 @@ fn diagram_lanes_annotations_collaboration_are_ignored() {
 /// ADR-0024 class "Rejected": error with the element and a hint.
 #[test]
 fn unsupported_elements_rejected_with_hint() {
-    let m1b = "planned: M1b";
+    let m5 = "planned: M5";
     let cases: &[(&str, Code, Option<&str>)] = &[
         (
             r#"<bpmn:scriptTask id="X"/>"#,
@@ -169,49 +169,49 @@ fn unsupported_elements_rejected_with_hint() {
             None,
         ),
         (
-            r#"<bpmn:intermediateCatchEvent id="X"/>"#,
-            Code::UnsupportedElement,
-            Some(m1b),
+            r#"<bpmn:intermediateCatchEvent id="X"><bpmn:messageEventDefinition/></bpmn:intermediateCatchEvent>"#,
+            Code::UnsupportedEventDefinition,
+            Some(m5),
         ),
         (
             r#"<bpmn:boundaryEvent id="X" attachedToRef="T"/>"#,
             Code::UnsupportedElement,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:receiveTask id="X"/>"#,
             Code::UnsupportedElement,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:sendTask id="X"/>"#,
             Code::UnsupportedElement,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:subProcess id="X"/>"#,
             Code::UnsupportedElement,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:callActivity id="X"/>"#,
             Code::UnsupportedElement,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:task id="X"><bpmn:multiInstanceLoopCharacteristics/></bpmn:task>"#,
             Code::UnsupportedElement,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:startEvent id="X"><bpmn:messageEventDefinition/></bpmn:startEvent>"#,
             Code::UnsupportedEventDefinition,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:startEvent id="X"><bpmn:timerEventDefinition/></bpmn:startEvent>"#,
             Code::UnsupportedEventDefinition,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:startEvent id="X"><bpmn:signalEventDefinition/></bpmn:startEvent>"#,
@@ -221,17 +221,17 @@ fn unsupported_elements_rejected_with_hint() {
         (
             r#"<bpmn:endEvent id="X"><bpmn:errorEventDefinition/></bpmn:endEvent>"#,
             Code::UnsupportedEventDefinition,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:endEvent id="X"><bpmn:messageEventDefinition/></bpmn:endEvent>"#,
             Code::UnsupportedEventDefinition,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:intermediateThrowEvent id="X"><bpmn:messageEventDefinition/></bpmn:intermediateThrowEvent>"#,
             Code::UnsupportedEventDefinition,
-            Some(m1b),
+            Some(m5),
         ),
         (
             r#"<bpmn:intermediateThrowEvent id="X"><bpmn:signalEventDefinition/></bpmn:intermediateThrowEvent>"#,
@@ -243,7 +243,7 @@ fn unsupported_elements_rejected_with_hint() {
         let res = parse(process(&format!(r#"<bpmn:task id="T"/>{xml}"#)));
         let d = assert_diag(&res, *code, Some("X"));
         assert_eq!(d.severity, Severity::Error, "{xml}");
-        assert_eq!(d.message.contains(m1b), hint.is_some(), "{xml}: {d}");
+        assert_eq!(d.message.contains(m5), hint.is_some(), "{xml}: {d}");
         assert!(d.line.is_some(), "{xml}");
     }
     // A terminate end event is supported.

@@ -175,8 +175,13 @@ fn check_tasks(before: &InstanceState, changes: &Changes) {
     assert_eq!(rows(&changes.external_tasks), external);
     let user = of_kind(&|kind| *kind == Kind::UserTask);
     assert_eq!(rows(&changes.user_tasks), user);
-    let boundary = |kind: &_| matches!(kind, Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. });
-    assert_eq!(rows(&changes.jobs), of_kind(&boundary));
+    let with_job = |kind: &_| {
+        matches!(
+            kind,
+            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } | Kind::Timer
+        )
+    };
+    assert_eq!(rows(&changes.jobs), of_kind(&with_job));
 }
 
 fn apply_rows<K: Ord + Clone, T: Clone>(

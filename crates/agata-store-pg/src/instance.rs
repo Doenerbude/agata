@@ -12,6 +12,7 @@
 //! rows make sense, is up to the engine.
 
 use std::future::poll_fn;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use sqlx::postgres::{PgConnection, PgRow};
@@ -30,6 +31,9 @@ pub struct LockedRow {
     pub business_key: Option<String>,
     pub variables_size: i64,
     pub variables_json_size: i64,
+    /// The format of the instance (ADR-0084): only a node that knows it may go on. `None`
+    /// if the definition is missing.
+    pub format: Option<i16>,
 }
 
 /// How a command names its instance.
@@ -49,7 +53,9 @@ pub enum Target {
 macro_rules! lock_where {
     ($id:literal) => {
         concat!(
-            "SELECT id, definition_id, business_key, variables_size, variables_json_size
+            "SELECT id, definition_id, business_key, variables_size, variables_json_size,
+                 greatest(required_format, (SELECT d.compiled_format FROM process_definition d
+                     WHERE d.id = process_instance.definition_id)) AS format
              FROM process_instance WHERE id = ",
             $id,
             " FOR UPDATE SKIP LOCKED"
@@ -290,19 +296,27 @@ pub struct UserTask<'a> {
     pub not_set: Vec<&'static str>,
 }
 
-/// A job that goes on behind an async boundary. It is due at once, by the clock of the
-/// database.
+/// A new job.
 pub struct Job<'a> {
-    /// Also of the element instance that is the boundary.
+    /// Also of the element instance that is the async boundary or waits for the timer.
     pub id: Uuid,
+    /// [`ASYNC_JOB`] or [`TIMER_JOB`].
+    pub kind: &'static str,
+    /// When a timer fires. A job without this time, or with one in the past, is due at
+    /// once, by the clock of the database.
+    pub planned_at: Option<Timestamp>,
+    /// The job is not due before this is over, by the same clock.
+    pub pause: Duration,
     pub retries: i32,
     pub retry_policy: &'a str,
     /// A higher one runs first (ADR-0075).
     pub priority: i32,
 }
 
-/// The kind of a [`Job`] in its row.
+/// The kind of a [`Job`] that goes on behind an async boundary.
 pub const ASYNC_JOB: &str = "async";
+/// The kind of a [`Job`] that fires a timer.
+pub const TIMER_JOB: &str = "timer";
 
 pub struct Variable<'a> {
     pub scope: Uuid,
@@ -353,6 +367,14 @@ macro_rules! history_of_started {
             AS n (id, parent_id, element_id, element_type, state)
     )"
         )
+    };
+}
+
+/// The format of the instance, for its new jobs and tasks (ADR-0084 point 4).
+macro_rules! format_of_instance {
+    () => {
+        "greatest((SELECT compiled_format FROM process_definition WHERE id = $3),
+                   (SELECT required_format FROM process_instance WHERE id = $1))"
     };
 }
 
@@ -438,10 +460,12 @@ macro_rules! write_statement {
             only_if!($external_tasks, ", new_external_tasks AS (
         INSERT INTO external_task
             (id, topic, process_instance_id, element_id, definition_id, definition_key,
-             business_key, priority, not_set, created_at)
+             business_key, priority, not_set, created_at, compiled_format)
         SELECT n.id, n.topic, $1, n.element_id, $3, $4, $5, n.priority, ",
     texts!("n.not_set"),
-    ", $10
+    ", $10, ",
+    format_of_instance!(),
+    "
         FROM UNNEST($23::uuid[], $24::text[], $25::text[], $26::integer[], $27::jsonb[])
             AS n (id, element_id, topic, priority, not_set)
     )"),
@@ -477,12 +501,14 @@ macro_rules! write_statement {
             only_if!($jobs, ", new_jobs AS (
         INSERT INTO job
             (id, kind, process_instance_id, element_instance_id, definition_id, compiled_format,
-             retries, retry_policy, priority, created_at)
-        SELECT n.id, 'async', $1, n.id, $3,
-               (SELECT compiled_format FROM process_definition WHERE id = $3),
-               n.retries, n.retry_policy, n.priority, $10
-        FROM UNNEST($66::uuid[], $67::integer[], $68::text[], $71::integer[])
-            AS n (id, retries, retry_policy, priority)
+             retries, retry_policy, priority, created_at, planned_at, due_at)
+        SELECT n.id, n.kind, $1, n.id, $3, ",
+    format_of_instance!(),
+    ", n.retries, n.retry_policy, n.priority, $10, n.planned_at,
+            greatest(n.planned_at, now() + n.pause * interval '1 millisecond')
+        FROM UNNEST($66::uuid[], $67::integer[], $68::text[], $71::integer[], $72::text[],
+                    $73::timestamptz[], $74::bigint[])
+            AS n (id, retries, retry_policy, priority, kind, planned_at, pause)
     )"),
             only_if!($jobs, only_if_not!($new, ", deleted_jobs AS (
         DELETE FROM job WHERE id = ANY($69) AND coalesce(process_instance_id = $1, false)
@@ -796,6 +822,11 @@ async fn write_as(
         // $70
         .bind(column(&write.new_user_tasks, |t| t.name))
         .bind(column(&write.new_jobs, |j| j.priority))
+        .bind(column(&write.new_jobs, |j| j.kind))
+        .bind(column(&write.new_jobs, |j| time(j.planned_at)))
+        .bind(column(&write.new_jobs, |j| {
+            i64::try_from(j.pause.as_millis()).unwrap_or(i64::MAX)
+        }))
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {

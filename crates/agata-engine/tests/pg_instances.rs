@@ -8,6 +8,7 @@ mod random;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use agata_engine::core::{
     Changes, Command, Ctx, Definition, Direction, ElementInstance, Field, Form, FormBinding,
@@ -199,6 +200,7 @@ impl<'a> Stored<'a> {
                 element_instance,
                 variables,
             },
+            Kind::Timer => Command::FireTimer { element_instance },
             _ => Command::ContinueAsync { element_instance },
         };
         self.run(command).await;
@@ -554,7 +556,7 @@ async fn random_instances_are_loaded_as_they_were_stored() {
         ("started", 500),
         ("went on", 1_500),
         ("ended by itself", 180),
-        ("several rounds", 400),
+        ("several rounds", 380),
         ("changed join", 70),
         ("variables of a task", 150),
         ("canceled", 1_800),
@@ -729,6 +731,8 @@ async fn tasks_have_all_their_fields() {
                 "retries": null, "worker_id": null, "lock_expires_at": null, "suspended": false,
                 "error_message": null, "error_details": null, "traceparent": null,
                 "created_at": "2026-01-15T12:00:00+00:00", "not_set": not_set,
+                // Of the definition (ADR-0084).
+                "compiled_format": 2,
             })
         };
         assert_eq!(
@@ -1227,6 +1231,9 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
     };
     let job = |id| instance::Job {
         id,
+        kind: instance::TIMER_JOB,
+        planned_at: Some("2026-12-30T12:00:00Z".parse().expect("a time")),
+        pause: Duration::ZERO,
         retries: 5,
         retry_policy: "R5/PT1M",
         priority: 0,
@@ -1565,7 +1572,8 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
         let definition = &instance.definition;
         for (sql, expected) in [
             ("UPDATE element_instance SET element_id = E'no\\u200bne' WHERE kind = 'user_task'", "unknown element 'no\\u{200B}ne'"),
-            ("UPDATE element_instance SET kind = 'timer' WHERE kind = 'join'", "unknown kind 'timer'"),
+            ("UPDATE element_instance SET kind = 'later' WHERE kind = 'join'", "unknown kind 'later'"),
+            ("UPDATE element_instance SET kind = 'timer' WHERE element_id = 'A'", "'A' cannot wait as 'timer'"),
             ("UPDATE element_instance SET flow_id = 'f99' WHERE kind = 'async_before'", "unknown flow 'f99'"),
             ("UPDATE element_instance SET join_arrivals = '{f5,f77}' WHERE kind = 'join'", "unknown flow 'f77'"),
             ("UPDATE element_instance SET element_type = 'task' WHERE kind = 'join'", "'J' has the type 'task'"),
@@ -1751,7 +1759,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 71];
+        let mut going_on = vec!["NULL".to_owned(); 74];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -1980,7 +1988,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 71];
+            let mut values = vec!["NULL".to_owned(); 74];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

@@ -121,7 +121,8 @@ impl ElementInstance {
             Kind::AsyncBefore { .. }
             | Kind::AsyncAfter { .. }
             | Kind::ExternalTask
-            | Kind::UserTask => 1,
+            | Kind::UserTask
+            | Kind::Timer => 1,
         }
     }
 }
@@ -151,4 +152,6 @@ pub enum Kind {
     },
     ExternalTask,
     UserTask,
+    /// Its job knows the time, see [`JobKind::Timer`](super::JobKind).
+    Timer,
 }

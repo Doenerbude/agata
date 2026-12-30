@@ -533,6 +533,62 @@ async fn a_command_can_write_while_a_migration_waits_for_it() {
     .await;
 }
 
+/// Nodes of the last version write after the migration as before, and what they had written
+/// is there (ADR-0084 point 6).
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_version_without_timers_goes_on_with_the_new_tables() {
+    with_schema(async |config| {
+        tables_of(&config, 20261230000001).await;
+        let pool = connect(&config).await.expect("a pool");
+        // Prepared before the migration, on a connection that stays.
+        let mut node = pool.acquire().await.expect("a connection");
+        let id = |n: u128| uuid::Uuid::from_u128(n);
+        let statements = [
+            "INSERT INTO process_definition (id, key, version, deployment_id, resource_id, compiled,
+                 compiled_format)
+             SELECT $1, 'P' || $1::text, 1, d.id, r.id, '', 4 FROM deployment d, resource r",
+            "INSERT INTO process_instance (id, definition_id, root_instance_id, state, stuck,
+                 variables_size, variables_json_size)
+             VALUES ($1, $1, $1, 'active', false, 0, 0)",
+            "INSERT INTO external_task (id, topic, process_instance_id, element_id, definition_id,
+                 definition_key, not_set) VALUES ($1, 't', $1, 'e', $1, 'P', '{}')",
+            "INSERT INTO job (id, kind, process_instance_id, retries, compiled_format)
+             VALUES ($1, 'async', $1, 3, 4)",
+        ];
+        let first = id(1);
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "INSERT INTO deployment (id, name) VALUES ('{first}', 'd');
+             INSERT INTO resource (id, deployment_id, name, content, sha256)
+             VALUES ('{first}', '{first}', 'r', '', '')"
+        )))
+        .execute(&pool)
+        .await
+        .expect("a deployment");
+        for (n, is_new) in [(1, false), (2, true)] {
+            if is_new {
+                migrate(&config).await.expect("migrated");
+            }
+            for statement in statements {
+                let done = sqlx::query(statement).bind(id(n)).execute(&mut *node).await;
+                assert_eq!(done.expect(statement).rows_affected(), 1);
+            }
+        }
+        let new: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM process_instance WHERE required_format IS NULL),
+                    (SELECT count(*) FROM external_task WHERE compiled_format IS NULL),
+                    (SELECT count(*) FROM job WHERE planned_at IS NULL AND due_at <= now())",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("counted");
+        assert_eq!(new, (2, 2, 2));
+        drop(node);
+        pool.close().await;
+    })
+    .await;
+}
+
 /// If a migration and somebody else wait for each other, PostgreSQL ends one of them. That
 /// is no reason for a node not to start.
 #[tokio::test]

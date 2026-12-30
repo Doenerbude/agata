@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agata_model::CompiledProcess;
 use agata_model::expr::ExprId;
-use agata_model::model::{Behavior, Binding, BusinessRule, ElementIdx, FormDef, UserTaskDef};
+use agata_model::model::{
+    Behavior, Binding, BusinessRule, ElementIdx, FormDef, TimerDef, UserTaskDef,
+};
 use agata_store_pg::instance as rows;
 use uuid::Uuid;
 
@@ -267,7 +269,10 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
                 _ => None,
             }
         }
-        _ => None,
+        behavior => match field {
+            Field::TimerDate | Field::TimerDuration => behavior.timer().map(TimerDef::expression),
+            _ => None,
+        },
     }
 }
 

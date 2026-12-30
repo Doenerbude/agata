@@ -26,9 +26,9 @@ use agata_feel::{DefaultZone, TemporalError};
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::model::{
-    Async, Behavior, Binding, BusinessRule, Element, ElementIdx, EndResult, ExternalTaskDef,
-    FlowIdx, FormDef, GatewayKind, IoMapping, IoParam, MapKey, MappingValue, SequenceFlow,
-    StartEventDef, TopicOrigin, UserTaskDef,
+    Async, Behavior, Binding, BusinessRule, CatchEvent, Element, ElementIdx, EndResult,
+    ExternalTaskDef, FlowIdx, FormDef, GatewayKind, IoMapping, IoParam, MapKey, MappingValue,
+    SequenceFlow, StartEventDef, TimerDef, TopicOrigin, UserTaskDef,
 };
 use agata_model::{CompiledProcess, Diagnostic};
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// | 2 | async boundaries, whose jobs an older node would not create |
 /// | 3 | expressions in the names of user tasks |
 /// | 4 | priorities of jobs, which an older node would ignore |
-pub const STORED_FORMAT: i16 = 4;
+/// | 5 | intermediate catch events with a timer |
+pub const STORED_FORMAT: i16 = 5;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -607,6 +608,12 @@ impl Uses {
                 BusinessRule::External(task) => self.external_task(task),
                 // Whoever stores decisions names their fields and variants here, too.
                 BusinessRule::Decision(_) => return Err("a DMN decision"),
+            },
+            Behavior::IntermediateCatchEvent(event) => match event {
+                CatchEvent::Timer(TimerDef::Date(time) | TimerDef::Duration(time)) => {
+                    self.format(5);
+                    self.expressions.push(*time);
+                }
             },
             Behavior::IntermediateThrowEvent | Behavior::ManualTask | Behavior::Task => {
                 self.format(1);

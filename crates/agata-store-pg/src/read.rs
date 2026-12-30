@@ -38,13 +38,17 @@ pub struct Waiting {
     /// list is damaged, and for everything else.
     #[sqlx(skip)]
     pub arrivals: Option<Vec<String>>,
-    /// Only of an async boundary.
+    /// Only of an async boundary or a timer.
     #[sqlx(skip)]
     pub job: Option<Job>,
 }
 
-/// The job of an async boundary.
+/// A job of an instance.
 pub struct Job {
+    /// Such as [`ASYNC_JOB`](crate::instance::ASYNC_JOB); later versions have more.
+    pub kind: String,
+    /// When a timer fires.
+    pub planned_at: Option<Timestamp>,
     pub retries: i32,
     pub priority: i32,
     pub due_at: Timestamp,
@@ -60,6 +64,8 @@ pub(crate) fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
         return Ok(None);
     };
     Ok(Some(Job {
+        kind: row.try_get("job_kind")?,
+        planned_at: optional_time(row, "planned_at")?,
         retries,
         priority: row.try_get("priority")?,
         due_at: time(row.try_get("due_at")?),
@@ -116,12 +122,12 @@ pub async fn instance(
                 CASE WHEN sum(octet_length(array_to_string(e.join_arrivals, ''))
                               + 64 * cardinality(e.join_arrivals)) OVER (ORDER BY e.id) <= $3
                      THEN e.join_arrivals END AS join_arrivals,
-                j.retries, j.priority, j.due_at, j.lock_expires_at IS NOT NULL AS is_leased, j.error_code,
-                j.last_error
+                j.kind AS job_kind, j.planned_at, j.retries, j.priority, j.due_at,
+                j.lock_expires_at IS NOT NULL AS is_leased, j.error_code, j.last_error
          FROM (SELECT * FROM element_instance WHERE process_instance_id = $1
                ORDER BY id LIMIT $2) e
          LEFT JOIN external_task t ON t.id = e.id
-         LEFT JOIN job j ON j.id = e.id AND e.kind IN ('async_before', 'async_after')
+         LEFT JOIN job j ON j.id = e.id AND e.kind IN ('async_before', 'async_after', 'timer')
          ORDER BY e.id",
     )
     .bind(id)

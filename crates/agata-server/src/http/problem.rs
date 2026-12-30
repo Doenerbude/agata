@@ -254,6 +254,7 @@ impl From<ServiceError> for Problem {
             ),
             // The answer of the faster request has expired since then.
             ServiceError::Busy | ServiceError::KeyUsed => Self::busy(),
+            ServiceError::NotOnThisNode => Self::not_on_this_node(),
             ServiceError::Command(error) => error.into(),
             ServiceError::Deploy(error) => error.into(),
             ServiceError::Db(error) => Self::of_database(is_away(&error)),

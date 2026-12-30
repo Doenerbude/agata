@@ -4,6 +4,7 @@
 //! end fills every line and column (ADR-0021).
 
 mod content;
+mod events;
 mod extensions;
 mod flows;
 mod nodes;

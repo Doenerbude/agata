@@ -76,12 +76,13 @@ proptest! {
 }
 
 /// The random cases are worth something only if they get everywhere. The numbers
-/// are about half of what they reach.
+/// are lower than what they reach, most of them less than half of it.
 #[test]
 fn the_random_cases_reach_everything() {
     let least = [
         ("started", 500),
         ("went on", 1_500),
+        ("timer fired", 100),
         ("ended by itself", 180),
         ("ended with an unchanged variable", 140),
         ("ended with a changed variable", 70),

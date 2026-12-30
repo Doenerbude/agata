@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` to `format-4` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-5` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -35,6 +35,7 @@ const SMALL: &[u8] = include_bytes!("fixtures/format-1/small.json");
 const BOUNDARIES: &[u8] = include_bytes!("fixtures/format-2/boundaries.json");
 const NAMES: &[u8] = include_bytes!("fixtures/format-3/names.json");
 const PRIORITIES: &[u8] = include_bytes!("fixtures/format-4/priorities.json");
+const TIMERS: &[u8] = include_bytes!("fixtures/format-5/timers.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -50,6 +51,7 @@ fn encode(definition: &Definition) -> Vec<u8> {
     let elements = definition.process().elements.iter();
     let of_process = definition.process().job_priority.map(|_| 4);
     let needed = elements.map(|e| match &e.behavior {
+        Behavior::IntermediateCatchEvent(_) => 5,
         _ if e.job_priority.is_some() => 4,
         Behavior::UserTask(task) if task.name.is_some() => 3,
         _ if e.asynchrony.before || e.asynchrony.after => 2,
@@ -203,6 +205,7 @@ fn drive(definition: &Definition, steps: usize) -> Result<usize, Cause> {
                 Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
                     Command::ContinueAsync { element_instance }
                 }
+                Kind::Timer => Command::FireTimer { element_instance },
                 Kind::Join { .. } => return None,
             })
         });
@@ -453,6 +456,21 @@ fn priorities() -> CompiledProcess {
     parse_process(r#"camunda:jobPriority="-5""#, &body)
 }
 
+fn timers() -> CompiledProcess {
+    let timer = |id: &str, tag: &str, time: &str| {
+        format!(
+            r#"<bpmn:intermediateCatchEvent id="{id}"><bpmn:timerEventDefinition><bpmn:{tag}>{time}</bpmn:{tag}></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>"#
+        )
+    };
+    parse(&format!(
+        r#"<bpmn:startEvent id="S"/>{}{}{}<bpmn:endEvent id="E"/>{}"#,
+        timer("Date", "timeDate", "${dueDate}"),
+        timer("Duration", "timeDuration", "P1DT2H"),
+        timer("Feel", "timeDuration", "= duration(\"PT5M\")"),
+        flows("S>Date Date>Duration Duration>Feel Feel>E")
+    ))
+}
+
 fn small() -> CompiledProcess {
     parse(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" camunda:assignee="${{user}}"/><bpmn:endEvent id="E"/>{}"#,
@@ -501,6 +519,7 @@ fn the_samples_do_not_change() {
         ("boundaries", BOUNDARIES, boundaries(), "Z"),
         ("names", NAMES, names(), "Z"),
         ("priorities", PRIORITIES, priorities(), "Z"),
+        ("timers", TIMERS, timers(), "Europe/Berlin"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -559,6 +578,7 @@ fn every_fixture_stays_the_same() {
         boundaries(),
         names(),
         priorities(),
+        timers(),
     ] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
@@ -622,8 +642,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 4);
-    for format in [i16::MIN, -1, 0, 5, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 5);
+    for format in [i16::MIN, -1, 0, 6, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -647,6 +667,9 @@ fn a_format_that_is_too_low_is_an_error() {
     let error = read(3, PRIORITIES).unwrap_err();
     assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
     assert!(read(4, PRIORITIES).is_ok());
+    let error = read(4, TIMERS).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(5, TIMERS).is_ok());
 }
 
 /// ADR-0073 point 4: such a name is only text, so the definition is stored as before.
@@ -1243,6 +1266,7 @@ fn change_number(value: &mut Value, at: &mut usize, new: u32) {
 fn the_undamaged_samples_run_to_their_end() {
     assert_eq!(drive(&decode(ORDER).unwrap(), 20).unwrap(), 4);
     assert_eq!(drive(&decode(SMALL).unwrap(), 20).unwrap(), 1);
+    assert_eq!(drive(&decode(TIMERS).unwrap(), 20).unwrap(), 3);
 }
 
 proptest! {
@@ -1255,7 +1279,7 @@ proptest! {
         len in 0..4_usize,
         new in prop::collection::vec(prop::sample::select(br#"0123456789"{}[],:-ean\"#.to_vec()), 0..4),
     ) {
-        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES] {
+        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES, TIMERS] {
             let mut json = sample.to_vec();
             let at = at.index(json.len());
             let end = (at + len).min(json.len());
@@ -1268,7 +1292,7 @@ proptest! {
 
     #[test]
     fn a_changed_number_does_no_harm(at in 0..400_usize, new in 0..40_u32) {
-        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES] {
+        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES, TIMERS] {
             let json = changed(sample, |json| change_number(json, &mut { at }, new));
             if let Ok(definition) = decode(&json) {
                 let _ = drive(&definition, 20);

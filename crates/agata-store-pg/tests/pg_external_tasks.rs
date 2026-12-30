@@ -3,17 +3,43 @@
 mod common;
 
 use agata_store_pg::external_task::{
-    CHOOSE, Change, Changed, EXTEND, FAIL, LOCK, Reader, SET_RETRIES, SIZES, Sizes,
-    TOPICS_WITH_TASKS, UNLOCK, VALUES, change, choose, hold, lock, sizes, topics_with_tasks,
-    values,
+    self as rows, CHOOSE, Change, Changed, EXTEND, FAIL, FreeTask, LOCK, Reader, SET_RETRIES,
+    SIZES, Sizes, TOPICS_WITH_TASKS, UNLOCK, VALUES, hold, lock, sizes, values,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
 use common::{Done, Prepared, Small, with_old_plans, with_schema};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 /// An instance with a definition, both with this number as ID.
 const INSTANCE: Uuid = Uuid::from_u128(1);
+
+/// The highest format that the node of these tests knows.
+const FORMAT: i16 = 5;
+
+async fn choose(
+    connection: &mut PgConnection,
+    topics: &[String],
+    lock_ms: &[i64],
+    limit: i64,
+) -> Result<Vec<FreeTask>, sqlx::Error> {
+    rows::choose(connection, topics, lock_ms, limit, FORMAT).await
+}
+
+async fn change(
+    connection: &mut PgConnection,
+    task: Uuid,
+    change: Change<'_>,
+) -> Result<Changed, sqlx::Error> {
+    rows::change(connection, task, change, FORMAT).await
+}
+
+async fn topics_with_tasks(
+    connection: &mut PgConnection,
+    topics: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    rows::topics_with_tasks(connection, topics, FORMAT).await
+}
 
 async fn sql(pool: &Pool, statement: &str) {
     sqlx::raw_sql(AssertSqlSafe(statement.to_owned()))
@@ -447,16 +473,16 @@ async fn each_topic_and_each_variable_is_found_with_an_index() {
             const NAME: &str = "variable_scope_id_name_key";
             for (types, statement, values, indexes) in [
                 (
-                    "text[], bigint[], bigint, bigint",
+                    "text[], bigint[], bigint, bigint, smallint",
                     CHOOSE,
-                    format!("{topics}, '{{1,1,1,1}}', 5, 25"),
+                    format!("{topics}, '{{1,1,1,1}}', 5, 25, 5"),
                     // Of each topic, 500 have expired.
                     &[(NEW, 25), (EXPIRY, 500), (ID, 1)][..],
                 ),
                 (
-                    "text[]",
+                    "text[], smallint",
                     TOPICS_WITH_TASKS,
-                    topics.to_owned(),
+                    format!("{topics}, 5"),
                     &[(NEW, 1), (EXPIRY, 1)],
                 ),
                 (
@@ -478,22 +504,22 @@ async fn each_topic_and_each_variable_is_found_with_an_index() {
                     &[(ID, 1)],
                 ),
                 (
-                    "uuid, text, bigint",
+                    "uuid, text, bigint, smallint",
                     EXTEND,
-                    format!("{one}, 'w', 5"),
+                    format!("{one}, 'w', 5, 5"),
                     &[(ID, 1)],
                 ),
                 (
-                    "uuid, text, bigint, integer, text, text",
+                    "uuid, text, bigint, integer, text, text, smallint",
                     FAIL,
-                    format!("{one}, 'w', 5, 1, NULL, NULL"),
+                    format!("{one}, 'w', 5, 1, NULL, NULL, 5"),
                     &[(ID, 1)],
                 ),
-                ("uuid", UNLOCK, one.to_owned(), &[(ID, 1)]),
+                ("uuid, smallint", UNLOCK, format!("{one}, 5"), &[(ID, 1)]),
                 (
-                    "uuid, integer",
+                    "uuid, integer, smallint",
                     SET_RETRIES,
-                    format!("{one}, 1"),
+                    format!("{one}, 1, 5"),
                     &[(ID, 1)],
                 ),
             ] {
@@ -590,16 +616,20 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
     let topics = "'{t1,t2,t3,none}'";
     let statements = [
         (
-            "text[], bigint[], bigint, bigint",
+            "text[], bigint[], bigint, bigint, smallint",
             CHOOSE,
-            format!("{topics}, '{{1,1,1,1}}', 5, 25"),
+            format!("{topics}, '{{1,1,1,1}}', 5, 25, 5"),
         ),
         (
-            "text[], bigint[], bigint, bigint",
+            "text[], bigint[], bigint, bigint, smallint",
             CHOOSE,
-            "'{new}', '{1}', 100, 200".to_owned(),
+            "'{new}', '{1}', 100, 200, 5".to_owned(),
         ),
-        ("text[]", TOPICS_WITH_TASKS, topics.to_owned()),
+        (
+            "text[], smallint",
+            TOPICS_WITH_TASKS,
+            format!("{topics}, 5"),
+        ),
         (
             "uuid[], uuid[], jsonb[], bigint",
             SIZES,
@@ -615,14 +645,22 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
             LOCK,
             format!("'w', '{{{many}}}', array_fill(now(), ARRAY[100])"),
         ),
-        ("uuid, text, bigint", EXTEND, format!("{one}, 'w', 5")),
         (
-            "uuid, text, bigint, integer, text, text",
-            FAIL,
-            format!("{one}, 'w', 5, 1, NULL, NULL"),
+            "uuid, text, bigint, smallint",
+            EXTEND,
+            format!("{one}, 'w', 5, 5"),
         ),
-        ("uuid", UNLOCK, one.to_owned()),
-        ("uuid, integer", SET_RETRIES, format!("{one}, 1")),
+        (
+            "uuid, text, bigint, integer, text, text, smallint",
+            FAIL,
+            format!("{one}, 'w', 5, 1, NULL, NULL, 5"),
+        ),
+        ("uuid, smallint", UNLOCK, format!("{one}, 5")),
+        (
+            "uuid, integer, smallint",
+            SET_RETRIES,
+            format!("{one}, 1, 5"),
+        ),
     ]
     .map(|(types, statement, values)| Prepared {
         types,
@@ -674,4 +712,60 @@ async fn plans_for_small_tables_do_not_read_large_ones() {
     })
     .await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// ADR-0084 point 4: a task of a later version is left to the nodes that know it, whatever
+/// somebody wants from it. One without a format is older than this rule.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_task_of_a_later_version_is_left_alone() {
+    with_instance(async |pool| {
+        add(&pool, &[(1, "a", 9), (2, "a", 1), (3, "a", 0), (4, "b", 0)]).await;
+        sql(
+            &pool,
+            "UPDATE external_task SET compiled_format = CASE priority WHEN 1 THEN 5 ELSE 6 END
+             WHERE topic = 'b' OR priority > 0",
+        )
+        .await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        assert_eq!(numbers(&mut connection, &["a", "b"], 9).await, [2, 3]);
+        let topics = names(&["a", "b"]);
+        let free = topics_with_tasks(&mut connection, &topics).await;
+        assert_eq!(free.expect("topics"), ["a"]);
+
+        let task = Uuid::from_u128(1);
+        let row = async || -> String {
+            let query = "SELECT t::text FROM external_task t WHERE id = $1";
+            let row = sqlx::query_scalar(query).bind(task).fetch_one(&pool).await;
+            row.expect("a task")
+        };
+        // As if a node of the later version had given it to a worker, and without a lock.
+        for lock in ["NULL, NULL", "'w', now() + interval '1 minute'"] {
+            let set = format!(
+                "UPDATE external_task SET (worker_id, lock_expires_at) = ROW({lock}) WHERE id = '{task}'"
+            );
+            sql(&pool, &set).await;
+            let before = row().await;
+            for wanted in [
+                Change::Extend {
+                    worker: "w",
+                    lock_ms: 1,
+                },
+                Change::Fail {
+                    worker: "w",
+                    retries: 1,
+                    pause_ms: 0,
+                    message: None,
+                    details: None,
+                },
+                Change::Unlock,
+                Change::SetRetries(1),
+            ] {
+                let changed = change(&mut connection, task, wanted).await;
+                assert_eq!(changed.expect("an answer"), Changed::TooNew);
+            }
+            assert_eq!(row().await, before);
+        }
+    })
+    .await;
 }

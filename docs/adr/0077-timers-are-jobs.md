@@ -42,11 +42,23 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 
 **Limits:** 256 bytes of text; a repetition comes after 1 s at the earliest, with a warning if the model wants less; a cron without a time in the next 50 years is an error.
 
+**Decided during the implementation, reported to the owner on 2026-12-30** (#196):
+
+- **`timeDate` also takes a duration as text,** as in Camunda 7, and `timeDuration` only a duration. Camunda 7 also reads the interval forms of point 4 there, with a start, an end or a repetition; Agata refuses them. A number with a minus is an error in the text of a `timeDuration` in both engines, and allowed in a `timeDate`. FEEL dates are allowed in both, FEEL durations only in `timeDuration`. `null` is an error, because a process that waits for nothing or not at all is a mistake.
+- **A literal is computed at the deployment for a fixed day,** so whether a model can be deployed does not depend on the day.
+- **`job.planned_at` keeps the time of the timer,** and `due_at` is the time of the next attempt. A time in the past stays in `planned_at`, but the job is due from now on. Otherwise a timer of last year would pass all jobs that have really waited.
+- **Priority and retry cycle of a timer see its inputs,** unlike those of an async boundary, which is in front of them.
+- **A timer counts as an element that waits** in the limit for one instance.
+- **The interval that decides about a message** (point 13) is that of the node that writes the timer, so set the same on every node.
+- **A timer right after a timer waits at least one second,** as in cycles: if the command that fires a timer creates another one, its job is due after a second at the earliest. `planned_at` stays as it was computed. A first timer in the past fires at once.
+- **Two clocks:** the node computes the end of a duration with its own clock, and `due_at` is compared with that of the database. So the clocks of the nodes and of the database have to be in sync; the difference between them is how much too early or too late a duration can end.
+- **At least 20 ms between two looks** for jobs of the future, so that timers that are due one after another share a look.
+
 ## Consequences
 
 - Jobs, their lists, retries and crash tests cover timers without a second mechanism.
 - **Deviations from Camunda 7:** the end of the month in point 4; the least pause; a failed timer of an instance holds its cycle, where Camunda 7 writes the next one anyway (`TimerEntity`); a cron that never comes is an error, where Camunda 7 fires at once.
-- A timer fires late if all nodes are busy or down, never early by the clock of the database.
+- A timer fires late if all nodes are busy or down, never before its planned time by the clock of the database.
 - Models from Camunda 7.23 and before can mean other days of the week. The warning of point 6 and the migration guide say so.
 - A start that fails again and again is seen in the list of jobs, and the next ones are tried all the same.
 - After an outage many timers are due at once. The turns and the tenth job of ADR-0075 share the nodes among them.

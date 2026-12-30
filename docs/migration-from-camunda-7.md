@@ -196,7 +196,7 @@ If the priority of an external task is an expression that gives `null`, **Camund
 
 ### A failed job pauses before the next attempt
 
-Behind an async boundary, both engines try a job three times if the model does not say anything else. **Camunda 7** does so without a pause between the attempts. **Agata** waits 10 seconds and then a minute. The same applies if the expression of a retry cycle gives `null`.
+Behind an async boundary and at a timer, both engines try a job three times if the model does not say anything else. **Camunda 7** does so without a pause between the attempts. **Agata** waits 10 seconds and then a minute. The same applies if the expression of a retry cycle gives `null`.
 
 *Why:* a short problem, such as a restart of another system, must not use up all attempts at once.
 
@@ -206,13 +206,13 @@ Also good to know about jobs:
 
 - **When an expression counts.** Agata evaluates the cycle once, when the job is created. Camunda 7 does so for the number of attempts, but evaluates the pause again after each failure, and after the first one also the number of attempts (*not compared*). If a variable changes in between, Agata keeps the first cycle.
 - **After the last attempt,** the job waits until somebody sets its retries, as in Camunda 7. Agata does not create an incident yet; that comes with milestone M6. Until then, `GET /api/v1/jobs?failed=true` lists the failed jobs and `GET /api/v1/external-tasks?failed=true` the failed external tasks, a process instance shows its failed jobs under `waiting`, with `retries: 0` and the error, and the log of the server names the first one of each process and kind of error. A failed job has no due date in Agata.
-- **Setting the retries** makes the job due at once in Agata. In Camunda 7, a failed job has a due date that is one pause ahead, also after its last attempt, and keeps it: with `R1/PT1H`, new retries start the job only after the rest of the hour, unless the request has a `dueDate` (*not compared*).
+- **Setting the retries** makes the job due at once in Agata, but a timer not before its time. In Camunda 7, a failed job has a due date that is one pause ahead, also after its last attempt, and keeps it: with `R1/PT1H`, new retries start the job only after the rest of the hour, unless the request has a `dueDate` (*not compared*).
 - **`camunda:exclusive="false"`** has no effect: Agata runs the jobs of one process instance one after another.
-- **`camunda:jobPriority`** always counts: jobs with a higher number run first, in all processes. Camunda 7 needs the setting `jobExecutorAcquireByPriority` for that (*not compared*). In Agata, about every tenth job is the one that has waited longest, so that all of them run. An expression that gives `null` stands for the priority of the process, or else for 0. If the value is no whole number, the process does not go on to the async boundary, and the error names the element. Remove priorities that had no effect so far and that you do not want. ([ADR-0075](adr/0075-job-priorities.md))
+- **`camunda:jobPriority`** always counts: jobs with a higher number run first, in all processes. Camunda 7 needs the setting `jobExecutorAcquireByPriority` for that (*not compared*). In Agata, about every tenth job is the one that has waited longest, so that all of them run. An expression that gives `null` stands for the priority of the process, or else for 0. If the value is no whole number, the process does not go on to the async boundary or timer, and the error names the element. Remove priorities that had no effect so far and that you do not want. ([ADR-0075](adr/0075-job-priorities.md))
 
 ### A mistake in a retry cycle is an error
 
-If `camunda:failedJobRetryTimeCycle` cannot be read, such as `R3/often`, **Camunda 7** ignores it and tries the job three times without a pause. In a list, it notices a mistake only when it gets there: with `PT1M,often`, it pauses for a minute first, and falls back to its default at the second failure (*not compared*). **Agata** refuses to deploy the model if the element has an async boundary. Without one, the cycle has no effect, and the mistake is only a warning. If the cycle is an expression, the process does not go on to the async boundary, and the error names the element.
+If `camunda:failedJobRetryTimeCycle` cannot be read, such as `R3/often`, **Camunda 7** ignores it and tries the job three times without a pause. In a list, it notices a mistake only when it gets there: with `PT1M,often`, it pauses for a minute first, and falls back to its default at the second failure (*not compared*). **Agata** refuses to deploy the model if the element has an async boundary or is a timer. Otherwise, the cycle has no effect, and the mistake is only a warning. If the cycle is an expression, the process does not go on to the async boundary or timer, and the error names the element.
 
 An expression that reads a variable that does not exist, or any bean, is a mistake, too: Agata has no beans. So is one that gives an empty text (*not compared*). Only `null` stands for the default.
 
@@ -249,6 +249,25 @@ The differences:
 *Why:* a job that is tried without an end or without a pause keeps a node busy and fills the log.
 
 *What to do:* nothing. Where Agata changes a number or a pause, the deployment and `agata check` warn of it. For the result of an expression, the warning is in the history of the instance. ([ADR-0066](adr/0066-job-execution.md))
+
+### A mistake in a timer is found at the deployment
+
+`timeDate` and `timeDuration` of an intermediate catch event work as in Camunda 7: a date, a duration such as `PT5H` or `P1D`, or an expression that gives one. A date in the past fires at once.
+
+If the text cannot be read, such as `tomorrow`, **Camunda 7** deploys the model, and no process gets past the timer. **Agata** refuses to deploy it. It also refuses JUEL that it does not translate, such as `${dateTime().plusHours(24).toDate()}`, which works in Camunda 7. A variable with a wrong text, or one that is `null`, stops the process in front of the timer in both engines.
+
+The zone, and the forms that Agata does not read, are those of the [dates of user tasks](#dates-of-user-tasks). In `timeDuration`, Agata takes only durations and expressions that give a duration or a date and time (*not compared*). A few more differences:
+
+- **Intervals:** Camunda 7 also reads `<start>/PT1H`, `PT1H/<end>` and `R3/PT1H` in `timeDuration` (*not compared*). Agata refuses them at the deployment.
+- **A minus in a duration,** such as `PT-5M`, is an error in `timeDuration` in both engines, and Agata finds it at the deployment. In `timeDate`, it is allowed.
+- **Long durations:** in `timeDuration`, Camunda 7 turns weeks and days into months of the calendar, so `P5W` can be 1 month and 4 days. In Agata, it is always 35 days (*not compared*).
+- **More than one time or event:** if an event has a timer and a message, or a timer has `timeDate` and `timeDuration`, Camunda 7 takes one of them and does not say so (*not compared*). Agata refuses to deploy the model.
+- **A timer right after a timer,** as in a loop and with no async boundary between them, waits at least one second in Agata, also if its time has passed (*not compared*).
+- **Moving a timer or firing it by hand** is not possible in Agata yet. Camunda 7 has `PUT /job/{id}/duedate`, `POST /job/{id}/duedate/recalculate`, `POST /job/{id}/execute` and a `dueDate` for new retries.
+
+*Why:* a process that waits for the wrong time, or not at all, is noticed late.
+
+*What to do:* run `agata check`, which finds both. Write a duration, such as `PT24H`, or a FEEL expression, such as `= now() + duration("PT24H")`. For `${dateTime().plusDays(days).toDate()}`, write `P${days}D`, which works in both engines; `agata check` warns that some numbers look different in text, which does not matter for whole numbers. **During an upgrade from a version without timers,** deploy models with timers only when all servers have the new version: older ones do not know that they must leave such processes alone. Cycles, timer start events and timers at the border of a task are refused until they are supported (planned: M5). ([ADR-0077](adr/0077-timers-are-jobs.md), [ADR-0084](adr/0084-formats-and-upgrades-in-m5.md), [ADR-0085](adr/0085-expressions-in-new-fields.md))
 
 ## How the list is checked
 

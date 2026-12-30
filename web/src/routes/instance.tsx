@@ -16,7 +16,7 @@ import { marksOf } from '../lib/diagram.ts'
 import { focusTitle } from '../lib/focus.ts'
 import { useVariables } from '../lib/queries.ts'
 import { chosenElement } from '../lib/selection.ts'
-import { waitingStatus } from '../lib/states.ts'
+import { isJob, waitingStatus } from '../lib/states.ts'
 import { withNames } from '../lib/story.ts'
 import type { Drawing } from '../lib/viewer.ts'
 
@@ -104,7 +104,7 @@ export function InstancePage({ id }: { id: string }) {
               document.querySelector('[data-diagram]')?.scrollIntoView({ block: 'nearest' })
             } : undefined}
             onRetry={() => retry.open({
-              kind: w.waitsFor === 'job' ? 'jobs' : 'external-tasks', id: w.id, element: nameOf(w.elementId) ?? w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
+              kind: isJob(w) ? 'jobs' : 'external-tasks', id: w.id, element: nameOf(w.elementId) ?? w.elementId, topic: w.topic, lockExpiresAt: tasks.get(w.id)?.lockExpiresAt,
             })} />)}</ul>
           {instance.moreWaiting && <p className="px-5 pb-4 text-ink-muted">More elements wait than these {instance.waiting.length}, and some of them can have failed. The oldest come first, and the diagram marks only these.</p>}
           {external.error && <div className="px-4 pb-4"><Problem error={external.error} onRetry={() => void external.refetch()} /></div>}
@@ -145,12 +145,14 @@ function WaitingItem({ waiting, name, task, stuck, selected, isMissing, hasRetry
   if (waitsFor === 'user') lines.push(<>For a person: <Link to="/tasks/$id" params={{ id: waiting.id }} className={linkClass}>open the task</Link></>)
   else if (waitsFor === 'worker') lines.push(<>For a worker of the topic <Plain mono>{topic ?? '?'}</Plain></>)
   else if (waitsFor === 'job') lines.push(status.icon === 'job-failed' ? 'For the server' : 'For the server, which goes on by itself')
+  else if (waitsFor === 'timer') lines.push(job?.dueAt ? <>For a time: <Time value={job.dueAt} /></> : 'For a time')
   else if (waitsFor === 'paths') lines.push(missingFlows?.length ? <>For the paths <Plain mono>{missingFlows.join(', ')}</Plain>{waiting.moreMissingFlows && ' and more'}</> : 'For other paths')
   else lines.push(<>For <Plain>{waitsFor}</Plain></>)
 
   const retries = job?.retries ?? task?.retries
   if (retries != null && (job?.error || task?.retries != null || retries === 0)) lines.push(`${retries} ${retries === 1 ? 'attempt' : 'attempts'} left`)
-  if (job?.nextAttemptAt) lines.push(<>Next attempt: <Time value={job.nextAttemptAt} /></>)
+  // A timer that has not been tried yet has said its time already.
+  if (job?.nextAttemptAt && (waitsFor !== 'timer' || job.error)) lines.push(<>Next attempt: <Time value={job.nextAttemptAt} /></>)
   if (task?.workerId && task.lockExpiresAt) lines.push(<>Worker <Plain mono>{task.workerId}</Plain>, until <Time value={task.lockExpiresAt} /></>)
   if (job?.error) lines.push(<><code>{job.error.code}</code> <Plain>{job.error.message}</Plain></>)
   if (task?.errorMessage) lines.push(<>Message of the worker: <Plain>{task.errorMessage}</Plain></>)

@@ -26,6 +26,7 @@ const ERRORS: &str = "Error definitions of external tasks are refused";
 const PRIORITY: &str = "An external task can have no priority";
 const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
+const TIMERS: &str = "A mistake in a timer is found at the deployment";
 const CHANGED: &str = "A few retry cycles count differently";
 
 pub const EXPECTED: &[Expected] = &[
@@ -258,6 +259,9 @@ pub const EXPECTED: &[Expected] = &[
     entry("job-cycle-missing", "start", "ok", "refused", CYCLES),
     entry("job-cycle-wrong", "start", "ok", "refused", CYCLES),
     entry("job-cycle-wrong-literal", "deploy", "ok", "refused", CYCLES),
+    entry("timer-wrong", "deploy", "ok", "refused", TIMERS),
+    entry("timer-method", "deploy", "ok", "refused", TIMERS),
+    entry("timer-duration-minus", "deploy", "ok", "refused", TIMERS),
     entry(
         "job-cycle-comma-space",
         "0 job A",
@@ -622,6 +626,33 @@ pub const MEANT: &[Meant] = &[
         "refused",
         By::Agata("invalid-model"),
     ),
+    meant("timer-null", "start", "refused", By::Both("task-field T")),
+    meant(
+        "timer-wrong-text",
+        "start",
+        "refused",
+        By::Both("task-field T"),
+    ),
+    meant("timer-wrong", "start", "refused", By::Camunda),
+    meant(
+        "timer-wrong",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
+    meant("timer-duration-minus", "start", "refused", By::Camunda),
+    meant(
+        "timer-duration-minus",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
+    meant(
+        "timer-method",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
     meant(
         "java-error-definition",
         "deploy",
@@ -837,6 +868,14 @@ pub const PINS: &[Pin] = &[
         Engine::Camunda,
         "0 job A",
         "no attempts left",
+    ),
+    pin("timer-wrong", Engine::Camunda, "start", "refused"),
+    pin("timer-duration-minus", Engine::Camunda, "start", "refused"),
+    pin(
+        "timer-method",
+        Engine::Camunda,
+        "0 job T",
+        "3 attempts left, in 24 h",
     ),
     pin(
         "java-error-definition",

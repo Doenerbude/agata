@@ -88,7 +88,8 @@ pub struct EngineConfig {
     pub max_cached_memory: usize,
     /// How often a node looks for jobs and external tasks that nobody has announced, such
     /// as those whose lock has expired; 5 s by default. For external tasks, only if
-    /// requests wait for them.
+    /// requests wait for them. Set the same on every node: whoever writes a timer that is due
+    /// later than this tells no other node, because each looks before (ADR-0077).
     pub poll_interval: Duration,
     /// Limits for commands. More database slots than connections, or too little
     /// memory, is an error at the start.

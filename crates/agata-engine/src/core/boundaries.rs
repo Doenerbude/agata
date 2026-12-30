@@ -88,15 +88,17 @@ impl Run<'_> {
                 self.remove_waiting(id);
                 self.arrive(target, Some(flow))
             }
-            Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask => Err(Cause::WrongKind {
-                expected: "an async boundary",
-            }),
+            Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
+                Err(Cause::WrongKind {
+                    expected: "an async boundary",
+                })
+            }
         }
     }
 
     fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<(), Cause> {
         let id = (self.ctx.new_id)();
         self.wait(idx, id, kind)?;
-        self.create_job(idx, id)
+        self.create_async_job(idx, id)
     }
 }

@@ -2015,7 +2015,6 @@ async fn every_damaged_instance_can_be_canceled() {
             "DELETE FROM element_instance",
             "UPDATE process_instance SET variables_size = 9223372036854775807",
             "UPDATE process_definition SET compiled = '{'",
-            "UPDATE process_definition SET compiled_format = 1000",
             "UPDATE variable SET type = '?', value = NULL",
             "DELETE FROM hist_process_instance",
         ] {
@@ -2040,6 +2039,68 @@ async fn every_damaged_instance_can_be_canceled() {
                 _ => "terminated: S=completed X=canceled x=1",
             };
             assert_eq!(test.history(instance).await, expected, "{damage}");
+        }
+    })
+    .await;
+}
+
+/// ADR-0084 point 3: a node that does not know the format of an instance or of its
+/// definition changes nothing, also when it is asked to cancel. A later version can have
+/// rows that only a node of that version cancels completely.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_instance_of_a_later_version_is_left_alone_also_by_a_cancel() {
+    with_test(async |test| {
+        let node = test.node(small(PATIENT)).await;
+        for (later, now) in [
+            (
+                "UPDATE process_definition SET compiled_format = 1000",
+                "UPDATE process_definition SET compiled_format = 5",
+            ),
+            (
+                "UPDATE process_instance SET required_format = 1000",
+                "UPDATE process_instance SET required_format = NULL",
+            ),
+            // Also if it is damaged for this node.
+            (
+                "UPDATE process_definition SET compiled = '{', compiled_format = 1000",
+                "UPDATE process_definition SET compiled_format = 5",
+            ),
+        ] {
+            let definition = test.deploy(TWO_KINDS).await;
+            let instance = node.started(definition, number("x", 1)).await;
+            let task = test.tasks(instance).await["X"];
+            let change = async |statement| {
+                let done = sqlx::query(statement).execute(&test.pool).await;
+                done.expect(statement);
+            };
+            change(later).await;
+            let before = (test.history(instance).await, test.history_rows().await);
+            // One node has cached the definition, the other one has not.
+            let other = test.node(small(PATIENT)).await;
+            for commands in [&node.commands, &other.commands] {
+                for refused in [
+                    commands.cancel(instance).await,
+                    commands
+                        .complete_external_task(task, WORKER.into(), none(), none())
+                        .await,
+                ] {
+                    assert!(
+                        matches!(
+                            refused,
+                            Err(CommandError::Definition(LoadError::Unusable { .. }))
+                        ),
+                        "{later}: {refused:?}"
+                    );
+                }
+            }
+            assert_eq!(test.instances().await, 1, "{later}");
+            let after = (test.history(instance).await, test.history_rows().await);
+            assert_eq!(after, before, "{later}");
+            change(now).await;
+            let done = other.commands.cancel(instance).await;
+            assert!(done.expect(now).ended);
+            assert_eq!(test.instances().await, 0);
         }
     })
     .await;

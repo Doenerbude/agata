@@ -4,8 +4,8 @@ mod common;
 
 use agata_model::expr::{ExprId, Owner};
 use agata_model::model::{
-    Behavior, Binding, BusinessRule, CompiledProcess, Element, ElementIdx, ExternalTaskDef,
-    FlowIdx, FormDef, MapKey, MappingValue,
+    Behavior, Binding, BusinessRule, CatchEvent, CompiledProcess, Element, ElementIdx,
+    ExternalTaskDef, FlowIdx, FormDef, MapKey, MappingValue, TimerDef,
 };
 use agata_model::{Code, Severity};
 use common::*;
@@ -88,6 +88,9 @@ fn element_exprs(e: &Element) -> Vec<ExprId> {
             out.extend(d.tenant_id);
             binding(&d.binding, &mut out);
         }
+        Behavior::IntermediateCatchEvent(CatchEvent::Timer(
+            TimerDef::Date(x) | TimerDef::Duration(x),
+        )) => out.push(*x),
         _ => {}
     }
     out
@@ -217,6 +220,7 @@ fn soup_item() -> impl Strategy<Value = String> {
         "parallelGateway",
         "inclusiveGateway",
         "intermediateThrowEvent",
+        "intermediateCatchEvent",
         "scriptTask",
         "subProcess",
         "boundaryEvent",
@@ -239,6 +243,8 @@ fn soup_item() -> impl Strategy<Value = String> {
         "<bpmn:extensionElements><camunda:inputOutput><camunda:outputParameter><camunda:list><camunda:map/></camunda:list></camunda:outputParameter></camunda:inputOutput></bpmn:extensionElements>",
         "<bpmn:extensionElements><camunda:properties><camunda:property name=\"p\"/></camunda:properties><camunda:failedJobRetryTimeCycle>${x}</camunda:failedJobRetryTimeCycle></bpmn:extensionElements>",
         "<bpmn:terminateEventDefinition/>",
+        "<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>",
+        "<bpmn:timerEventDefinition><bpmn:timeDate>${d}</bpmn:timeDate></bpmn:timerEventDefinition>",
         "<bpmn:multiInstanceLoopCharacteristics/>",
         "<bpmn:incoming>F1</bpmn:incoming>",
     ]);

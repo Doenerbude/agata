@@ -231,7 +231,76 @@ pub fn all() -> Vec<Case> {
     cases.extend(async_boundaries());
     cases.extend(failing_boundaries());
     cases.extend(failing_jobs());
+    cases.extend(timers());
     cases
+}
+
+/// A timer `T` with this text, and then a user task `U`.
+fn timer(name: &'static str, tag: &str, text: &str, vars: Vars, steps: Vec<Step>) -> Case {
+    let timer = format!(
+        r#"<bpmn:intermediateCatchEvent id="T"><bpmn:timerEventDefinition><bpmn:{tag}><![CDATA[{text}]]></bpmn:{tag}></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>"#
+    );
+    let nodes = [timer, user("U", ""), ends("E")];
+    case(name, model(&nodes, "S>T T>U U>E"), vars, steps)
+}
+
+/// What is hours away waits, and what has passed or lasts a second goes on (ADR-0077).
+fn timers() -> Vec<Case> {
+    const DATE: &str = "timeDate";
+    const DURATION: &str = "timeDuration";
+    let done = || vec![Step::User("U", &[])];
+    vec![
+        timer("timer-date-past", DATE, "2020-01-01T00:00:00Z", &[], done()),
+        timer(
+            "timer-date-text",
+            DATE,
+            "${at}",
+            &[("at", In::Text("2020-01-01T00:00:00Z"))],
+            done(),
+        ),
+        timer(
+            "timer-date-variable",
+            DATE,
+            "${at}",
+            &[("at", In::Moment("2020-01-01T00:00:00"))],
+            done(),
+        ),
+        timer("timer-date-duration", DATE, "PT5H", &[], vec![Step::Cancel]),
+        timer("timer-duration", DURATION, "PT1S", &[], done()),
+        timer("timer-hours", DURATION, "PT5H", &[], vec![Step::Cancel]),
+        timer("timer-day", DURATION, "P1D", &[], vec![Step::Cancel]),
+        timer(
+            "timer-duration-text",
+            DURATION,
+            "${wait}",
+            &[("wait", In::Text("PT5H"))],
+            vec![Step::Cancel],
+        ),
+        timer(
+            "timer-duration-around",
+            DURATION,
+            "P${days}D",
+            &[("days", In::Int(3))],
+            vec![Step::Cancel],
+        ),
+        timer("timer-duration-minus", DURATION, "PT-5M", &[], vec![]),
+        timer("timer-wrong", DURATION, "tomorrow", &[], vec![]),
+        timer(
+            "timer-wrong-text",
+            DURATION,
+            "${wait}",
+            &[("wait", In::Text("tomorrow"))],
+            vec![],
+        ),
+        timer(
+            "timer-method",
+            DATE,
+            "${dateTime().plusHours(24).toDate()}",
+            &[],
+            vec![],
+        ),
+        timer("timer-null", DATE, "${at}", &[("at", In::Null)], vec![]),
+    ]
 }
 
 fn flows() -> Vec<Case> {

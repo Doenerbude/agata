@@ -9,7 +9,6 @@ use agata_store_pg::job::{
     ACQUIRE, ACQUIRE_SUSPECT, Cursor, EVERY, Failure, Found, LEASE_LOST, OFTEN, RECLAIM,
     RECLAIMED_AT_ONCE, RELEASE, SET_RETRIES, SetRetries, Taken, Terms, Turns, acquire,
     acquire_suspect, fail, give_back, hold, put_back, put_back_unusable, reclaim, release,
-    set_retries,
 };
 use agata_store_pg::{Pool, begin, connect, migrate};
 use common::{Done, Prepared, Small, with_old_plans, with_schema};
@@ -27,6 +26,15 @@ const WHY: Failure<'static> = Failure {
     code: "c",
     message: "m",
 };
+
+async fn set_retries(
+    connection: &mut PgConnection,
+    job: Uuid,
+    retries: i32,
+) -> Result<SetRetries, sqlx::Error> {
+    let kinds = &["async", "timer"];
+    agata_store_pg::job::set_retries(connection, job, retries, kinds, 1).await
+}
 
 async fn sql(pool: &Pool, statement: &str) {
     sqlx::raw_sql(AssertSqlSafe(statement.to_owned()))
@@ -1420,9 +1428,9 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
         ),
         ("text[]", RELEASE, "'{none}'"),
         (
-            "uuid, integer",
+            "uuid, integer, smallint, text[]",
             SET_RETRIES,
-            "'00000000-0000-0000-0000-000000000000', 1",
+            "'00000000-0000-0000-0000-000000000000', 1, 1, '{async}'",
         ),
     ]
     .map(|(types, statement, values)| Prepared {
@@ -1472,4 +1480,147 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
     })
     .await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// ADR-0077 point 11: new retries are for now, but a timer never fires before its time.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn new_retries_do_not_fire_a_timer_early() {
+    with_jobs(async |pool| {
+        add(&pool, &[(1, 10, 100), (2, 11, 100), (3, 12, 100)]).await;
+        // A timer of tomorrow, one that has failed and pauses, and a job without a time.
+        sql(
+            &pool,
+            &format!(
+                "UPDATE job SET kind = 'timer', due_at = now() + interval '1 day' WHERE id = '{0}';
+                 UPDATE job SET planned_at = due_at WHERE id = '{0}';
+                 UPDATE job SET kind = 'timer', planned_at = now() - interval '1 hour',
+                     due_at = now() + interval '1 hour', retries = 0 WHERE id = '{1}';
+                 UPDATE job SET due_at = now() + interval '1 hour' WHERE id = '{2}';",
+                id(1),
+                id(2),
+                id(3)
+            ),
+        )
+        .await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        for (number, due) in [
+            (1, "due_at = planned_at"),
+            (2, "due_at <= now()"),
+            (3, "due_at <= now()"),
+        ] {
+            let set = set_retries(&mut connection, id(number), 7).await;
+            assert_eq!(set.expect("set"), SetRetries::Done(Some(id(number + 9))));
+            let is = |expression| field(&pool, id(number), expression);
+            assert_eq!(is(due).await.as_deref(), Some("true"), "{number}");
+            assert_eq!(is("retries").await.as_deref(), Some("7"));
+        }
+        let terms = Terms {
+            kinds: &["async", "timer"],
+            ..TERMS
+        };
+        let taken = Taken::default();
+        let found = acquire(&mut connection, terms, 9, taken, Cursor::default()).await;
+        let found = found.expect("jobs");
+        assert_eq!(numbers(&found), [2, 3]);
+        let kind = |n| {
+            &found
+                .jobs
+                .iter()
+                .find(|job| job.id == id(n))
+                .expect("it")
+                .kind
+        };
+        assert_eq!((kind(2).as_str(), kind(3).as_str()), ("timer", "async"));
+        // The node can sleep until the timer.
+        let next = found.next_ms.expect("a timer");
+        assert!((86_000_000..=86_400_000).contains(&next), "{next}");
+    })
+    .await;
+}
+
+/// ADR-0084 point 4, also for a kind that this version does not know.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_of_a_later_version_is_left_alone() {
+    with_jobs(async |pool| {
+        add(&pool, &[(1, 10, 100), (2, 11, 100)]).await;
+        let change = format!(
+            "UPDATE job SET compiled_format = 2 WHERE id = '{}';
+             UPDATE job SET kind = 'later' WHERE id = '{}'",
+            id(1),
+            id(2)
+        );
+        sql(&pool, &change).await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        assert!(get(&mut connection, 9, &[]).await.jobs.is_empty());
+        for number in [1, 2] {
+            let set = set_retries(&mut connection, id(number), 7).await;
+            assert_eq!(set.expect("an answer"), SetRetries::TooNew);
+            let retries = field(&pool, id(number), "retries").await;
+            assert_eq!(retries.as_deref(), Some("3"));
+        }
+    })
+    .await;
+}
+
+/// ADR-0077 point 14: 100,000 timers of the future with 25 priorities are no work for a
+/// node that looks for due jobs, whether its plan is from an empty table or not.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn many_timers_of_the_future_are_not_read() {
+    let timers = "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+             due_at, planned_at, priority)
+         SELECT gen_random_uuid(), 'timer', gen_random_uuid(), gen_random_uuid(), 1,
+             now() + interval '1 hour' + n * interval '1 second',
+             now() + interval '1 hour' + n * interval '1 second', n % 25
+         FROM generate_series(1, 100000) n;
+         INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+             due_at, priority)
+         SELECT gen_random_uuid(), 'async', gen_random_uuid(), gen_random_uuid(), 1,
+             now() - interval '1 minute', n % 25
+         FROM generate_series(1, 50) n";
+    let values = |since_oldest| {
+        format!(
+            "'t', 60000, 8, '{{async,timer}}', 1, '1970-01-01',
+             '00000000-0000-0000-0000-000000000000', '{{}}', '{{}}', '{{}}', '{{}}', 2147483647,
+             '1970-01-01', '00000000-0000-0000-0000-000000000000', {since_oldest}, {FROM_THE_START}"
+        )
+    };
+    let statements = [values(0), values(9)].map(|values| Prepared {
+        types: ACQUIRE_TYPES,
+        statement: ACQUIRE,
+        values,
+    });
+    // Nothing is due, and a look does not read more priorities than that.
+    let only_timers = "INSERT INTO job (id, kind, process_instance_id, definition_id,
+             compiled_format, due_at, planned_at, priority)
+         SELECT gen_random_uuid(), 'timer', gen_random_uuid(), gen_random_uuid(), 1,
+             now() + interval '1 hour' + n * interval '1 second',
+             now() + interval '1 hour' + n * interval '1 second', n % 150
+         FROM generate_series(1, 20000) n";
+    let all =
+        [(timers, true), (timers, false), (only_timers, true)].map(|(large, is_vacuumed)| Small {
+            name: format!(
+                "only timers: {}, vacuumed: {is_vacuumed}",
+                large == only_timers
+            ),
+            rows: "SELECT".into(),
+            large: large.into(),
+            is_vacuumed,
+        });
+    with_jobs(async |pool| {
+        for (small, found) in with_old_plans(&pool, &statements, &["job"], &all).await {
+            for done in found {
+                let (buffers, rows) = (done.buffers, done.rows);
+                let plan = done.plan;
+                assert!(!plan.contains("Seq Scan"), "{small}: {plan}");
+                assert!(
+                    buffers < 1_000.0 && rows < 400.0,
+                    "{small}: {buffers} buffers, {rows} rows\n{plan}"
+                );
+            }
+        }
+    })
+    .await;
 }

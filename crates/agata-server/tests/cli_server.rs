@@ -477,6 +477,8 @@ fn an_instance_shows_what_it_waits_for() {
         {"id": ID, "elementId": "Pay", "elementType": "serviceTask", "waitsFor": "worker", "topic": "pay"},
         {"id": ID, "elementId": "Send", "elementType": "task", "waitsFor": "job",
          "job": {"retries": 0, "priority": 0, "error": {"code": "execution-failed", "message": "no"}}},
+        {"id": ID, "elementId": "T", "elementType": "intermediateCatchEvent", "waitsFor": "timer",
+         "job": {"kind": "timer", "dueAt": "2026-12-31T08:00:00Z", "retries": 3, "priority": 0}},
         {"id": ID, "elementId": "J", "elementType": "parallelGateway", "waitsFor": "paths", "missingFlows": ["F1"]},
         {"id": ID, "elementId": "N", "elementType": "newTask", "waitsFor": "moon"},
     ]);
@@ -492,6 +494,7 @@ fn an_instance_shows_what_it_waits_for() {
              waits at 'Pay' (serviceTask) for worker, topic 'pay', id {ID}\n\
              waits at 'Send' (task) for job, 0 retries left, id {ID}\n\
              \x20 error[execution-failed]: no\n\
+             waits at 'T' (intermediateCatchEvent) for timer, due 2026-12-31T08:00:00Z, 3 retries left, id {ID}\n\
              waits at 'J' (parallelGateway) for paths, id {ID}\n\
              \x20 missing: 'F1'\n\
              waits at 'N' (newTask) for moon, id {ID}\n\

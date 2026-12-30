@@ -476,7 +476,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
             }
         }
         let (text, start) = expression
-            .map(|node| self.performer_expression(node))
+            .map(|node| self.formal_expression(node, "a performer"))
             .unwrap_or_default();
         if text.is_empty() {
             let name = performer.tag_name().name();
@@ -489,16 +489,20 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
         (text, start.unwrap_or_else(|| performer.range().start))
     }
 
-    /// The text of a `formalExpression`. Its `language` must fit the text,
+    /// The text of a formal expression in `place`. Its `language` must fit the text,
     /// which marks FEEL with `=` like other value fields.
-    fn performer_expression(&mut self, node: Node<'a, 'i>) -> (String, Option<usize>) {
+    pub(super) fn formal_expression(
+        &mut self,
+        node: Node<'a, 'i>,
+        place: &str,
+    ) -> (String, Option<usize>) {
         let id = self.node.attribute("id");
         check_attributes(self.sink, id, node, EXPRESSION_ATTRS, &[]);
         let (text, start) = expression_text(self.sink, id, node);
         if let Some(language) = node.attribute("language").filter(|_| !text.is_empty()) {
             let feel = text.starts_with('=') || text.contains("(=");
             let message = match language_dialect(language) {
-                Some(Dialect::Feel) if !feel => "FEEL in a performer starts with '='".to_owned(),
+                Some(Dialect::Feel) if !feel => format!("FEEL in {place} starts with '='"),
                 Some(Dialect::Juel) if feel => "the text is FEEL, but the language is JUEL".into(),
                 Some(_) => return (text, start),
                 None => format!("the language '{}' is not supported", quote(language)),
