@@ -67,6 +67,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- The model compiler and the FEEL tests have less repeated code; nothing behaves differently (#177).
 - The web UI and the documentation website have an icon of their own, a plain "A" until there is a logo. All tables of the requirements are shown on the website (#186).
 - Dependencies: `tower-http` 0.7, `oxlint` 1.99 and the React plugin of Vite 6.4. CI and the Docker image build the UI with Node.js 26 (ADR-0028, #180, #182, #183, #186).
 - The README says what works today, shows the web UI and compares Agata with other engines, and `docs/` has a start page for users and the settings for a website. The example `order.bpmn` has a diagram (ADR-0074, #176).

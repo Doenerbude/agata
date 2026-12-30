@@ -1,38 +1,13 @@
 //! `matches`, `replace` and `split` (DMN 1.3 §10.3.4, DMN-2) and their limits
 //! (NFR-15, ADR-0037). Patterns have the syntax of XPath and XQuery.
 
-use agata_feel::{
-    Context, DefaultZone, EvalContext, Evaluated, LimitExceeded, Limits, Names, Now, Value,
-    WarningKind, compile,
-};
+mod common;
 
-fn evaluate(
-    source: &str,
-    variables: &Context,
-    limits: &Limits,
-) -> Result<Evaluated, LimitExceeded> {
-    let now = Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap();
-    compile(source, &Names::default(), limits)
-        .unwrap_or_else(|e| panic!("{source}: {e} at {:?}", e.span))
-        .evaluate(&EvalContext {
-            variables,
-            limits,
-            now: &now,
-        })
-}
+use agata_feel::{Context, Evaluated, LimitExceeded, Limits, Value, WarningKind};
+use common::{evaluate, gives, run_with, warns};
 
 fn run(source: &str) -> Evaluated {
-    evaluate(source, &Context::new([]), &Limits::default()).unwrap()
-}
-
-/// Each source has the value of its expected expression, without warnings.
-#[track_caller]
-fn gives(cases: &[(&str, &str)]) {
-    for (source, expected) in cases {
-        let result = run(source);
-        assert_eq!(result.warnings, [], "{source}");
-        assert_eq!(result.value, run(expected).value, "{source}");
-    }
+    run_with(source, &Context::new([]))
 }
 
 #[track_caller]
@@ -46,17 +21,6 @@ fn matching(cases: &[&str]) {
 fn not_matching(cases: &[&str]) {
     for source in cases {
         gives(&[(source, "false")]);
-    }
-}
-
-/// Each source is `null` with one warning of this kind.
-#[track_caller]
-fn warns(kind: WarningKind, sources: &[&str]) {
-    for source in sources {
-        let result = run(source);
-        assert_eq!(result.value, Value::Null, "{source}");
-        let kinds: Vec<_> = result.warnings.iter().map(|w| w.kind).collect();
-        assert_eq!(kinds, [kind], "{source}");
     }
 }
 

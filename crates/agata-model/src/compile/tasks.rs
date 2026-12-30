@@ -78,7 +78,24 @@ pub(super) struct Tc<'a, 'i, 'c, 'l> {
     pub(super) ok: bool,
 }
 
-impl<'a, 'i> Tc<'a, 'i, '_, '_> {
+impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
+    pub(super) fn new(
+        node: Node<'a, 'i>,
+        owner: Owner,
+        ctx: &'c mut Context<'l>,
+        sink: &'c mut Sink,
+        process: &'c mut CompiledProcess,
+    ) -> Self {
+        Self {
+            node,
+            owner,
+            ctx,
+            sink,
+            process,
+            ok: true,
+        }
+    }
+
     pub(super) fn id(&self) -> &'a str {
         self.node.attribute("id").unwrap_or_default()
     }
@@ -709,14 +726,7 @@ pub(super) fn process_priority(
     sink: &mut Sink,
     process: &mut CompiledProcess,
 ) -> Option<ExprId> {
-    let mut tc = Tc {
-        node,
-        owner: Owner::Process,
-        ctx,
-        sink,
-        process,
-        ok: true,
-    };
+    let mut tc = Tc::new(node, Owner::Process, ctx, sink, process);
     tc.value("taskPriority")
 }
 
@@ -727,14 +737,7 @@ pub(super) fn compile_start_event(
     sink: &mut Sink,
     process: &mut CompiledProcess,
 ) -> Behavior {
-    let mut tc = Tc {
-        node,
-        owner: Owner::Element(idx),
-        ctx,
-        sink,
-        process,
-        ok: true,
-    };
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
     tc.audit(&[ASYNC_ATTRS, FORM_ATTRS, &["initiator"]]);
     Behavior::StartEvent(StartEventDef {
         initiator: tc.literal("initiator"),
@@ -750,14 +753,7 @@ pub(super) fn compile_task(
     sink: &mut Sink,
     process: &mut CompiledProcess,
 ) -> Behavior {
-    let mut tc = Tc {
-        node,
-        owner: Owner::Element(idx),
-        ctx,
-        sink,
-        process,
-        ok: true,
-    };
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
     let behavior = match local {
         "serviceTask" => {
             tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS]);
