@@ -255,7 +255,7 @@ pub enum ExprError {
     /// A text that says no repetitions of a timer.
     #[error("{problem}")]
     InvalidCycle {
-        problem: CycleError,
+        problem: Box<CycleError>,
         warnings: Vec<Warning>,
     },
     /// JUEL without a translation to FEEL (ADR-0039).
@@ -310,7 +310,8 @@ impl ExprError {
             | Self::DuplicateKey { warnings }
             | Self::InvalidPriority { warnings }
             | Self::InvalidVersion { warnings }
-            | Self::InvalidDate { warnings, .. } => warnings,
+            | Self::InvalidDate { warnings, .. }
+            | Self::InvalidCycle { warnings, .. } => warnings,
             Self::UnknownVariable(warning) | Self::Failed(warning) => std::slice::from_ref(warning),
             _ => &[],
         }
@@ -873,7 +874,10 @@ impl CompiledExpressions {
                     .and_then(|cycle| Ok((cycle.first(instant)?, cycle)));
                 let (first, cycle) = match times {
                     Ok(times) => times,
-                    Err(problem) => return Err(ExprError::InvalidCycle { problem, warnings }),
+                    Err(problem) => {
+                        let problem = Box::new(problem);
+                        return Err(ExprError::InvalidCycle { problem, warnings });
+                    }
                 };
                 warnings.extend(cycle.warnings().map(|warning| Warning {
                     kind: WarningKind::NoResult,

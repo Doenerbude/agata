@@ -369,7 +369,7 @@ pub const ACQUIRE: &str = concat!(
              lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
          WHERE j.id = ANY(ARRAY(SELECT id FROM free))
          RETURNING j.id, j.process_instance_id, j.definition_id, j.kind, j.retries,
-             j.retry_policy
+             j.retry_policy, j.repeat IS NOT NULL AS has_cycle
      ), left_by_priority AS (",
     left!("seen"),
     "), left_of_old AS (",
@@ -462,6 +462,8 @@ pub struct Acquired {
     /// With the attempt that begins now.
     pub retries: i32,
     pub retry_policy: Option<String>,
+    /// It still has to write the job of the next repetition.
+    pub has_cycle: bool,
 }
 
 /// Where the next [`acquire`] goes on.
@@ -755,7 +757,7 @@ pub const ACQUIRE_SUSPECT: &str = concat!(
          lock_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
      WHERE j.id = (SELECT id FROM suspect)
      RETURNING j.id, j.process_instance_id, j.definition_id, j.kind, j.retries,
-             j.retry_policy"
+             j.retry_policy, j.repeat IS NOT NULL AS has_cycle"
 );
 
 /// Leases one job that has lost a lease before: the one with the highest priority, or if
@@ -784,6 +786,18 @@ macro_rules! at_once {
     };
 }
 
+/// Whether a job `j` that loses one more lease is stopped. One with a cycle goes on, always
+/// alone: otherwise its schedule would end (ADR-0077 point 8).
+macro_rules! is_stopped {
+    () => {
+        concat!(
+            "j.lost_leases + 1 >= ",
+            most_lost!(),
+            " AND j.repeat IS NULL"
+        )
+    };
+}
+
 /// The statement of [`reclaim`]; public only for tests of its plan.
 #[doc(hidden)]
 pub const RECLAIM: &str = concat!(
@@ -795,15 +809,15 @@ pub const RECLAIM: &str = concat!(
     "    FOR UPDATE SKIP LOCKED
      )
      UPDATE job j SET lock_owner = NULL, lock_expires_at = NULL,
-         lost_leases = j.lost_leases + 1,
-         retries = CASE WHEN j.lost_leases + 1 >= ",
-    most_lost!(),
+         lost_leases = least(j.lost_leases, 1000000) + 1,
+         retries = CASE WHEN ",
+    is_stopped!(),
     " THEN 0 ELSE j.retries END,
-         error_code = CASE WHEN j.lost_leases + 1 >= ",
-    most_lost!(),
+         error_code = CASE WHEN ",
+    is_stopped!(),
     " THEN $3 ELSE j.error_code END,
-         last_error = CASE WHEN j.lost_leases + 1 >= ",
-    most_lost!(),
+         last_error = CASE WHEN ",
+    is_stopped!(),
     " THEN $4 ELSE j.last_error END
      WHERE j.id = ANY(ARRAY(SELECT id FROM expired))
      RETURNING j.id, j.definition_id, j.retries = 0 AS stopped"

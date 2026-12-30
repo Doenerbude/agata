@@ -50,6 +50,7 @@ use agata_model::diagnostics::quote;
 use agata_store_pg::external_task;
 use agata_store_pg::instance::{self as rows, Target};
 use agata_store_pg::job as job_rows;
+use agata_store_pg::schedule::{self as schedules, Turn as Turned};
 use agata_store_pg::{Pool, StoreError, begin, sqlstate};
 use sqlx::{Connection, PgConnection, PgTransaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
@@ -254,6 +255,9 @@ pub enum CommandError {
     /// The connection was lost during the commit, so the command may be stored.
     #[error("it is not known whether the command was stored")]
     UnknownResult,
+    /// The job of a timer that starts processes does not say when it fires next.
+    #[error("the schedule of the job {0} is damaged")]
+    Schedule(Uuid),
     /// A mistake in Agata. Nothing was stored, except if it was in the last step.
     #[error("the command has ended without a result")]
     Lost,
@@ -423,6 +427,8 @@ enum Work {
     Start {
         definition: Uuid,
         start: Start,
+        /// The job of the timer that starts it.
+        job: Option<StartJob>,
     },
     ExternalTask {
         id: Uuid,
@@ -443,6 +449,15 @@ enum Work {
         /// Of the lease that this node has.
         token: String,
     },
+}
+
+/// A job that starts an instance, and the lease that this node has on it.
+#[derive(Clone)]
+pub(crate) struct StartJob {
+    pub id: Uuid,
+    /// The ID that the instance gets.
+    pub instance: Uuid,
+    pub token: String,
 }
 
 /// A command with what its caller wants to keep as long as anything uses it.
@@ -500,7 +515,7 @@ impl Work {
     }
 
     fn is_job(&self) -> bool {
-        matches!(self, Self::Job { .. })
+        matches!(self, Self::Job { .. } | Self::Start { job: Some(_), .. })
     }
 
     fn is_cancel(&self) -> bool {
@@ -723,7 +738,29 @@ impl Commands {
     ///
     /// A [`CommandError`].
     pub async fn start(&self, definition: Uuid, start: Start) -> Result<Completed, CommandError> {
-        self.run(Work::Start { definition, start }).await
+        let job = None;
+        self.run(Work::Start {
+            definition,
+            start,
+            job,
+        })
+        .await
+    }
+
+    /// Starts the instance of a job, if this node has the lease on it and there is no later
+    /// version of the process. The job is deleted in the same transaction. If there is a
+    /// later version, only the job ends, with [`CommandError::NoSuchJob`].
+    pub(crate) async fn start_by_timer(
+        &self,
+        definition: Uuid,
+        job: StartJob,
+    ) -> Result<Completed, CommandError> {
+        self.run(Work::Start {
+            definition,
+            start: Start::default(),
+            job: Some(job),
+        })
+        .await
     }
 
     /// Completes an external task that `worker` has locked. A lock that has expired is
@@ -992,7 +1029,7 @@ impl Node {
             return Err(CommandError::ShuttingDown);
         }
         let commands = match work {
-            Work::Job { .. } => return Ok(None),
+            _ if work.is_job() => return Ok(None),
             Work::Cancel(_) => &self.cancels,
             _ => &self.commands,
         };
@@ -1375,7 +1412,11 @@ impl Node {
         let Some(definition) = known.or_else(|| self.definitions.cached(id)) else {
             return Ok(Step::Definition(id));
         };
-        let state = Loaded::Go(InstanceState::new(new_id()));
+        let instance = match &work.work {
+            Work::Start { job: Some(job), .. } => job.instance,
+            _ => new_id(),
+        };
+        let state = Loaded::Go(InstanceState::new(instance));
         let computed = self.compute(&definition, state, work, 0).await;
         let (outcome, sizes) = computed.inspect_err(|error| self.log_not_compiled(error, id))?;
         let memory = sizes.writing_memory();
@@ -1475,9 +1516,18 @@ impl Node {
                 let error = CommandError::from(RuntimeError::from(error));
                 (!error.is_begin(), error)
             })?;
-            let stored = self.store(&mut transaction, id, definition, outcome, sizes, work);
+            let stored = async {
+                if let Work::Start { job: Some(job), .. } = &work.work {
+                    let turn = self.take_start(&mut transaction, job);
+                    if !timeout_of(limit, turn).await?? {
+                        return Ok(Some(CommandError::NoSuchJob(job.id)));
+                    }
+                }
+                let stored = self.store(&mut transaction, id, definition, outcome, sizes, work);
+                stored.await.map(|()| None)
+            };
             match stored.await {
-                Ok(()) => Ok(transaction),
+                Ok(instead) => Ok((transaction, instead)),
                 Err(CommandError::Timeout) => Err((false, CommandError::Timeout)),
                 Err(error) => {
                     let rolled_back = timeout(limit, transaction.rollback()).await;
@@ -1486,13 +1536,34 @@ impl Node {
             }
         };
         let (reusable, result) = match written.await {
-            Ok(transaction) => self.commit(transaction).await,
+            Ok((transaction, instead)) => {
+                let (reusable, committed) = self.commit(transaction).await;
+                (reusable, committed.and(instead.map_or(Ok(()), Err)))
+            }
             Err((reusable, error)) => (reusable, Err(error)),
         };
         if !reusable {
             drop(connection.detach());
         }
         result
+    }
+
+    /// Ends the job of a start in the transaction that stores its instance. Returns whether
+    /// the instance may start: not after a later version was deployed.
+    async fn take_start(
+        &self,
+        transaction: &mut PgTransaction<'_>,
+        job: &StartJob,
+    ) -> Result<bool, CommandError> {
+        let turn = schedules::turn(transaction, job.id, &job.token).await?;
+        let may_start = match turn {
+            Turned::Now => true,
+            Turned::Replaced => false,
+            Turned::Lost => return Err(CommandError::LeaseLost(job.id)),
+            Turned::Busy => return Err(CommandError::Busy),
+        };
+        schedules::end(transaction, job.id).await?;
+        Ok(may_start)
     }
 }
 

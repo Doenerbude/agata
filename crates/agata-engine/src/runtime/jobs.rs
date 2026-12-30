@@ -12,6 +12,9 @@
 //! that kills its nodes is found, and those that were running next to it are not
 //! punished.
 //!
+//! The job of a start works in two transactions (ADR-0077 point 8). The first one hands the
+//! cycle on to a new job, so the schedule goes on whatever happens to this start.
+//!
 //! No job holds a connection while it waits for anything but the database.
 
 use std::collections::{BTreeMap, HashMap};
@@ -20,10 +23,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agata_store_pg::external_task::limit_statements;
-use agata_store_pg::instance::{ASYNC_JOB, TIMER_JOB};
+use agata_store_pg::instance::{ASYNC_JOB, TIMER_JOB, TIMER_START_JOB};
 use agata_store_pg::job::{
     self as rows, Acquired, Cursor, Failure, Found, Reclaimed, Taken, Terms, Turns,
 };
+use agata_store_pg::schedule as schedules;
 use agata_store_pg::{Pool, StoreError, begin, is_away, sqlstate, tested};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
@@ -34,14 +38,15 @@ use uuid::Uuid;
 
 use super::definitions::LoadError;
 use super::logged::Logged;
-use super::shell::{CommandError, CommandOptionsError, Commands, random_between};
+use super::schedule::next_time;
+use super::shell::{CommandError, CommandOptionsError, Commands, StartJob, random_between};
 use super::wakes::Wakes;
 use crate::core::STORED_FORMAT;
 use crate::id::new_id;
 use crate::retry::RetryCycle;
 
 /// The kinds of jobs that this version runs. It leaves all others alone.
-pub(crate) const KINDS: &[&str] = &[ASYNC_JOB, TIMER_JOB];
+pub(crate) const KINDS: &[&str] = &[ASYNC_JOB, TIMER_JOB, TIMER_START_JOB];
 
 /// How long the database can take to lease jobs, or to end one lease.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -773,6 +778,15 @@ impl Reason {
     }
 }
 
+/// What happened to a schedule when one of its jobs was due.
+enum GoneOn {
+    /// It goes on, and this start has its turn. How long until the next one.
+    Next(Option<Duration>),
+    /// There is nothing to start: another node has the job, or a later version is there.
+    Over,
+    Damaged,
+}
+
 /// What the end of a lease has left.
 enum Ended {
     /// So many attempts.
@@ -826,6 +840,10 @@ fn failure(error: &CommandError) -> (&'static str, String) {
     let (code, mut text) = match error {
         CommandError::Execution(error) => ("execution-failed", error.to_string()),
         CommandError::TooLarge { .. } => ("instance-too-large", error.to_string()),
+        CommandError::Schedule(_) => (
+            "schedule-damaged",
+            "The job does not say when the timer fires next. A new deployment of the process begins a new schedule.".into(),
+        ),
         CommandError::SlowInstance { .. } => (
             "instance-too-slow",
             "Loading the process instance has taken too long.".into(),
@@ -860,12 +878,17 @@ fn is_locked(error: &StoreError) -> bool {
 impl Runner {
     async fn run(self: Arc<Self>, job: Acquired, token: String, lease: Duration) -> After {
         let deadline = Instant::now() + lease;
-        let is_timer = job.kind == TIMER_JOB;
-        let done = self.commands.run_job(job.id, is_timer, token.clone());
-        let Err(error) = done.await else {
+        let done = if job.kind == TIMER_START_JOB {
+            self.start(&job, &token).await
+        } else {
+            let is_timer = job.kind == TIMER_JOB;
+            let done = self.commands.run_job(job.id, is_timer, token.clone());
+            let done = done.await.map(drop);
+            done.map_err(|error| (Verdict::of(&error), error))
+        };
+        let Err((mut verdict, error)) = done else {
             return None;
         };
-        let mut verdict = Verdict::of(&error);
         tracing::debug!(job = %job.id, %error, ?verdict, "a job has not succeeded");
         if verdict == Verdict::Gone {
             return None;
@@ -895,6 +918,85 @@ impl Runner {
             }
             sleep(random_between(NO_DATABASE.0, NO_DATABASE.1)).await;
         }
+    }
+
+    /// Goes on with the schedule, and then starts the instance.
+    async fn start(&self, job: &Acquired, token: &str) -> Result<(), (Verdict, CommandError)> {
+        let Some(definition) = job.definition else {
+            return Err((Verdict::Failed, CommandError::Schedule(job.id)));
+        };
+        if job.has_cycle {
+            match self.go_on(job.id, definition, token).await {
+                Ok(GoneOn::Next(after)) => {
+                    if let Some(after) = after {
+                        self.commands.wakes().jobs_created(after);
+                    }
+                }
+                Ok(GoneOn::Over) => return Ok(()),
+                // Only new retries can help, and they are not for a job that is damaged. But
+                // somebody has to see it.
+                Ok(GoneOn::Damaged) => {
+                    return Err((Verdict::Failed, CommandError::Schedule(job.id)));
+                }
+                Err(error) if is_locked(&error) => {
+                    return Err((Verdict::NotNow(Reason::Busy), CommandError::Busy));
+                }
+                // Whatever the database has said, the job was not to blame: no attempt may
+                // be used up as long as it carries the cycle.
+                Err(error) => {
+                    let error = CommandError::Runtime(error.into());
+                    return Err((Verdict::NotNow(Reason::Database), error));
+                }
+            }
+        }
+        let start = StartJob {
+            id: job.id,
+            instance: job.instance,
+            token: token.to_owned(),
+        };
+        let started = self.commands.start_by_timer(definition, start).await;
+        started
+            .map(drop)
+            .map_err(|error| (Verdict::of(&error), error))
+    }
+
+    /// The first transaction of a start: writes the job of the next repetition and takes the
+    /// cycle off this one.
+    async fn go_on(&self, job: Uuid, definition: Uuid, token: &str) -> Result<GoneOn, StoreError> {
+        let token = token.to_owned();
+        let work: Work<GoneOn> = Box::new(move |connection| {
+            Box::pin(async move {
+                rows::limit_locks(connection, LOCKED).await?;
+                let due = schedules::due(connection, job, &token, definition).await?;
+                let Some(due) = due else {
+                    return Ok(GoneOn::Over);
+                };
+                if !due.is_latest {
+                    schedules::end(connection, job).await?;
+                    return Ok(GoneOn::Over);
+                }
+                if due.cycle.is_none() {
+                    return Ok(GoneOn::Next(None));
+                }
+                let Ok(next) = next_time(&due) else {
+                    return Ok(GoneOn::Damaged);
+                };
+                let retry_cycle = due.retry_policy.and_then(|text| text.parse().ok());
+                let retry_cycle: RetryCycle = retry_cycle.unwrap_or_default();
+                let job_of = |planned_at| schedules::Next {
+                    id: new_id(),
+                    instance: new_id(),
+                    planned_at,
+                    retries: i32::try_from(retry_cycle.attempts()).unwrap_or(i32::MAX),
+                };
+                schedules::go_on(connection, job, next.map(job_of)).await?;
+                schedules::trim(connection, definition).await?;
+                let after = next.map(|next| Duration::try_from(next.duration_since(due.now)));
+                Ok(GoneOn::Next(after.map(Result::unwrap_or_default)))
+            })
+        });
+        let _place = self.commands.place().await;
+        transaction(connection(self.commands.pool()).await?, work).await
     }
 
     /// Returns `None` if the lease is lost or the job is gone.
@@ -1156,6 +1258,7 @@ mod tests {
             definition: Some(definition),
             retries: 1,
             retry_policy: None,
+            has_cycle: false,
         }
     }
 

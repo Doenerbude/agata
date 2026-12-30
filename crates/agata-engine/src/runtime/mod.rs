@@ -18,6 +18,7 @@ mod jobs;
 mod logged;
 mod once;
 mod places;
+mod schedule;
 mod shell;
 mod slots;
 mod turns;

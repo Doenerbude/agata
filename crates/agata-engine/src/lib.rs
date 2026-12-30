@@ -184,17 +184,19 @@ impl Engine {
         let definitions = Definitions::new(pool.clone(), expressions, cfg.max_cached_memory)
             .with_slots(slots.clone())
             .with_connections(places.reads.clone());
-        let deployments = Deployments::new(pool.clone(), clock.clone(), cfg.deployments)
-            .with_slots(slots.clone())
-            .with_connections(places.reads.clone());
+        let retry_cycle = cfg.commands.limits.default_retry_cycle.clone();
         let commands = Commands::with_places(
             pool.clone(),
             definitions.clone(),
-            clock,
-            slots,
+            clock.clone(),
+            slots.clone(),
             cfg.commands,
             &places,
         )?;
+        let deployments = Deployments::new(pool.clone(), clock, cfg.deployments)
+            .with_slots(slots)
+            .with_connections(places.reads.clone())
+            .with_jobs(commands.wakes().clone(), retry_cycle);
         let node_id = cfg
             .node_id
             .unwrap_or_else(|| format!("node-{}", id::new_id()));

@@ -380,7 +380,7 @@ fn a_start_timer_sees_no_variables() {
     let Err(ExprError::InvalidCycle { problem, .. }) = result else {
         panic!("{result:?}");
     };
-    assert!(matches!(problem, CycleError::Cron(_)));
+    assert!(matches!(*problem, CycleError::Cron(_)));
 }
 
 /// It depends on the text alone and not on the day.

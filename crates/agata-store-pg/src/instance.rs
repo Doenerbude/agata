@@ -317,6 +317,8 @@ pub struct Job<'a> {
 pub const ASYNC_JOB: &str = "async";
 /// The kind of a [`Job`] that fires a timer.
 pub const TIMER_JOB: &str = "timer";
+/// The kind of a job that starts an instance at a time; see [`schedule`](crate::schedule).
+pub const TIMER_START_JOB: &str = "timer_start";
 
 pub struct Variable<'a> {
     pub scope: Uuid,
