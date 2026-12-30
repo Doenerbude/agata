@@ -163,11 +163,11 @@ async fn only_jobs_that_can_run_now_are_acquired() {
         let next = found.next_ms.expect("a job of the future");
         assert!((3_500_000..=3_600_000).contains(&next), "{next}");
 
-        let suspect = acquire_suspect(&mut connection, TERMS)
+        let suspect = acquire_suspect(&mut connection, TERMS, false)
             .await
             .expect("a job");
         assert_eq!(suspect.expect("a suspect").id, id(6));
-        let none = acquire_suspect(&mut connection, TERMS)
+        let none = acquire_suspect(&mut connection, TERMS, false)
             .await
             .expect("no error");
         assert!(none.is_none());
@@ -509,6 +509,10 @@ async fn acquiring_checks_again_what_others_have_just_changed() {
                         .bind(&none)
                         .bind(Vec::<i64>::new())
                         .bind(Vec::<i64>::new())
+                        .bind(i32::MAX)
+                        .bind(jiff_sqlx::Timestamp::from(jiff::Timestamp::UNIX_EPOCH))
+                        .bind(Uuid::nil())
+                        .bind(0_i64)
                         .fetch_all(&pool)
                         .await;
                     let rows = rows.expect("an answer");
@@ -603,7 +607,7 @@ async fn a_job_that_has_lost_four_leases_is_stopped() {
             assert_eq!(found.len(), 1);
             assert_eq!((found[0].id, found[0].stopped), (id(1), lost == 4));
             assert!(get(connection, 1, &[]).await.jobs.is_empty(), "it runs alone");
-            let suspect = acquire_suspect(connection, TERMS).await.expect("no error");
+            let suspect = acquire_suspect(connection, TERMS, false).await.expect("no error");
             assert_eq!(suspect.is_some(), lost < 4);
         }
         let state = "retries || ' ' || error_code || ' ' || last_error";
@@ -646,6 +650,10 @@ async fn a_job_that_no_node_can_run_waits_longer_and_stops_after_a_day() {
     })
     .await;
 }
+
+/// The types of the parameters of [`ACQUIRE`].
+const ACQUIRE_TYPES: &str = "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[],
+    uuid[], bigint[], bigint[], integer, timestamptz, uuid, bigint";
 
 /// The numbers that a plan has after this label.
 fn counts(plan: &str, label: &str) -> Vec<f64> {
@@ -691,19 +699,24 @@ async fn jobs_that_cannot_run_are_not_read() {
                 .expect("limited");
             for (types, statement, values, indexes) in [
                 (
-                    "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], \
-                     bigint[], bigint[]",
+                    ACQUIRE_TYPES,
                     ACQUIRE,
                     "'t', 60000, 8, '{async}', 1, '1970-01-01', \
                      '00000000-0000-0000-0000-000000000000', '{}', \
-                     '{00000000-0000-0000-0000-000000000001}', '{3}', '{7}'",
+                     '{00000000-0000-0000-0000-000000000001}', '{3}', '{7}', 2147483647, \
+                     '1970-01-01', '00000000-0000-0000-0000-000000000000', 9",
                     // Dead rows of the first transaction count, too.
-                    &[("job_due", 200), ("job_suspect", 25), ("job_pkey", 8)][..],
+                    &[
+                        ("job_priority", 200),
+                        ("job_due", 200),
+                        ("job_suspect", 25),
+                        ("job_pkey", 8),
+                    ][..],
                 ),
                 (
-                    "text, bigint, text[], smallint",
+                    "text, bigint, text[], smallint, boolean",
                     ACQUIRE_SUSPECT,
-                    "'t', 60000, '{async}', 1",
+                    "'t', 60000, '{async}', 1, false",
                     &[("job_suspect", 25), ("job_pkey", 1)],
                 ),
                 (
@@ -749,8 +762,9 @@ async fn jobs_that_cannot_run_are_not_read() {
                 if statement == RELEASE {
                     continue;
                 }
-                // Only the row for the definition that the node knows.
-                assert!(removed.iter().sum::<f64>() <= 1.0, "{text}");
+                // Only the row for the definition that the node knows, and the job that has
+                // waited longest.
+                assert!(removed.iter().sum::<f64>() <= 2.0, "{text}");
             }
             transaction.rollback().await.expect("free");
         }
@@ -767,25 +781,31 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
     fn more(count: u32, lost: u32) -> String {
         format!(
             "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
-                 due_at, lost_leases, lock_expires_at)
+                 due_at, lost_leases, lock_expires_at, priority)
              SELECT gen_random_uuid(), 'async', gen_random_uuid(), gen_random_uuid(), 1,
-                 now() - interval '1 hour', CASE WHEN n % 10 = 0 THEN {lost} ELSE 0 END,
-                 CASE WHEN n % 10 = 1 THEN now() - interval '1 minute' END
+                 now() + interval '1 hour' * CASE WHEN n % 10 = 2 THEN 1 ELSE -1 END,
+                 CASE WHEN n % 10 = 0 THEN {lost} ELSE 0 END,
+                 CASE WHEN n % 10 = 1 THEN now() - interval '1 minute' END,
+                 CASE WHEN n % 10 = 2 THEN 100 + n % 900 ELSE n % 100 END
              FROM generate_series(1, {count}) n"
         )
     }
+    // In front of the jobs are 90 priorities that have only jobs of the future.
+    let acquire = |since_oldest| {
+        format!(
+            "'t', 60000, 8, '{{async}}', 1, '1970-01-01', '00000000-0000-0000-0000-000000000000',
+             '{{}}', '{{}}', '{{}}', '{{}}', 2147483647, '1970-01-01',
+             '00000000-0000-0000-0000-000000000000', {since_oldest}"
+        )
+    };
+    let (acquire, acquire_oldest) = (acquire(0), acquire(9));
     let statements = [
+        (ACQUIRE_TYPES, ACQUIRE, acquire.as_str()),
+        (ACQUIRE_TYPES, ACQUIRE, acquire_oldest.as_str()),
         (
-            "text, bigint, bigint, text[], smallint, timestamptz, uuid, uuid[], uuid[], bigint[],
-             bigint[]",
-            ACQUIRE,
-            "'t', 60000, 8, '{async}', 1, '1970-01-01', '00000000-0000-0000-0000-000000000000',
-             '{}', '{}', '{}', '{}'",
-        ),
-        (
-            "text, bigint, text[], smallint",
+            "text, bigint, text[], smallint, boolean",
             ACQUIRE_SUSPECT,
-            "'t', 60000, '{async}', 1",
+            "'t', 60000, '{async}', 1, false",
         ),
         (
             "text[], smallint, text, text",
@@ -806,8 +826,9 @@ async fn plans_for_a_small_table_do_not_read_a_large_one() {
     });
     // Buffers, and rows from indexes or thrown away.
     let limits = [
-        (1_000.0, 700.0),
-        (100.0, 10.0),
+        (1_500.0, 800.0),
+        (2_000.0, 1_200.0),
+        (400.0, 250.0),
         (2_000.0, 500.0),
         (1_000.0, 4_200.0),
         (20.0, 3.0),
