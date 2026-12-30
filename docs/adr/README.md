@@ -79,5 +79,14 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0074 | [GitHub Pages for the documentation](0074-documentation-website.md) | Accepted |
 | 0075 | [Jobs run in the order of their priority](0075-job-priorities.md) | Accepted |
 | 0076 | [The CLI deploys, starts and queries through the REST API](0076-cli-commands-for-a-server.md) | Accepted |
+| 0077 | [Timers are jobs](0077-timers-are-jobs.md) | Accepted |
+| 0078 | [A message goes to exactly one receiver](0078-message-correlation.md) | Accepted |
+| 0079 | [Boundary events wait beside their activity, and canceled activities set no outputs](0079-boundary-events-and-canceled-activities.md) | Accepted |
+| 0080 | [BPMN errors: who catches them, and what happens if nobody does](0080-bpmn-errors.md) | Accepted |
+| 0081 | [Subprocesses are open scopes in the same instance](0081-nested-scopes.md) | Accepted |
+| 0082 | [Call activities start, end and cancel the called process through jobs](0082-call-activities.md) | Accepted |
+| 0083 | [Multi-instance: a body with one scope for each repetition](0083-multi-instance.md) | Accepted |
+| 0084 | [New elements raise the stored format step by step, and external tasks carry it](0084-formats-and-upgrades-in-m5.md) | Accepted |
+| 0085 | [Expressions in the new fields of M5 are translated or refused at the deployment](0085-expressions-in-new-fields.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

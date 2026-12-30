@@ -14,14 +14,15 @@ The scope is ENG-2/3/6/7/8/9 (M parts) and ENG-20 (ISO). Rules from the bpmn-exp
   - intermediate message and timer catch;
   - `messageRef` resolved as a QName (`tns:` mapped to `targetNamespace`);
   - receive task with an optional message;
-  - message throw, message end and send task: pass-through without an implementation, external with `camunda:type="external"` (Q1).
+  - message throw, message end and send task: pass-through without an implementation, external with `camunda:type="external"` (Q1) *(corrected in the M5 plan: a send task without an implementation is an error in Camunda 7.24.0)*.
 - **Boundary events:** attached to an activity in the same container; `cancelActivity` defaults to true; non-interrupting error → error; error without a ref catches all; `errorCodeVariable`/`errorMessageVariable`; no incoming flows.
 - **Timers:**
   - exactly one of date, duration or cycle;
   - warn on `timeCycle` for an interrupting boundary or a catch event;
   - `xs:duration` (`PnW` only on its own, fractional seconds allowed);
   - cycles `R[n]/start/dur`, `R[n]/dur/end`, `R[n]/dur`;
-  - Quartz cron with 6–7 fields;
+  - Quartz cron with 6–7 fields *(corrected in the M5 plan: Camunda 7.24.0 uses the rules of Spring 5.3 with six fields, ADR-0077)*;
+  - `camunda:errorMessage` on `<bpmn:error>`, a text or an expression *(added in the M5 plan, ADR-0080)*;
   - hand-written parser, or a local `chrono` with `default-features = false` (WASM).
 - **Containers:** an embedded subprocess has exactly one none start event, and flows must not cross scopes; event subprocesses are rejected; call activity `calledElement` with binding, version, versionTag and tenant, `camunda:in`/`out` (`all`, `source`/`target`, `sourceExpression`, `local`, `businessKey`), and `variableMappingClass`/`caseRef` rejected.
 - **Multi-instance:**

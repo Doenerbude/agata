@@ -72,6 +72,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **hyper (client): an early `413` can get lost.** If the server answers and closes while the client still sends, the client only sees a broken connection. Check the size before sending (#55).
 - **tokio: `sleep_until` outside of a runtime panics**, also as an argument of `block_on`. Create it inside of an `async` block. Dropping a runtime waits for `spawn_blocking`, and so for a slow search for the address of a host (#55).
 - **A full listen queue is no reliable host that never answers:** some kernels accept the connection after a second. Inject the function that connects, and pause the time of tokio (#55).
+- **Camunda 7.24.0: cron in timers is not Quartz.** `CronTimer` uses cron-utils with the rules of Spring 5.3: six fields, no year, Sunday is 0 or 7. A send task without an implementation is an error there (#194).
 
 ## Claude Code
 
