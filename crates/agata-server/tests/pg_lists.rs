@@ -333,10 +333,10 @@ async fn tasks_and_jobs_are_found_by_what_they_need() {
         let failed = &test.list("/jobs?failed=true").await[0];
         let mut of_instance = waiting.iter().find(|w| w["id"] == json!(job)).cloned();
         of_instance.as_mut().expect("the job")["job"] = json!({
-            "retries": 0, "nextAttemptAt": null,
+            "retries": 0, "priority": 0, "nextAttemptAt": null,
             "error": {"code": "execution-failed", "message": "why"},
         });
-        for field in ["retries", "nextAttemptAt", "error"] {
+        for field in ["retries", "priority", "nextAttemptAt", "error"] {
             let expected = &of_instance.as_ref().expect("the job")["job"][field];
             assert_eq!(&failed[field], expected, "{field}");
         }

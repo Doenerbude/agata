@@ -77,5 +77,6 @@ One ADR for each significant decision (see [ADR-0001](0001-record-architecture-d
 | 0072 | [A lighter look for Agate with a sidebar and floating cards](0072-agate-floating-cards-and-sidebar.md) | Accepted |
 | 0073 | [Expressions in the names of user tasks](0073-expressions-in-task-names.md) | Accepted |
 | 0074 | [GitHub Pages for the documentation](0074-documentation-website.md) | Accepted |
+| 0075 | [Jobs run in the order of their priority](0075-job-priorities.md) | Accepted |
 
 `Proposed` = written, not yet confirmed by the project owner. `Accepted` = confirmed.

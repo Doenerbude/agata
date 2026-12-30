@@ -801,10 +801,14 @@ fn changed_rows<'a>(
     }
     for (id, change) in jobs {
         match change {
-            RowChange::Insert(JobRow { retry_cycle }) => write.new_jobs.push(rows::Job {
+            RowChange::Insert(JobRow {
+                retry_cycle,
+                priority,
+            }) => write.new_jobs.push(rows::Job {
                 id: *id,
                 retries: i32::try_from(retry_cycle.attempts()).ok()?,
                 retry_policy: retry_cycle.as_str(),
+                priority: *priority,
             }),
             RowChange::Update(_) => return None,
             RowChange::Delete => write.deleted_jobs.push(*id),
@@ -1002,6 +1006,8 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::FormVersion => "form_version",
         Field::Name => "name",
         Field::RetryCycle => "retry_cycle",
+        Field::JobPriority => "job_priority",
+        Field::ProcessJobPriority => "process_job_priority",
     }
 }
 
@@ -1038,6 +1044,10 @@ mod tests {
             (Field::FormKey, "form_key"),
             (Field::FormRef, "form_ref"),
             (Field::FormVersion, "form_version"),
+            (Field::Name, "name"),
+            (Field::RetryCycle, "retry_cycle"),
+            (Field::JobPriority, "job_priority"),
+            (Field::ProcessJobPriority, "process_job_priority"),
         ] {
             assert_eq!(field_names(&[field]), [name]);
         }

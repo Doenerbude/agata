@@ -224,8 +224,11 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
         _ => None,
     };
     let element = process.get_element(element)?;
-    if field == Field::RetryCycle {
-        return element.retry_time_cycle;
+    match field {
+        Field::RetryCycle => return element.retry_time_cycle,
+        Field::JobPriority => return element.job_priority,
+        Field::ProcessJobPriority => return process.job_priority,
+        _ => {}
     }
     match &element.behavior {
         Behavior::ServiceTask(task) | Behavior::BusinessRuleTask(BusinessRule::External(task)) => {

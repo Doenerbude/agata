@@ -43,7 +43,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// | 1 | the first one |
 /// | 2 | async boundaries, whose jobs an older node would not create |
 /// | 3 | expressions in the names of user tasks |
-pub const STORED_FORMAT: i16 = 3;
+/// | 4 | priorities of jobs, which an older node would ignore |
+pub const STORED_FORMAT: i16 = 4;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -256,6 +257,8 @@ struct Process<'a> {
     startable_in_tasklist: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_priority: Option<ExprId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job_priority: Option<ExprId>,
     line: u32,
     elements: Cow<'a, [Element]>,
     flows: Cow<'a, [SequenceFlow]>,
@@ -296,6 +299,7 @@ impl<'a> Document<'a> {
             history_ttl_days,
             startable_in_tasklist,
             task_priority,
+            job_priority,
             elements,
             flows,
             expressions,
@@ -337,6 +341,7 @@ impl<'a> Document<'a> {
                 history_ttl_days: *history_ttl_days,
                 startable_in_tasklist: *startable_in_tasklist,
                 task_priority: *task_priority,
+                job_priority: *job_priority,
                 line: *line,
                 elements: Cow::Borrowed(elements),
                 flows: Cow::Borrowed(flows),
@@ -360,12 +365,14 @@ impl<'a> Document<'a> {
             history_ttl_days: _,
             startable_in_tasklist: _,
             task_priority: _,
+            job_priority,
             line: _,
             elements,
             flows,
             expressions,
         } = process;
         let mut uses = Uses::default();
+        uses.format(if job_priority.is_some() { 4 } else { 1 });
         for element in elements.iter() {
             uses.element(element)
                 .map_err(|part| format!("element '{}': {part}", quote(&element.id)))?;
@@ -421,6 +428,7 @@ impl<'a> Document<'a> {
             history_ttl_days: stored.history_ttl_days,
             startable_in_tasklist: stored.startable_in_tasklist,
             task_priority: stored.task_priority,
+            job_priority: stored.job_priority,
             elements: stored.elements.into_owned(),
             flows: stored.flows.into_owned(),
             expressions,
@@ -508,11 +516,9 @@ fn check_expressions(process: &CompiledProcess) -> Result<(), String> {
             None => Ok(()),
         }
     };
-    check(
-        Owner::Process,
-        &process.key,
-        process.task_priority.as_slice(),
-    )?;
+    for priority in [process.task_priority, process.job_priority] {
+        check(Owner::Process, &process.key, priority.as_slice())?;
+    }
     for (idx, flow) in (0..).map(FlowIdx).zip(&process.flows) {
         check(Owner::Flow(idx), &flow.id, flow.condition.as_slice())?;
     }
@@ -568,6 +574,7 @@ impl Uses {
                     exclusive: _,
                 },
             retry_time_cycle,
+            job_priority,
             io: IoMapping { inputs, outputs },
             properties: _,
             offset: _,
@@ -578,7 +585,9 @@ impl Uses {
         }
         // The document looks the same, but older nodes do not create the jobs.
         self.format(if *before || *after { 2 } else { 1 });
+        self.format(if job_priority.is_some() { 4 } else { 1 });
         self.expressions.extend(retry_time_cycle);
+        self.expressions.extend(job_priority);
         for IoParam { name: _, value } in inputs.iter().chain(outputs) {
             self.mapping(value);
         }
@@ -740,5 +749,17 @@ mod tests {
             assert_eq!(format(&attributes), 1, "{name}");
         }
         assert_eq!(format_with("userTask", r#"name="Approve""#), 1);
+    }
+
+    /// The nodes before #121 know only the formats 1 to 3, and would ignore a priority.
+    #[test]
+    fn a_priority_of_jobs_needs_a_newer_node() {
+        for attributes in [
+            r#"camunda:jobPriority="5""#,
+            r#"camunda:jobPriority="${n}" camunda:asyncBefore="true""#,
+        ] {
+            assert_eq!(format(attributes), 4, "{attributes}");
+        }
+        assert_eq!(format(r#"camunda:jobPriority=" ""#), 1);
     }
 }

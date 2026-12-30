@@ -28,7 +28,7 @@ test('a failed external task: the message of the worker, and "Try again"', () =>
 
 test('a failed job: the message of the server with its code', () => {
   const error = { code: 'expression-failed', message: 'x is not a number' }
-  const story = instanceStory(instance([{ waitsFor: 'job', job: { retries: 0, error } }]), [])
+  const story = instanceStory(instance([{ waitsFor: 'job', job: { priority: 0, retries: 0, error } }]), [])
   expect(story).toMatchObject({
     element: 'E0', title: 'The server could not go on', message: { text: 'x is not a number', code: 'expression-failed' },
     action: { kind: 'retry', target: { kind: 'jobs', id: 'w0', element: 'E0' } },
@@ -38,7 +38,7 @@ test('a failed job: the message of the server with its code', () => {
 })
 
 test('several failures: the first one, and how many more', () => {
-  const failed = { waitsFor: 'job', job: { retries: 0 } }
+  const failed = { waitsFor: 'job', job: { priority: 0, retries: 0 } }
   expect(instanceStory(instance([failed, {}, failed, failed]), []).rest).toBe('2 more elements have failed. One more element waits.')
 })
 
@@ -67,10 +67,10 @@ test('what runs normally says who is next', () => {
   expect(one({ waitsFor: 'worker', topic: 'pay' }, [task('w0', { retries: 2, errorMessage: 'HTTP 503' })])).toMatchObject({
     title: 'An attempt has failed', why: '2 attempts are left, so a worker can try it again.', message: { text: 'HTTP 503' },
   })
-  expect(one({ waitsFor: 'job', job: { retries: 1, error: { code: 'c', message: 'm' }, nextAttemptAt: 't' } })).toMatchObject({
+  expect(one({ waitsFor: 'job', job: { priority: 0, retries: 1, error: { code: 'c', message: 'm' }, nextAttemptAt: 't' } })).toMatchObject({
     title: 'An attempt has failed', why: '1 attempt is left, so it goes on by itself.', at: { label: 'Next attempt', time: 't' },
   })
-  expect(one({ waitsFor: 'job', job: { retries: 3 } }).title).toBe('The server does the next step')
+  expect(one({ waitsFor: 'job', job: { priority: 0, retries: 3 } }).title).toBe('The server does the next step')
   expect(one({ waitsFor: 'paths' }).title).toBe('A join waits for its other paths')
   expect(one({ waitsFor: 'moon' }).title).toBe('This instance waits')
   expect(instanceStory(instance([]), []).title).toBe('Nothing waits right now')

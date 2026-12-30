@@ -1061,6 +1061,244 @@ async fn a_definition_waits_for_one_turn_of_each_other_one() {
     }
 }
 
+/// `P` with the job priority `of_process`, and a boundary before `U` with `own`.
+fn with_priorities(of_process: &str, own: &str) -> Value {
+    let body = format!(
+        r#"<bpmn:startEvent id="S"/>
+        <bpmn:userTask id="U" camunda:asyncBefore="true" camunda:jobPriority="{own}"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="U"/>"#
+    );
+    let process = format!(r#"<bpmn:process id="P" camunda:jobPriority="{of_process}""#);
+    deployment(&document("P", &body).replace(r#"<bpmn:process id="P""#, &process))
+}
+
+/// JOB-6, ADR-0075: from the model to the order in which a node runs the jobs.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn jobs_run_in_the_order_of_their_priority_and_every_tenth_by_its_age() {
+    with_api(async |config, api| {
+        // The process has 1 for those whose own priority is `null`.
+        let deployed = api
+            .post("/deployments", &with_priorities("1", "${x}"))
+            .await;
+        deployed.ok(201);
+        let mut started = Vec::new();
+        for x in [json!(-7), Value::Null] {
+            started.push(api.start(json!({"x": {"value": x}})).await);
+        }
+        for x in 0..30 {
+            started.push(api.start(json!({"x": {"value": 10 + x % 3}})).await);
+        }
+        let listed = api.get("/jobs?order=asc&limit=3").await.ok(200);
+        let priorities: Vec<_> = (0..3)
+            .map(|n| listed["items"][n]["priority"].clone())
+            .collect();
+        assert_eq!(priorities, [json!(-7), json!(1), json!(10)]);
+        let waiting = api.waiting(&started[0]).await;
+        assert_eq!(waiting["job"]["priority"], -7);
+        let not_set = "SELECT count(*) FROM hist_warning
+            WHERE source = 'field_not_set' AND name = 'job_priority' AND expression = '${x}'";
+        assert_eq!(api.number(not_set).await, 1);
+
+        api.note_leases().await;
+        let node = Engine::start(settings(config, Some(1))).await;
+        let node = node.expect("a node");
+        api.until_jobs(0, "true").await;
+        let order: Vec<String> = sqlx::query_scalar("SELECT instance::text FROM leased ORDER BY n")
+            .fetch_all(&api.pool)
+            .await
+            .expect("the order");
+        assert_eq!(order.len(), started.len());
+        assert_eq!(order[9], started[0], "the oldest one");
+        assert_eq!(order[19], started[1], "then the next one");
+        // The others by priority, and equals by their age.
+        let others: Vec<_> = order
+            .iter()
+            .filter(|id| !started[..2].contains(id))
+            .collect();
+        let expected = [2, 1, 0]
+            .into_iter()
+            .flat_map(|priority| started[2..].iter().skip(priority).step_by(3));
+        // The 30th job is the oldest of those that are left, which is the next one anyway.
+        assert_eq!(others, expected.collect::<Vec<_>>());
+        stop(node).await;
+    })
+    .await;
+}
+
+impl Test {
+    async fn deploy_priorities(&self) {
+        let deployment = with_priorities("0", "${x}");
+        self.post("/deployments", &deployment).await.ok(201);
+    }
+
+    /// Starts an instance whose job has this priority.
+    async fn start_with(&self, priority: i32) -> String {
+        self.start(json!({"x": {"value": priority}})).await
+    }
+
+    /// The places of these instances in the order of the leases, which
+    /// [`note_leases`](Self::note_leases) keeps.
+    async fn places(&self, instances: &[String]) -> Vec<i64> {
+        let mut places = Vec::new();
+        for instance in instances {
+            let place = format!("SELECT min(n)::bigint FROM leased WHERE instance = '{instance}'");
+            places.push(self.number(&place).await);
+        }
+        places
+    }
+}
+
+/// ADR-0075 point 3: the count goes on from one look to the next, also with four places.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn with_four_places_every_tenth_job_runs_by_its_age_too() {
+    with_api(async |config, api| {
+        api.deploy_priorities().await;
+        let old = [api.start_with(0).await, api.start_with(0).await];
+        for _ in 0..40 {
+            api.start_with(5).await;
+        }
+        api.note_leases().await;
+        let node = Engine::start(settings(config, Some(4))).await;
+        let node = node.expect("a node");
+        api.until_jobs(0, "true").await;
+        // One statement can lease four jobs, in any order.
+        let places = api.places(&old).await;
+        assert!((7..=13).contains(&places[0]), "{places:?}");
+        assert!((17..=23).contains(&places[1]), "{places:?}");
+        stop(node).await;
+    })
+    .await;
+}
+
+/// Suspects run in turns with the others. They have a tenth turn of their own, so they
+/// do not use up that of the others.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn suspects_leave_the_turn_of_the_oldest_job_to_the_others() {
+    with_api(async |config, api| {
+        api.deploy_priorities().await;
+        for _ in 0..25 {
+            api.start_with(0).await;
+        }
+        api.sql("UPDATE job SET lost_leases = 1").await;
+        let old = [api.start_with(0).await];
+        for _ in 0..30 {
+            api.start_with(5).await;
+        }
+        api.note_leases().await;
+        let node = Engine::start(settings(config, Some(1))).await;
+        let node = node.expect("a node");
+        api.until_jobs(0, "true").await;
+        // The tenth of the others, with a suspect between each two.
+        assert_eq!(api.places(&old).await, [19]);
+        stop(node).await;
+    })
+    .await;
+}
+
+/// More priorities than a look goes through have only jobs of the future.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_node_does_all_due_jobs_behind_many_priorities_of_the_future() {
+    with_api(async |config, api| {
+        api.deploy_priorities().await;
+        for n in 0..20 {
+            api.start_with(n % 3).await;
+        }
+        api.sql(
+            "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+                 due_at, priority)
+             SELECT gen_random_uuid(), 'async', gen_random_uuid(), gen_random_uuid(), 1,
+                 now() + interval '1 day', 100 + n FROM generate_series(1, 500) n",
+        )
+        .await;
+        let node = worker(config).await;
+        // The node polls once an hour.
+        api.until_jobs(0, "due_at <= now()").await;
+        assert_eq!(api.jobs("true").await, 500);
+        stop(node).await;
+    })
+    .await;
+}
+
+/// While a node goes through many jobs that cannot run, one arrives in front of the
+/// place where it is, by priority and by age.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_that_arrives_behind_the_back_of_a_look_runs_at_once() {
+    with_api(async |config, api| {
+        api.deploy_priorities().await;
+        api.sql(
+            "INSERT INTO job (id, kind, process_instance_id, definition_id, compiled_format,
+                 due_at, priority)
+             SELECT gen_random_uuid(), 'async', gen_random_uuid(), gen_random_uuid(), 30000,
+                 now() - interval '1 hour' * CASE WHEN n <= 1000 THEN 3 ELSE 1 END,
+                 CASE WHEN n <= 1000 THEN 10 ELSE 0 END
+             FROM generate_series(1, 30000) n;
+             CREATE FUNCTION is_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 NEW.due_at = now() - interval '2 hours'; RETURN NEW;
+             END $$;
+             CREATE TRIGGER is_old BEFORE INSERT ON job FOR EACH ROW EXECUTE FUNCTION is_old()",
+        )
+        .await;
+        let node = worker(config).await;
+        // It goes through 150 windows, with a pause after each look.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let id = api.start_with(5).await;
+        api.until_at(&id, "U").await;
+        stop(node).await;
+    })
+    .await;
+}
+
+/// The history says which expression was `null`, for the element and for the process.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_job_priority_that_is_null_is_in_the_history() {
+    with_api(async |_, api| {
+        let deployment = with_priorities("${null}", "${x}");
+        api.post("/deployments", &deployment).await.ok(201);
+        api.start(json!({"x": {"value": null}})).await;
+        let not_set: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, expression FROM hist_warning WHERE source = 'field_not_set'
+             ORDER BY name",
+        )
+        .fetch_all(&api.pool)
+        .await
+        .expect("the warnings");
+        let expected = [
+            ("job_priority", "${x}"),
+            ("process_job_priority", "${null}"),
+        ];
+        assert_eq!(not_set, expected.map(|(name, of)| (name.into(), of.into())));
+        assert_eq!(api.jobs("priority = 0").await, 1);
+    })
+    .await;
+}
+
+/// The command that would create the job fails and names the element.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_mistake_in_a_job_priority_is_an_error_of_the_request() {
+    with_api(async |_, api| {
+        for (of_process, own) in [("1", "often"), ("${missing}", "= null")] {
+            let deployed = api
+                .post("/deployments", &with_priorities(of_process, own))
+                .await;
+            deployed.ok(201);
+            let body = json!({"definitionKey": "P"});
+            let answer = api.post("/process-instances", &body).await;
+            answer.problem(422, "execution-failed");
+            assert!(answer.body.contains("the job priority"), "{answer:?}");
+            assert!(answer.body.contains(r#""elementId":"U""#), "{answer:?}");
+            assert_eq!(api.jobs("true").await, 0);
+        }
+    })
+    .await;
+}
+
 /// The mistake is found when the job behind the first boundary creates the next one.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]

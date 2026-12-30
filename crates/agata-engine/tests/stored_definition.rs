@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` to `format-3` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-4` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -24,7 +24,7 @@ use agata_model::model::{
     StartEventDef, TopicOrigin, UserTaskDef,
 };
 use agata_model::{Code, CompiledProcess, ParseOptions, parse_bpmn};
-use common::{INSTANCE, definition, flows, parse};
+use common::{INSTANCE, definition, flows, parse, parse_process};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -34,6 +34,7 @@ const ORDER: &[u8] = include_bytes!("fixtures/format-1/order.json");
 const SMALL: &[u8] = include_bytes!("fixtures/format-1/small.json");
 const BOUNDARIES: &[u8] = include_bytes!("fixtures/format-2/boundaries.json");
 const NAMES: &[u8] = include_bytes!("fixtures/format-3/names.json");
+const PRIORITIES: &[u8] = include_bytes!("fixtures/format-4/priorities.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -47,14 +48,16 @@ fn options(zone: &str) -> ExprOptions {
 fn encode(definition: &Definition) -> Vec<u8> {
     let stored = definition.encode().expect("it can be stored");
     let elements = definition.process().elements.iter();
+    let of_process = definition.process().job_priority.map(|_| 4);
     let needed = elements.map(|e| match &e.behavior {
+        _ if e.job_priority.is_some() => 4,
         Behavior::UserTask(task) if task.name.is_some() => 3,
         _ if e.asynchrony.before || e.asynchrony.after => 2,
         _ => 1,
     });
     assert_eq!(
         Some(stored.format),
-        needed.max(),
+        needed.chain(of_process).max(),
         "a higher format shuts out older nodes"
     );
     stored.json
@@ -247,6 +250,7 @@ impl Builder {
             default_flow: None,
             asynchrony: Async::default(),
             retry_time_cycle: None,
+            job_priority: None,
             io: IoMapping::default(),
             properties: Vec::new(),
             offset: 200 + idx.0,
@@ -289,6 +293,7 @@ fn complete() -> CompiledProcess {
         history_ttl_days: Some(30),
         startable_in_tasklist: false,
         task_priority: None,
+        job_priority: None,
         elements: Vec::new(),
         flows: Vec::new(),
         expressions: Vec::new(),
@@ -439,6 +444,15 @@ fn names() -> CompiledProcess {
     ))
 }
 
+fn priorities() -> CompiledProcess {
+    let body = format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:task id="T" camunda:asyncBefore="true" camunda:jobPriority="${{n}}"/>
+        <bpmn:endEvent id="E" camunda:asyncBefore="true"/>{}"#,
+        flows("S>T T>E")
+    );
+    parse_process(r#"camunda:jobPriority="-5""#, &body)
+}
+
 fn small() -> CompiledProcess {
     parse(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" camunda:assignee="${{user}}"/><bpmn:endEvent id="E"/>{}"#,
@@ -486,6 +500,7 @@ fn the_samples_do_not_change() {
         ("small", SMALL, small(), "Z"),
         ("boundaries", BOUNDARIES, boundaries(), "Z"),
         ("names", NAMES, names(), "Z"),
+        ("priorities", PRIORITIES, priorities(), "Z"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -537,7 +552,14 @@ fn every_fixture_stays_the_same() {
         ("zeebe-service-task.bpmn", 0),
     ];
     assert_eq!(found, expected);
-    for process in [order(), small(), complete(), boundaries(), names()] {
+    for process in [
+        order(),
+        small(),
+        complete(),
+        boundaries(),
+        names(),
+        priorities(),
+    ] {
         check_round_trip(&Definition::new(process, &options("+05:30")).unwrap().0);
     }
 }
@@ -600,8 +622,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 3);
-    for format in [i16::MIN, -1, 0, 4, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 4);
+    for format in [i16::MIN, -1, 0, 5, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -622,6 +644,9 @@ fn a_format_that_is_too_low_is_an_error() {
     let error = read(2, NAMES).unwrap_err();
     assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
     assert!(read(3, NAMES).is_ok());
+    let error = read(3, PRIORITIES).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(4, PRIORITIES).is_ok());
 }
 
 /// ADR-0073 point 4: such a name is only text, so the definition is stored as before.
@@ -827,6 +852,13 @@ fn a_wrong_index_is_an_error() {
     let name = "/process/elements/1/behavior/userTask/name";
     for index in [json!(1_000), json!(-1), json!(1)] {
         refused(&with(NAMES, name, index));
+    }
+    for place in ["/process/jobPriority", "/process/elements/1/jobPriority"] {
+        // The last one is that of the other place.
+        let other = if place.contains("elements") { 0 } else { 1 };
+        for index in [json!(1_000), json!(-1), json!(other)] {
+            refused(&with(PRIORITIES, place, index));
+        }
     }
     // They exist, but belong to another element or flow.
     for (place, index) in [
@@ -1223,7 +1255,7 @@ proptest! {
         len in 0..4_usize,
         new in prop::collection::vec(prop::sample::select(br#"0123456789"{}[],:-ean\"#.to_vec()), 0..4),
     ) {
-        for sample in [COMPLETE, ORDER, SMALL, NAMES] {
+        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES] {
             let mut json = sample.to_vec();
             let at = at.index(json.len());
             let end = (at + len).min(json.len());
@@ -1236,7 +1268,7 @@ proptest! {
 
     #[test]
     fn a_changed_number_does_no_harm(at in 0..400_usize, new in 0..40_u32) {
-        for sample in [COMPLETE, ORDER, SMALL, NAMES] {
+        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES] {
             let json = changed(sample, |json| change_number(json, &mut { at }, new));
             if let Ok(definition) = decode(&json) {
                 let _ = drive(&definition, 20);

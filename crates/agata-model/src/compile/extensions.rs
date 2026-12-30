@@ -19,7 +19,13 @@ use crate::model::{
 
 /// Vendor attributes read by [`compile`]; `async` is the legacy alias of
 /// `asyncBefore`.
-pub(super) const ASYNC_ATTRS: &[&str] = &["async", "asyncBefore", "asyncAfter", "exclusive"];
+pub(super) const ASYNC_ATTRS: &[&str] = &[
+    "async",
+    "asyncBefore",
+    "asyncAfter",
+    "exclusive",
+    "jobPriority",
+];
 
 /// Deepest nesting of `list` and `map` in one parameter. The model type is
 /// recursive (drop, `Debug`, serde), so the depth must stay small.
@@ -29,6 +35,7 @@ const MAX_MAPPING_DEPTH: usize = 32;
 pub(super) struct Extensions {
     pub(super) asynchrony: Async,
     pub(super) retry_time_cycle: Option<ExprId>,
+    pub(super) job_priority: Option<ExprId>,
     pub(super) io: IoMapping,
     pub(super) properties: Vec<(String, String)>,
 }
@@ -45,12 +52,13 @@ pub(super) fn compile(
     process: &mut CompiledProcess,
 ) -> Extensions {
     if !audited {
-        audit_attributes(node, ASYNC_ATTRS, &["jobPriority"], sink);
+        audit_attributes(node, ASYNC_ATTRS, &[], sink);
     }
     let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
     let mut out = Extensions {
         asynchrony: tc.asynchrony(),
         retry_time_cycle: None,
+        job_priority: tc.value("jobPriority"),
         io: IoMapping::default(),
         properties: Vec::new(),
     };

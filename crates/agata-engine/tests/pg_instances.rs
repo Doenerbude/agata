@@ -485,7 +485,7 @@ async fn check_other_rows(connection: &mut PgConnection) {
             (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind LIKE 'async%')
             IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM job
                 WHERE element_instance_id = id AND kind = 'async' AND retries = 3
-                    AND retry_policy = 'PT10S,PT1M' AND compiled_format = 2
+                    AND priority = 0 AND retry_policy = 'PT10S,PT1M' AND compiled_format = 2
                     AND definition_id = (SELECT definition_id FROM process_instance)
                     AND lock_owner IS NULL AND due_at <= now())
          UNION ALL SELECT 'sums' WHERE
@@ -1229,6 +1229,7 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         id,
         retries: 5,
         retry_policy: "R5/PT1M",
+        priority: 0,
     };
     let step = |id, state| Step {
         id,
@@ -1691,7 +1692,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 70];
+        let mut going_on = vec!["NULL".to_owned(); 71];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -1920,7 +1921,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 70];
+            let mut values = vec!["NULL".to_owned(); 71];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

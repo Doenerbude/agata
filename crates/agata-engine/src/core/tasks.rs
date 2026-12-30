@@ -26,6 +26,8 @@ use crate::variable::{MIN_WRITTEN, Variable};
 /// The priority of an external task if neither it nor its process has one, as in
 /// Camunda 7.
 const EXTERNAL_TASK_PRIORITY: i32 = 0;
+/// The priority of a job if neither its element nor its process has one, as in Camunda 7.
+const JOB_PRIORITY: i32 = 0;
 /// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).
 const USER_TASK_PRIORITY: i32 = 50;
 
@@ -100,6 +102,9 @@ pub struct JobRow {
     /// [`CommandLimits::default_retry_cycle`](super::CommandLimits) if the model has
     /// none, or if it is `null`.
     pub retry_cycle: RetryCycle,
+    /// A higher one runs first. That of the element, else that of the process, else 0
+    /// (ADR-0075).
+    pub priority: i32,
 }
 
 /// The form of a user task. Whether it exists is not checked.
@@ -165,6 +170,10 @@ pub enum Field {
     Name,
     /// Of a job.
     RetryCycle,
+    /// Of a job.
+    JobPriority,
+    /// The priority of a job that comes from the process.
+    ProcessJobPriority,
 }
 
 impl fmt::Display for Field {
@@ -183,6 +192,8 @@ impl fmt::Display for Field {
             Self::FormVersion => "form version",
             Self::Name => "name",
             Self::RetryCycle => "retry cycle",
+            Self::JobPriority => "job priority",
+            Self::ProcessJobPriority => "job priority of the process",
         })
     }
 }
@@ -291,14 +302,26 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Creates the job of the async boundary `id`. Its retry cycle is that of the
-    /// element, before and after it. It sees only the variables of the instance: the
-    /// element has not started yet, or has ended with its local variables.
+    /// Creates the job of the async boundary `id`. Its priority and its retry cycle are
+    /// those of the element, before and after it. They see only the variables of the
+    /// instance: the element has not started yet, or has ended with its local variables.
+    /// The priority of the process is evaluated only if the element has none (ADR-0075).
     pub(super) fn create_job(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
         self.charge(0)?;
         let scopes = [self.state.id];
         let task = &mut Task::new(id, idx, &scopes);
-        let cycle = self.definition.process().element(idx).retry_time_cycle;
+        let process = self.definition.process();
+        let element = process.element(idx);
+        let (cycle, own, of_process) = (
+            element.retry_time_cycle,
+            element.job_priority,
+            process.job_priority,
+        );
+        let evaluate = CompiledExpressions::priority;
+        let mut priority = self.optional(task, Field::JobPriority, own, evaluate)?;
+        if priority.is_none() {
+            priority = self.optional(task, Field::ProcessJobPriority, of_process, evaluate)?;
+        }
         let evaluate = CompiledExpressions::retry_cycle;
         let retry_cycle = self.optional(task, Field::RetryCycle, cycle, evaluate)?;
         let retry_cycle = match retry_cycle {
@@ -315,7 +338,11 @@ impl Run<'_> {
                 cycle.clone()
             }
         };
-        RowChange::Insert(JobRow { retry_cycle }).add_to(&mut self.changes.jobs, id);
+        let row = JobRow {
+            retry_cycle,
+            priority: priority.unwrap_or(JOB_PRIORITY),
+        };
+        RowChange::Insert(row).add_to(&mut self.changes.jobs, id);
         Ok(())
     }
 

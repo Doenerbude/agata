@@ -810,7 +810,7 @@ macro_rules! jobs {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $source:tt) => {
         concat!(
             "SELECT t.id, t.process_instance_id, t.definition_id, d.key, d.version, e.element_id,
-                    t.retries, t.due_at, t.lock_expires_at IS NOT NULL AS is_leased, t.error_code,
+                    t.retries, t.priority, t.due_at, t.lock_expires_at IS NOT NULL AS is_leased, t.error_code,
                     t.last_error, t.created_at
              FROM ", source!($next, $bound, $dir, "job", $source), " ",
             definition_of_row!(),

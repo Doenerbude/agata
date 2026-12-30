@@ -200,6 +200,7 @@ pub(super) fn compile_nodes<'a, 'i>(
             default_flow: None,
             asynchrony: ext.asynchrony,
             retry_time_cycle: ext.retry_time_cycle,
+            job_priority: ext.job_priority,
             io: ext.io,
             properties: ext.properties,
             offset: to_u32(child.range().start),

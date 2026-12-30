@@ -95,7 +95,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | JOB-3 | Lock jobs with a lease (owner and expiry) and recover them automatically when a node fails *(done in M4)* | M |
 | JOB-4 | Run jobs exclusively per process instance, so no concurrent mutation of one instance happens *(done in M4)* | M |
 | JOB-5 | Retries with configurable backoff (per element and global). Create an incident when retries run out *(M4: retries; incidents: M6)* | M |
-| JOB-6 | Job priorities and due-date ordering | S |
+| JOB-6 | Job priorities and due-date ordering *(done in M4)* | S |
 | JOB-7 | Configurable concurrency (Tokio-based worker pool), backpressure and rate limits *(M4: concurrency and backpressure)* | M |
 
 ### 3.6 External tasks (primary integration model)
