@@ -52,8 +52,12 @@ pub struct Limits {
     /// after another, and those that wait are not in the queue for the database, where other
     /// reads would have to wait behind them.
     pub lists: (usize, usize),
+    /// Looks for the answer of an idempotency key at once, for all clients and for one. The
+    /// others wait, so one client cannot fill the queue for the database. The change itself
+    /// does not count.
+    pub stored_answers: (usize, usize),
     /// How long an answer waits for room, and a request for its look for tasks, for its
-    /// change of a lock or for its list or file.
+    /// change of a lock, for its list or file, or for its look for a stored answer.
     pub wait: Duration,
     /// The longest JSON of variables in one answer.
     pub max_variables: usize,
@@ -76,6 +80,7 @@ impl Default for Limits {
             fetches: (32, 8),
             lock_changes: (512, 4),
             lists: (512, 1),
+            stored_answers: (64, 8),
             wait: Duration::from_secs(10),
             max_variables: 16 * MIB,
         }

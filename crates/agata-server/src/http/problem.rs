@@ -129,7 +129,7 @@ impl Problem {
     }
 
     pub fn busy() -> Self {
-        let detail = "The server is busy. Nothing has changed; try again later.";
+        let detail = "The server is busy. This request has changed nothing; try again later, with the same Idempotency-Key if it has one.";
         Self::unavailable("busy", detail)
     }
 
@@ -144,12 +144,12 @@ impl Problem {
     }
 
     fn unknown_result() -> Self {
-        let detail = "The connection to the database was lost. The change may have happened: look before you repeat it.";
+        let detail = "The connection to the database was lost. The change may have happened: repeat the request with the same Idempotency-Key, or look before you repeat it without one.";
         Self::unavailable(UNKNOWN_RESULT, detail)
     }
 
     fn no_database() -> Self {
-        let detail = "The database cannot be reached or does not answer. Nothing has changed; try again later.";
+        let detail = "The database cannot be reached or does not answer. This request has changed nothing; try again later, with the same Idempotency-Key if it has one.";
         Self::unavailable("database-unavailable", detail)
     }
 
@@ -167,7 +167,7 @@ impl Problem {
     }
 
     fn not_on_this_node() -> Self {
-        let detail = "This node cannot run the process, because of its version or its limits. Nothing has changed; another node may be able to.";
+        let detail = "This node cannot run the process, because of its version or its limits. This request has changed nothing; another node may be able to, with the same Idempotency-Key if it has one.";
         Self::unavailable("node-cannot-run", detail)
     }
 }
@@ -274,7 +274,7 @@ impl From<CommandError> for Problem {
             CommandError::Busy | CommandError::SlowInstance { .. } => Self::busy(),
             CommandError::ShuttingDown => Self::unavailable(
                 "shutting-down",
-                "The server is shutting down. Nothing has changed; try again later.",
+                "The server is shutting down. This request has changed nothing; try again later, with the same Idempotency-Key if it has one.",
             ),
             CommandError::Definition(error) => error.into(),
             CommandError::Execution(error) => (*error).into(),

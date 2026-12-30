@@ -10,8 +10,9 @@ use agata_store_pg::StoreConfig;
 use common::database::{forward, with_options, with_schema};
 use common::*;
 use serde_json::{Value, json};
-use sqlx::AssertSqlSafe;
-use tokio::net::TcpListener;
+use sqlx::{AssertSqlSafe, PgConnection};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 
 const START: &str = "/process-instances";
@@ -95,6 +96,18 @@ impl Test {
         .expect("a count");
         waiting == count
     }
+}
+
+/// Uses a key for a request that nobody else sends.
+async fn write_key(transaction: &mut PgConnection, key: &str) {
+    sqlx::query(
+        "INSERT INTO idempotency_key (principal, key, request_hash, status, answer, expires_at)
+         VALUES ('anonymous', $1, '', 200, '', now() + interval '1 h')",
+    )
+    .bind(key)
+    .execute(transaction)
+    .await
+    .expect("written");
 }
 
 /// Sends the same request many times at the same moment to both servers. Returns the only
@@ -246,13 +259,7 @@ async fn a_deployment_and_a_completion_that_lose_the_race_are_rolled_back() {
         let deploy = deployment(&document("P", TASK));
         for (path, body) in [(DEPLOY, &deploy), (&*complete, &json!({}))] {
             let mut other = test.pool.begin().await.expect("a transaction");
-            sqlx::raw_sql(
-                "INSERT INTO idempotency_key (principal, key, request_hash, status, answer, expires_at)
-                 VALUES ('anonymous', 'k', '', 200, '', now() + interval '1 h')",
-            )
-            .execute(&mut *other)
-            .await
-            .expect("written");
+            write_key(&mut other, "k").await;
             let end = async {
                 until("it waits for the key", async || test.keys_wait(1).await).await;
                 other.commit().await.expect("stored");
@@ -514,6 +521,253 @@ async fn a_long_answer_is_repeated_byte_for_byte() {
         let again = test.with_key(DEPLOY, "k", &body).await;
         assert!(again.status == 201 && again.body == first.body);
         assert_eq!(test.count("deployment").await, 1);
+    })
+    .await;
+}
+
+/// The answer waits for room in memory, and is not lost if there is none.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_long_answer_without_room_is_busy_and_then_the_same() {
+    const LARGE: usize = 16 * 1024 * 1024;
+    let limits = Limits {
+        wait: Duration::from_secs(1),
+        answers: (LARGE + LARGE / 2, LARGE + LARGE / 2),
+        ..Limits::default()
+    };
+    with_schema(async |config| {
+        run(config.clone(), node(&config), limits, async |test| {
+            test.deploy(TASK).await;
+            let start = json!({"definitionKey": "P"});
+            test.with_key(START, "k", &start).await.ok(201);
+            // More than the buffers of a connection take.
+            test.sql(&format!(
+                "UPDATE idempotency_key SET answer = repeat('x', {LARGE})"
+            ))
+            .await;
+            let mut slow = TcpStream::connect(test.address)
+                .await
+                .expect("a connection");
+            let request = keyed(START, "k", &start.to_string());
+            slow.write_all(request.as_bytes()).await.expect("sent");
+            let mut head = [0; 100];
+            slow.read_exact(&mut head).await.expect("a start");
+
+            test.with_key(START, "k", &start).await.problem(503, "busy");
+            // A short one needs no room.
+            test.with_key(START, "short", &start).await.ok(201);
+            test.with_key(START, "short", &start).await.ok(201);
+
+            let mut rest = Vec::new();
+            slow.read_to_end(&mut rest).await.expect("the rest");
+            let whole = String::from_utf8([&head[..], &rest].concat()).expect("UTF-8");
+            let first = parse(&whole);
+            let again = test.with_key(START, "k", &start).await;
+            assert_eq!((first.status, first.body.len()), (201, LARGE));
+            assert!(again.status == 201 && again.body == first.body);
+            assert_eq!(test.count("process_instance").await, 2);
+        })
+        .await;
+    })
+    .await;
+}
+
+/// Whatever the loser has written is rolled back, and its worker still has the task.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_external_task_that_loses_the_race_stays_locked() {
+    with_server(async |test| {
+        test.deploy(EXTERNAL).await;
+        let instance = test.start(json!({"old": {"value": 1}})).await;
+        let fetch = json!({"workerId": "w", "maxTasks": 1, "topics": [{"topic": "t", "lockDuration": 60_000}]});
+        let fetched = test.post("/external-tasks/fetch-and-lock", &fetch).await.ok(200);
+        let task = text(&fetched["tasks"][0]["id"]);
+        let complete = format!("/external-tasks/{task}/complete");
+        let state = async || -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT t::text FROM external_task t UNION ALL SELECT v::text FROM variable v ORDER BY 1",
+            )
+            .fetch_all(&test.pool)
+            .await
+            .expect("rows")
+        };
+        let before = state().await;
+        assert_eq!(before.len(), 2, "{before:?}");
+
+        let mut other = test.pool.begin().await.expect("a transaction");
+        write_key(&mut other, "k").await;
+        let end = async {
+            until("it waits for the key", async || test.keys_wait(1).await).await;
+            other.commit().await.expect("stored");
+        };
+        let body = json!({"workerId": "w", "variables": {"new": {"value": 2}}});
+        let (answer, ()) = tokio::join!(test.with_key(&complete, "k", &body), end);
+        answer.problem(422, "idempotency-key-reused");
+        assert_eq!(state().await, before);
+        assert_eq!(test.waiting(&instance).await, task);
+
+        let done = test.with_key(&complete, "k2", &body).await;
+        assert_eq!(done.ok(200)["state"], "completed");
+    })
+    .await;
+}
+
+/// Somebody holds the key and does not end. The request gives up long before its other
+/// limits, changes nothing and frees its connection.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_key_that_is_held_for_long_is_busy() {
+    with_server(async |test| {
+        test.deploy(TASK).await;
+        let instance = test.start(json!({})).await;
+        let task = test.waiting(&instance).await;
+        let complete = format!("/user-tasks/{task}/complete");
+        let deploy = deployment(&document("P", TASK));
+        let start = json!({"definitionKey": "P"});
+        let mut other = test.pool.begin().await.expect("a transaction");
+        write_key(&mut other, "k").await;
+        let nothing = json!({});
+        let begin = std::time::Instant::now();
+        let (deployed, started, completed) = tokio::join!(
+            test.with_key(DEPLOY, "k", &deploy),
+            test.with_key(START, "k", &start),
+            test.with_key(&complete, "k", &nothing),
+        );
+        let waited = begin.elapsed();
+        for answer in [deployed, started, completed] {
+            answer.problem(503, "busy");
+        }
+        assert!(waited > Duration::from_secs(4), "{waited:?}");
+        assert!(waited < Duration::from_secs(9), "{waited:?}");
+        assert!(test.keys_wait(0).await);
+        other.rollback().await.expect("rolled back");
+        assert_eq!(test.count("deployment").await, 1);
+        assert_eq!(test.count("process_instance").await, 1);
+        test.with_key(&complete, "k", &json!({})).await.ok(200);
+    })
+    .await;
+}
+
+/// The looks of one client for stored answers run one after another here, and others can
+/// read meanwhile. A change that runs does not count.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn one_client_does_not_fill_the_queue_with_its_keys() {
+    let limits = Limits {
+        wait: Duration::from_secs(60),
+        stored_answers: (4, 1),
+        ..Limits::default()
+    };
+    with_schema(async |config| {
+        let engine = EngineConfig {
+            // Enough for two places for reading.
+            max_connections: 20,
+            ..node(&config)
+        };
+        run(config, engine, limits, async |test| {
+            test.deploy(TASK).await;
+            let start = json!({"definitionKey": "P"});
+
+            // It waits for the key within its change.
+            let mut holder = test.pool.begin().await.expect("a transaction");
+            write_key(&mut holder, "held").await;
+            let end = async {
+                until("it waits for the key", async || test.keys_wait(1).await).await;
+                test.with_key(START, "free", &start).await.ok(201);
+                assert!(test.keys_wait(1).await, "the change still runs");
+                holder.rollback().await.expect("rolled back");
+            };
+            let (answer, ()) = tokio::join!(test.with_key(START, "held", &start), end);
+            answer.ok(201);
+
+            let mut locked = test.pool.begin().await.expect("a transaction");
+            sqlx::raw_sql("LOCK TABLE idempotency_key IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *locked)
+                .await
+                .expect("locked");
+            let waiting = async || -> i64 {
+                sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                     WHERE NOT granted AND relation = 'idempotency_key'::regclass
+                         AND a.query LIKE 'SELECT request_hash%'",
+                )
+                .fetch_one(&test.pool)
+                .await
+                .expect("a number")
+            };
+            let mut clients = Vec::new();
+            for n in 0..6 {
+                let mut client = TcpStream::connect(test.address)
+                    .await
+                    .expect("a connection");
+                let request = keyed(START, &format!("k{n}"), &start.to_string());
+                client.write_all(request.as_bytes()).await.expect("sent");
+                clients.push(client);
+            }
+            until("a key is looked up", async || waiting().await >= 1).await;
+            for _ in 0..5 {
+                let socket = TcpSocket::new_v4().expect("a socket");
+                let address = "127.0.0.2:0".parse().expect("an address");
+                socket.bind(address).expect("an address");
+                let mut other = socket.connect(test.address).await.expect("a connection");
+                let list = request("GET", "/api/v1/process-definitions", "", "");
+                other.write_all(list.as_bytes()).await.expect("sent");
+                let mut answer = String::new();
+                other.read_to_string(&mut answer).await.expect("an answer");
+                parse(&answer).ok(200);
+                assert_eq!(waiting().await, 1, "one look at a time");
+            }
+            // Those that are gone leave nothing behind.
+            clients.truncate(3);
+            locked.rollback().await.expect("free");
+            for mut client in clients {
+                let mut answer = String::new();
+                client.read_to_string(&mut answer).await.expect("an answer");
+                parse(&answer).ok(201);
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+/// The oldest keys take so long to delete that a batch of 10 of them reaches the time
+/// limit. Deleting goes on with fewer at a time, and later with more again.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn expired_keys_that_are_slow_to_delete_do_not_stop_the_others() {
+    with_schema(async |config| {
+        let engine = EngineConfig {
+            poll_interval: Duration::from_millis(100),
+            ..node(&config)
+        };
+        run(config, engine, Limits::default(), async |test| {
+            test.sql(
+                "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END $$;
+                 CREATE TRIGGER slow BEFORE DELETE ON idempotency_key
+                     FOR EACH ROW WHEN (OLD.key LIKE 'slow-%') EXECUTE FUNCTION slow();
+                 INSERT INTO idempotency_key (principal, key, request_hash, status, answer, expires_at)
+                 SELECT 'anonymous', 'slow-' || n, '', 200, '', now() - interval '2 h'
+                 FROM generate_series(1, 40) n;
+                 INSERT INTO idempotency_key (principal, key, request_hash, status, answer, expires_at)
+                 SELECT 'anonymous', 'old-' || n, '', 200, '', now() - interval '1 h'
+                 FROM generate_series(1, 2500) n",
+            )
+            .await;
+            let begin = std::time::Instant::now();
+            until("some are deleted", async || {
+                test.count("idempotency_key").await < 2540
+            })
+            .await;
+            let waited = begin.elapsed();
+            assert!(waited < Duration::from_secs(12), "{waited:?}");
+            until("all are deleted", async || {
+                test.count("idempotency_key").await == 0
+            })
+            .await;
+        })
+        .await;
     })
     .await;
 }

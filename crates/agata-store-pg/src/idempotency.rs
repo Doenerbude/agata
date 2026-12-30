@@ -7,15 +7,22 @@
 //!
 //! Keys expire by the clock of the database, as leases do.
 
+use std::time::Duration;
+
 use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
+use crate::job::limit_locks;
 use crate::{StoreError, begin};
 
 /// How long a key is valid, in hours.
 const VALID: i32 = 24;
 
-/// How many keys one [`delete_expired`] deletes at most.
+/// How long [`keep`] waits for another transaction with the same key. That one has only its
+/// commit left, so a longer wait means that something is wrong with it.
+const WAIT: Duration = Duration::from_secs(5);
+
+/// How many keys [`delete_expired`] should delete at once, if that is fast enough.
 pub const BATCH: i64 = 1_000;
 
 /// A key of somebody, with the SHA-256 of the request that it is for.
@@ -103,15 +110,20 @@ pub async fn find(
 /// Stores the answer of a request with a key. `false` means that a valid key is there, so
 /// another request was faster and this one has to roll back.
 ///
+/// Limits all waiting for locks in this transaction from now on, so it has to be the last
+/// statement.
+///
 /// # Errors
 ///
-/// Those of the database.
+/// Those of the database. The SQLSTATE is `55P03` if another transaction holds the key for
+/// too long.
 pub async fn keep(
     connection: &mut PgConnection,
     key: Key<'_>,
     status: i16,
     answer: &str,
 ) -> Result<bool, sqlx::Error> {
+    limit_locks(connection, WAIT).await?;
     let done = sqlx::query(KEEP)
         .bind(key.principal)
         .bind(key.key)
@@ -124,13 +136,13 @@ pub async fn keep(
     Ok(done.rows_affected() > 0)
 }
 
-/// Deletes up to [`BATCH`] expired keys, the oldest ones first, and says how many. It
+/// Deletes up to `most` expired keys, the oldest ones first, and says how many. It
 /// leaves out those that somebody else is deleting or using again.
 ///
 /// # Errors
 ///
 /// Those of the database.
-pub async fn delete_expired(connection: &mut PgConnection) -> Result<u64, sqlx::Error> {
-    let done = sqlx::query(DELETE).bind(BATCH).execute(connection).await?;
+pub async fn delete_expired(connection: &mut PgConnection, most: i64) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(DELETE).bind(most).execute(connection).await?;
     Ok(done.rows_affected())
 }

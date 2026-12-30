@@ -596,6 +596,18 @@ async fn the_version_without_idempotency_keys_gets_their_columns() {
         ];
         assert_eq!(columns(&pool).await, after);
         assert!(has_index(&pool, "idempotency_key_expires").await);
+        // Expired keys go in batches, so the table is cleaned up early.
+        let options: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT reloptions FROM pg_class WHERE oid = 'idempotency_key'::regclass",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the options");
+        let expected = [
+            "autovacuum_vacuum_scale_factor=0.02",
+            "autovacuum_vacuum_threshold=500",
+        ];
+        assert_eq!(options.unwrap_or_default(), expected);
         pool.close().await;
     })
     .await;

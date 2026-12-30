@@ -344,36 +344,26 @@ impl Services {
     /// [`ServiceError::KeyUsed`], and before a client hears that something is not there:
     /// the same request can have ended it.
     ///
-    /// `room` makes room for so many bytes, or returns `None` if there is none. It is only
-    /// asked for a long answer.
+    /// `turn` is kept until the key is looked up. For a long answer, `room` gets it back and
+    /// makes room for so many bytes, or returns `None` if there is none.
     ///
     /// # Errors
     ///
     /// A [`ServiceError`], such as [`ServiceError::KeyReused`].
-    pub async fn answer_of<G: Send + 'static>(
+    pub async fn answer_of<T: Send + 'static, G: Send + 'static>(
         &self,
         caller: Caller,
         key: &RequestKey,
-        room: impl AsyncFnOnce(usize) -> Option<G>,
+        turn: T,
+        room: impl AsyncFnOnce(T, usize) -> Option<G>,
     ) -> Result<Option<(StoredAnswer, Option<G>)>, ServiceError> {
-        let find = async |max: usize, guard: Option<G>| {
-            let text = key.key.clone();
-            let max = i32::try_from(max).unwrap_or(i32::MAX);
-            let read = self.read(guard, move |connection| {
-                let principal = caller.principal();
-                Box::pin(async move { idempotency::find(connection, principal, &text, max).await })
-            });
-            let (found, guard) = read.await?;
-            match found {
-                Some(kept) if kept.hash != key.hash => Err(ServiceError::KeyReused),
-                found => Ok((found, guard)),
-            }
-        };
-        let (mut found, mut guard) = find(SHORT_ANSWER, None).await?;
+        let (mut found, turn) = self.find_key(caller, key, SHORT_ANSWER, turn).await?;
+        let mut guard = None;
         if let Some(long) = found.as_ref().filter(|kept| kept.answer.is_none()) {
             let len = usize::try_from(long.len).unwrap_or(usize::MAX);
-            let room = room(len).await.ok_or(ServiceError::Busy)?;
-            (found, guard) = find(len, Some(room)).await?;
+            let room = room(turn, len).await.ok_or(ServiceError::Busy)?;
+            let (again, room) = self.find_key(caller, key, len, room).await?;
+            (found, guard) = (again, Some(room));
         }
         let Some(kept) = found else {
             return Ok(None);
@@ -382,6 +372,26 @@ impl Services {
         let body = kept.answer.ok_or(ServiceError::Busy)?;
         let status = u16::try_from(kept.status).map_err(|_| ServiceError::Lost)?;
         Ok(Some((StoredAnswer { status, body }, guard)))
+    }
+
+    /// Reads a key without an answer of more than `max` bytes.
+    async fn find_key<G: Send + 'static>(
+        &self,
+        caller: Caller,
+        key: &RequestKey,
+        max: usize,
+        guard: G,
+    ) -> Result<(Option<idempotency::Kept>, G), ServiceError> {
+        let text = key.key.clone();
+        let max = i32::try_from(max).unwrap_or(i32::MAX);
+        let read = self.read(guard, move |connection| {
+            let principal = caller.principal();
+            Box::pin(async move { idempotency::find(connection, principal, &text, max).await })
+        });
+        match read.await? {
+            (Some(kept), _) if kept.hash != key.hash => Err(ServiceError::KeyReused),
+            found => Ok(found),
+        }
     }
 
     /// Deploys all files or nothing.

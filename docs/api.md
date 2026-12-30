@@ -231,7 +231,7 @@ curl -s "$api/process-instances" -H "Idempotency-Key: $key" --json '{"definition
 - **Where:** `POST` to `/deployments`, `/process-instances`, `/user-tasks/{id}/complete` and `/external-tasks/{id}/complete`. All other requests refuse the header with `400 idempotency-key-not-supported`, and nothing happens.
 - **The key** has 1 to 255 visible ASCII characters and is valid for 24 hours. Take a random one, such as a UUID. Until there is a sign-in, all clients share their keys. Do not put personal data into it, because it is stored.
 - **The same request** has the same method, the same address with its query, and the same body, byte for byte. With anything else, a used key is `422 idempotency-key-reused`.
-- **A failed request does not use up its key.** Correct it, or try again, with the same key. This also holds for `503 unknown-result`: send the same request with the same key, and you need not look before.
+- **A failed request does not use up its key.** Correct it, or try again, with the same key. This also holds for `503 unknown-result`: send the same request with the same key, and you need not look before. Keep the key for every other `503`, too: it says that this request has changed nothing, but not whether an earlier one with the key has worked.
 - **During an upgrade,** nodes of an older version refuse the header with `400 idempotency-key-not-supported`. Nothing has happened then, so try again.
 
 ## Errors
@@ -261,7 +261,7 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 | 415 | `not-json`: the `Content-Type` is not `application/json`, or the body is compressed |
 | 422 | `invalid-model` with `diagnostics`, `execution-failed`, `instance-too-large`, `idempotency-key-reused`. Nothing has changed |
 | 500 | `internal-error`: the details are in the log of the server |
-| 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: nothing has changed, try again after the seconds in `Retry-After`. `too-many-long-polls`: there is no task now, and no place to wait for one. `unknown-result`: the change may have happened, so look before you repeat it, or repeat it with its [`Idempotency-Key`](#repeating-a-request-safely); there is no `Retry-After` |
+| 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: this request has changed nothing, try again after the seconds in `Retry-After`, with the same [`Idempotency-Key`](#repeating-a-request-safely) if it has one, because an earlier attempt may have worked. `too-many-long-polls`: there is no task now, and no place to wait for one. `unknown-result`: the change may have happened, so look before you repeat it, or repeat it with its `Idempotency-Key`; there is no `Retry-After` |
 
 With `execution-failed`, `cause` says what went wrong, and `elementId` where:
 

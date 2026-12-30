@@ -53,6 +53,7 @@ pub struct Api {
     fetches: Shares,
     lock_changes: Shares,
     lists: Shares,
+    stored_answers: Shares,
     limits: Arc<Limits>,
     probes: Arc<Semaphore>,
 }
@@ -171,6 +172,7 @@ pub fn router(engine: Engine, allowed: Allowed, limits: Arc<Limits>) -> Router {
         fetches: Shares::new(limits.fetches),
         lock_changes: Shares::new(limits.lock_changes),
         lists: Shares::new(limits.lists),
+        stored_answers: Shares::new(limits.stored_answers),
         limits,
         probes: Arc::new(Semaphore::new(PROBES)),
     };

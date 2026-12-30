@@ -188,12 +188,12 @@ async fn expired_keys_are_deleted_in_batches_and_no_others() {
             limit_statements(&mut transaction, Duration::from_secs(10))
                 .await
                 .expect("limited");
-            let deleted = delete_expired(&mut transaction).await.expect("deleted");
+            let deleted = delete_expired(&mut transaction, BATCH).await.expect("deleted");
             assert_eq!(deleted, expected);
             transaction.commit().await.expect("stored");
         }
         user.commit().await.expect("stored");
-        assert_eq!(delete_expired(&mut other).await.expect("deleted"), 0);
+        assert_eq!(delete_expired(&mut other, BATCH).await.expect("deleted"), 0);
         assert_eq!(count(&pool).await, 2);
         assert!(found(&pool, "a", &oldest, 10).await.is_some());
         assert!(found(&pool, "a", "valid", 10).await.is_some());

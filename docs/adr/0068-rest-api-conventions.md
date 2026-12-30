@@ -68,7 +68,12 @@
      - If the faster request has expired when its answer is read, the answer is `503 busy`, and trying again starts anew.
      - Keys expire by the clock of the database, as leases do.
      - The key is stored as it is, and of the request only the hash. The form of the hash cannot change without refusing repeated requests for 24 hours.
-     - Expired keys are deleted by every node, once a minute and 1,000 at a time.
+     - Who waits for a request with the same key waits at most 5 s at the last statement, and is `503 busy` then. This limit is only for that statement.
+     - Apart from `unknown-result`, a `503` says only that this request has changed nothing. An earlier one with the key may have worked, so a client repeats it with the same key.
+     - A stored answer of more than 64 KiB needs room in memory before it is read, as other answers do. Without room in time, it is `503 busy`, and trying again returns the answer.
+     - An answer of more than 16 MiB is not stored: the request is `500 internal-error`, changes nothing, and the log has the length and the limit. With the default limits, no answer comes near it.
+     - One client looks for at most 8 stored answers at once, and all together for 64. The others wait, as for lists. The change itself does not count.
+     - Expired keys are deleted by every node, with the default `poll_interval` once a minute, with a shorter one more often, and never less often. A batch has 1,000 keys. If the database needs longer than 1 s for it, the next one has a tenth, down to a single key, which gets 10 s. After 100 batches in time, they are larger again. So long answers cannot stop the deletion, and other work in the background waits only briefly.
      - **Rolling upgrade:** nodes of the version before refuse the header and change nothing, so a client can get `400 idempotency-key-not-supported` until the last node is new. They never use the table, whose columns change.
      - **With a sign-in (M7),** the principal comes from the caller, and nobody can have the name `anonymous`.
 6. **OpenAPI** is generated from the code with `utoipa`. The file is committed, and a test compares them, so every change of the API is visible in review.

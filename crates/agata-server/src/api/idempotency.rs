@@ -9,9 +9,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use super::{Answer, Api, json};
-use crate::http::limits::Client;
+use crate::http::limits::{Client, Share};
 use crate::http::problem::Problem;
 use crate::http::{held_answer, small_answer};
 
@@ -142,15 +143,27 @@ impl Api {
         }
     }
 
+    /// Looks for the answer, in the turn of the client. The change itself needs no turn.
     async fn stored(&self, client: Client, key: &RequestKey) -> Result<Option<Response>, Problem> {
-        let room = async |bytes| self.answers.take(client, bytes, self.limits.wait).await;
-        let stored = self.services().answer_of(self.caller(), key, room).await?;
+        let deadline = Instant::now() + self.limits.wait;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let turn = self.stored_answers.take(client, 1, left()).await;
+        let turn = turn.ok_or_else(Problem::busy)?;
+        // Whoever has a turn never waits for room, so those with room get their turn.
+        let room = async |turn: Share, bytes| {
+            drop(turn);
+            let room = self.answers.take(client, bytes, left()).await?;
+            let turn = self.stored_answers.take(client, 1, left()).await?;
+            Some((room, turn))
+        };
+        let services = self.services();
+        let stored = services.answer_of(self.caller(), key, turn, room).await?;
         let Some((StoredAnswer { status, body }, room)) = stored else {
             return Ok(None);
         };
         let (status, bytes) = (status_of(status)?, body.into_bytes());
         Ok(Some(match room {
-            Some(room) => held_answer(status, bytes, room),
+            Some((room, _turn)) => held_answer(status, bytes, room),
             None => small_answer(status, bytes),
         }))
     }

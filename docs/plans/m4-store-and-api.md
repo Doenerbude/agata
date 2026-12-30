@@ -487,10 +487,10 @@ For later features:
 - the same key again, at once and later: the same answer, one instance; also if the task is already gone
 - another body: `422`; a failed request does not use up its key; an expired key can be used again; deletion in batches
 
-Done in #119. The decisions are a note in ADR-0068. A request with a key needs two more statements: one read before the command, with a place for reads, and one at the end of the transaction. Requests without a key have none. For later features:
+Done in #119. The decisions are a note in ADR-0068. A request with a key needs three more statements: one read before the command, with a place for reads, and two at the end of the transaction, the limit for waiting and the key. Requests without a key have none. For later features:
 - **New commands** get `once` in their service and `Api::once` in their handler. The key has to stay the last statement of the transaction, because another transaction can wait for it.
 - **M5, messages:** correlating a message accepts a key, too (API-4).
-- **M7:** `Caller::principal` says who owns a key.
+- **M7:** `Caller::principal` says who owns a key. The server checks what the caller may do before it looks for a stored answer, and the tenant belongs to the owner or to the hash.
 
 ### Feature 14: definitions over HTTP
 - all versions and only the latest; the XML byte for byte

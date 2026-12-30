@@ -473,6 +473,7 @@ impl Deployments {
             kept.map_err(|error| match error {
                 NotKept::Used => DeployError::KeyUsed,
                 NotKept::NoAnswer => DeployError::Lost,
+                NotKept::Busy => DeployError::Busy,
                 NotKept::Db(error) => of_statement(error),
             })?;
         }

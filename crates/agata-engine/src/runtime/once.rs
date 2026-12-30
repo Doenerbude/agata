@@ -6,6 +6,7 @@
 use std::fmt;
 
 use agata_store_pg::idempotency::{self as rows, Key};
+use agata_store_pg::sqlstate;
 use sqlx::PgConnection;
 
 /// An answer to a client, as it is stored and repeated.
@@ -54,6 +55,8 @@ pub(crate) enum NotKept {
     Used,
     /// There is no answer that could be stored.
     NoAnswer,
+    /// Another transaction holds the key for too long.
+    Busy,
     Db(sqlx::Error),
 }
 
@@ -68,8 +71,16 @@ impl<T> Record<T> {
     /// the same key, and that one must not wait for anything of this one.
     pub async fn keep(&self, connection: &mut PgConnection, result: &T) -> Result<(), NotKept> {
         let RequestKey { key, hash } = &self.once.key;
-        let answer = (self.once.answer)(result).filter(|answer| answer.body.len() <= MAX_ANSWER);
-        let answer = answer.ok_or(NotKept::NoAnswer)?;
+        let answer = (self.once.answer)(result).ok_or(NotKept::NoAnswer)?;
+        let bytes = answer.body.len();
+        if bytes > MAX_ANSWER {
+            tracing::error!(
+                bytes,
+                limit = MAX_ANSWER,
+                "the answer is too long to be stored for its idempotency key, so nothing was changed"
+            );
+            return Err(NotKept::NoAnswer);
+        }
         let status = i16::try_from(answer.status).map_err(|_| NotKept::NoAnswer)?;
         let key = Key {
             principal: self.principal,
@@ -79,6 +90,7 @@ impl<T> Record<T> {
         match rows::keep(connection, key, status, &answer.body).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(NotKept::Used),
+            Err(error) if sqlstate(&error).as_deref() == Some("55P03") => Err(NotKept::Busy),
             Err(error) => Err(NotKept::Db(error)),
         }
     }

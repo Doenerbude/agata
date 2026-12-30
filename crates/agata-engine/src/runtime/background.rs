@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agata_store_pg::external_task::{self, topics_with_tasks};
 use agata_store_pg::idempotency;
-use agata_store_pg::{Pool, StoreConfig, StoreError, begin, tested};
+use agata_store_pg::{Pool, StoreConfig, StoreError, begin, sqlstate, tested};
 use serde::{Deserialize, Serialize};
 use sqlx::Postgres;
 use sqlx::pool::PoolConnection;
@@ -42,11 +42,22 @@ const LISTEN_AGAIN: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_secs(60);
 
 /// A node looks for expired idempotency keys once in so many looks for tasks, so once a
-/// minute by default.
+/// minute by default, and at least that often.
 const LOOKS_FOR_KEYS: u32 = 12;
+const MOST_BETWEEN_KEYS: Duration = Duration::from_secs(60);
 
 /// The pause between two batches of keys, so that others get the connection.
 const PAUSE_OF_KEYS: Duration = Duration::from_millis(20);
+
+/// How long the database can take to delete a batch of keys. Everything here shares one
+/// connection, and others need it, too.
+const LIMIT_OF_KEYS: Duration = Duration::from_secs(1);
+
+/// How much longer a node waits for the answer than the database can take.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// After so many batches in time, the next ones are larger again.
+const BATCHES_IN_TIME: u32 = 100;
 
 /// A message between nodes. Later versions can add fields, and older ones ignore them.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -111,7 +122,7 @@ impl Background {
             tokio::spawn(send).abort_handle(),
             tokio::spawn(listen(wakes.clone(), store, node)).abort_handle(),
             tokio::spawn(look(wakes.clone(), connections.clone(), poll)).abort_handle(),
-            tokio::spawn(clean(connections, poll.saturating_mul(LOOKS_FOR_KEYS))).abort_handle(),
+            tokio::spawn(clean(connections, pause_of_keys(poll))).abort_handle(),
         ];
         Self {
             tasks: Arc::new(Running {
@@ -311,50 +322,114 @@ async fn find(connections: &Connections, names: Vec<String>) -> Result<Vec<Strin
     })
 }
 
+fn pause_of_keys(poll: Duration) -> Duration {
+    poll.saturating_mul(LOOKS_FOR_KEYS).min(MOST_BETWEEN_KEYS)
+}
+
+/// How many keys are deleted at once. The time depends on the length of their answers and
+/// on the disk. Without smaller batches, one that is too slow would be tried forever.
+struct Batches {
+    size: i64,
+    in_time: u32,
+}
+
+impl Batches {
+    fn new() -> Self {
+        Self {
+            size: idempotency::BATCH,
+            in_time: 0,
+        }
+    }
+
+    /// Nothing is smaller than one key, so that gets more time.
+    fn limit(&self) -> Duration {
+        if self.size > 1 { LIMIT_OF_KEYS } else { LIMIT }
+    }
+
+    fn was_in_time(&mut self) {
+        self.in_time += 1;
+        if self.in_time >= BATCHES_IN_TIME {
+            self.in_time = 0;
+            self.size = (self.size * 10).min(idempotency::BATCH);
+        }
+    }
+
+    /// Whether the next batch is smaller.
+    fn was_too_slow(&mut self) -> bool {
+        self.in_time = 0;
+        let is_smaller = self.size > 1;
+        self.size = (self.size / 10).max(1);
+        is_smaller
+    }
+}
+
 /// Deletes expired idempotency keys now and then. All nodes do it, and skip those that
 /// another one is deleting.
 async fn clean(connections: Connections, pause: Duration) {
     let mut is_logged = false;
+    let mut batches = Batches::new();
     let mut ticks = interval(pause.max(Duration::from_millis(1)));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
         loop {
-            match delete_keys(&connections).await {
-                Ok(true) => sleep(PAUSE_OF_KEYS).await,
-                Ok(false) => {
-                    is_logged = false;
-                    break;
-                }
-                Err(error) => {
-                    if is_logged {
-                        tracing::debug!(%error, "deleting expired idempotency keys has failed again");
-                    } else {
-                        tracing::warn!(%error, "deleting expired idempotency keys has failed, so their table grows");
+            let size = batches.size;
+            let error = match delete_keys(&connections, size, batches.limit()).await {
+                Ok(Some(deleted)) => {
+                    batches.was_in_time();
+                    if deleted < size {
+                        is_logged = false;
+                        break;
                     }
-                    is_logged = true;
-                    break;
+                    None
                 }
+                Ok(None) if batches.was_too_slow() => {
+                    tracing::debug!(
+                        size,
+                        "deleting expired idempotency keys goes on with fewer at once"
+                    );
+                    None
+                }
+                Ok(None) => Some(sqlx::Error::PoolTimedOut.into()),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                if is_logged {
+                    tracing::debug!(%error, "deleting expired idempotency keys has failed again");
+                } else {
+                    tracing::warn!(%error, "deleting expired idempotency keys has failed, so their table grows");
+                }
+                is_logged = true;
+                break;
             }
+            sleep(PAUSE_OF_KEYS).await;
         }
     }
 }
 
-/// Deletes one batch, and says whether there can be more.
-async fn delete_keys(connections: &Connections) -> Result<bool, StoreError> {
+/// Deletes one batch and says how many keys it had, or `None` if that took too long.
+async fn delete_keys(
+    connections: &Connections,
+    size: i64,
+    limit: Duration,
+) -> Result<Option<i64>, StoreError> {
     let (mut connection, _place) = connections.get().await?;
-    let deleted = timeout(LIMIT, async {
+    let deleted = timeout(limit + GRACE, async {
         let mut transaction = begin(&mut connection).await?;
-        external_task::limit_statements(&mut transaction, LIMIT).await?;
-        let deleted = idempotency::delete_expired(&mut transaction).await?;
+        external_task::limit_statements(&mut transaction, limit).await?;
+        let deleted = idempotency::delete_expired(&mut transaction, size).await?;
         transaction.commit().await?;
-        Ok(i64::try_from(deleted).unwrap_or(i64::MAX) >= idempotency::BATCH)
+        Ok(i64::try_from(deleted).unwrap_or(i64::MAX))
     });
-    let deleted = deleted.await;
-    deleted.unwrap_or_else(|_| {
-        drop(connection.detach());
-        Err(sqlx::Error::PoolTimedOut.into())
-    })
+    match deleted.await {
+        Ok(Ok(deleted)) => Ok(Some(deleted)),
+        Ok(Err(StoreError::Db(error))) if sqlstate(&error).as_deref() == Some("57014") => Ok(None),
+        Ok(Err(error)) => Err(error),
+        Err(_) => {
+            drop(connection.detach());
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -370,7 +445,8 @@ mod tests {
     use tokio::time::{Instant, timeout};
 
     use super::{
-        LIMIT, TOPICS_AT_ONCE, TOPICS_IN_MESSAGE, listen_once, look_for, messages, receive,
+        BATCHES_IN_TIME, Batches, LIMIT, LIMIT_OF_KEYS, TOPICS_AT_ONCE, TOPICS_IN_MESSAGE,
+        listen_once, look_for, messages, pause_of_keys, receive,
     };
     use crate::runtime::wakes::{News, Topic, Wakes, Woken};
 
@@ -380,6 +456,34 @@ mod tests {
             topics,
             all,
             jobs: false,
+        }
+    }
+
+    #[test]
+    fn keys_are_looked_for_at_least_once_a_minute() {
+        let pause = |millis| pause_of_keys(Duration::from_millis(millis)).as_millis();
+        assert_eq!(pause(100), 1_200);
+        assert_eq!(pause(5_000), 60_000);
+        assert_eq!(pause(3_600_000), 60_000);
+        assert_eq!(pause(u64::MAX), 60_000);
+    }
+
+    #[test]
+    fn slow_batches_get_smaller_and_later_larger_again() {
+        let mut batches = Batches::new();
+        for (size, is_smaller) in [(1_000, true), (100, true), (10, true), (1, false)] {
+            assert_eq!(batches.size, size);
+            assert_eq!(
+                batches.limit(),
+                if size > 1 { LIMIT_OF_KEYS } else { LIMIT }
+            );
+            assert_eq!(batches.was_too_slow(), is_smaller);
+        }
+        for size in [1, 10, 100, 1_000, 1_000] {
+            assert_eq!(batches.size, size);
+            for _ in 0..BATCHES_IN_TIME {
+                batches.was_in_time();
+            }
         }
     }
 

@@ -300,6 +300,7 @@ impl From<NotKept> for CommandError {
         match error {
             NotKept::Used => Self::KeyUsed,
             NotKept::NoAnswer => Self::Lost,
+            NotKept::Busy => Self::Busy,
             NotKept::Db(error) => error.into(),
         }
     }
