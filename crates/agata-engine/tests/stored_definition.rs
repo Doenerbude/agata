@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` to `format-5` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-6` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -36,6 +36,7 @@ const BOUNDARIES: &[u8] = include_bytes!("fixtures/format-2/boundaries.json");
 const NAMES: &[u8] = include_bytes!("fixtures/format-3/names.json");
 const PRIORITIES: &[u8] = include_bytes!("fixtures/format-4/priorities.json");
 const TIMERS: &[u8] = include_bytes!("fixtures/format-5/timers.json");
+const START_TIMER: &[u8] = include_bytes!("fixtures/format-6/start-timer.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -51,6 +52,7 @@ fn encode(definition: &Definition) -> Vec<u8> {
     let elements = definition.process().elements.iter();
     let of_process = definition.process().job_priority.map(|_| 4);
     let needed = elements.map(|e| match &e.behavior {
+        Behavior::StartEvent(start) if start.timer.is_some() => 6,
         Behavior::IntermediateCatchEvent(_) => 5,
         _ if e.job_priority.is_some() => 4,
         Behavior::UserTask(task) if task.name.is_some() => 3,
@@ -310,6 +312,7 @@ fn complete() -> CompiledProcess {
         Behavior::StartEvent(StartEventDef {
             initiator: Some("starter".into()),
             form: Some(FormDef::Key(b.expression(owner, Literal, "embedded:start"))),
+            timer: None,
         })
     });
     let task = b.element("Check", |b, owner| {
@@ -471,6 +474,13 @@ fn timers() -> CompiledProcess {
     ))
 }
 
+fn start_timer() -> CompiledProcess {
+    parse(&format!(
+        r#"<bpmn:startEvent id="S" camunda:initiator="who"><bpmn:timerEventDefinition><bpmn:timeCycle>0 0 9 * * MON-FRI</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent><bpmn:endEvent id="E"/>{}"#,
+        flows("S>E")
+    ))
+}
+
 fn small() -> CompiledProcess {
     parse(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" camunda:assignee="${{user}}"/><bpmn:endEvent id="E"/>{}"#,
@@ -520,6 +530,7 @@ fn the_samples_do_not_change() {
         ("names", NAMES, names(), "Z"),
         ("priorities", PRIORITIES, priorities(), "Z"),
         ("timers", TIMERS, timers(), "Europe/Berlin"),
+        ("start-timer", START_TIMER, start_timer(), "Europe/Berlin"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -642,8 +653,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 5);
-    for format in [i16::MIN, -1, 0, 6, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 6);
+    for format in [i16::MIN, -1, 0, 7, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -670,6 +681,9 @@ fn a_format_that_is_too_low_is_an_error() {
     let error = read(4, TIMERS).unwrap_err();
     assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
     assert!(read(5, TIMERS).is_ok());
+    let error = read(5, START_TIMER).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(6, START_TIMER).is_ok());
 }
 
 /// ADR-0073 point 4: such a name is only text, so the definition is stored as before.

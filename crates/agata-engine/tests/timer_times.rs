@@ -1,8 +1,9 @@
-//! When a timer fires (ENG-6, ENG-20; ADR-0077 points 2 and 3, ADR-0085).
+//! When a timer fires (ENG-2, ENG-6, ENG-20; ADR-0077 points 2 to 6 and 8, ADR-0085).
 
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
-    CompiledExpressions, Evaluation, ExprError, ExprOptions, compile_expressions,
+    CompiledExpressions, CycleError, Evaluation, ExprError, ExprOptions, StartTimes, Typed,
+    compile_expressions,
 };
 use agata_feel::{Context, TemporalError, Value};
 use agata_model::model::{Behavior, CompiledProcess, TimerDef};
@@ -262,4 +263,153 @@ fn juel_without_a_translation_is_refused() {
     let error = only_error("timeDate", "${1 +}");
     assert_eq!(error.code, Code::JuelSyntax);
     assert!(!error.message.contains("P1D"), "{}", error.message);
+}
+
+// ---- Timers that start a process ----
+
+fn start_process(tag: &str, source: &str) -> CompiledProcess {
+    let source = source.replace('&', "&amp;").replace('<', "&lt;");
+    let xml = format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"><bpmn:timerEventDefinition>
+<bpmn:{tag}>{source}</bpmn:{tag}>
+</bpmn:timerEventDefinition></bpmn:startEvent></bpmn:process></bpmn:definitions>"#
+    );
+    let mut parsed = parse_bpmn(xml.as_bytes(), &ParseOptions::default()).expect("valid");
+    parsed.processes.remove(0)
+}
+
+fn starts(tag: &str, source: &str) -> Result<Typed<StartTimes>, ExprError> {
+    let options = ExprOptions {
+        default_zone: "Europe/Berlin".parse().expect("a zone"),
+        ..ExprOptions::default()
+    };
+    let process = start_process(tag, source);
+    let (table, _) = compile_expressions(&process, &options);
+    let clock = ManualClock::new(at(NOW));
+    let start = process.element(process.by_id["S"]);
+    let timer = start.behavior.start_timer().expect("a timer");
+    table.start_timer(timer, &mut Evaluation::new(&clock, &options))
+}
+
+#[test]
+fn a_start_timer_has_a_first_time_and_maybe_a_cycle() {
+    for (tag, source, first, cycle) in [
+        (
+            "timeDate",
+            "2026-02-01T09:00:00",
+            "2026-02-01T08:00:00Z",
+            None,
+        ),
+        (
+            "timeDate",
+            "2020-02-01T09:00:00Z",
+            "2020-02-01T09:00:00Z",
+            None,
+        ),
+        (
+            "timeDate",
+            "= now() + duration(\"PT1H\")",
+            "2026-01-15T13:00:00Z",
+            None,
+        ),
+        ("timeDuration", "P1D", "2026-01-16T12:00:00Z", None),
+        (
+            "timeCycle",
+            "R3/PT5M",
+            "2026-01-15T12:05:00Z",
+            Some("R3/PT5M"),
+        ),
+        (
+            "timeCycle",
+            "0 0 9 * * MON-FRI",
+            "2026-01-16T08:00:00Z",
+            Some("0 0 9 * * MON-FRI"),
+        ),
+        (
+            "timeCycle",
+            "= \" R/PT\" + string(2 * 5) + \"M\"",
+            "2026-01-15T12:10:00Z",
+            Some("R/PT10M"),
+        ),
+        (
+            "timeCycle",
+            "${'@daily'}",
+            "2026-01-15T23:00:00Z",
+            Some("@daily"),
+        ),
+    ] {
+        let times = starts(tag, source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert!(times.warnings.is_empty(), "{source}: {:?}", times.warnings);
+        assert_eq!(times.value.first, Some(at(first)), "{source}");
+        assert_eq!(times.value.cycle.as_deref(), cycle, "{source}");
+    }
+}
+
+#[test]
+fn a_start_timer_can_have_warnings() {
+    let over = starts("timeCycle", "R3/2020-01-01T00:00:00/PT5M").expect("a cycle");
+    assert_eq!(over.value.first, None);
+    for (source, text) in [("0 0 9 * * 1", "MON"), ("R/PT0.1S", "one second")] {
+        let times = starts("timeCycle", source).expect("a cycle");
+        let [warning] = &times.warnings[..] else {
+            panic!("{source}: {:?}", times.warnings);
+        };
+        assert!(warning.message.contains(text), "{}", warning.message);
+    }
+}
+
+/// Nothing is there yet that could have set one.
+#[test]
+fn a_start_timer_sees_no_variables() {
+    for tag in ["timeDate", "timeDuration", "timeCycle"] {
+        for source in ["${x}", "= x"] {
+            let result = starts(tag, source);
+            assert!(
+                matches!(result, Err(ExprError::UnknownVariable(_))),
+                "{result:?}"
+            );
+        }
+        let result = starts(tag, "= 5");
+        assert!(
+            matches!(result, Err(ExprError::WrongType { .. })),
+            "{result:?}"
+        );
+    }
+    let result = starts("timeCycle", "= \"every day\"");
+    let Err(ExprError::InvalidCycle { problem, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert!(matches!(problem, CycleError::Cron(_)));
+}
+
+/// It depends on the text alone and not on the day.
+#[test]
+fn a_literal_start_timer_with_a_mistake_is_an_error_at_the_deployment() {
+    for (tag, source, text) in [
+        ("timeDate", "tomorrow", "<timeDate> is"),
+        ("timeDuration", "2027-01-01", "<timeDuration> is"),
+        ("timeCycle", "R/5 minutes", "<timeCycle> is not valid"),
+        (
+            "timeCycle",
+            "0 9 * * *",
+            "of which the first is for the seconds",
+        ),
+        ("timeCycle", "0 0 9 30 2 *", "no time in the next 50 years"),
+        ("timeCycle", "${dateTime()}", "write a duration"),
+    ] {
+        let process = start_process(tag, source);
+        let (_, found) = compile_expressions(&process, &ExprOptions::default());
+        let [error] = &found[..] else {
+            panic!("{source}: {found:#?}");
+        };
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(error.element_id.as_deref(), Some("S"));
+        assert!(error.message.contains(text), "{}", error.message);
+    }
+    for source in ["R3/2020-01-01T00:00:00/PT5M", "0 0 9 * * 1"] {
+        let process = start_process("timeCycle", source);
+        let (_, found) = compile_expressions(&process, &ExprOptions::default());
+        assert!(found.is_empty(), "{found:#?}");
+    }
 }

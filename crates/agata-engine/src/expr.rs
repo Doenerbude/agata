@@ -14,18 +14,21 @@
 use std::collections::{BTreeMap, HashMap};
 
 use agata_feel::{
-    CompileError, CompileErrorKind, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
+    CompileError, CompileErrorKind, Context, DateTime, DefaultZone, EvalContext, Evaluated, Expr,
     LimitExceeded, Limits, MAX_WARNINGS, Names, Now, StepBudget, TemporalError, Value, Variables,
     Warning, WarningKind, juel,
 };
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{Behavior, MapKey, MappingValue, TimerDef};
+use agata_model::model::{Behavior, MapKey, MappingValue, StartTimerDef, TimerDef};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
 use crate::Clock;
+pub use crate::cron::CronError;
+use crate::cycle::Cycle;
+pub use crate::cycle::CycleError;
 use crate::due_date;
 use crate::retry::{RetryCycle, RetryCycleError};
 
@@ -180,6 +183,15 @@ pub struct Typed<T> {
     pub warnings: Vec<Warning>,
 }
 
+/// When a timer starts a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartTimes {
+    /// `None` if a cycle is over before it has begun.
+    pub first: Option<Timestamp>,
+    /// The text of a `timeCycle`, which counts from the time of the evaluation.
+    pub cycle: Option<String>,
+}
+
 /// The result of a gateway condition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
@@ -238,6 +250,12 @@ pub enum ExprError {
     #[error("the retry cycle is not valid: {problem}")]
     InvalidRetryCycle {
         problem: RetryCycleError,
+        warnings: Vec<Warning>,
+    },
+    /// A text that says no repetitions of a timer.
+    #[error("{problem}")]
+    InvalidCycle {
+        problem: CycleError,
         warnings: Vec<Warning>,
     },
     /// JUEL without a translation to FEEL (ADR-0039).
@@ -819,6 +837,62 @@ impl CompiledExpressions {
         self.to_instant(date_time, evaluated.warnings)
     }
 
+    /// Evaluates when a timer starts a process (ADR-0077 point 8). There is no instance
+    /// yet, so the expression sees no variables.
+    ///
+    /// # Errors
+    ///
+    /// As for [`timer`](Self::timer), and [`ExprError::InvalidCycle`] for a text that is no
+    /// cycle and no cron expression, or for cron that never comes.
+    pub fn start_timer(
+        &self,
+        timer: &StartTimerDef,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<StartTimes>, ExprError> {
+        let variables = Context::new([]);
+        let once = match timer {
+            StartTimerDef::Date(time) => TimerDef::Date(*time),
+            StartTimerDef::Duration(time) => TimerDef::Duration(*time),
+            StartTimerDef::Cycle(time) => {
+                let instant = evaluation.clock.now();
+                let budget = &mut evaluation.budget;
+                let Evaluated {
+                    value,
+                    mut warnings,
+                    unknown_variable,
+                } = self.evaluate_at(*time, &variables, instant, budget)?;
+                let text = match (&value, unknown_variable) {
+                    (Value::String(text), _) => text.trim(),
+                    (Value::Null, Some(warning)) => {
+                        return Err(ExprError::UnknownVariable(Box::new(warning)));
+                    }
+                    (other, _) => return Err(wrong_type("string", other, warnings)),
+                };
+                budget.pay_text(text)?;
+                let times = Cycle::read(text, instant, &self.default_zone)
+                    .and_then(|cycle| Ok((cycle.first(instant)?, cycle)));
+                let (first, cycle) = match times {
+                    Ok(times) => times,
+                    Err(problem) => return Err(ExprError::InvalidCycle { problem, warnings }),
+                };
+                warnings.extend(cycle.warnings().map(|warning| Warning {
+                    kind: WarningKind::NoResult,
+                    span: 0..0,
+                    message: warning.to_owned(),
+                }));
+                let cycle = Some(text.to_owned());
+                let value = StartTimes { first, cycle };
+                return Ok(Typed { value, warnings });
+            }
+        };
+        let Typed { value, warnings } = self.timer(&once, &variables, evaluation)?;
+        let value = StartTimes {
+            first: Some(value),
+            cycle: None,
+        };
+        Ok(Typed { value, warnings })
+    }
+
     /// Evaluates the retry cycle of a job (ADR-0066). `null` is `None` (ADR-0061).
     /// What [`RetryCycle::changes`] has for the result of an expression is a
     /// warning; the deployment warns of a literal.
@@ -1186,8 +1260,8 @@ fn is_timer(process: &CompiledProcess, expression: &Expression) -> bool {
     let Owner::Element(idx) = expression.owner else {
         return false;
     };
-    let timer = process.get_element(idx).and_then(|e| e.behavior.timer());
-    let time = timer.and_then(|timer| process.get_expression(timer.expression()));
+    let time = process.get_element(idx).and_then(|e| e.behavior.time());
+    let time = time.and_then(|time| process.get_expression(time));
     time.is_some_and(|time| std::ptr::eq(time, expression))
 }
 
@@ -1244,7 +1318,7 @@ impl<'a> Compiler<'a> {
                 Err(problem) => {
                     let has_job = element.asynchrony.before
                         || element.asynchrony.after
-                        || element.behavior.timer().is_some();
+                        || element.behavior.time().is_some();
                     let severity = if has_job {
                         Severity::Error
                     } else {
@@ -1261,29 +1335,48 @@ impl<'a> Compiler<'a> {
     /// Reports literal times that no timer could have. Whether a duration is beyond the
     /// calendar depends on the day, so that is seen from a fixed one.
     fn check_timers(&mut self, process: &CompiledProcess) {
-        let Ok(now) = Now::new(1_767_225_600, 0, &self.options.default_zone) else {
+        let day = Timestamp::constant(1_767_225_600, 0);
+        let Ok(now) = Now::new(day.as_second(), 0, &self.options.default_zone) else {
             return;
         };
-        for timer in process.elements.iter().filter_map(|e| e.behavior.timer()) {
-            let expression = process.get_expression(timer.expression());
+        for element in &process.elements {
+            let Some(expression) = element.behavior.time() else {
+                continue;
+            };
+            let expression = process.get_expression(expression);
             let Some(expression) = expression.filter(|e| e.dialect == Dialect::Literal) else {
                 continue;
             };
             let text = &expression.source;
-            let (result, name, proposal) = match timer {
-                TimerDef::Date(_) => (
-                    due_date::read(text, &now),
-                    "timeDate",
-                    "a date and time such as 2027-01-31T09:00:00",
-                ),
-                TimerDef::Duration(_) => (
-                    due_date::read_duration(text, &now),
-                    "timeDuration",
-                    "a duration such as PT15M or P1D",
-                ),
-            };
-            if let Err(problem) = result {
-                let message = format!("<{name}> is {problem}: write {proposal}");
+            let is_date = |text| due_date::read(text, &now).map(drop);
+            let is_duration = |text| due_date::read_duration(text, &now).map(drop);
+            let date = "a date and time such as 2027-01-31T09:00:00";
+            let duration = "a duration such as PT15M or P1D";
+            let (problem, proposal) =
+                match (element.behavior.timer(), element.behavior.start_timer()) {
+                    (Some(TimerDef::Date(_)), _) | (_, Some(StartTimerDef::Date(_))) => (
+                        is_date(text).err().map(|e| format!("<timeDate> is {e}")),
+                        date,
+                    ),
+                    (Some(TimerDef::Duration(_)), _) | (_, Some(StartTimerDef::Duration(_))) => {
+                        let problem = is_duration(text).err();
+                        (problem.map(|e| format!("<timeDuration> is {e}")), duration)
+                    }
+                    (_, Some(StartTimerDef::Cycle(_))) => {
+                        let cycle = Cycle::read(text, day, &self.options.default_zone);
+                        let first = cycle.and_then(|cycle| cycle.first(day));
+                        let problem = first
+                            .err()
+                            .map(|e| format!("<timeCycle> is not valid: {e}"));
+                        (
+                            problem,
+                            "a cycle such as R/PT15M, or cron such as 0 0 9 * * MON-FRI",
+                        )
+                    }
+                    (None, None) => continue,
+                };
+            if let Some(problem) = problem {
+                let message = format!("{problem}: write {proposal}");
                 let kind = (Severity::Error, Code::InvalidAttribute);
                 self.report.add(process, expression, kind, &message, 0);
             }
