@@ -218,6 +218,22 @@ A variable is `{"type": …, "value": …}`. The type can be left out in request
 - It is `null` if the model has none, if its expression gave no value (then `notSet` has `name`), or if this server cannot use the definition, for example because a newer version has stored it. For the same reason, a join can lack its `missingFlows`.
 - `notSet` of a user task lists fields of the answer, such as `dueAt`, whose expression in the model gave no value.
 
+## Repeating a request safely
+
+If a connection breaks, a client cannot know whether its request has worked. With the header `Idempotency-Key`, it can send the same request again: the server does the work once and repeats the first answer, also if the task or the process instance is gone by then.
+
+```sh
+key=$(uuidgen)   # a new one for each thing that should happen
+curl -s "$api/process-instances" -H "Idempotency-Key: $key" --json '{"definitionKey": "order"}'
+curl -s "$api/process-instances" -H "Idempotency-Key: $key" --json '{"definitionKey": "order"}'   # the same instance
+```
+
+- **Where:** `POST` to `/deployments`, `/process-instances`, `/user-tasks/{id}/complete` and `/external-tasks/{id}/complete`. All other requests refuse the header with `400 idempotency-key-not-supported`, and nothing happens.
+- **The key** has 1 to 255 visible ASCII characters and is valid for 24 hours. Take a random one, such as a UUID. Until there is a sign-in, all clients share their keys. Do not put personal data into it, because it is stored.
+- **The same request** has the same method, the same address with its query, and the same body, byte for byte. With anything else, a used key is `422 idempotency-key-reused`.
+- **A failed request does not use up its key.** Correct it, or try again, with the same key. This also holds for `503 unknown-result`: send the same request with the same key, and you need not look before. Keep the key for every other `503`, too: it says that this request has changed nothing, but not whether an earlier one with the key has worked.
+- **During an upgrade,** nodes of an older version refuse the header with `400 idempotency-key-not-supported`. Nothing has happened then, so try again.
+
 ## Errors
 
 Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stable `code`. They never contain values of variables.
@@ -235,7 +251,7 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 
 | Status | `code` |
 |---|---|
-| 400 | `malformed-request`, `invalid-cursor`, `filters-not-supported`, `invalid-variable`, `invalid-business-key`, `invalid-deployment`, `idempotency-key-not-supported` |
+| 400 | `malformed-request`, `invalid-cursor`, `filters-not-supported`, `invalid-variable`, `invalid-business-key`, `invalid-deployment`, `invalid-idempotency-key`, `idempotency-key-not-supported` |
 | 403 | `host-not-allowed`, `origin-not-allowed` |
 | 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-job`, `no-such-route` |
 | 405 | `method-not-allowed` |
@@ -243,9 +259,9 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 | 409 | `task-not-locked`: another worker has the task, or nobody. `lock-expired`: too late to extend the lock, but the task can still be completed |
 | 413 | `request-too-large` |
 | 415 | `not-json`: the `Content-Type` is not `application/json`, or the body is compressed |
-| 422 | `invalid-model` with `diagnostics`, `execution-failed`, `instance-too-large`. Nothing has changed |
+| 422 | `invalid-model` with `diagnostics`, `execution-failed`, `instance-too-large`, `idempotency-key-reused`. Nothing has changed |
 | 500 | `internal-error`: the details are in the log of the server |
-| 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: nothing has changed, try again after the seconds in `Retry-After`. `too-many-long-polls`: there is no task now, and no place to wait for one. `unknown-result`: the change may have happened, so look before you repeat it; there is no `Retry-After` |
+| 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: this request has changed nothing, try again after the seconds in `Retry-After`, with the same [`Idempotency-Key`](#repeating-a-request-safely) if it has one, because an earlier attempt may have worked. `too-many-long-polls`: there is no task now, and no place to wait for one. `unknown-result`: the change may have happened, so look before you repeat it, or repeat it with its `Idempotency-Key`; there is no `Retry-After` |
 
 With `execution-failed`, `cause` says what went wrong, and `elementId` where:
 

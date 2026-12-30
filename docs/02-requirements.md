@@ -167,7 +167,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code *(M4: the first routes are done, see `api.md`)* | M |
 | API-2 | Consistent pagination (cursor-based), filtering and sorting on all list endpoints *(M4: instances, user tasks, external tasks, jobs and process definitions, sorted by creation; the latest definitions by key)* | M |
 | API-3 | Problem+JSON errors (RFC 9457) with stable error codes. Optimistic-locking conflicts return 409 | M |
-| API-4 | Idempotency keys for start instance, correlate message and complete task | S |
+| API-4 | Idempotency keys for start instance, correlate message and complete task *(M4: deploy, start instance, complete user task and external task; messages come with M5)* | S |
 | API-5 | Event stream (SSE/WebSocket) for live UI updates and integrations | S |
 | API-6 | gRPC API for high-throughput workers | S |
 | API-7 | **Camunda 7 REST compatibility layer** (`/engine-rest`) for the most important endpoints (process-definition/start, message, task, external-task, deployment), so existing clients and external task workers keep working | M (external-task, start, message), S (rest) |
