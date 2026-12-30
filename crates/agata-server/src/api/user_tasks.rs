@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use agata_engine::runtime::Completed;
 use agata_engine::services::{READ_MEMORY, UserTaskFilter, UserTaskView};
 use axum::Extension;
 use axum::extract::{Request, State};
@@ -12,9 +13,10 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::idempotency::{KeyOfHead, to_answer};
 use super::lists::{Direction, Paging, Yes, check_filters, check_text, yes};
 use super::types::{ChangedInstance, Definition, NewVariableSchema, camel_case};
-use super::{Answer, Api, Id, Parameters, changed};
+use super::{Answer, Api, Id, Parameters};
 use crate::http::body::{Parsed, from_json};
 use crate::http::limits::Client;
 use crate::http::problem::Details;
@@ -236,12 +238,12 @@ pub async fn read(
 /// The body can be left out.
 #[utoipa::path(
     post, path = "/api/v1/user-tasks/{id}/complete", operation_id = "completeUserTask", tag = "user tasks",
-    params(("id" = Uuid, Path)),
+    params(("id" = Uuid, Path), ("Idempotency-Key" = Option<String>, Header, description = "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters", min_length = 1, max_length = 255)),
     request_body = Option<Completion>,
     responses(
         (status = 200, description = "The task is done", body = ChangedInstance),
         (status = 404, description = "`no-such-task`: it never existed, or it is done", body = Details, content_type = "application/problem+json"),
-        (status = 422, description = "`execution-failed`: the process cannot go on, and the task still waits", body = Details, content_type = "application/problem+json"),
+        (status = 422, description = "`execution-failed`: the process cannot go on, and the task still waits. `idempotency-key-reused`: the key was used for another request", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]
@@ -252,18 +254,24 @@ pub async fn complete(
     request: Request,
 ) -> Answer {
     let reader = api.reader();
+    let key = KeyOfHead::of(&request)?;
     let parse = move |text: &str, share: &mut _| {
-        if text.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        reader.read(from_json::<Body<'_>>(text)?.variables, 0, share)
+        let variables = if text.is_empty() {
+            BTreeMap::new()
+        } else {
+            reader.read(from_json::<Body<'_>>(text)?.variables, 0, share)?
+        };
+        Ok((variables, key.map(|key| key.with_body(text))))
     };
-    let Parsed { value, share } = api.bodies.read(client, request, parse).await?;
-    let completed = api
-        .services()
-        .complete_user_task(api.caller(), id, value, share)
-        .await?;
-    changed(StatusCode::OK, &ChangedInstance::from(completed))
+    let Parsed {
+        value: (variables, key),
+        share,
+    } = api.bodies.read(client, request, parse).await?;
+    let answer =
+        |completed: &Completed| to_answer(StatusCode::OK, &ChangedInstance::from(*completed));
+    let services = api.services();
+    let complete = |once| services.complete_user_task(api.caller(), id, variables, once, share);
+    api.once(client, key, answer, complete).await
 }
 
 #[cfg(test)]

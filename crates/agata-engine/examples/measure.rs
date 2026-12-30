@@ -161,7 +161,7 @@ impl Node {
                 };
                 let begin = Instant::now();
                 let caller = Caller::ANONYMOUS;
-                let done = services.complete_external_task(caller, task.id, completion, ());
+                let done = services.complete_external_task(caller, task.id, completion, None, ());
                 done.await?;
                 times.complete.push(begin.elapsed());
             }

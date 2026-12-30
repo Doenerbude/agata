@@ -6,6 +6,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Added
 
+- Requests to the REST API can be repeated safely with the header `Idempotency-Key` (API-4, ADR-0068, #119): deploying, starting a process instance and completing a user task or an external task. The same request with the same key gets the same answer for 24 hours and has its effect once, also if it is sent several times at once or to different nodes, and also if the task is already gone. Another request with a used key is `422 idempotency-key-reused`. A failed request does not use up its key. Other requests still refuse the header. During a rolling upgrade, nodes of the version before refuse it, too.
 - The server has a setting for the retry cycle of jobs whose element has none, or one that is `null` (JOB-5, ADR-0066, #148): `default_retry_cycle` or `AGATA_DEFAULT_RETRY_CYCLE`, such as `R3/PT5M` or `PT1M,PT10M`, without expressions. The default stays `PT10S,PT1M`. A value that cannot be read stops the start before the database is used, and what is changed is a warning. Jobs that exist keep their cycle, so set the same on every node. It takes the place of `failedJobRetryTimeCycle` in the configuration of Camunda 7.
 - More retry cycles of Camunda 7 models can be deployed (JOB-5, NFR-11, ADR-0066, #147): `R0/PT5M` is one attempt, and commas at the end of a list are ignored. `R/PT5M` and more than 10,000 repetitions are 10,000 attempts, and a pause under 1 second is 1 second, both with a warning. `failedJobRetryTimeCycle` of the older namespace `fox:` is read and wins over the one of `camunda:`, as in Camunda 7. Before, it was only a warning, so deploy models with `fox:` again. In a cluster, update all nodes before models or variables use the new forms.
 
@@ -65,6 +66,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- The README says what works today, shows the web UI and compares Agata with other engines, and `docs/` has a start page for users and the settings for a website. The example `order.bpmn` has a diagram (ADR-0074, #176).
 - Dependabot reports vulnerable dependencies and proposes updates for Rust, npm, GitHub Actions and Docker images once a month (NFR-7, ADR-0028, #174).
 - CI runs the tests with PostgreSQL 15 and 17 next to each other instead of one after the other, so a pull request waits less (NFR-7, #168). All tests still run for both versions.
 - **Models with `camunda:errorEventDefinition` on an external task no longer deploy** (DEP-3, NFR-11, #145). Deployment and `agata check` report the error `unsupported-element` (also for `operaton:` and `agata:`) until BPMN errors exist (planned: M5). Before, the definition was ignored with a warning, so a failure took another way than in Camunda 7. Let the worker complete the task with a variable and decide with an exclusive gateway, see the migration guide. Definitions that are already deployed run as before.

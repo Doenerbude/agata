@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="order-model" targetNamespace="http://example.com/order">
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="order-model" targetNamespace="http://example.com/order">
   <bpmn:process id="order" isExecutable="true">
     <bpmn:startEvent id="Ordered"/>
     <bpmn:sequenceFlow id="ToCheck" sourceRef="Ordered" targetRef="Large"/>
@@ -12,4 +12,38 @@
     <bpmn:sequenceFlow id="Approved" sourceRef="Approve" targetRef="Done"/>
     <bpmn:endEvent id="Done"/>
   </bpmn:process>
+  <bpmndi:BPMNDiagram id="order-diagram">
+    <bpmndi:BPMNPlane id="order-plane" bpmnElement="order">
+      <bpmndi:BPMNShape id="Ordered_shape" bpmnElement="Ordered">
+        <dc:Bounds x="160" y="102" width="36" height="36"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Large_shape" bpmnElement="Large" isMarkerVisible="true">
+        <dc:Bounds x="250" y="95" width="50" height="50"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Approve_shape" bpmnElement="Approve">
+        <dc:Bounds x="360" y="80" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Done_shape" bpmnElement="Done">
+        <dc:Bounds x="522" y="102" width="36" height="36"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="ToCheck_edge" bpmnElement="ToCheck">
+        <di:waypoint x="196" y="120"/>
+        <di:waypoint x="250" y="120"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Big_edge" bpmnElement="Big">
+        <di:waypoint x="300" y="120"/>
+        <di:waypoint x="360" y="120"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Small_edge" bpmnElement="Small">
+        <di:waypoint x="275" y="145"/>
+        <di:waypoint x="275" y="210"/>
+        <di:waypoint x="540" y="210"/>
+        <di:waypoint x="540" y="138"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Approved_edge" bpmnElement="Approved">
+        <di:waypoint x="460" y="120"/>
+        <di:waypoint x="522" y="120"/>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
 </bpmn:definitions>
