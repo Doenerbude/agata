@@ -251,6 +251,9 @@ struct Instance {
 pub struct Job {
     /// The attempts that are left. With 0, nobody runs the job until its retries are set.
     retries: i32,
+    /// Jobs with a higher number run first: `camunda:jobPriority` of the element, else of the
+    /// process, else 0. About every tenth job is the one that has waited longest instead.
+    priority: i32,
     /// When it runs, or has run, at the earliest. `null` if it runs right now or has no
     /// attempts left.
     #[schema(value_type = Option<String>, format = DateTime)]
@@ -274,6 +277,7 @@ impl From<JobState> for Job {
     fn from(job: JobState) -> Self {
         Self {
             retries: job.retries,
+            priority: job.priority,
             next_attempt_at: job.next_attempt_at,
             error: job.error.map(|error| JobError {
                 code: error.code,

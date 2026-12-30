@@ -1061,6 +1061,89 @@ async fn a_definition_waits_for_one_turn_of_each_other_one() {
     }
 }
 
+/// `P` with the job priority `of_process`, and a boundary before `U` with `own`.
+fn with_priorities(of_process: &str, own: &str) -> Value {
+    let body = format!(
+        r#"<bpmn:startEvent id="S"/>
+        <bpmn:userTask id="U" camunda:asyncBefore="true" camunda:jobPriority="{own}"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="U"/>"#
+    );
+    let process = format!(r#"<bpmn:process id="P" camunda:jobPriority="{of_process}""#);
+    deployment(&document("P", &body).replace(r#"<bpmn:process id="P""#, &process))
+}
+
+/// JOB-6, ADR-0075: from the model to the order in which a node runs the jobs.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn jobs_run_in_the_order_of_their_priority_and_every_tenth_by_its_age() {
+    with_api(async |config, api| {
+        // The process has 1 for those whose own priority is `null`.
+        let deployed = api
+            .post("/deployments", &with_priorities("1", "${x}"))
+            .await;
+        deployed.ok(201);
+        let mut started = Vec::new();
+        for x in [json!(-7), Value::Null] {
+            started.push(api.start(json!({"x": {"value": x}})).await);
+        }
+        for x in 0..30 {
+            started.push(api.start(json!({"x": {"value": 10 + x % 3}})).await);
+        }
+        let listed = api.get("/jobs?order=asc&limit=3").await.ok(200);
+        let priorities: Vec<_> = (0..3)
+            .map(|n| listed["items"][n]["priority"].clone())
+            .collect();
+        assert_eq!(priorities, [json!(-7), json!(1), json!(10)]);
+        let waiting = api.waiting(&started[0]).await;
+        assert_eq!(waiting["job"]["priority"], -7);
+
+        api.note_leases().await;
+        let node = Engine::start(settings(config, Some(1))).await;
+        let node = node.expect("a node");
+        api.until_jobs(0, "true").await;
+        let order: Vec<String> = sqlx::query_scalar("SELECT instance::text FROM leased ORDER BY n")
+            .fetch_all(&api.pool)
+            .await
+            .expect("the order");
+        assert_eq!(order.len(), started.len());
+        assert_eq!(order[9], started[0], "the oldest one");
+        assert_eq!(order[19], started[1], "then the next one");
+        // The others by priority, and equals by their age.
+        let others: Vec<_> = order
+            .iter()
+            .filter(|id| !started[..2].contains(id))
+            .collect();
+        let expected = [2, 1, 0]
+            .into_iter()
+            .flat_map(|priority| started[2..].iter().skip(priority).step_by(3));
+        // The 30th job is the oldest of those that are left, which is the next one anyway.
+        assert_eq!(others, expected.collect::<Vec<_>>());
+        stop(node).await;
+    })
+    .await;
+}
+
+/// The command that would create the job fails and names the element.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_mistake_in_a_job_priority_is_an_error_of_the_request() {
+    with_api(async |_, api| {
+        for (of_process, own) in [("1", "often"), ("${missing}", "= null")] {
+            let deployed = api
+                .post("/deployments", &with_priorities(of_process, own))
+                .await;
+            deployed.ok(201);
+            let body = json!({"definitionKey": "P"});
+            let answer = api.post("/process-instances", &body).await;
+            assert!((400..500).contains(&answer.status), "{answer:?}");
+            assert!(answer.body.contains("the job priority"), "{answer:?}");
+            assert!(answer.body.contains(r#""elementId":"U""#), "{answer:?}");
+            assert_eq!(api.jobs("true").await, 0);
+        }
+    })
+    .await;
+}
+
 /// The mistake is found when the job behind the first boundary creates the next one.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]

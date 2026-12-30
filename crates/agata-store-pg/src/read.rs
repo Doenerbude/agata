@@ -46,6 +46,7 @@ pub struct Waiting {
 /// The job of an async boundary.
 pub struct Job {
     pub retries: i32,
+    pub priority: i32,
     pub due_at: Timestamp,
     pub is_leased: bool,
     /// Of the last attempt that has failed.
@@ -60,6 +61,7 @@ pub(crate) fn job(row: &PgRow) -> Result<Option<Job>, sqlx::Error> {
     };
     Ok(Some(Job {
         retries,
+        priority: row.try_get("priority")?,
         due_at: time(row.try_get("due_at")?),
         is_leased: row.try_get("is_leased")?,
         error_code: row.try_get("error_code")?,
@@ -114,7 +116,7 @@ pub async fn instance(
                 CASE WHEN sum(octet_length(array_to_string(e.join_arrivals, ''))
                               + 64 * cardinality(e.join_arrivals)) OVER (ORDER BY e.id) <= $3
                      THEN e.join_arrivals END AS join_arrivals,
-                j.retries, j.due_at, j.lock_expires_at IS NOT NULL AS is_leased, j.error_code,
+                j.retries, j.priority, j.due_at, j.lock_expires_at IS NOT NULL AS is_leased, j.error_code,
                 j.last_error
          FROM (SELECT * FROM element_instance WHERE process_instance_id = $1
                ORDER BY id LIMIT $2) e

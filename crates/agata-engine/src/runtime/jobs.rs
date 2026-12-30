@@ -167,6 +167,7 @@ impl Executor {
             max_running: max_running as usize,
             running: Running::default(),
             cursor: Cursor::default(),
+            since_oldest: 0,
             suspects: Suspects::None,
             owes_poll: true,
             unheard: Unheard::default(),
@@ -345,6 +346,8 @@ struct Looking {
     max_running: usize,
     running: Running,
     cursor: Cursor,
+    /// Jobs since the last one that ran because it had waited longest (ADR-0075).
+    since_oldest: i64,
     suspects: Suspects,
     /// It is time to look for leases that have expired.
     owes_poll: bool,
@@ -459,6 +462,7 @@ impl Looking {
         let turns = self.running.turns();
         let unheard = self.unheard.tokens();
         let (cursor, owes_poll) = (self.cursor, self.owes_poll);
+        let since_oldest = self.since_oldest;
         let is_suspect = self.suspects == Suspects::Waiting;
         let of_lease = token.clone();
         let work: Work<(Vec<Reclaimed>, Leased)> = Box::new(move |connection| {
@@ -478,11 +482,13 @@ impl Looking {
                     Vec::new()
                 };
                 let leased = if is_suspect {
-                    Leased::Suspect(rows::acquire_suspect(connection, terms).await?)
+                    let is_time = since_oldest >= rows::EVERY - 1;
+                    Leased::Suspect(rows::acquire_suspect(connection, terms, is_time).await?)
                 } else {
                     let taken = Taken {
                         instances: &instances,
                         turns: &turns,
+                        since_oldest,
                     };
                     Leased::Jobs(rows::acquire(connection, terms, limit, taken, cursor).await?)
                 };
@@ -536,12 +542,14 @@ impl Looking {
                     return Some(self.look_on.pause(false));
                 };
                 self.suspects = Suspects::Runs;
+                self.since_oldest = (self.since_oldest + 1) % rows::EVERY;
                 self.spawn(job, look.token);
                 return None;
             }
             Leased::Jobs(found) => found,
         };
         self.cursor = found.cursor;
+        self.since_oldest = found.since_oldest;
         let is_empty = found.jobs.is_empty();
         for job in found.jobs {
             self.spawn(job, look.token.clone());
@@ -558,7 +566,7 @@ impl Looking {
         }
         if found.is_more && self.running.tasks.len() < self.max_running {
             return Some(if is_empty {
-                self.look_on.pause(found.cursor != Cursor::default())
+                self.look_on.pause(found.cursor.is_inside())
             } else {
                 Duration::ZERO
             });

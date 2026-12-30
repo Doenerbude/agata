@@ -256,6 +256,8 @@ pub enum WaitsFor {
 pub struct JobState {
     /// With 0, it has failed, and nobody runs it until somebody sets its retries.
     pub retries: i32,
+    /// A higher one runs first (ADR-0075).
+    pub priority: i32,
     /// `None` if it runs right now or has failed.
     pub next_attempt_at: Option<Timestamp>,
     pub error: Option<JobError>,
@@ -717,6 +719,7 @@ fn job_state(row: rows::Job) -> JobState {
     let message = row.error;
     JobState {
         retries: row.retries,
+        priority: row.priority,
         next_attempt_at: (row.retries > 0 && !row.is_leased).then_some(row.due_at),
         error: row.error_code.map(|code| JobError {
             code,
