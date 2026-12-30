@@ -2079,6 +2079,26 @@ impl Test {
 /// deployment.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
+async fn a_process_with_a_timer_can_be_started_by_hand_too() {
+    with_api(async |_, api| {
+        let definition = api.schedule("R/PT5H").await;
+        let path = format!("/process-definitions/{definition}");
+        let next = api.get(&path).await.ok(200)["nextStartAt"].clone();
+        assert!(next.is_string());
+        for body in [
+            json!({"definitionKey": "P"}),
+            json!({"definitionId": definition}),
+        ] {
+            api.post("/process-instances", &body).await.ok(201);
+        }
+        assert_eq!(api.number(INSTANCES).await, 2);
+        assert_eq!(api.get(&path).await.ok(200)["nextStartAt"], next);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: AGATA_TEST_DATABASE_URL"]
 async fn a_timer_starts_its_process_at_each_time() {
     with_api(async |config, api| {
         let node = worker(config).await;

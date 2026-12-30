@@ -133,6 +133,7 @@ RETURNING *;
 **Wake-up.**
 - An insert of a job that is due now (or within the next 5 s) sends `pg_notify('agata_job', '')`. *(ADR-0066: after the commit and bundled per node, because `NOTIFY` makes transactions commit one after another. The payload names the schema.)*
 - The loop also sleeps until the next known `due_at`, with a maximum poll interval of 5 s as a safety net.
+- A timer start event has one job for each process, that of its latest version, which carries the cycle. First it writes the job of the next repetition, then it starts the instance, in two transactions. `job.repeat_from` is the start of the cycle, and a unique index on the definition and `planned_at` keeps a repetition from being planned twice. `process_definition.removed_starts` counts the starts that were removed *(ADR-0077)*.
 - A timer is a job that is due later. Nobody hears of one that is due after the poll interval, because every node looks before *(ADR-0077)*.
 - This gives latency in milliseconds instead of Camunda's backoff polling.
 

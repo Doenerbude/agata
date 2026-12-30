@@ -54,6 +54,17 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 - **Two clocks:** the node computes the end of a duration with its own clock, and `due_at` is compared with that of the database. So the clocks of the nodes and of the database have to be in sync; the difference between them is how much too early or too late a duration can end.
 - **At least 20 ms between two looks** for jobs of the future, so that timers that are due one after another share a look.
 
+**Decided during the implementation, reported to the owner on 2026-12-30** (#197):
+
+- **A start timer is evaluated once, at the deployment,** and by `agata check`: without variables, at one moment for all timers of a deployment, which also share one budget of steps. What cannot be evaluated is an error there. So are a job priority and a retry cycle of the start event that need variables. A priority of the process that needs them is a warning, and the start has the priority 0.
+- **A cycle that is already over is a warning,** and the process then has no schedule. Camunda 7 refuses such a deployment. A model has to stay deployable, also after the last date in it.
+- **Cycles:** the form with a start and an end counts elapsed time, so its repetitions can move by an hour when the clocks change. A duration with a minus or of length zero is an error. `R0/PT5M` never fires, which is a warning. `R-1/…` is an error; Camunda 7 ends such a cycle at once. Times are rounded down to microseconds, as the database keeps them.
+- **Cron, stricter than the library of Camunda 7:** these are errors, because the library computes surprising times for them or none: ranges of days or months that go down, `L` or `W` in a list of days of the month, `5L` as a day of the month, `L-31`, `5#6`, two `?`, and numbers with a sign. With `31W`, a month without a 31st has no time. When the clocks go forward, Camunda 7 leaves the skipped time out for that day; Agata fires at the moved time, as point 6 says. When they go back, Camunda 7 repeats minutes of a fixed hour, such as `*/15 2`; Agata does not.
+- **Step 1 uses the clock of the database,** and an error of the database in step 1 never uses up an attempt. If the cycle in the job is damaged, the job fails with `schedule-damaged`; the next deployment replaces it.
+- **At most 1,000 starts of a schedule can wait** for a server. Step 1 removes the oldest ones above that and counts them in `removed_starts`, too. Otherwise the table would grow as long as no node can load the definition.
+- **A deployment by a node without start timers** leaves the schedule of the earlier version. Its next job sees that its version is not the latest one, and ends the schedule.
+- **`timeCycle` stays refused at catch events,** where it could fire only once.
+
 ## Consequences
 
 - Jobs, their lists, retries and crash tests cover timers without a second mechanism.
