@@ -58,9 +58,11 @@ impl Definition {
     /// Compiles the expressions of `process` and checks it. Its commands use
     /// the same `options`. The diagnostics are the warnings about expressions.
     ///
-    /// The limits for expressions apply to this process alone. For those of a
-    /// whole document (ADR-0046), call
-    /// [`compile_processes`](crate::expr::compile_processes) at the deployment.
+    /// The limits for expressions apply to this process alone.
+    /// [`Deployments::deploy`](crate::runtime::Deployments::deploy) applies them
+    /// to all files of a deployment together (ADR-0046), and
+    /// [`compile_processes`](crate::expr::compile_processes) to one document
+    /// without deploying it.
     ///
     /// # Errors
     ///

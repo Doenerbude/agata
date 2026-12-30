@@ -1,34 +1,9 @@
 //! Filters and `instance of` (DMN-2; ADR-0036, ADR-0037).
 
-use agata_feel::{
-    CompileErrorKind, Context, DefaultZone, EvalContext, Evaluated, Limits, List, Names, Now,
-    Value, WarningKind, compile,
-};
+mod common;
 
-fn run_with(source: &str, variables: &Context) -> Evaluated {
-    let limits = Limits::default();
-    let expr = compile(source, &Names::default(), &limits)
-        .unwrap_or_else(|e| panic!("{source}: {e} at {:?}", e.span));
-    let now = Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap();
-    expr.evaluate(&EvalContext {
-        variables,
-        limits: &limits,
-        now: &now,
-    })
-    .unwrap_or_else(|e| panic!("{source}: {e}"))
-}
-
-fn run(source: &str) -> Value {
-    run_with(source, &Context::new([])).value
-}
-
-/// Both expressions have the same value, without warnings.
-#[track_caller]
-fn same(source: &str, expected: &str) {
-    let result = run_with(source, &Context::new([]));
-    assert_eq!(result.warnings, [], "{source}");
-    assert_eq!(result.value, run(expected), "{source} should be {expected}");
-}
+use agata_feel::{CompileErrorKind, Context, Limits, List, Names, Value, WarningKind, compile};
+use common::{run, run_with, same};
 
 /// The value of `expected`, and warnings of these kinds.
 #[track_caller]

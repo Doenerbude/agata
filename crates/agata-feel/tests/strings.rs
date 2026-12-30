@@ -1,51 +1,12 @@
 //! The built-in string functions (DMN 1.3 §10.3.4, DMN-2) and their limits
 //! (NFR-15, ADR-0037).
 
+mod common;
+
 use agata_feel::{
-    CompileErrorKind, Context, DefaultZone, EvalContext, Evaluated, LimitExceeded, Limits, List,
-    Names, Now, Value, WarningKind, compile,
+    CompileErrorKind, Context, LimitExceeded, Limits, List, Names, Value, WarningKind, compile,
 };
-
-fn evaluate(
-    source: &str,
-    variables: &Context,
-    limits: &Limits,
-) -> Result<Evaluated, LimitExceeded> {
-    let now = Now::new(0, 0, &"Z".parse::<DefaultZone>().unwrap()).unwrap();
-    compile(source, &Names::default(), limits)
-        .unwrap_or_else(|e| panic!("{source}: {e} at {:?}", e.span))
-        .evaluate(&EvalContext {
-            variables,
-            limits,
-            now: &now,
-        })
-}
-
-fn run_with(source: &str, variables: &Context) -> Evaluated {
-    evaluate(source, variables, &Limits::default()).unwrap()
-}
-
-/// Each source has the value of its expected expression, without warnings.
-#[track_caller]
-fn gives(cases: &[(&str, &str)]) {
-    for (source, expected) in cases {
-        let result = run_with(source, &Context::new([]));
-        let expected = run_with(expected, &Context::new([])).value;
-        assert_eq!(result.value, expected, "{source}");
-        assert_eq!(result.warnings, [], "{source}");
-    }
-}
-
-/// Each source is `null` with one warning of this kind.
-#[track_caller]
-fn warns(kind: WarningKind, sources: &[&str]) {
-    for source in sources {
-        let result = run_with(source, &Context::new([]));
-        assert_eq!(result.value, Value::Null, "{source}");
-        let kinds: Vec<_> = result.warnings.iter().map(|w| w.kind).collect();
-        assert_eq!(kinds, [kind], "{source}");
-    }
-}
+use common::{evaluate, gives, run_with, warns};
 
 #[test]
 fn string_length_counts_characters() {

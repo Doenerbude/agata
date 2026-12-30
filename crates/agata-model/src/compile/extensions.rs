@@ -47,14 +47,7 @@ pub(super) fn compile(
     if !audited {
         audit_attributes(node, ASYNC_ATTRS, &["jobPriority"], sink);
     }
-    let mut tc = Tc {
-        node,
-        owner: Owner::Element(idx),
-        ctx,
-        sink,
-        process,
-        ok: true,
-    };
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
     let mut out = Extensions {
         asynchrony: tc.asynchrony(),
         retry_time_cycle: None,
