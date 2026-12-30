@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 
-use super::cases::{Case, In, Step, Vars};
+use super::cases::{Case, In, Next, Step, Vars};
 use super::common::{self, Answer, Test, text, until};
 use super::result::{
     NOTHING, Refusal, Refusals, Results, due, moment, number, sorted, text_or_nothing,
@@ -39,6 +39,11 @@ pub struct Job {
     pub due: Option<Timestamp>,
 }
 
+fn hours_until(due: Timestamp) -> i64 {
+    let pause = due.duration_since(Timestamp::now());
+    (pause.as_mins() + 30).div_euclid(60)
+}
+
 impl Job {
     /// Nobody runs it now, nor in the next seconds: an empty entry of a retry cycle
     /// is a pause of 1 second in Agata and none in Camunda 7.
@@ -52,10 +57,7 @@ impl Job {
     /// those that are left does not count.
     fn text(&self) -> String {
         let left = self.retries;
-        let pause = self.due.map(|due| {
-            let pause = due.duration_since(Timestamp::now());
-            (pause.as_mins() + 30).div_euclid(60)
-        });
+        let pause = self.due.map(hours_until);
         match (left, pause) {
             (0, None) => "no attempts left".into(),
             (0, Some(pause)) => format!("no attempts left, due in {pause} h"),
@@ -84,6 +86,8 @@ pub trait Api {
     async fn elements(&self, instance: &str) -> Vec<(String, String)>;
     /// The jobs of async boundaries and timers.
     async fn jobs(&self, instance: &str) -> Vec<Job>;
+    /// How often a timer has started this process, and when it does next.
+    async fn starts(&self, key: &str) -> (u64, Option<Timestamp>);
     /// Sets the attempts that a job has left, and makes it due.
     async fn set_retries(&self, job: &str, retries: i64) -> Done;
     /// The variables of the process instance, not those of its tasks.
@@ -147,6 +151,9 @@ impl<A: Api> Run<'_, A> {
         let deployed = api.deploy(case.name, &case.xml()).await;
         if self.note("deploy".into(), deployed).is_none() {
             return;
+        }
+        if let Some(next) = case.by_timer {
+            return self.see_starts(next).await;
         }
         let started = api.start(case.name, case.vars).await;
         let Some(instance) = self.note("start".into(), started) else {
@@ -233,6 +240,26 @@ impl<A: Api> Run<'_, A> {
             self.see_tasks(at, &instance).await;
         }
         self.see_end(&instance).await;
+    }
+
+    /// Waits until the next start by the timer is far away, or there is none.
+    async fn see_starts(&mut self, next: Next) {
+        let mut last = (u64::MAX, None);
+        until("the starts rest", async || {
+            let now = self.api.starts(self.case.name).await;
+            let soon = Timestamp::now() + SignedDuration::from_secs(5);
+            let rests = now == last && now.1.is_none_or(|due| due > soon);
+            last = now;
+            rests
+        })
+        .await;
+        let (count, due) = last;
+        let due = due.map_or(NOTHING.into(), |due| match next {
+            Next::Moment => due.to_string(),
+            Next::Hours => format!("in {} h", hours_until(due)),
+        });
+        self.results.insert("starts".into(), count.to_string());
+        self.results.insert("next start".into(), due);
     }
 
     /// Waits until no job runs or is due, and keeps those that have failed.
@@ -618,6 +645,28 @@ impl Api for Test {
             .collect()
     }
 
+    async fn starts(&self, key: &str) -> (u64, Option<Timestamp>) {
+        let path = format!("/process-definitions?key={key}");
+        let found = self.get(&path).await.ok(200);
+        let id = text(&list(&found["items"])[0]["id"]);
+        let path = format!("/process-definitions/{id}");
+        let definition = self.get(&path).await.ok(200);
+        let path = format!("/process-instances?definitionId={id}");
+        let instances = self.get(&path).await.ok(200);
+        assert_eq!(instances["next"], Value::Null, "more than one page");
+        let count = list(&instances["items"]).len() as u64;
+        // The API does not show a start that runs now.
+        let planned = sqlx::query(
+            "SELECT 1 FROM job WHERE definition_id = $1::text::uuid AND process_instance_id IS NOT NULL AND due_at <= now()",
+        )
+        .bind(&id)
+        .fetch_optional(&self.pool)
+        .await
+        .expect("the jobs");
+        let next = optional_moment(&definition["nextStartAt"]);
+        (count, planned.map(|_| Timestamp::now()).or(next))
+    }
+
     async fn set_retries(&self, job: &str, retries: i64) -> Done {
         let path = format!("/api/v1/jobs/{job}/retries");
         let body = json!({"retries": retries}).to_string();
@@ -724,6 +773,8 @@ impl Camunda {
             "not locked"
         } else if answer.status == 404 || message.contains("Cannot find task") {
             "no such task"
+        } else if message.contains("Could not parse BPMN process") {
+            "refused"
         } else if message.contains("Cannot deserialize") || message.contains("not supported") {
             // A mistake of this program must not look like a result.
             panic!("Camunda 7 does not understand the request: {answer:?}")
@@ -909,6 +960,17 @@ impl Api for Camunda {
             });
         }
         jobs
+    }
+
+    async fn starts(&self, key: &str) -> (u64, Option<Timestamp>) {
+        // First the job: if it has gone, its instance is there.
+        let jobs = self.get(&format!("/job?processDefinitionKey={key}")).await;
+        let next = list(&jobs)
+            .iter()
+            .find_map(|job| optional_moment(&job["dueDate"]));
+        let path = format!("/history/process-instance/count?processDefinitionKey={key}");
+        let count = self.get(&path).await["count"].as_u64();
+        (count.expect("a number"), next)
     }
 
     /// Here, the due time does not change with the attempts.
