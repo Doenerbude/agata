@@ -17,6 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs here. Without this information, linking and the caches are faster.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # The linker of Rust itself is faster than the one of Visual Studio.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 jobs:
   rust:
@@ -34,6 +38,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Other branches cannot read the cache of a pull request.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo fmt --all --check
       # The server embeds the UI. This job has no Node.js, so a small one shows that it works.
       - name: Make a small UI
@@ -70,8 +77,10 @@ jobs:
         part:
           - name: engine
             packages: --package agata-engine
-          - name: all but the engine
-            packages: --workspace --exclude agata-engine
+          - name: store
+            packages: --package agata-store-pg
+          - name: the rest
+            packages: --workspace --exclude agata-engine --exclude agata-store-pg
         include:
           - version: 15
             image: postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1
@@ -81,19 +90,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Without waiting for the disk: no test stops the database itself.
       - name: Start PostgreSQL
         env:
           IMAGE: ${{ matrix.image }}
         run: |
           docker run -d --name pg -p 127.0.0.1:5432:5432 \
-            -e POSTGRES_USER=agata -e POSTGRES_PASSWORD=agata -e POSTGRES_DB=agata_test "$IMAGE"
+            -e POSTGRES_USER=agata -e POSTGRES_PASSWORD=agata -e POSTGRES_DB=agata_test "$IMAGE" \
+            -c fsync=off -c full_page_writes=off
       - run: rustup toolchain install stable --profile minimal
       - run: rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # One cache for the four of them, and only one writes it.
-          shared-key: postgres
-          save-if: ${{ matrix.version == 17 && matrix.part.name != 'engine' }}
+          # Each part builds its crates with other features, so it has its own cache.
+          # Both versions share it, and one of them writes it.
+          shared-key: postgres-${{ matrix.part.name }}
+          save-if: ${{ matrix.version == 17 && github.event_name != 'pull_request' }}
       - name: Tests
         env:
           AGATA_TEST_DATABASE_URL: postgres://agata:agata@127.0.0.1:5432/agata_test
