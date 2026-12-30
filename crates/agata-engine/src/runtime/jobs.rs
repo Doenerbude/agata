@@ -65,7 +65,7 @@ const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How many definitions a node remembers with their last turns: more than one look can
 /// find jobs of.
-const MAX_REMEMBERED: usize = 500;
+const MAX_REMEMBERED: usize = 1_000;
 
 /// How many leases that it has not heard of a node remembers.
 const MAX_UNHEARD: usize = 100;
