@@ -25,7 +25,7 @@ Deploying a model, starting a process and looking it up needed hand-written HTTP
 | 1 | The server has refused the request (status 4xx), or a file cannot be sent. This run has changed nothing |
 | 4 | The server cannot be reached. This run has changed nothing |
 | 5 | The server cannot do it now, or the answer is not one of Agata. This run has changed nothing. For `deploy` and `start`: only `503` of Agata other than `unknown-result`, the two errors of the next point, and answers with 3xx or 4xx that are not of Agata. When reading: also every other 5xx |
-| 6 | It is unknown whether `deploy` or `start` has worked: no complete answer, or `500`, `502`, `504`, `503 unknown-result` or a `503` of something else than Agata |
+| 6 | It is unknown whether `deploy` or `start` has worked: no complete answer, or `500`, `502`, `504`, `503 unknown-result`, a `503` of something else than Agata, any other 5xx, or a 2xx that is not of Agata |
 
 - **Two errors with 4xx are no mistake of the user:** `400 idempotency-key-not-supported` comes from an older node during an upgrade, and `408 request-timeout` from a slow connection. Both have changed nothing. The request is sent again, and at the end the code is 5.
 - **A given key has a past:** with `--idempotency-key`, an earlier run may have worked although this one has changed nothing. The errors with 1, 4 and 5 say so, and `earlierRunMayHaveWorked` in the JSON is `true`. `idempotency-key-reused` says that the key has already done something.

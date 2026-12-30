@@ -302,7 +302,7 @@ impl<F> List<F> {
 }
 
 /// Whether a text has no meaning in any shell, and is no option.
-fn is_plain(text: &str) -> bool {
+pub(super) fn is_plain(text: &str) -> bool {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_.=+/".contains(c);
     !text.starts_with('-') && !text.is_empty() && text.chars().all(is_plain)
 }

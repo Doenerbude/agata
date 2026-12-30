@@ -122,7 +122,7 @@ started 019b…: active
 
 If that is not possible, look: `agata instances --business-key <name>` shows whether the process instance is there, if it was started with a business key. Without one, `agata instances --key <key>` lists the newest first.
 
-A script that can be stopped itself gives a key of its own from the beginning. An error with such a key says that this run has changed nothing, but that an earlier one may have. `idempotency-key-reused` means that the key has already done something with other files or variables.
+A script that can be stopped itself gives a key of its own from the beginning. An error with such a key and the code 1, 4 or 5 says that this run has changed nothing, but that an earlier one may have. `idempotency-key-reused` means that the key has already done something with other files or variables.
 
 ## Exit codes
 
@@ -141,8 +141,8 @@ The commands for a server have more codes. Their errors are on stderr, or in the
 |---|---|---|
 | 1 | The server has refused the request, for example because a model has errors or there is no such process instance. Or a file is not UTF-8 or too large. This run has changed nothing | correct it |
 | 4 | The server cannot be reached. This run has changed nothing | check the address, or try later |
-| 5 | The server cannot do it now, or something else than Agata has answered. This run has changed nothing | try later, or check the address |
-| 6 | It is unknown whether `deploy` or `start` has worked, also after an error in the server (`500`) or in a proxy (`502`, `503`, `504`) | [run it again with its key](#when-the-connection-breaks) |
+| 5 | The server cannot do it now, or something else than Agata has answered while reading or has refused the request. This run has changed nothing | try later, or check the address |
+| 6 | It is unknown whether `deploy` or `start` has worked, also after an error in the server (`500`) or in a proxy (`502`, `503`, `504`), or if the answer to a request that was not refused is not one of Agata | [run it again with its key](#when-the-connection-breaks) |
 
 ## JSON output
 

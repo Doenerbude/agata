@@ -20,7 +20,7 @@ use super::address::Address;
 use super::answer::{AtMost, Diagnostic, Object};
 use super::exchange::{Failed, MAX_ANSWER, Message, Reply, exchange, tls};
 use super::{
-    Failure, JSON_VERSION, MAX_OUTPUT, Report, TooLong, escape, to_json, without_credentials,
+    Failure, JSON_VERSION, MAX_OUTPUT, Report, TooLong, escape, query::is_plain, to_json,
     words_without_credentials,
 };
 
@@ -217,8 +217,8 @@ impl ServerError {
         let Some(key) = &self.idempotency_key else {
             return lines;
         };
-        // Stderr would show such a key changed, and with another one it happens twice.
-        let is_shown = without_credentials(key) == key.as_str();
+        // Stderr or a shell would change other keys, and with another one it happens twice.
+        let is_shown = is_plain(key);
         if self.exit == UNKNOWN {
             let option = match is_shown {
                 true => format!("with --idempotency-key {key}"),
@@ -549,7 +549,7 @@ pub(super) fn report(
 /// What a server has done, for the case that the output cannot be written.
 pub(super) fn done(what: &str, id: &str, key: &str) -> Vec<String> {
     let id = cut(id.to_owned(), MAX_NAME);
-    let key = match without_credentials(key) == key {
+    let key = match is_plain(key) {
         true => format!("--idempotency-key {key}"),
         false => "the given --idempotency-key".to_owned(),
     };

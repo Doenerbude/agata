@@ -655,7 +655,14 @@ fn a_lost_answer_is_asked_for_again_with_the_same_key() {
 fn it_says_when_it_is_unknown_whether_something_has_started() {
     // It breaks off, and then nobody listens any more.
     let server = Fake::new(vec![Reply::Drop]);
-    let output = server.run(&["start", "order", "--idempotency-key", "k1"]);
+    let output = server.run(&[
+        "start",
+        "order",
+        "--timeout",
+        "1",
+        "--idempotency-key",
+        "k1",
+    ]);
     fails(
         &output,
         6,
@@ -666,7 +673,7 @@ fn it_says_when_it_is_unknown_whether_something_has_started() {
         ],
     );
     let server = Fake::new(vec![Reply::Drop]);
-    let output = server.run(&["start", "order", "--json"]);
+    let output = server.run(&["start", "order", "--timeout", "1", "--json"]);
     let error = json_error(&output, 6, "unknown-result");
     let requests = server.requests();
     let key = header(&requests[0], "idempotency-key").unwrap();
@@ -694,7 +701,8 @@ fn it_says_when_it_is_unknown_whether_something_has_started() {
 
     // Reading changes nothing, so nothing is unknown.
     let server = Fake::new(vec![Reply::Drop]);
-    fails(&server.run(&["tasks"]), 4, &["server-not-reachable"]);
+    let output = server.run(&["tasks", "--timeout", "1"]);
+    fails(&output, 4, &["server-not-reachable"]);
 }
 
 #[test]
@@ -731,22 +739,34 @@ fn with_a_given_key_an_earlier_run_may_have_worked() {
                 false => Fake::new(replies).run(&args),
             }
         };
-        let output = run(&["--idempotency-key", "k1"]);
-        fails(&output, exit, &[code, earlier, message, "k1"]);
-        let error = json_error(&run(&["--idempotency-key", "k1", "--json"]), exit, code);
+        // At the same time, because of the pauses.
+        let run = &run;
+        let [given, given_json, new, new_json] = thread::scope(|scope| {
+            [
+                &["--idempotency-key", "k1"][..],
+                &["--idempotency-key", "k1", "--json"],
+                &[],
+                &["--json"],
+            ]
+            .map(|more| scope.spawn(move || run(more)))
+            .map(|thread| thread.join().unwrap())
+        });
+        fails(&given, exit, &[code, earlier, message, "k1"]);
+        let error = json_error(&given_json, exit, code);
         assert_eq!(error["earlierRunMayHaveWorked"], true);
         assert_eq!(error["idempotencyKey"], "k1");
         // A new key has no earlier run.
-        let output = run(&[]);
-        fails(&output, exit, &[code]);
-        assert!(!parts(&output).2.contains(earlier), "{output:?}");
-        let error = json_error(&run(&["--json"]), exit, code);
+        fails(&new, exit, &[code]);
+        assert!(!parts(&new).2.contains(earlier), "{new:?}");
+        let error = json_error(&new_json, exit, code);
         assert_eq!(error["earlierRunMayHaveWorked"], false);
     }
     // A key is never shown changed: with another one, it would happen twice.
-    let server = Fake::new(vec![Reply::Drop]);
-    let output = server.run(&["start", "p", "--idempotency-key", "a:b@c"]);
-    fails(&output, 6, &["with the same --idempotency-key"]);
+    for key in ["a:b@c", "a##b", "a$1"] {
+        let server = Fake::new(vec![Reply::Drop]);
+        let output = server.run(&["start", "p", "--timeout", "1", "--idempotency-key", key]);
+        fails(&output, 6, &["with the same --idempotency-key"]);
+    }
 }
 
 #[test]
@@ -763,6 +783,10 @@ fn a_node_that_has_not_taken_the_request_is_asked_again() {
     let output = server.run(&["start", "p"]);
     fails(&output, 5, &["error[idempotency-key-not-supported]"]);
     assert_eq!(server.requests().len(), 5);
+    // It says nothing about an attempt before.
+    let server = Fake::new(vec![Reply::Drop, old()]);
+    let output = server.run(&["start", "p", "--timeout", "1"]);
+    fails(&output, 6, &["unknown-result"]);
 }
 
 #[test]
@@ -776,7 +800,11 @@ fn errors_of_a_proxy_are_asked_again() {
     // It may have passed the request on.
     let check = |status| {
         let server = Fake::new(vec![proxy(status)]);
-        fails(&server.run(&["start", "p"]), 6, &["unknown-result"]);
+        fails(
+            &server.run(&["start", "p", "--timeout", "1"]),
+            6,
+            &["unknown-result"],
+        );
         let server = Fake::new((0..5).map(|_| proxy(status)).collect());
         fails(&server.run(&["tasks"]), 5, &["error[unusable-answer]"]);
         assert_eq!(server.requests().len(), 5);
@@ -830,7 +858,8 @@ fn an_answer_can_have_any_form_of_http() {
     let server = Fake::new(vec![Reply::Text(
         "HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"id\"".to_owned(),
     )]);
-    fails(&server.run(&["start", "p"]), 6, &["unknown-result"]);
+    let output = server.run(&["start", "p", "--timeout", "1"]);
+    fails(&output, 6, &["unknown-result"]);
 }
 
 #[test]
@@ -894,8 +923,14 @@ fn a_result_that_cannot_be_written_is_told_on_stderr() {
             fails(&output, 3, &["cannot write the result", done, ID, "k1"]);
         }
     }
-    let output = full(&Fake::new(vec![Reply::Drop]), &["start", "p", "--json"]);
+    let output = full(
+        &Fake::new(vec![Reply::Drop]),
+        &["start", "p", "--timeout", "1", "--json"],
+    );
     fails(&output, 3, &["cannot write the result", "unknown whether"]);
+    let args = ["start", "p", "--idempotency-key", "a##b"];
+    let output = full(&Fake::new(vec![started()]), &args);
+    fails(&output, 3, &[ID, "with the given --idempotency-key"]);
 }
 
 #[test]

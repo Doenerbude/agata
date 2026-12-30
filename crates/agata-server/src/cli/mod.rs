@@ -188,8 +188,13 @@ fn without_credentials(argument: &str) -> Cow<'_, str> {
         let is_part = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
         !text.is_empty() && text.chars().all(is_part)
     };
+    let is_drive = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphabetic()) && text[1..].starts_with(":\\")
+    };
     match before[start..].split_once("://") {
         Some((scheme, _)) if is_scheme(scheme) => start += scheme.len() + 3,
+        // The path of a file on Windows.
+        _ if is_drive(&before[start..]) => return argument.into(),
         _ if before[start..].contains(':') => {}
         _ => return argument.into(),
     }
@@ -345,6 +350,7 @@ mod tests {
             ("'http://ada:p'w@h'", "'http://…@h'"),
             ("ada@example.com", "ada@example.com"),
             ("http://h:1/x", "http://h:1/x"),
+            ("C:\\p\\@scope\\a.bpmn", "C:\\p\\@scope\\a.bpmn"),
             ("@\"2026-01-02T03:04:05\"", "@\"2026-01-02T03:04:05\""),
             ("", ""),
         ] {

@@ -156,6 +156,9 @@ async fn the_same_key_starts_and_deploys_only_once() {
         let error = json_of(&agata(&test, &other).await, 1);
         assert_eq!(error["error"]["code"], "idempotency-key-reused");
         assert_eq!(error["error"]["earlierRunMayHaveWorked"], true);
+        // That would contradict it.
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        assert!(!message.contains("Nothing has changed"), "{message}");
         // Without the option, each run starts another one.
         stdout(&agata(&test, &start).await, 0);
         let list = json_of(&agata(&test, &["instances", "--json"]).await, 0);
