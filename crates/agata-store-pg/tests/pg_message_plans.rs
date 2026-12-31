@@ -201,6 +201,37 @@ async fn a_receiver_is_found_by_index_among_100_000() {
     .await;
 }
 
+/// The index `variable_value` has these numbers. If another version of PostgreSQL gives
+/// others, searches find nothing until the index is built again (docs/api.md, "Upgrades").
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_hash_of_a_variable_stays_the_same() {
+    let expected: [(&str, &str, i64); 6] = [
+        ("a", r#""x""#, 8_842_409_336_662_825_477),
+        ("a", "1", -220_335_104_702_820_186),
+        ("a", "1.0", -220_335_104_702_820_186),
+        ("a", "null", -5_631_385_854_857_219_918),
+        ("a", r#"[1, [true, {"k": "v"}]]"#, 5_103_223_618_339_976_814),
+        ("größe", r#""x""#, -7_623_578_739_303_762_231),
+    ];
+    with_schema(async |config| {
+        let pool = connect(&config).await.expect("a pool");
+        for (name, value, hash) in expected {
+            let found: i64 = sqlx::query_scalar(
+                "SELECT jsonb_hash_extended($2::text::jsonb, hashtextextended($1, 0))",
+            )
+            .bind(name)
+            .bind(value)
+            .fetch_one(&pool)
+            .await
+            .expect("a hash");
+            assert_eq!(found, hash, "{name} {value}");
+        }
+        pool.close().await;
+    })
+    .await;
+}
+
 /// Each value of the message is read once, however many wait, and a stored one only if it has
 /// a size that fits.
 #[tokio::test]

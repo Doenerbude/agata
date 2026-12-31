@@ -106,10 +106,9 @@ struct ProcessDefinitionDetails {
 #[serde(rename_all = "camelCase")]
 struct WaitingMessage {
     name: String,
-    /// How many wait for a message with this name now, in all processes, but at most as many
-    /// as a search can begin with.
+    /// How many wait for a message with this name now, in all processes, counted up to 1,000.
     waiting: u32,
-    /// Whether more wait. Then a message that has only the name is `too-many-candidates`.
+    /// Whether more wait.
     more_waiting: bool,
 }
 

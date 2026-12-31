@@ -670,16 +670,22 @@ async fn a_message_that_could_never_arrive_is_refused() {
             answer.problem(400, "invalid-message-name");
         }
         let many: serde_json::Map<_, _> =
-            (0..60).map(|n| (format!("v{n}"), json!({"value": n}))).collect();
+            (0..51).map(|n| (format!("v{n}"), json!({"value": n}))).collect();
+        let fifty = |many: &serde_json::Map<_, _>| {
+            many.clone().into_iter().take(50).collect::<serde_json::Map<String, Value>>()
+        };
         for body in [
             json!({}),
             json!({"name": 1}),
             json!({"name": "paid", "all": true}),
             json!({"name": "paid", "processInstanceId": "x"}),
-            json!({"name": "paid", "correlationVariables": many, "localCorrelationVariables": many}),
+            json!({"name": "paid", "correlationVariables": many, "localCorrelationVariables": fifty(&many)}),
         ] {
             test.send(&body).await.problem(400, "malformed-request");
         }
+        // One less is allowed.
+        let most = json!({"name": "paid", "correlationVariables": fifty(&many), "localCorrelationVariables": fifty(&many)});
+        test.send(&most).await.problem(404, "no-receiver");
         for key in ["", "a\u{0}", &"k".repeat(5_000)] {
             let answer = test.send(&json!({"name": "paid", "businessKey": key})).await;
             answer.problem(400, "invalid-business-key");
@@ -694,6 +700,95 @@ async fn a_message_that_could_never_arrive_is_refused() {
         answer.problem(400, "invalid-variable");
         assert!(!answer.body.contains(SECRET));
         assert_eq!(test.number("SELECT count(*) FROM event_subscription").await, 1);
+    })
+    .await;
+}
+
+/// There is always one that fits, but whenever the message has found it, it changes: the test
+/// holds both instances, and lets one go only together with a swap of their values.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_message_whose_receiver_always_changes_ends_in_time() {
+    let commands = CommandOptions {
+        max_wait: std::time::Duration::from_millis(500),
+        ..CommandOptions::default()
+    };
+    with_limits(Limits::default(), commands, async |test| {
+        test.deploy_xml(&task()).await;
+        let mut ids = Vec::new();
+        for customer in ["ada", "bob"] {
+            let variables = json!({"of": {"value": "x"}, "customer": {"value": customer}});
+            ids.push(test.start(variables).await);
+        }
+        let hold = async |id: &str| {
+            let mut holder = test.pool.begin().await.expect("a transaction");
+            let lock = format!("SELECT FROM process_instance WHERE id = '{id}' FOR UPDATE");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(lock))
+                .execute(&mut *holder)
+                .await
+                .expect("held");
+            holder
+        };
+        let mut holders = [hold(&ids[0]).await, hold(&ids[1]).await];
+        let swap = async {
+            for n in (0..ids.len()).cycle() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                sqlx::query(
+                    r#"UPDATE variable SET value = CASE value WHEN '"ada"' THEN '"bob"'::jsonb
+                        ELSE '"ada"' END WHERE name = 'customer'"#,
+                )
+                .execute(&mut *holders[n])
+                .await
+                .expect("swapped");
+                let next = test.pool.begin().await.expect("a transaction");
+                std::mem::replace(&mut holders[n], next)
+                    .commit()
+                    .await
+                    .expect("changed");
+                holders[n] = hold(&ids[n]).await;
+            }
+        };
+        let message =
+            json!({"name": "paid", "correlationVariables": {"customer": {"value": "ada"}}});
+        tokio::select! {
+            answer = test.send(&message) => { answer.problem(503, "busy"); }
+            () = swap => unreachable!("it never ends"),
+        }
+        drop(holders);
+        for id in &ids {
+            assert_eq!(test.at(id).await, ["A"]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_definition_shows_only_some_of_its_messages() {
+    let commands = CommandOptions {
+        max_message_candidates: 1,
+        ..CommandOptions::default()
+    };
+    with_limits(Limits::default(), commands, async |test| {
+        for count in [20, 21] {
+            let names: Vec<_> = (0..count).map(|n| format!("m{n:02}")).collect();
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            let mut body = r#"<bpmn:startEvent id="S"/><bpmn:sequenceFlow id="f" sourceRef="S" targetRef="R0"/>"#.to_owned();
+            for n in 0..count {
+                body += &format!(r#"<bpmn:receiveTask id="R{n}" messageRef="M{n}"/>"#);
+                if n > 0 {
+                    body += &format!(r#"<bpmn:sequenceFlow id="f{n}" sourceRef="R{}" targetRef="R{n}"/>"#, n - 1);
+                }
+            }
+            let id = test.deploy_xml(&receiving(&names, &body)).await;
+            test.start(json!({})).await;
+            let shown = test.get(&format!("/process-definitions/{id}")).await.ok(200);
+            assert_eq!(shown["messages"].as_array().expect("a list").len(), 20);
+            assert_eq!(shown["moreMessages"], count > 20);
+            // The second round is the second instance that waits.
+            let first = json!({"name": "m00", "waiting": 1, "moreWaiting": count > 20});
+            assert_eq!(shown["messages"][0], first);
+        }
     })
     .await;
 }

@@ -68,6 +68,9 @@ impl From<rows::Definition> for DefinitionView {
 /// The most names of messages of one definition that are shown. Each of them is counted.
 pub const MAX_MESSAGES_SHOWN: usize = 20;
 
+/// Up to how many that wait for a name are counted for a definition.
+const MAX_WAITING_SHOWN: u32 = 1_000;
+
 /// The messages that the elements of a definition wait for. A name that is computed is not
 /// among them, because it is only known in an instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,9 +84,9 @@ pub struct Messages {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingMessage {
     pub name: String,
-    /// How many wait for a message with this name now, in all processes, counted up to
-    /// [`CommandOptions::max_message_candidates`](crate::runtime::CommandOptions). A search
-    /// that has nothing but the name fails if there are more.
+    /// How many wait for a message with this name now, in all processes, counted up to 1,000
+    /// or the smaller
+    /// [`CommandOptions::max_message_candidates`](crate::runtime::CommandOptions).
     pub waiting: u32,
     pub more_waiting: bool,
 }
@@ -185,6 +188,7 @@ impl Services {
             return Ok((Some(Messages::default()), guard));
         }
         let max = self.commands.max_message_candidates();
+        let max = max.min(MAX_WAITING_SHOWN);
         let counted = self.read(guard, move |connection| {
             Box::pin(async move {
                 let limit = i64::from(max).saturating_add(1);

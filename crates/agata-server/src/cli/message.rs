@@ -20,10 +20,11 @@ pub struct MessageArgs {
     #[arg(long, value_name = "ID")]
     instance: Option<String>,
     /// Value that a variable of the process instance has to have. As in --var, it is a text or
-    /// has the form `name:type=value`
+    /// has the form `name:type=value`, and others on this computer can see it
     #[arg(long = "match", value_name = "NAME=VALUE")]
     matches: Vec<String>,
-    /// The same for a variable of the element that waits, such as an input parameter
+    /// The same for a variable of the element that waits, such as an input parameter.
+    /// Others on this computer can see it
     #[arg(long = "local-match", value_name = "NAME=VALUE")]
     local_matches: Vec<String>,
     /// Variable for the process instance, which is a text. With `name:type=value`, it has
@@ -34,7 +35,8 @@ pub struct MessageArgs {
     /// File with more variables as a JSON object, or `-` for stdin
     #[arg(long, value_name = "FILE")]
     vars_file: Option<PathBuf>,
-    /// Variable that only the element that receives the message sees
+    /// Variable that only the element that receives the message sees. Others on this computer
+    /// can see it in the list of processes
     #[arg(long = "local-var", value_name = "NAME=VALUE")]
     local_vars: Vec<String>,
     #[command(flatten)]
