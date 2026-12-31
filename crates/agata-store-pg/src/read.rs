@@ -32,6 +32,8 @@ pub struct Waiting {
     pub element_id: String,
     pub element_type: String,
     pub kind: String,
+    /// Of a boundary event that has not fired: the activity where it waits.
+    pub attached_to: Option<Uuid>,
     /// Only of an external task.
     pub topic: Option<String>,
     /// The flows that have arrived at a join. `None` if there are too many or if the
@@ -118,7 +120,7 @@ pub async fn instance(
     };
     // Each entry of a list takes about 64 bytes besides its text.
     let rows = sqlx::query(
-        "SELECT e.id, e.element_id, e.element_type, e.kind, t.topic,
+        "SELECT e.id, e.element_id, e.element_type, e.kind, e.attached_to, t.topic,
                 CASE WHEN sum(octet_length(array_to_string(e.join_arrivals, ''))
                               + 64 * cardinality(e.join_arrivals)) OVER (ORDER BY e.id) <= $3
                      THEN e.join_arrivals END AS join_arrivals,

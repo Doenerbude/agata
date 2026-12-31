@@ -25,7 +25,7 @@ pub struct Definition {
     start: ElementIdx,
     /// The elements with a condition on an outgoing flow.
     conditional: HashSet<ElementIdx>,
-    /// The boundary events of each activity that has some, in document order.
+    /// The boundary events of each activity that waits and has some, in document order.
     events: HashMap<ElementIdx, Vec<ElementIdx>>,
     /// See [`Definition::memory`].
     memory: usize,
@@ -129,7 +129,11 @@ impl Definition {
             .collect();
         let mut events: HashMap<ElementIdx, Vec<ElementIdx>> = HashMap::new();
         for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
-            if let Some(event) = element.behavior.boundary() {
+            if let Some(event) = element.behavior.boundary()
+                && let Some(activity) = process.get_element(event.attached_to)
+                // These are over at once.
+                && !matches!(activity.behavior, Behavior::Task | Behavior::ManualTask)
+            {
                 events.entry(event.attached_to).or_default().push(idx);
             }
         }

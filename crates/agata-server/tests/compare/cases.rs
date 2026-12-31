@@ -245,6 +245,7 @@ pub fn all() -> Vec<Case> {
     cases.extend(failing_jobs());
     cases.extend(timers());
     cases.extend(start_timers());
+    cases.extend(boundary_timers());
     cases
 }
 
@@ -378,6 +379,165 @@ fn timers() -> Vec<Case> {
             vec![],
         ),
         timer("timer-null", DATE, "${at}", &[("at", In::Null)], vec![]),
+    ]
+}
+
+/// A boundary event with a timer at the element `at`.
+fn event(id: &str, at: &str, attributes: &str, tag: &str, text: &str) -> String {
+    format!(
+        r#"<bpmn:boundaryEvent id="{id}" attachedToRef="{at}" {attributes}><bpmn:timerEventDefinition><bpmn:{tag}><![CDATA[{text}]]></bpmn:{tag}></bpmn:timerEventDefinition></bpmn:boundaryEvent>"#
+    )
+}
+
+/// Timers at a task (ADR-0077, ADR-0079). The task leads to `E`, its events `B` and `C` to
+/// the user task `L` and then to `F`. No case waits for a second repetition: which ones are
+/// missed depends on when an engine looks.
+fn boundary_timers() -> Vec<Case> {
+    const DURATION: &str = "timeDuration";
+    const CYCLE: &str = "timeCycle";
+    const BESIDE: &str = r#"cancelActivity="false""#;
+    let of = |name, task: String, id: &str, events: &[String], vars, steps| {
+        let mut nodes = vec![task, user("L", ""), ends("E F")];
+        nodes.extend_from_slice(events);
+        let mut flows = format!("S>{id} {id}>E B>L L>F");
+        if events.len() > 1 {
+            flows += " C>L";
+        }
+        case(name, model(&nodes, &flows), vars, steps)
+    };
+    let at_user =
+        |name, events: &[String], vars, steps| of(name, user("U", ""), "U", events, vars, steps);
+    let b = |attributes: &str, tag: &str, text: &str| event("B", "U", attributes, tag, text);
+    let late = || vec![Step::User("L", &[])];
+    let both = || vec![Step::User("L", &[]), Step::User("U", &[])];
+    let in_time = || vec![Step::User("U", &[])];
+    let mapped: &[&str] = &["in a=${b}", "out c=${a}", "out d=done"];
+    let hidden = ["in wait=PT5H"];
+    vec![
+        at_user(
+            "boundary-interrupts",
+            &[b("", DURATION, "PT1S")],
+            &[],
+            late(),
+        ),
+        at_user(
+            "boundary-beside",
+            &[b(BESIDE, DURATION, "PT1S")],
+            &[],
+            both(),
+        ),
+        at_user(
+            "boundary-in-time",
+            &[b("", DURATION, "PT5H")],
+            &[],
+            in_time(),
+        ),
+        at_user(
+            "boundary-canceled",
+            &[b("", DURATION, "PT5H")],
+            &[],
+            vec![Step::Cancel],
+        ),
+        at_user(
+            "boundary-date-past",
+            &[b("", "timeDate", "2020-01-01T00:00:00Z")],
+            &[],
+            late(),
+        ),
+        at_user(
+            "boundary-two",
+            &[
+                b(BESIDE, DURATION, "PT1S"),
+                event("C", "U", "", DURATION, "PT5H"),
+            ],
+            &[],
+            both(),
+        ),
+        at_user(
+            "boundary-cycle-endless",
+            &[b(BESIDE, CYCLE, "R/PT5H")],
+            &[],
+            in_time(),
+        ),
+        at_user(
+            "boundary-cycle-interrupts",
+            &[b("", CYCLE, "R3/PT1S")],
+            &[],
+            late(),
+        ),
+        at_user(
+            "boundary-cycle-over",
+            &[b(BESIDE, CYCLE, "R3/2020-01-01T00:00:00Z/PT1H")],
+            &[],
+            vec![Step::Cancel],
+        ),
+        at_user(
+            "boundary-variable",
+            &[b("", DURATION, "${wait}")],
+            &[("wait", In::Text("PT5H"))],
+            in_time(),
+        ),
+        at_user(
+            "boundary-wrong-text",
+            &[b("", DURATION, "${wait}")],
+            &[("wait", In::Text("soon"))],
+            vec![],
+        ),
+        at_user(
+            "boundary-async-before",
+            &[b(r#"camunda:asyncBefore="true""#, DURATION, "PT1S")],
+            &[],
+            late(),
+        ),
+        at_user(
+            "boundary-async-after",
+            &[b(r#"camunda:asyncAfter="true""#, DURATION, "PT1S")],
+            &[],
+            late(),
+        ),
+        of(
+            "boundary-at-async",
+            user(
+                "U",
+                r#"camunda:asyncBefore="true" camunda:asyncAfter="true""#,
+            ),
+            "U",
+            &[b("", DURATION, "PT5H")],
+            &[],
+            in_time(),
+        ),
+        of(
+            "boundary-external",
+            external("X", "", &[]),
+            "X",
+            &[event("B", "X", "", DURATION, "PT1S")],
+            &[],
+            late(),
+        ),
+        of(
+            "boundary-outputs",
+            external("X", "", mapped),
+            "X",
+            &[event("B", "X", "", DURATION, "PT1S")],
+            &[("b", In::Int(7))],
+            late(),
+        ),
+        of(
+            "boundary-input",
+            external("X", "", &hidden),
+            "X",
+            &[event("B", "X", "", DURATION, "${wait}")],
+            &[],
+            vec![Step::Cancel],
+        ),
+        of(
+            "boundary-at-task",
+            task("A"),
+            "A",
+            &[event("B", "A", "", DURATION, "PT1S")],
+            &[],
+            vec![],
+        ),
     ]
 }
 

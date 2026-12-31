@@ -524,13 +524,7 @@ impl<'a> Run<'a> {
         self.begin(idx, id)?;
         let scopes = self.scopes(element, id);
         self.run_inputs(&element.io.inputs, (idx, id), &scopes)?;
-        if matches!(
-            element.behavior,
-            Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(_) | Behavior::UserTask(_)
-        ) {
-            // Not at a task that is over at once.
-            self.wait_at_events(idx, id, &scopes)?;
-        }
+        self.wait_at_events(idx, id, &scopes)?;
         match &element.behavior {
             Behavior::ServiceTask(def)
             | Behavior::BusinessRuleTask(BusinessRule::External(def)) => {

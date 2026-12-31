@@ -1918,6 +1918,304 @@ async fn a_timer_of_a_killed_node_fires_once() {
     }
 }
 
+/// The external task `X` with these events, and the user task `N` behind it. The events
+/// `B` and `C` lead to the user task `L`.
+fn with_events(events: &[(&str, &str, &str)]) -> String {
+    let mut body = String::from(
+        r#"<bpmn:startEvent id="S"/>
+        <bpmn:serviceTask id="X" camunda:type="external" camunda:topic="t"><bpmn:extensionElements><camunda:inputOutput>
+            <camunda:inputParameter name="i">1</camunda:inputParameter>
+            <camunda:outputParameter name="o">2</camunda:outputParameter>
+        </camunda:inputOutput></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:userTask id="N"/><bpmn:userTask id="L"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="X"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="X" targetRef="N"/>"#,
+    );
+    for (id, attributes, time) in events {
+        body += &format!(
+            r#"<bpmn:boundaryEvent id="{id}" attachedToRef="X" {attributes}><bpmn:timerEventDefinition>{time}</bpmn:timerEventDefinition></bpmn:boundaryEvent>
+            <bpmn:sequenceFlow id="f{id}" sourceRef="{id}" targetRef="L"/>"#
+        );
+    }
+    body
+}
+
+const IN_AN_HOUR: &str = "<bpmn:timeDuration>PT1H</bpmn:timeDuration>";
+const EVERY_DAY: &str = "<bpmn:timeCycle>R/P1D</bpmn:timeCycle>";
+const BESIDE: &str = r#"cancelActivity="false""#;
+
+/// The settings of a node that finds the jobs that a test has made due.
+async fn looking_worker(config: &StoreConfig) -> Engine {
+    let mut looks = settings(config, None);
+    looks.poll_interval = Duration::from_millis(100);
+    Engine::start(looks).await.expect("a node")
+}
+
+impl Test {
+    /// A worker gets up to `max` tasks of the topic `t`.
+    async fn fetch(&self, max: usize) -> Vec<String> {
+        let body = json!({"workerId": "w", "maxTasks": max,
+            "topics": [{"topic": "t", "lockDuration": 600_000}]});
+        let answer = self.post("/external-tasks/fetch-and-lock", &body).await;
+        let tasks = answer.ok(200)["tasks"].as_array().expect("a list").clone();
+        tasks.iter().map(|task| text(&task["id"])).collect()
+    }
+
+    /// The time of all timers that wait has come.
+    async fn timers_are_due(&self) {
+        self.sql("UPDATE job SET planned_at = now(), due_at = now() WHERE kind = 'timer'")
+            .await;
+    }
+
+    /// How many user tasks wait at this element.
+    async fn at(&self, element: &str) -> i64 {
+        self.number(&format!(
+            "SELECT count(*) FROM element_instance WHERE element_id = '{element}'"
+        ))
+        .await
+    }
+}
+
+fn complete(address: std::net::SocketAddr, task: &str) -> impl Future<Output = Answer> + use<> {
+    let path = format!("/api/v1/external-tasks/{task}/complete");
+    let request = request("POST", &path, "", r#"{"workerId": "w"}"#);
+    async move { raw(address, request.as_bytes()).await }
+}
+
+/// ENG-7, ADR-0079: what waits says at which activity. When the event fires, the task is
+/// gone for its worker with all of its rows, and its outputs do not run.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_boundary_timer_takes_the_task_from_its_worker() {
+    with_api(async |config, api| {
+        api.deploy(&with_events(&[("B", "", IN_AN_HOUR), ("C", BESIDE, EVERY_DAY)]))
+            .await;
+        let id = api.start(json!({})).await;
+        let task = api.fetch(1).await.remove(0);
+        let instance = api.instance(&id).await;
+        let waiting = instance["waiting"].as_array().expect("a list");
+        let shown: Vec<_> = waiting
+            .iter()
+            .map(|w| (&w["elementId"], &w["elementType"], &w["waitsFor"], &w["attachedTo"]))
+            .collect();
+        let (activity, none) = (json!(task), Value::Null);
+        assert_eq!(
+            json!(shown),
+            json!([
+                ["X", "serviceTask", "worker", none],
+                ["B", "boundaryEvent", "timer", activity],
+                ["C", "boundaryEvent", "timer", activity],
+            ])
+        );
+        assert!(waiting[1]["job"]["dueAt"].is_string());
+        // ADR-0084: a node that does not know boundary events leaves these jobs alone.
+        assert_eq!(api.jobs("compiled_format = 7").await, 2);
+        let of_events = "SELECT count(*) FROM hist_element_instance WHERE element_id IN ('B', 'C')";
+        assert_eq!(api.number(of_events).await, 0);
+
+        api.sql("UPDATE job SET planned_at = now(), due_at = now() WHERE repeat IS NULL")
+            .await;
+        let node = worker(config).await;
+        until("it has fired", async || api.at("L").await == 1).await;
+        stop(node).await;
+        complete(api.address, &task).await.problem(404, "no-such-task");
+        assert_eq!(api.fetch(9).await.len(), 0);
+        for table in ["external_task", "job", "variable"] {
+            let rows = api.number(&format!("SELECT count(*) FROM {table}")).await;
+            assert_eq!(rows, 0, "{table}");
+        }
+        assert_eq!(api.at("X").await + api.at("B").await + api.at("C").await, 0);
+        let history = "SELECT count(*) FROM hist_element_instance
+             WHERE (element_id, state) IN (('X', 'canceled'), ('B', 'completed'), ('C', 'canceled'))";
+        assert_eq!(api.number(history).await, 2);
+        assert_eq!(api.number(of_events).await, 1);
+    })
+    .await;
+}
+
+/// ADR-0077: the reminder comes every day at the same time, until the task is done.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_reminder_comes_every_day_until_the_task_is_done() {
+    with_api(async |config, api| {
+        api.deploy(&with_events(&[("B", BESIDE, EVERY_DAY)])).await;
+        api.start(json!({})).await;
+        let node = looking_worker(config).await;
+        for day in 1..=3 {
+            // One day passes: everything that is stored is one day older.
+            api.sql(
+                "UPDATE job SET repeat_from = repeat_from - interval '1 day',
+                     planned_at = planned_at - interval '1 day', due_at = due_at - interval '1 day',
+                     priority = 7, retry_policy = 'R9/PT5S'",
+            )
+            .await;
+            until("a reminder", async || api.at("L").await == day).await;
+            let next = "kind = 'timer' AND retries = 9 AND priority = 7 AND repeat = 'R/P1D'
+                AND planned_at = due_at AND planned_at - repeat_from = make_interval(days => ";
+            let next = format!("{next}{day} + 1) AND planned_at > now() + interval '23 hours'");
+            assert_eq!(api.jobs(&next).await, 1, "day {day}");
+        }
+        let task = api.fetch(1).await.remove(0);
+        complete(api.address, &task).await.ok(200);
+        assert_eq!(api.jobs("true").await, 0);
+        assert_eq!(
+            (api.at("B").await, api.at("N").await, api.at("L").await),
+            (0, 1, 3)
+        );
+        stop(node).await;
+    })
+    .await;
+}
+
+/// A cycle that no version wrote is a failed attempt, and the task can still be done.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_damaged_cycle_of_a_boundary_event_fails_and_hurts_nothing() {
+    with_api(async |config, api| {
+        api.deploy(&with_events(&[("B", BESIDE, EVERY_DAY)])).await;
+        let id = api.start(json!({})).await;
+        for damage in ["repeat = 'secret'", "repeat = NULL", "repeat_from = NULL"] {
+            api.sql("UPDATE job SET repeat = 'R/P1D', repeat_from = now(), retries = 1, error_code = NULL")
+            .await;
+            api.sql(&format!("UPDATE job SET {damage}")).await;
+            api.timers_are_due().await;
+            let node = worker(config).await;
+            api.until_jobs(1, "retries = 0 AND error_code = 'execution-failed'")
+                .await;
+            stop(node).await;
+            assert_eq!(api.jobs("last_error LIKE '%secret%'").await, 0);
+            assert_eq!(api.at("L").await, 0, "{damage}");
+        }
+        assert_eq!(api.instance(&id).await["waiting"].as_array().map(Vec::len), Some(2));
+        let task = api.fetch(1).await.remove(0);
+        complete(api.address, &task).await.ok(200);
+        api.until_at(&id, "N").await;
+    })
+    .await;
+}
+
+/// Starts instances and gives their tasks to the worker.
+async fn started_and_fetched(api: &Test, count: usize) -> Vec<String> {
+    start_many(api, count).await;
+    let tasks = api.fetch(count).await;
+    assert_eq!(tasks.len(), count);
+    tasks
+}
+
+/// The timer and the completion at the same time, 1,000 times with two nodes: exactly one
+/// path goes on, and the worker hears which one. Nothing here depends on who is faster:
+/// in the first round the timer is first, in the last one the worker.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_timer_and_the_completion_at_once_let_one_path_go_on() {
+    const EACH: usize = 100;
+    with_api(async |config, api| {
+        api.deploy(&with_events(&[("B", "", IN_AN_HOUR)])).await;
+        api.note_attempts().await;
+        let (one, two) = tokio::join!(looking_worker(config), looking_worker(config));
+        let (mut done, mut late) = (0, 0);
+        for round in 0..10 {
+            let tasks = started_and_fetched(&api, EACH).await;
+            if round < 9 {
+                api.timers_are_due().await;
+            }
+            if round == 0 {
+                until("all have fired", async || api.jobs("true").await == 0).await;
+            }
+            let mut completing = JoinSet::new();
+            for task in &tasks {
+                if completing.len() == 8 {
+                    completing.join_next().await;
+                }
+                completing.spawn(complete(api.address, task));
+                // Counted by the rows below.
+            }
+            completing.join_all().await;
+            until("no timer is left", async || api.jobs("true").await == 0).await;
+            let (n, l) = (api.at("N").await, api.at("L").await);
+            assert_eq!(n + l, EACH as i64 * (round + 1), "exactly one path each");
+            if round == 0 {
+                assert_eq!((n, l), (0, EACH as i64));
+            }
+            (done, late) = (n, l);
+        }
+        assert!(done >= EACH as i64 && late >= EACH as i64);
+        let twice = "SELECT count(*) FROM (SELECT FROM element_instance
+             GROUP BY process_instance_id HAVING count(*) <> 1) i";
+        assert_eq!(api.number(twice).await, 0);
+        // The task is completed where `N` waits, and canceled where `L` waits.
+        let wrong = "SELECT count(*) FROM element_instance e
+             JOIN hist_element_instance h USING (process_instance_id)
+             WHERE h.element_id = 'X'
+                 AND h.state <> CASE e.element_id WHEN 'N' THEN 'completed' ELSE 'canceled' END";
+        assert_eq!(api.number(wrong).await, 0);
+        assert_eq!(api.number("SELECT count(*) FROM external_task").await, 0);
+        // Whoever comes second has not failed.
+        assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        stop(one).await;
+        stop(two).await;
+    })
+    .await;
+}
+
+/// Two nodes fire two events of one task: if one interrupts, the other one is gone or was
+/// first; if none does, both have a path.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn two_boundary_timers_at_once_fire_as_the_model_says() {
+    for (first, second, least, most) in [("", "", 1, 1), ("", BESIDE, 1, 2), (BESIDE, BESIDE, 2, 2)]
+    {
+        with_api(async |config, api| {
+            api.deploy(&with_events(&[
+                ("B", first, IN_AN_HOUR),
+                ("C", second, IN_AN_HOUR),
+            ]))
+            .await;
+            api.note_attempts().await;
+            start_many(&api, 100).await;
+            api.timers_are_due().await;
+            let (one, two) = tokio::join!(worker(config), worker(config));
+            until("all have fired", async || api.jobs("true").await == 0).await;
+            stop(one).await;
+            stop(two).await;
+            let paths = format!(
+                "SELECT count(*) FROM (SELECT FROM element_instance WHERE element_id = 'L'
+                 GROUP BY process_instance_id HAVING count(*) BETWEEN {least} AND {most}) i"
+            );
+            assert_eq!(api.number(&paths).await, 100);
+            let tasks = if first.is_empty() { 0 } else { 100 };
+            assert_eq!(api.at("X").await, tasks);
+            assert_eq!(api.number("SELECT count(*) FROM tried").await, 0);
+        })
+        .await;
+    }
+}
+
+/// JOB-3: the end of a repetition and its next one are one transaction.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_boundary_cycle_of_a_killed_node_goes_on_once() {
+    with_api(async |config, api| {
+        api.deploy(&with_events(&[("B", BESIDE, EVERY_DAY)])).await;
+        api.start(json!({})).await;
+        api.timers_are_due().await;
+        api.gate("DELETE ON job FOR EACH ROW").await;
+        let holder = api.hold("gate").await;
+        let node = Node::start(config);
+        until("the node waits", async || api.blocked("gate").await == 1).await;
+        api.kill(node, holder).await;
+        assert_eq!(api.jobs("repeat = 'R/P1D' AND retries = 3").await, 1);
+        assert_eq!(api.at("L").await, 0);
+
+        let node = worker(config).await;
+        until("it has fired", async || api.at("L").await == 1).await;
+        stop(node).await;
+        assert_eq!(api.jobs("repeat = 'R/P1D' AND due_at > now()").await, 1);
+        assert_eq!(api.at("B").await, 1);
+    })
+    .await;
+}
+
 /// ADR-0077 point 11, through the API.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
