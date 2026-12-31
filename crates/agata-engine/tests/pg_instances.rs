@@ -544,7 +544,7 @@ async fn check_other_rows(connection: &mut PgConnection) {
 }
 
 /// Fewer than in memory: the database takes most of the time.
-const REPLAYED_CASES: usize = 1_500;
+const REPLAYED_CASES: usize = 2_000;
 
 /// Runs the cases in memory, and then replays them in two schemas at once.
 async fn replay_all<S: Strategy>(
