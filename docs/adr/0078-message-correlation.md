@@ -29,8 +29,9 @@ A message names its receiver by business key, variables or ID. Between looking f
 
 **Decided during the implementation, reported to the owner on 2026-12-31** (#201):
 
+- **Measured with 100,000 instances that wait for one name** (`pg_message_plans.rs`): a search by business key, ID or a variable of its own reads at most 13 rows and 38 pages after the counting, and the counting 306 rows and 51 pages. Only if everything is common does it count up to the limit, with 30,006 rows and about 2,700 pages.
 - **The index has one hash of name and value together** (`jsonb_hash_extended(value, hashtextextended(name, 0))`), not the name and a hash. An entry stays at 8 bytes however long the name is, and a plan from when the table was small cannot take another index that begins with the name. Name, type and value are compared afterwards.
-- **Values are equal** if their types and their JSON are: `1` and `1.0`, but not `1` and `"1"`. `null` is equal only to a variable that is there and is `null`. The order of the fields of an object counts, as it does everywhere in Agata.
+- **Values are equal** if their types and their JSON are: `1` and `1.0`, but not `1` and `"1"`. `null` is equal only to a variable that is there and is `null`. The order of the fields of an object counts, because objects are stored with it (ADR-0048).
 - **The search counts first up to 100 rows** for each thing that it can begin with, and up to the limit only if all have more. So a rare value ends the counting early.
 - **With an instance ID, the search always begins there.** One instance has at most `max_waiting` elements that wait.
 - **An answer of `404`, `409` or `too-many-candidates` first looks for the idempotency key again:** the same request may have been done meanwhile by another node.
@@ -48,7 +49,7 @@ A message names its receiver by business key, variables or ID. Between looking f
 
 - `/engine-rest/message` (M7) can use the same service.
 - Searching by a business key or a variable that few instances share always finds its receiver, however many wait and however common the other values are. A search meets the limit only if the name and all indexed values that it gives are shared by very many.
-- The index of point 10 makes writing small variables of the process more expensive. MEASURED
+- The index of point 10 makes writing small variables of the process more expensive. Measured in #201 (PostgreSQL 17, in turns with and without the index): writing a small variable takes about 5 µs or 20% longer, changing one about 15%, and an entry needs about 36 bytes. In whole commands (starting an instance with 5 variables), the difference was smaller than the noise. Building the index took about a second for a million variables.
 - It uses `jsonb_hash_extended` and `hashtextextended`, which PostgreSQL has but does not document. Hash partitioning depends on it, so a change is unlikely. After a new major version of PostgreSQL, the index should be built again; `docs/api.md` (Upgrades) says so.
 - **Deviation from Camunda 7:** `all` is not one transaction. An instance can receive the message a moment later than another one, and one that fails does not stop the others.
 - **Deviation from Camunda 7:** an instance ID that fits nothing never starts a process. There it does, unless `executionsOnly` is set.

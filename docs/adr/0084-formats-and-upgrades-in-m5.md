@@ -39,7 +39,7 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 
 **Decided during the implementation, reported to the owner on 2026-12-31** (#201):
 
-- **Elements that receive a message have the format 9.** A node that knows only format 8 leaves their instances alone, and a search on it cannot be asked for: it does not have the request. Three migrations: an index on the empty table `event_subscription`, an index on `variable`, and the removal of an index that nothing used.
+- **Elements that receive a message have the format 9.** A node that knows only format 8 leaves their instances alone, and answers `404 no-such-route` to a message. Three migrations: an index on the empty table `event_subscription`, an index on `variable`, and the removal of an index that nothing used.
 
 **Decided during the implementation, reported to the owner on 2026-12-31** (#199):
 
