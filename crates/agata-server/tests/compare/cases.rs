@@ -282,14 +282,27 @@ fn messages() -> Vec<Case> {
     let last =
         |name, node: String, steps| case(name, model(&[node], "S>X"), &[("a", In::Int(7))], steps);
     let mapped = mappings(&["in b=${a}", "out c=${b}"]);
+    let mapped_end = |mapping: &[&str]| event("endEvent", "", WORKER, &mappings(mapping));
+    const EXPRESSION: &str = r#"camunda:expression="${1 + 1}""#;
+    const ASYNC: &str = r#"camunda:asyncBefore="true" camunda:asyncAfter="true""#;
+    let signal = throw(WORKER, "").replace(
+        "</bpmn:intermediateThrowEvent>",
+        r#"<bpmn:signalEventDefinition signalRef="Signal"/></bpmn:intermediateThrowEvent>"#,
+    );
+    let deadline = self::event("B", "X", "", "timeDuration", "PT1S");
     vec![
         between("send-task", send(WORKER, ""), work(&[("d", In::Int(1))])),
         between("send-task-mapped", send(WORKER, &mapped), work(NOTHING)),
         between("send-task-none", send("", ""), vec![]),
-        between(
-            "send-task-expression",
-            send(r#"camunda:expression="${1 + 1}""#, ""),
-            vec![],
+        between("send-task-expression", send(EXPRESSION, ""), vec![]),
+        case(
+            "send-task-timer",
+            model(
+                &[send(WORKER, ""), deadline, user("L", ""), ends("E F")],
+                "S>X X>E B>L L>F",
+            ),
+            NOTHING,
+            vec![Step::User("L", NOTHING)],
         ),
         between(
             "message-throw",
@@ -302,6 +315,11 @@ fn messages() -> Vec<Case> {
             work(NOTHING),
         ),
         between("message-throw-none", throw("", ""), vec![]),
+        between("message-throw-expression", throw(EXPRESSION, ""), vec![]),
+        Case {
+            root: r#"<bpmn:signal id="Signal" name="signal"/>"#,
+            ..between("message-throw-signal", signal, vec![])
+        },
         between(
             "message-throw-unknown-message",
             throw(r#"messageRef="Unknown""#, ""),
@@ -320,6 +338,42 @@ fn messages() -> Vec<Case> {
         last("message-end", end(WORKER), work(&[("d", In::Int(1))])),
         last("message-end-cancel", end(WORKER), vec![Step::Cancel]),
         last("message-end-none", end(""), vec![]),
+        last("message-end-expression", end(EXPRESSION), vec![]),
+        last(
+            "message-end-mapped",
+            mapped_end(&["in b=${a}"]),
+            work(NOTHING),
+        ),
+        last("message-end-outputs", mapped_end(&["out c=${a}"]), vec![]),
+        last(
+            "message-end-async",
+            event("endEvent", ASYNC, WORKER, ""),
+            work(NOTHING),
+        ),
+        last(
+            "message-end-failure",
+            end(WORKER),
+            vec![
+                Step::Fetch("w", &["X"]),
+                Step::Failed("w", "X", 2),
+                Step::Fetch("w", &["X"]),
+                Step::Failed("w", "X", 0),
+                Step::Fetch("w", &["X"]),
+            ],
+        ),
+        case(
+            "message-end-parallel",
+            model(
+                &[parallel("Fork"), end(WORKER), user("U", ""), ends("E")],
+                "S>Fork Fork>X Fork>U U>E",
+            ),
+            NOTHING,
+            vec![
+                Step::User("U", NOTHING),
+                Step::Fetch("w", &["X"]),
+                Step::Done("w", "X", NOTHING, NOTHING),
+            ],
+        ),
         last(
             "message-end-on-event",
             event("endEvent", WORKER, "", ""),

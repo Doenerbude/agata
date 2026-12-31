@@ -237,13 +237,57 @@ pub const EXPECTED: &[Expected] = &[
         "${1 + 1}",
         JAVA,
     ),
+    entry("send-task-expression", "state", "completed", "active", JAVA),
     entry(
-        "send-task-expression",
+        "message-throw-expression",
+        "element E",
+        "completed",
+        NOTHING,
+        JAVA,
+    ),
+    entry(
+        "message-throw-expression",
+        "element X",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "message-throw-expression",
+        "external X: topic",
+        NOTHING,
+        "${1 + 1}",
+        JAVA,
+    ),
+    entry(
+        "message-throw-expression",
         "state",
         "completed",
         "active",
-        SENDING,
+        JAVA,
     ),
+    entry(
+        "message-end-expression",
+        "element X",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "message-end-expression",
+        "external X: topic",
+        NOTHING,
+        "${1 + 1}",
+        JAVA,
+    ),
+    entry(
+        "message-end-expression",
+        "state",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry("message-throw-signal", "deploy", "ok", "refused", SENDING),
     entry(
         "java-listener",
         "variable seen",
@@ -440,6 +484,18 @@ pub const MEANT: &[Meant] = &[
         "deploy",
         "refused",
         By::Both("invalid-model"),
+    ),
+    meant(
+        "message-end-outputs",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-throw-signal",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
     ),
     meant("cancel-outputs-unknown", "1 cancel", "refused", By::Camunda),
     meant(
@@ -854,6 +910,13 @@ pub const MEANT: &[Meant] = &[
 
 /// What the engine that goes on does if only the other one refuses the start.
 pub const PINS: &[Pin] = &[
+    // The signal wins, so no worker is asked.
+    pin(
+        "message-throw-signal",
+        Engine::Camunda,
+        "element X",
+        "completed",
+    ),
     pin(
         "user-name-equals",
         Engine::Agata,
