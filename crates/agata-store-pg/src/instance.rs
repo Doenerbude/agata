@@ -319,6 +319,8 @@ pub struct Job<'a> {
     pub retry_policy: &'a str,
     /// A higher one runs first (ADR-0075).
     pub priority: i32,
+    /// The cycle of a timer that fires again, and the time from which it counts.
+    pub repeat: Option<(&'a str, Timestamp)>,
 }
 
 /// The kind of a [`Job`] that goes on behind an async boundary.
@@ -513,14 +515,16 @@ macro_rules! write_statement {
             only_if!($jobs, ", new_jobs AS (
         INSERT INTO job
             (id, kind, process_instance_id, element_instance_id, definition_id, compiled_format,
-             retries, retry_policy, priority, created_at, planned_at, due_at)
+             retries, retry_policy, priority, created_at, planned_at, due_at, repeat, repeat_from)
         SELECT n.id, n.kind, $1, n.id, $3, ",
     format_of_instance!(),
     ", n.retries, n.retry_policy, n.priority, $10, n.planned_at,
-            greatest(n.planned_at, now() + n.pause * interval '1 millisecond')
+            greatest(n.planned_at, now() + n.pause * interval '1 millisecond'), n.repeat,
+            n.repeat_from
         FROM UNNEST($66::uuid[], $67::integer[], $68::text[], $71::integer[], $72::text[],
-                    $73::timestamptz[], $74::bigint[])
-            AS n (id, retries, retry_policy, priority, kind, planned_at, pause)
+                    $73::timestamptz[], $74::bigint[], $77::text[], $78::timestamptz[])
+            AS n (id, retries, retry_policy, priority, kind, planned_at, pause, repeat,
+                  repeat_from)
     )"),
             only_if!($jobs, only_if_not!($new, ", deleted_jobs AS (
         DELETE FROM job WHERE id = ANY($69) AND coalesce(process_instance_id = $1, false)
@@ -844,6 +848,13 @@ async fn write_as(
         // $75
         .bind(column(&write.new_elements, |e| e.attached_to))
         .bind(column(&write.new_elements, |e| e.is_outer))
+        // $77
+        .bind(column(&write.new_jobs, |j| {
+            j.repeat.map(|(cycle, _)| cycle)
+        }))
+        .bind(column(&write.new_jobs, |j| {
+            time(j.repeat.map(|(_, from)| from))
+        }))
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {

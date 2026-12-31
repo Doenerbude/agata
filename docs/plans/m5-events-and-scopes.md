@@ -252,6 +252,13 @@ The function of the core, the statement and the history. Nothing new can be depl
 - terminate and `Cancel` behave as before, also with 10,000 rows; the migration runs while nodes of the last version work
 
 ### Feature 4: boundary timers (ENG-7, ADR-0079)
+**Done** (#199). For later features:
+- Features 6 and 8: `Behavior::BoundaryEvent` has a `BoundaryTrigger` for each kind of event. `core/events.rs` lets the events of an activity wait (`wait_at_events`) and goes on behind one (`fire_event`). A message that does not interrupt stays instead of writing a new row.
+- Feature 9: `wait_at_events` is called only for user tasks and external tasks. A subprocess, a call activity and a receive task have to call it, too, and loading (`check` in `runtime/instance.rs`) accepts events only at the first two kinds.
+- `leave` removes the waiting events with one look at all elements of the instance, only at an activity that has events. Many activities with events that end in one command need the index that feature 9 needs.
+- The random processes have real boundary events now. They still put elements into each other without a model.
+- The next migration can add an index on `element_instance (process_instance_id, id)`: the read of one instance sorts all of its elements to show the first 100. It can also give `element_instance` the autovacuum settings that `job`, `external_task` and `user_task` have.
+- The history of an instance grows with each repetition of a cycle. A setting for the least pause of cycles belongs to the cleanup of the history (M6).
 On user tasks and external tasks; interrupting or not; cycles. Deadlines and reminders work from here on.
 - the timer and the completion at the same time, 1,000 times: exactly one path goes on
 - several events on one activity; two that are due at once; a reminder every day until the task is done

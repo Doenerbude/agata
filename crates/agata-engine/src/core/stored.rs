@@ -26,9 +26,10 @@ use agata_feel::{DefaultZone, TemporalError};
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::model::{
-    Async, Behavior, Binding, BusinessRule, CatchEvent, Element, ElementIdx, EndResult,
-    ExternalTaskDef, FlowIdx, FormDef, GatewayKind, IoMapping, IoParam, MapKey, MappingValue,
-    SequenceFlow, StartEventDef, StartTimerDef, TimerDef, TopicOrigin, UserTaskDef,
+    Async, Behavior, Binding, BoundaryEventDef, BoundaryTrigger, BusinessRule, CatchEvent, Element,
+    ElementIdx, EndResult, ExternalTaskDef, FlowIdx, FormDef, GatewayKind, IoMapping, IoParam,
+    MapKey, MappingValue, RepeatingTimerDef, SequenceFlow, StartEventDef, TimerDef, TopicOrigin,
+    UserTaskDef,
 };
 use agata_model::{CompiledProcess, Diagnostic};
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// | 4 | priorities of jobs, which an older node would ignore |
 /// | 5 | intermediate catch events with a timer |
 /// | 6 | start events with a timer |
-pub const STORED_FORMAT: i16 = 6;
+/// | 7 | boundary events with a timer |
+pub const STORED_FORMAT: i16 = 7;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -602,9 +604,9 @@ impl Uses {
                 self.form(form.as_ref());
                 match timer {
                     Some(
-                        StartTimerDef::Date(time)
-                        | StartTimerDef::Duration(time)
-                        | StartTimerDef::Cycle(time),
+                        RepeatingTimerDef::Date(time)
+                        | RepeatingTimerDef::Duration(time)
+                        | RepeatingTimerDef::Cycle(time),
                     ) => {
                         self.format(6);
                         self.expressions.push(*time);
@@ -633,6 +635,20 @@ impl Uses {
                     self.expressions.push(*time);
                 }
             },
+            Behavior::BoundaryEvent(BoundaryEventDef {
+                attached_to: _,
+                interrupts: _,
+                trigger,
+            }) => {
+                self.format(7);
+                match trigger {
+                    BoundaryTrigger::Timer(
+                        RepeatingTimerDef::Date(time)
+                        | RepeatingTimerDef::Duration(time)
+                        | RepeatingTimerDef::Cycle(time),
+                    ) => self.expressions.push(*time),
+                }
+            }
             Behavior::IntermediateThrowEvent | Behavior::ManualTask | Behavior::Task => {
                 self.format(1);
             }

@@ -32,12 +32,12 @@ The first build takes a while. Then open <http://localhost:8080>. Under **Operat
 
 ## What works today
 
-- **Processes** with exclusive and parallel gateways, user tasks, external tasks, timers that wait for a date or a duration, timers that start processes on a schedule, and async boundaries
+- **Processes** with exclusive and parallel gateways, user tasks, external tasks, timers that wait for a date or a duration, timers that start processes on a schedule, deadlines and reminders at tasks, and async boundaries
 - **Expressions** in FEEL, and the common JUEL expressions of Camunda 7
 - **Failed jobs** are tried again, with pauses that you choose
 - **The web UI** deploys models, starts and cancels processes, completes tasks and shows where a process is
 
-Boundary events, messages, subprocesses, forms in the UI, sign-in and DMN decision tables are missing.
+Messages, BPMN errors, subprocesses, forms in the UI, sign-in and DMN decision tables are missing.
 
 ## For contributors
 

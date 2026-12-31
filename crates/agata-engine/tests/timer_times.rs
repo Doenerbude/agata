@@ -2,7 +2,7 @@
 
 use agata_engine::clock::ManualClock;
 use agata_engine::expr::{
-    CompiledExpressions, CycleError, Evaluation, ExprError, ExprOptions, StartTimes, Typed,
+    CompiledExpressions, CycleError, Evaluation, ExprError, ExprOptions, TimerTimes, Typed,
     compile_expressions,
 };
 use agata_feel::{Context, StepBudget, TemporalError, Value};
@@ -279,7 +279,7 @@ fn start_process(tag: &str, source: &str) -> CompiledProcess {
     parsed.processes.remove(0)
 }
 
-fn starts(tag: &str, source: &str) -> Result<Typed<StartTimes>, ExprError> {
+fn starts(tag: &str, source: &str) -> Result<Typed<TimerTimes>, ExprError> {
     let options = ExprOptions {
         default_zone: "Europe/Berlin".parse().expect("a zone"),
         ..ExprOptions::default()

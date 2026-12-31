@@ -235,6 +235,8 @@ pub struct WaitingElement {
     pub id: Uuid,
     pub element: String,
     pub element_type: String,
+    /// Of a boundary event that has not fired: the ID of the activity where it waits.
+    pub attached_to: Option<Uuid>,
     pub waits_for: WaitsFor,
 }
 
@@ -536,6 +538,7 @@ impl Services {
                 },
                 element: waiting.element_id,
                 element_type: waiting.element_type,
+                attached_to: waiting.attached_to,
             })
             .collect();
         let view = InstanceView {

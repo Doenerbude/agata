@@ -24,6 +24,15 @@ A boundary event waits as long as its activity does. An activity can have severa
 - **`attached_to` refers to the column `outer_key`** of the activity and not to its ID, see ADR-0081.
 - **An event is in the same scope as its activity,** and nothing is attached to an attached event. Loading refuses anything else.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#199):
+
+- **An event that fires keeps the ID of its row** in the history. With an async boundary before the event, it fires first and then waits at the boundary as an element of its own; an interrupted activity is gone by then.
+- **An error in the time of an event is an error of the command that reaches the activity,** and names the event. The activity does not begin.
+- **An event at a `task` or `manualTask`** gives a warning at the deployment. These never wait, so it is not evaluated.
+- **Input and output parameters at a boundary event** are refused, as in Camunda 7 (`ensureNoIoMappingDefined`).
+- **`Cancel` with boundary events** takes about 1.6 times as long as with the same number of rows without them, because PostgreSQL checks the keys of the activities (10,000 tasks with one event each, against 20,000 tasks, PostgreSQL 17, in turns). It grows with the number of rows, and an instance has at most `max_waiting` of them.
+- **The warning about outputs** comes once for each activity, not for each event.
+
 ## Consequences
 
 - One rule for all canceled work, the same as the owner confirmed for tasks in #144.

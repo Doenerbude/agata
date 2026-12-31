@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { instanceStatus, taskStatus, taskStatuses, waitingStatus } from '../src/lib/states.ts'
+import { activityOf, instanceStatus, taskStatus, taskStatuses, waitingStatus } from '../src/lib/states.ts'
 import { formatAge, formatTime } from '../src/lib/time.ts'
 
 const waiting = (more: object) => ({ id: '1', elementId: 'A', elementType: 'task', waitsFor: 'job', ...more })
@@ -28,6 +28,15 @@ test('what waits', () => {
   expect([timer({}), timer({ error: { code: 'c', message: 'm' } }), timer({ retries: 0 }), timer({ nextAttemptAt: null })]).toEqual(['Waiting', 'Retrying', 'Failed', 'Running'])
   expect(waitingStatus(waiting({ waitsFor: 'paths' })).label).toBe('Waiting')
   expect(waitingStatus(waiting({ waitsFor: 'paths' }), undefined, true)).toEqual({ icon: 'incident', label: 'Stuck' })
+})
+
+test('the activity of a boundary event', () => {
+  const all = [{ id: 'a', elementId: 'Approve' }, { id: 'b', elementId: 'Pay' }]
+  expect(activityOf({ attachedTo: 'b' }, all)).toBe('Pay')
+  // Not a boundary event, or the list is cut.
+  expect(activityOf({}, all)).toBeUndefined()
+  expect(activityOf({ attachedTo: null }, all)).toBeUndefined()
+  expect(activityOf({ attachedTo: 'c' }, all)).toBeUndefined()
 })
 
 test('tasks: overdue before due soon before the assignee', () => {

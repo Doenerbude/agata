@@ -140,6 +140,19 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - A timer right after a timer, as in a loop and with no async boundary between them, waits at least one second. If `dueAt` is less than a second away, `nextAttemptAt` is later, and `dueAt` stays as it was computed. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
 - New retries do not fire a timer of tomorrow. A timer that has failed is tried again at once.
 
+**A timer at the border of a task** (a boundary event with `timeDate`, `timeDuration` or `timeCycle`) waits beside its user task or external task. Under `waiting`, it is an element of its own, and `attachedTo` is the `id` of the task:
+
+```json
+{ "id": "…", "elementId": "Deadline", "elementType": "boundaryEvent", "waitsFor": "timer", "attachedTo": "…", "job": { "kind": "timer", "dueAt": "2026-12-31T08:00:00Z", "retries": 3, "nextAttemptAt": "2026-12-31T08:00:00Z" } }
+```
+
+- It begins to wait when the task begins, and its expression sees the input parameters of the task. When the task is completed or canceled, it is gone.
+- **An event that interrupts** (the default) cancels the task, without its output parameters, and the process goes on behind the event. Whoever completes the task afterwards gets `404 no-such-task`; a worker is not told before. If both happen at the same moment, one of them wins.
+- **An event with `cancelActivity="false"`** leaves the task alone and begins a path beside it. With a `timeCycle` such as `R/P1D`, it does so again and again as long as the task waits. Repetitions that were missed while all servers were down come once.
+- If the path behind the event fails until no attempts are left, the task can still be completed. The timer goes on after [new retries](#what-has-failed).
+- The history has an entry for the event only when it has fired.
+- An event that waits counts towards the 100 elements that `waiting` shows. If there are more, `moreWaiting` is `true`.
+
 **A process that starts by itself** has a timer at its start event:
 
 | In the model | Starts |

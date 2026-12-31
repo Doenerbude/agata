@@ -1,22 +1,27 @@
-//! Events that wait (ENG-2, ENG-6, ADR-0077): so far, start events with a timer, and
-//! intermediate catch events with a date or a duration.
+//! Events that wait (ENG-2, ENG-6, ENG-7, ADR-0077, ADR-0079): so far, start events and
+//! boundary events with a timer, and intermediate catch events with a date or a duration.
 
 use roxmltree::Node;
 
 use super::Sink;
 use super::content::{check_attributes, is_bpmn, is_foreign, reject_child, reject_text};
-use super::nodes::PLANNED_M5;
+use super::nodes::{Graph, PLANNED_M5};
 use super::process::Context;
 use super::tasks::{self, Content, Tc};
 use crate::diagnostics::{Code, quote};
 use crate::expr::Owner;
+use crate::ext::parse_bool;
 use crate::model::{
-    Behavior, CatchEvent, CompiledProcess, ElementIdx, StartEventDef, StartTimerDef, TimerDef,
+    Behavior, BoundaryEventDef, BoundaryTrigger, CatchEvent, CompiledProcess, ElementIdx,
+    RepeatingTimerDef, StartEventDef, TimerDef,
 };
 use crate::ns;
 
 /// The children of a `timerEventDefinition` that say when it fires.
 const TIMES: &[&str] = &["timeDate", "timeDuration", "timeCycle"];
+
+const WITHOUT_DEFINITION: &str =
+    "without an event definition, such as <timerEventDefinition>, is not possible";
 
 /// The definitions of an event, such as `timerEventDefinition`.
 fn definitions<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
@@ -65,9 +70,9 @@ pub(super) fn compile_catch_event<'a>(
     let problem = match definitions(node)[..] {
         [definition] if is_bpmn(definition, "timerEventDefinition") => {
             let timer = match tc.timer(definition)? {
-                StartTimerDef::Date(time) => TimerDef::Date(time),
-                StartTimerDef::Duration(time) => TimerDef::Duration(time),
-                StartTimerDef::Cycle(_) => {
+                RepeatingTimerDef::Date(time) => TimerDef::Date(time),
+                RepeatingTimerDef::Duration(time) => TimerDef::Duration(time),
+                RepeatingTimerDef::Cycle(_) => {
                     let message = format!("<timeCycle> is not supported ({PLANNED_M5})");
                     tc.error_at(Code::UnsupportedEventDefinition, message, tc.at());
                     return None;
@@ -83,7 +88,7 @@ pub(super) fn compile_catch_event<'a>(
             };
             format!("with <{}> is not supported{hint}", quote(name))
         }
-        [] => "without an event definition, such as <timerEventDefinition>, is not possible".into(),
+        [] => WITHOUT_DEFINITION.into(),
         _ => "with more than one event definition is not supported".into(),
     };
     let message = format!("<intermediateCatchEvent> {problem}");
@@ -91,9 +96,129 @@ pub(super) fn compile_catch_event<'a>(
     None
 }
 
+/// `None` if the event is refused; an error is reported then. Its activity can come later
+/// in the document, so [`attach`] finds it.
+pub(super) fn compile_boundary_event<'a>(
+    node: Node<'a, '_>,
+    idx: ElementIdx,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Option<Behavior> {
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
+    let trigger = match definitions(node)[..] {
+        [definition] if is_bpmn(definition, "timerEventDefinition") => {
+            BoundaryTrigger::Timer(tc.timer(definition)?)
+        }
+        ref definitions => {
+            let problem = match definitions {
+                [definition] => {
+                    let name = definition.tag_name().name();
+                    let hint = match name {
+                        "messageEventDefinition" | "errorEventDefinition" => {
+                            format!(" ({PLANNED_M5})")
+                        }
+                        _ => String::new(),
+                    };
+                    format!("with <{}> is not supported{hint}", quote(name))
+                }
+                [] => WITHOUT_DEFINITION.into(),
+                _ => "with more than one event definition is not supported".into(),
+            };
+            let message = format!("<boundaryEvent> {problem}");
+            tc.error_at(Code::UnsupportedEventDefinition, message, tc.at());
+            return None;
+        }
+    };
+    let interrupts = match node.attribute("cancelActivity") {
+        None => true,
+        Some(value) => match parse_bool(value, false) {
+            Some(interrupts) => interrupts,
+            None => {
+                let message = "attribute 'cancelActivity' must be true or false".to_owned();
+                tc.error_at(Code::InvalidAttribute, message, tc.at());
+                return None;
+            }
+        },
+    };
+    Some(Behavior::BoundaryEvent(BoundaryEventDef {
+        attached_to: idx,
+        interrupts,
+        trigger,
+    }))
+}
+
+/// Finds the activities of the boundary events, after all elements are there, and warns
+/// about what surprises.
+pub(super) fn attach(graph: &Graph<'_, '_>, sink: &mut Sink, process: &mut CompiledProcess) {
+    // Those whose outputs an event can prevent.
+    let mut warned = vec![false; process.elements.len()];
+    for (idx, node) in graph.element_nodes.iter().enumerate() {
+        if process.elements[idx].behavior.boundary().is_none() {
+            continue;
+        }
+        let at = node.range().start;
+        let id = process.elements[idx].id.clone();
+        let mut error = |code, message| sink.error(code, message, Some(&id), at);
+        let Some(reference) = node.attribute("attachedToRef") else {
+            let message = "the boundary event has no attachedToRef".to_owned();
+            error(Code::MissingAttribute, message);
+            continue;
+        };
+        let Some(&activity) = process.by_id.get(reference) else {
+            if !graph.dropped && !graph.rejected.contains(reference) {
+                let name = quote(reference);
+                let message = format!(
+                    "attachedToRef '{name}' is not an activity in the scope of the boundary event"
+                );
+                error(Code::UnresolvedReference, message);
+            }
+            continue;
+        };
+        let host = &process.elements[activity.0 as usize];
+        if !host.behavior.is_activity() {
+            let name = quote(reference);
+            let message = format!(
+                "a boundary event needs an activity, and attachedToRef '{name}' is no activity"
+            );
+            error(Code::InvalidAttribute, message);
+            continue;
+        }
+        let waits = !matches!(host.behavior, Behavior::Task | Behavior::ManualTask);
+        let sets_outputs = !host.io.outputs.is_empty();
+        let (host_id, host_at) = (host.id.clone(), host.offset as usize);
+        let Behavior::BoundaryEvent(event) = &mut process.elements[idx].behavior else {
+            continue;
+        };
+        event.attached_to = activity;
+        if !waits {
+            let message = format!(
+                "the boundary event never fires, because the activity '{}' does not wait",
+                quote(&host_id)
+            );
+            sink.warning(Code::BoundaryEventNeverFires, message, Some(&id), at);
+            continue;
+        }
+        if !event.interrupts {
+            continue;
+        }
+        if let BoundaryTrigger::Timer(RepeatingTimerDef::Cycle(_)) = event.trigger {
+            let message = "the <timeCycle> fires only once, because the event ends its activity; with cancelActivity=\"false\", it repeats";
+            sink.warning(Code::CycleFiresOnce, message.into(), Some(&id), at);
+        }
+        if sets_outputs && !std::mem::replace(&mut warned[activity.0 as usize], true) {
+            let message = format!(
+                "the output parameters are not set if the boundary event '{}' ends this activity",
+                quote(&id)
+            );
+            sink.warning(Code::OutputsNotSet, message, Some(&host_id), host_at);
+        }
+    }
+}
+
 impl<'a, 'i> Tc<'a, 'i, '_, '_> {
     /// When a timer fires: exactly one of [`TIMES`].
-    fn timer(&mut self, definition: Node<'a, 'i>) -> Option<StartTimerDef> {
+    fn timer(&mut self, definition: Node<'a, 'i>) -> Option<RepeatingTimerDef> {
         let id = self.node.attribute("id");
         check_attributes(self.sink, id, definition, &["id"], &[]);
         reject_text(self.sink, id, definition);
@@ -113,10 +238,10 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             }
         }
         let Some(time) = time else {
-            let message = if is_bpmn(self.node, "startEvent") {
-                "the timer needs a <timeDate>, a <timeDuration> or a <timeCycle>"
-            } else {
+            let message = if is_bpmn(self.node, "intermediateCatchEvent") {
                 "the timer needs a <timeDate> or a <timeDuration>"
+            } else {
+                "the timer needs a <timeDate>, a <timeDuration> or a <timeCycle>"
             };
             let message = message.to_owned();
             self.error_at(Code::MissingAttribute, message, definition.range().start);
@@ -137,9 +262,9 @@ impl<'a, 'i> Tc<'a, 'i, '_, '_> {
             return None;
         };
         Some(match name {
-            "timeDate" => StartTimerDef::Date(expression),
-            "timeDuration" => StartTimerDef::Duration(expression),
-            _ => StartTimerDef::Cycle(expression),
+            "timeDate" => RepeatingTimerDef::Date(expression),
+            "timeDuration" => RepeatingTimerDef::Duration(expression),
+            _ => RepeatingTimerDef::Cycle(expression),
         })
     }
 }

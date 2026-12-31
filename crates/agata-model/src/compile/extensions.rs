@@ -201,7 +201,9 @@ fn report_extension(sink: &mut Sink, id: Option<&str>, node: Node<'_, '_>) {
 /// Which I/O parameters an element allows: (input, output).
 fn io_allowed(behavior: &Behavior) -> (bool, bool) {
     match behavior {
-        Behavior::StartEvent(_) | Behavior::Gateway(_) => (false, false),
+        Behavior::StartEvent(_) | Behavior::BoundaryEvent(_) | Behavior::Gateway(_) => {
+            (false, false)
+        }
         Behavior::EndEvent(_) => (true, false),
         _ => (true, true),
     }

@@ -16,7 +16,7 @@ import { marksOf } from '../lib/diagram.ts'
 import { focusTitle } from '../lib/focus.ts'
 import { useVariables } from '../lib/queries.ts'
 import { chosenElement } from '../lib/selection.ts'
-import { isJob, waitingStatus } from '../lib/states.ts'
+import { activityOf, isJob, waitingStatus } from '../lib/states.ts'
 import { withNames } from '../lib/story.ts'
 import type { Drawing } from '../lib/viewer.ts'
 
@@ -59,6 +59,10 @@ export function InstancePage({ id }: { id: string }) {
   const selected = chosenElement(picked, wrong)
   const nameOf = (element: string) => drawing?.nameOf(element)
   const shown = withNames(story, nameOf)
+  const activityName = (w: Waiting) => {
+    const activity = activityOf(w, instance.waiting)
+    return activity === undefined ? undefined : nameOf(activity) ?? activity
+  }
   const retryInCard = isWide && story.action?.kind === 'retry' ? story.action.target.id : undefined
   const isOver = instance.endedAt != null
   const cancel = () => setCanceling(true)
@@ -95,6 +99,7 @@ export function InstancePage({ id }: { id: string }) {
         <Section title="Waiting for">
           {instance.waiting.length === 0 && <p className="px-5 pb-4 text-ink-muted">Nothing waits right now. Refresh the page to see how the process goes on.</p>}
           <ul className="@container px-2 pb-2">{instance.waiting.map((w) => <WaitingItem key={w.id} waiting={w} name={nameOf(w.elementId)} task={tasks.get(w.id)}
+            activity={activityName(w)}
             stuck={instance.stuck}
             selected={selected === w.elementId}
             isMissing={drawing !== undefined && !drawing.has(w.elementId)}
@@ -126,6 +131,8 @@ interface WaitingProps {
   waiting: Waiting
   /** The name of the element in the model. */
   name?: string
+  /** The activity to which a boundary event is attached. */
+  activity?: string
   task?: ExternalTaskItem
   stuck: boolean
   selected: boolean
@@ -138,7 +145,7 @@ interface WaitingProps {
   onRetry: () => void
 }
 
-function WaitingItem({ waiting, name, task, stuck, selected, isMissing, hasRetryInCard, onShow, onRetry }: WaitingProps) {
+function WaitingItem({ waiting, name, activity, task, stuck, selected, isMissing, hasRetryInCard, onShow, onRetry }: WaitingProps) {
   const { elementId, elementType, waitsFor, job, topic, missingFlows } = waiting
   const status = waitingStatus(waiting, task, stuck)
   const lines: ReactNode[] = []
@@ -148,6 +155,8 @@ function WaitingItem({ waiting, name, task, stuck, selected, isMissing, hasRetry
   else if (waitsFor === 'timer') lines.push(job?.dueAt ? <>For a time: <Time value={job.dueAt} /></> : 'For a time')
   else if (waitsFor === 'paths') lines.push(missingFlows?.length ? <>For the paths <Plain mono>{missingFlows.join(', ')}</Plain>{waiting.moreMissingFlows && ' and more'}</> : 'For other paths')
   else lines.push(<>For <Plain>{waitsFor}</Plain></>)
+
+  if (activity !== undefined) lines.push(<>Only as long as <Plain>{activity}</Plain> waits</>)
 
   const retries = job?.retries ?? task?.retries
   if (retries != null && (job?.error || task?.retries != null || retries === 0)) lines.push(`${retries} ${retries === 1 ? 'attempt' : 'attempts'} left`)

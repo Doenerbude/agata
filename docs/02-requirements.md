@@ -50,7 +50,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-4 | Gateways: exclusive, parallel, inclusive, event-based *(M3: exclusive and parallel in the engine core, in memory)* | M (excl/par), S (incl/event) |
 | ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory)* | M (service/user/receive/none/BR), S (script/send) |
 | ENG-6 | Intermediate catch/throw events: timer, message, signal, link, error, escalation, conditional, compensation *(M5: timer catch events with a date or a duration)* | M (timer/message), S (signal/link/escalation/compensation), C (conditional) |
-| ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation | M (timer/message/error), S (rest) |
+| ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation *(M5: timer, at user tasks and external tasks)* | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
 | ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(done in M4 for all elements that the engine executes)* | M |
@@ -64,7 +64,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-17 | Process instance modification: start before/after an activity, cancel activity instances | S |
 | ENG-18 | Restart historic instances | C |
 | ENG-19 | Process instance migration to a new version: mapping plan, validation, sync or batch | S |
-| ENG-20 | Business calendar and time-zone-aware timers (ISO 8601 date, duration, cycle, cron) *(M5: date, duration, cycle and cron; a cycle only at start events)* | M (ISO), S (calendars) |
+| ENG-20 | Business calendar and time-zone-aware timers (ISO 8601 date, duration, cycle, cron) *(M5: date, duration, cycle and cron; a cycle only at start events and boundary events)* | M (ISO), S (calendars) |
 
 ### 3.3 Variables
 

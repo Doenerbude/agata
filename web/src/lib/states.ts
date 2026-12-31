@@ -23,6 +23,10 @@ export function instanceStatus({ state, stuck }: Pick<InstanceItem, 'state' | 's
 /** Whether the server does it with a job, which can fail. */
 export const isJob = ({ waitsFor }: Pick<Waiting, 'waitsFor'>): boolean => waitsFor === 'job' || waitsFor === 'timer'
 
+/** The element at which a boundary event waits. `undefined` if it is none, or if the activity is not in the list. */
+export const activityOf = ({ attachedTo }: Pick<Waiting, 'attachedTo'>, all: Pick<Waiting, 'id' | 'elementId'>[]): string | undefined =>
+  attachedTo == null ? undefined : all.find((other) => other.id === attachedTo)?.elementId
+
 const waiting: Status = { icon: 'job-waiting', label: 'Waiting' }
 /** An external task that is not loaded: it can have failed. */
 const unknown: Status = { label: 'Unknown' }

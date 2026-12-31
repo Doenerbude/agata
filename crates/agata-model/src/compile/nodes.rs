@@ -105,6 +105,8 @@ const NODE_ATTRS: &[&str] = &[
     "eventGatewayType",
     "isInterrupting",
     "parallelMultiple",
+    "attachedToRef",
+    "cancelActivity",
 ];
 
 pub(super) const PLANNED_M5: &str = "planned: M5";
@@ -113,9 +115,7 @@ const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
 /// Rejected flow nodes and their hints.
 fn rejected_element(local: &str) -> Option<Option<&'static str>> {
     match local {
-        "boundaryEvent" | "receiveTask" | "sendTask" | "subProcess" | "callActivity" => {
-            Some(Some(PLANNED_M5))
-        }
+        "receiveTask" | "sendTask" | "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
         "scriptTask" | "complexGateway" | "transaction" | "adHocSubProcess" => Some(None),
         _ => None,
     }
@@ -207,6 +207,7 @@ pub(super) fn compile_nodes<'a, 'i>(
         process.root.push(idx);
         process.by_id.insert(id.to_owned(), idx);
     }
+    events::attach(&graph, sink, process);
     graph
 }
 
@@ -249,6 +250,8 @@ fn classify<'a>(
         events::compile_catch_event(node, idx, ctx, sink, process)
     } else if local == "startEvent" {
         events::compile_start_event(node, idx, ctx, sink, process)
+    } else if local == "boundaryEvent" {
+        events::compile_boundary_event(node, idx, ctx, sink, process)
     } else {
         Some(match local {
             "endEvent" => Behavior::EndEvent(EndResult::None),
@@ -342,7 +345,8 @@ fn classify<'a>(
             _ if name.ends_with("EventDefinition") => {
                 if matches!(
                     (local, name),
-                    ("intermediateCatchEvent", _) | ("startEvent", "timerEventDefinition")
+                    ("intermediateCatchEvent" | "boundaryEvent", _)
+                        | ("startEvent", "timerEventDefinition")
                 ) {
                     // `events` has read or refused it.
                 } else if let Some(hint) = event_definition_rejection(local, name) {

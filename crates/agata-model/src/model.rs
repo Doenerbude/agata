@@ -195,6 +195,7 @@ pub enum Behavior {
     /// A none intermediate throw event: passes through (owner decision Q1).
     IntermediateThrowEvent,
     IntermediateCatchEvent(CatchEvent),
+    BoundaryEvent(BoundaryEventDef),
     Gateway(GatewayKind),
     /// An external task; Java delegates map here too (ADR-0025).
     ServiceTask(ExternalTaskDef),
@@ -205,7 +206,7 @@ pub enum Behavior {
 }
 
 impl Behavior {
-    /// The timer of an element that waits for one.
+    /// The timer of an element that waits for one, except for a boundary event.
     pub fn timer(&self) -> Option<&TimerDef> {
         match self {
             Self::IntermediateCatchEvent(CatchEvent::Timer(timer)) => Some(timer),
@@ -214,17 +215,52 @@ impl Behavior {
     }
 
     /// The timer that starts the process.
-    pub fn start_timer(&self) -> Option<&StartTimerDef> {
+    pub fn start_timer(&self) -> Option<&RepeatingTimerDef> {
         match self {
             Self::StartEvent(start) => start.timer.as_ref(),
             _ => None,
         }
     }
 
-    /// The expression that says when a timer fires, of either kind.
+    pub fn boundary(&self) -> Option<&BoundaryEventDef> {
+        match self {
+            Self::BoundaryEvent(event) => Some(event),
+            _ => None,
+        }
+    }
+
+    /// The timer of a start event or a boundary event, which can fire more than once.
+    pub fn repeating_timer(&self) -> Option<&RepeatingTimerDef> {
+        match self {
+            Self::BoundaryEvent(event) => {
+                let BoundaryTrigger::Timer(timer) = &event.trigger;
+                Some(timer)
+            }
+            _ => self.start_timer(),
+        }
+    }
+
+    /// The expression that says when a timer fires, of any kind.
     pub fn time(&self) -> Option<ExprId> {
-        let of_start = || self.start_timer().map(StartTimerDef::expression);
-        self.timer().map(TimerDef::expression).or_else(of_start)
+        let repeating = || self.repeating_timer().map(RepeatingTimerDef::expression);
+        self.timer().map(TimerDef::expression).or_else(repeating)
+    }
+
+    /// Whether boundary events can be attached to it.
+    pub fn is_activity(&self) -> bool {
+        match self {
+            Self::ServiceTask(_)
+            | Self::UserTask(_)
+            | Self::BusinessRuleTask(_)
+            | Self::ManualTask
+            | Self::Task => true,
+            Self::StartEvent(_)
+            | Self::EndEvent(_)
+            | Self::IntermediateThrowEvent
+            | Self::IntermediateCatchEvent(_)
+            | Self::BoundaryEvent(_)
+            | Self::Gateway(_) => false,
+        }
     }
 }
 
@@ -251,6 +287,31 @@ impl TimerDef {
         let (Self::Date(id) | Self::Duration(id)) = self;
         *id
     }
+}
+
+/// An event at the border of an activity, which waits as long as the activity does
+/// (ADR-0079).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoundaryEventDef {
+    /// An activity in the same scope.
+    pub attached_to: ElementIdx,
+    /// `cancelActivity`: whether the activity ends when the event fires. Otherwise a new
+    /// path begins beside it.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub interrupts: bool,
+    pub trigger: BoundaryTrigger,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// What a boundary event waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoundaryTrigger {
+    Timer(RepeatingTimerDef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,14 +349,15 @@ pub struct StartEventDef {
     pub form: Option<FormDef>,
     /// When the process starts without anybody. It can be started by hand, too.
     #[serde(default, skip_serializing_if = "is_default")]
-    pub timer: Option<StartTimerDef>,
+    pub timer: Option<RepeatingTimerDef>,
 }
 
-/// When a timer starts a process (ADR-0077 point 8). The deployment evaluates it, without
-/// variables.
+/// When a timer fires that can do so again and again (ADR-0077 points 4 to 8). That of a
+/// start event is evaluated at the deployment, without variables, and that of a boundary
+/// event when its activity starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum StartTimerDef {
+pub enum RepeatingTimerDef {
     /// `timeDate`
     Date(ExprId),
     /// `timeDuration`
@@ -304,7 +366,7 @@ pub enum StartTimerDef {
     Cycle(ExprId),
 }
 
-impl StartTimerDef {
+impl RepeatingTimerDef {
     pub fn expression(&self) -> ExprId {
         let (Self::Date(id) | Self::Duration(id) | Self::Cycle(id)) = self;
         *id

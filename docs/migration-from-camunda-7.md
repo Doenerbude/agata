@@ -26,13 +26,13 @@ Agata runs process models and external-task workers in the way of Camunda 7. Thi
 
 ### A canceled task does not set its output parameters
 
-If an instance is canceled, or a terminate end event ends it while a task still waits, **Camunda 7** evaluates the output parameters of that task and sets the variables. If such an output reads a variable that the worker would have set, the instance cannot be canceled in this way. **Agata** does not evaluate the outputs, and cancels the instance.
+If an instance is canceled, or a terminate end event or a boundary event ends a task that still waits, **Camunda 7** evaluates the output parameters of that task and sets the variables. If such an output reads a variable that the worker would have set, the instance cannot be canceled, or the event cannot fire, in this way. **Agata** does not evaluate the outputs, and ends the task.
 
 This is the default of Camunda 7. Its REST API can skip the outputs for one instance (`skipIoMappings`), and then both engines do the same. The setting `skipOutputMappingOnCanceledActivities` does so for the whole engine (*not compared*).
 
-*Why:* the task has not been done, so its outputs would work with half of the data. What holds for subprocesses and boundary events is not decided yet.
+*Why:* the task has not been done, so its outputs would work with half of the data. With a boundary event, an output that fails would also stop the timer that should help.
 
-*What to do:* do not rely on variables that only such an output sets. ([ADR-0058](adr/0058-variable-scopes-and-mappings.md))
+*What to do:* do not rely on variables that only such an output sets. `agata check` warns if a task has output parameters and a boundary event that ends it. ([ADR-0058](adr/0058-variable-scopes-and-mappings.md), [ADR-0079](adr/0079-boundary-events-and-canceled-activities.md))
 
 ### A task field must not be blank
 
@@ -165,7 +165,7 @@ Both engines fill in the expressions in the name of a user task, such as `Approv
 
 *Why:* Agata runs without Java. As an external task, the work can be done in any language.
 
-*What to do:* write a worker for the topic that sends the result as a variable with the name of the `resultVariable`. For a simple expression, an output parameter such as `<camunda:outputParameter name="b">${a + 1}</camunda:outputParameter>` on another task is enough. ([ADR-0025](adr/0025-java-delegate-topic-derivation.md))
+*What to do:* if the task has a boundary event with a timer, see [timers at a task](#timers-at-a-task). Write a worker for the topic that sends the result as a variable with the name of the `resultVariable`. For a simple expression, an output parameter such as `<camunda:outputParameter name="b">${a + 1}</camunda:outputParameter>` on another task is enough. ([ADR-0025](adr/0025-java-delegate-topic-derivation.md))
 
 ### Listeners and form fields are ignored
 
@@ -267,7 +267,7 @@ The zone, and the forms that Agata does not read, are those of the [dates of use
 
 *Why:* a process that waits for the wrong time, or not at all, is noticed late.
 
-*What to do:* run `agata check`, which finds both. Write a duration, such as `PT24H`, or a FEEL expression, such as `= now() + duration("PT24H")`. For `${dateTime().plusDays(days).toDate()}`, write `P${days}D`, which works in both engines; `agata check` warns that some numbers look different in text, which does not matter for whole numbers. **During an upgrade from a version without timers,** deploy models with timers only when all servers have the new version: older ones do not know that they must leave such processes alone. The same applies to timer start events and an upgrade from a version without them. Timers at the border of a task, and `timeCycle` in an intermediate catch event, are refused until they are supported (planned: M5). ([ADR-0077](adr/0077-timers-are-jobs.md), [ADR-0084](adr/0084-formats-and-upgrades-in-m5.md), [ADR-0085](adr/0085-expressions-in-new-fields.md))
+*What to do:* run `agata check`, which finds both. Write a duration, such as `PT24H`, or a FEEL expression, such as `= now() + duration("PT24H")`. For `${dateTime().plusDays(days).toDate()}`, write `P${days}D`, which works in both engines; `agata check` warns that some numbers look different in text, which does not matter for whole numbers. **During an upgrade from a version without timers,** deploy models with timers only when all servers have the new version: older ones do not know that they must leave such processes alone. The same applies to timer start events and an upgrade from a version without them. `timeCycle` in an intermediate catch event is refused. ([ADR-0077](adr/0077-timers-are-jobs.md), [ADR-0084](adr/0084-formats-and-upgrades-in-m5.md), [ADR-0085](adr/0085-expressions-in-new-fields.md))
 
 ### Timers that start a process
 
@@ -289,6 +289,27 @@ If a cycle is already over at the deployment, such as `R3/2020-01-01T00:00:00Z/P
 *Why:* a schedule has to go on for years without anybody looking at it.
 
 *What to do:* run `agata check`, and write names such as `MON` instead of numbers. ([ADR-0077](adr/0077-timers-are-jobs.md))
+
+### Timers at a task
+
+Boundary events with a timer work as in Camunda 7 at user tasks and external tasks: with `timeDate`, `timeDuration` or `timeCycle`, with `cancelActivity` `true` or `false`, several at one task, and with async boundaries. Their time sees the input parameters of the task. In both engines, a cycle at an event that ends its task fires once, about which `agata check` warns; the history shows an event only when it has fired; and a worker is not told that its task is gone, but gets `404` when it completes the task or extends its lock.
+
+These are different:
+
+- **A path that fails behind a repeating event** stops the cycle in Agata: the next repetition is written together with the path, so both wait for the next attempt, and after the last one for [new retries](api.md#what-has-failed). In Camunda 7, the next repetition comes at its time, also if this one has failed. If each reminder should come whatever happens to the one before, set `camunda:asyncBefore="true"` at the event: then the next repetition is stored before the path begins.
+- **A cycle that is over** when the task begins, such as `R3/2020-01-01T00:00:00Z/P1D`: in Camunda 7, the process does not get to the task, with the error `duedate is null`. In Agata, the task waits without this timer, and the history has a warning.
+- **The times of a cycle** differ as at a [start event](#timers-that-start-a-process): the end of the month, weeks, changes of the clocks, `R0` and `R-1`, pauses under a second, forms of cron that Agata refuses, and days of the week as numbers. With `R0/PT5M`, it depends on the millisecond whether Camunda 7 fires once (*not compared*); Agata never does, and the history has a warning. For mistakes in the text, see [timers in general](#a-mistake-in-a-timer-is-found-at-the-deployment).
+- **The next repetition** has the retry cycle of the one before in Agata. Camunda 7 evaluates an expression of the retry cycle again (*not compared*). Its setting `reevaluateTimeCycleWhenDue`, which is off by default and also evaluates the time again, does not exist in Agata.
+- **A timer at a Java delegate or an expression** can fire now. In Camunda 7, such a service task is done at once, so its timer never fires, unless the Java class waits by itself. In Agata, the task [waits for a worker](#java-delegates-become-external-tasks), and the timer runs meanwhile. Check deadlines that never had an effect.
+- **An event at a `task` or `manualTask`** never fires in either engine, because these never wait. Camunda 7 still evaluates its time, so a mistake there or a cycle that is over stops the process. Agata does not, and `agata check` warns about the event.
+- **An event at something that is not an activity,** such as a gateway or a catch event, or a sequence flow that leads to a boundary event: BPMN does not allow them, and Agata refuses to deploy the model. Camunda 7 deploys it, and a path that takes such a flow fails there (*not compared*).
+- **Completing a user task after its event has ended it** gets `404` in Agata and `500` in Camunda 7 (*not compared*).
+
+Boundary events for messages, errors, signals, escalations and conditions are not supported yet, and neither are events at subprocesses and call activities. Agata refuses to deploy them. **During an upgrade from a version without boundary events,** deploy models with them only when all servers have the new version.
+
+*Why:* a deadline that was planned wrongly should not stop the work that it watches, and a reminder that has failed should not be lost.
+
+*What to do:* run `agata check`, and look at the warnings. Look at the paths behind repeating events, about which it does not warn. ([ADR-0077](adr/0077-timers-are-jobs.md), [ADR-0079](adr/0079-boundary-events-and-canceled-activities.md))
 
 ## How the list is checked
 

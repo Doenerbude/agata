@@ -56,9 +56,11 @@ impl Run<'_> {
         match *kind {
             Kind::AsyncBefore { arrived_by } => {
                 let process = self.definition.process();
+                // It has fired before this boundary.
+                let is_event = process.element(idx).behavior.boundary().is_some();
                 let fits = match arrived_by {
                     Some(flow) => process.get_flow(flow).is_some_and(|f| f.target == idx),
-                    None => idx == self.definition.start(),
+                    None => idx == self.definition.start() || is_event,
                 };
                 if !fits {
                     // A state of another process.
@@ -66,6 +68,10 @@ impl Run<'_> {
                     return Err(Cause::NoSuchElementInstance(id));
                 }
                 self.remove_waiting(id);
+                if is_event {
+                    let id = (self.ctx.new_id)();
+                    return self.pass_event(idx, id);
+                }
                 self.enter(idx, arrived_by)
             }
             Kind::AsyncAfter { flow: None } => {
@@ -97,7 +103,7 @@ impl Run<'_> {
         }
     }
 
-    fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<(), Cause> {
+    pub(super) fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<(), Cause> {
         let id = (self.ctx.new_id)();
         self.wait(idx, id, kind)?;
         self.create_async_job(idx, id)

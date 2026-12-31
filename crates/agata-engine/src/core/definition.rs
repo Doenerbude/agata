@@ -1,6 +1,6 @@
 //! A process that can be executed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use agata_model::diagnostics::quote;
 use agata_model::expr::Dialect;
@@ -25,6 +25,8 @@ pub struct Definition {
     start: ElementIdx,
     /// The elements with a condition on an outgoing flow.
     conditional: HashSet<ElementIdx>,
+    /// The boundary events of each activity that waits and has some, in document order.
+    events: HashMap<ElementIdx, Vec<ElementIdx>>,
     /// See [`Definition::memory`].
     memory: usize,
 }
@@ -53,6 +55,9 @@ pub enum DefinitionError {
     #[error("the elements and flows of the process '{}' do not fit together", quote(.process))]
     Reference { process: String },
 }
+
+/// What an activity with boundary events takes in their map, with its unused room.
+const EVENTS_ENTRY: usize = 80;
 
 impl Definition {
     /// Compiles the expressions of `process` and checks it. Its commands use
@@ -122,7 +127,23 @@ impl Definition {
             .filter(|flow| flow.condition.is_some())
             .map(|flow| flow.source)
             .collect();
-        let memory = size_of::<Self>() + process_heap(&process) + expressions.heap_size();
+        let mut events: HashMap<ElementIdx, Vec<ElementIdx>> = HashMap::new();
+        for (idx, element) in (0..).map(ElementIdx).zip(&process.elements) {
+            if let Some(event) = element.behavior.boundary()
+                && let Some(activity) = process.get_element(event.attached_to)
+                // These are over at once.
+                && !matches!(activity.behavior, Behavior::Task | Behavior::ManualTask)
+            {
+                events.entry(event.attached_to).or_default().push(idx);
+            }
+        }
+        let of_events = events
+            .values()
+            .map(|events| EVENTS_ENTRY + list_heap(events));
+        let memory = size_of::<Self>()
+            + process_heap(&process)
+            + expressions.heap_size()
+            + of_events.sum::<usize>();
         Self {
             memory,
             process,
@@ -130,6 +151,7 @@ impl Definition {
             options,
             start,
             conditional,
+            events,
         }
     }
 
@@ -156,6 +178,11 @@ impl Definition {
     /// The start event.
     pub fn start(&self) -> ElementIdx {
         self.start
+    }
+
+    /// The boundary events that wait at an activity, in document order.
+    pub(super) fn boundary_events(&self, activity: ElementIdx) -> &[ElementIdx] {
+        self.events.get(&activity).map_or(&[], Vec::as_slice)
     }
 
     /// Whether an outgoing flow of the element has a condition.
@@ -220,7 +247,8 @@ fn check(process: &CompiledProcess) -> Result<ElementIdx, DefinitionError> {
 
 /// Whether elements and flows name each other: every flow is once in the list
 /// of its source and of its target, in document order, and a default flow
-/// leaves its element. Then no lookup with one of these indices can panic.
+/// leaves its element. A boundary event belongs to an activity in its scope, and no flow
+/// leads to it. Then no lookup with one of these indices can panic.
 ///
 /// An `ExprId` is not checked here: the functions of [`CompiledExpressions`]
 /// return an error for one that does not exist.
@@ -237,7 +265,12 @@ fn is_consistent(process: &CompiledProcess) -> bool {
             && element.default_flow.iter().all(leaves)
             && element
                 .parent
-                .is_none_or(|parent| process.get_element(parent).is_some());
+                .is_none_or(|parent| process.get_element(parent).is_some())
+            && element.behavior.boundary().is_none_or(|event| {
+                let activity = process.get_element(event.attached_to);
+                let fits = |a: &Element| a.behavior.is_activity() && a.parent == element.parent;
+                activity.is_some_and(fits) && element.incoming.is_empty()
+            });
         if !fits {
             return false;
         }

@@ -310,6 +310,9 @@ struct Waiting {
     /// There can be more in later versions.
     #[schema(value_type = String)]
     waits_for: &'static str,
+    /// Of a boundary event: the `id` of the activity where it waits, until the activity ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attached_to: Option<Uuid>,
     /// Of an external task.
     #[serde(skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
@@ -353,6 +356,7 @@ impl From<WaitingElement> for Waiting {
             element_id: waiting.element,
             element_type: waiting.element_type,
             waits_for,
+            attached_to: waiting.attached_to,
             topic,
             job,
             more_missing_flows: missing.as_ref().map(|missing| missing.more),

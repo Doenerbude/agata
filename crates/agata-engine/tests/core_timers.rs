@@ -61,11 +61,16 @@ fn only(outcome: &Outcome) -> (Uuid, &JobRow) {
 /// A job that fires a timer, but not in the next `seconds`.
 fn timer_job(at: Timestamp, seconds: i64) -> JobKind {
     let pause = SignedDuration::from_secs(seconds);
-    JobKind::Timer { at, pause }
+    let repeat = None;
+    JobKind::Timer { at, pause, repeat }
 }
 
 fn fire(element_instance: Uuid) -> Command {
-    Command::FireTimer { element_instance }
+    let due = None;
+    Command::FireTimer {
+        element_instance,
+        due,
+    }
 }
 
 #[test]
@@ -169,7 +174,7 @@ fn a_timer_right_after_a_timer_pauses() {
         .jobs
         .values()
         .find_map(|change| match change {
-            RowChange::Insert(row) => Some(row.kind),
+            RowChange::Insert(row) => Some(row.kind.clone()),
             _ => None,
         });
     assert_eq!(new, Some(timer_job(at(NOW), 1)));

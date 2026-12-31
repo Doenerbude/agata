@@ -423,10 +423,17 @@ fn check(state: &InstanceState, definition: &Definition) -> Result<(), Damage> {
                 kind: kind_name(&instance.kind),
             });
         }
-        // An event is in the scope of its activity, and that is no attached event itself.
+        // Only a boundary event is attached, in the scope of its activity, which works.
         if let Some(activity) = instance.attached_to {
             let activity = state.elements.get(&activity);
-            let fits = |a: &ElementInstance| a.parent == instance.parent && a.attached_to.is_none();
+            let event = process.get_element(instance.element);
+            let event = event.and_then(|event| event.behavior.boundary());
+            let fits = |a: &ElementInstance| {
+                a.parent == instance.parent
+                    && a.attached_to.is_none()
+                    && matches!(a.kind, Kind::ExternalTask | Kind::UserTask)
+                    && event.is_some_and(|event| event.attached_to == a.element)
+            };
             if !activity.is_some_and(fits) {
                 return Err(Damage::Attached { id: *id });
             }
@@ -460,7 +467,7 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
             element.asynchrony.before
                 && match arrived_by.map(|flow| process.get_flow(flow)) {
                     Some(flow) => flow.is_some_and(|flow| flow.target == idx),
-                    None => idx == definition.start(),
+                    None => idx == definition.start() || element.behavior.boundary().is_some(),
                 }
         }
         Kind::AsyncAfter { flow } => {
@@ -476,6 +483,7 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
             Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(BusinessRule::External(_))
         ),
         Kind::UserTask => matches!(element.behavior, Behavior::UserTask(_)),
+        Kind::Timer if instance.attached_to.is_some() => element.behavior.boundary().is_some(),
         Kind::Timer => element.behavior.timer().is_some(),
     }
 }
@@ -610,7 +618,16 @@ fn written(changes: &Changes) -> usize {
             + texts(&task.candidate_groups)
             + form
     });
-    let cycles = new(&changes.jobs).map(|job| job.retry_cycle.as_str().len());
+    let cycles = new(&changes.jobs).map(|job| {
+        let repeat = match &job.kind {
+            JobKind::Timer {
+                repeat: Some(repeat),
+                ..
+            } => repeat.cycle.len(),
+            JobKind::Timer { .. } | JobKind::Async => 0,
+        };
+        job.retry_cycle.as_str().len() + repeat
+    });
     variables
         .chain(cycles)
         .chain(arrivals)
@@ -839,10 +856,13 @@ fn changed_rows<'a>(
                 retry_cycle,
                 priority,
             }) => {
-                let (kind, planned_at, pause) = match kind {
-                    JobKind::Async => (rows::ASYNC_JOB, None, Duration::ZERO),
-                    JobKind::Timer { at, pause } => {
-                        (rows::TIMER_JOB, Some(*at), pause.unsigned_abs())
+                let (kind, planned_at, pause, repeat) = match kind {
+                    JobKind::Async => (rows::ASYNC_JOB, None, Duration::ZERO, None),
+                    JobKind::Timer { at, pause, repeat } => {
+                        let repeat = repeat.as_ref();
+                        let repeat = repeat.map(|repeat| (repeat.cycle.as_str(), repeat.from));
+                        let pause = pause.unsigned_abs();
+                        (rows::TIMER_JOB, Some(*at), pause, repeat)
                     }
                 };
                 write.new_jobs.push(rows::Job {
@@ -853,6 +873,7 @@ fn changed_rows<'a>(
                     retries: i32::try_from(retry_cycle.attempts()).ok()?,
                     retry_policy: retry_cycle.as_str(),
                     priority: *priority,
+                    repeat,
                 });
             }
             RowChange::Update(_) => return None,
@@ -1017,6 +1038,7 @@ pub(super) fn type_name(behavior: &Behavior) -> &'static str {
         Behavior::EndEvent(_) => "endEvent",
         Behavior::IntermediateThrowEvent => "intermediateThrowEvent",
         Behavior::IntermediateCatchEvent(_) => "intermediateCatchEvent",
+        Behavior::BoundaryEvent(_) => "boundaryEvent",
         Behavior::Gateway(GatewayKind::Exclusive) => "exclusiveGateway",
         Behavior::Gateway(GatewayKind::Parallel) => "parallelGateway",
         Behavior::Gateway(GatewayKind::Inclusive) => "inclusiveGateway",
@@ -1061,13 +1083,17 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::ProcessJobPriority => "process_job_priority",
         Field::TimerDate => "timer_date",
         Field::TimerDuration => "timer_duration",
+        Field::TimerCycle => "timer_cycle",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use agata_model::expr::ExprId;
-    use agata_model::model::{EndResult, ExternalTaskDef, StartEventDef, TopicOrigin, UserTaskDef};
+    use agata_model::model::{
+        BoundaryEventDef, BoundaryTrigger, EndResult, ExternalTaskDef, RepeatingTimerDef,
+        StartEventDef, TopicOrigin, UserTaskDef,
+    };
 
     use super::*;
 
@@ -1104,6 +1130,7 @@ mod tests {
             (Field::ProcessJobPriority, "process_job_priority"),
             (Field::TimerDate, "timer_date"),
             (Field::TimerDuration, "timer_duration"),
+            (Field::TimerCycle, "timer_cycle"),
         ] {
             assert_eq!(field_names(&[field]), [name]);
         }
@@ -1126,10 +1153,16 @@ mod tests {
             priority: None,
         };
         let rule = BusinessRule::External(task.clone());
+        let boundary = BoundaryEventDef {
+            attached_to: ElementIdx(0),
+            interrupts: true,
+            trigger: BoundaryTrigger::Timer(RepeatingTimerDef::Date(ExprId(0))),
+        };
         for (behavior, name) in [
             (Behavior::StartEvent(StartEventDef::default()), "startEvent"),
             (Behavior::EndEvent(EndResult::None), "endEvent"),
             (Behavior::IntermediateThrowEvent, "intermediateThrowEvent"),
+            (Behavior::BoundaryEvent(boundary), "boundaryEvent"),
             (
                 Behavior::Gateway(GatewayKind::Exclusive),
                 "exclusiveGateway",

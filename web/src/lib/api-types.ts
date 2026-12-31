@@ -84,6 +84,6 @@ export type Variable = { converted?: boolean; omitted?: string; size?: number; t
 
 export type Variables = { next?: string; variables: Record<string, Variable> }
 
-export type Waiting = { elementId: string; elementType: string; id: string; job?: Job | null; missingFlows?: Array<string> | null; moreMissingFlows?: boolean | null; topic?: string | null; waitsFor: string }
+export type Waiting = { attachedTo?: string | null; elementId: string; elementType: string; id: string; job?: Job | null; missingFlows?: Array<string> | null; moreMissingFlows?: boolean | null; topic?: string | null; waitsFor: string }
 
 export type WantedTopic = { lockDuration: number; topic: string; variables?: Array<string> }

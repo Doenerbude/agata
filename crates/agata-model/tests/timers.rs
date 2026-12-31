@@ -4,7 +4,7 @@ mod common;
 
 use agata_model::expr::{Dialect, Expression, Owner};
 use agata_model::model::{
-    Behavior, CatchEvent, CompiledProcess, ElementIdx, StartTimerDef, TimerDef,
+    Behavior, CatchEvent, CompiledProcess, ElementIdx, RepeatingTimerDef, TimerDef,
 };
 use agata_model::{Code, ParseError, ParsedBpmn, Severity};
 use common::*;
@@ -189,18 +189,6 @@ fn a_catch_event_waits_for_exactly_one_timer() {
     }
 }
 
-/// These come with later features (ADR-0077), and say so.
-#[test]
-fn other_events_with_a_timer_are_refused() {
-    let timer = "<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>";
-    let event =
-        format!(r#"<bpmn:boundaryEvent id="X" attachedToRef="T">{timer}</bpmn:boundaryEvent>"#);
-    let errors = errors(parse(process(&format!(r#"<bpmn:task id="T"/>{event}"#))));
-    let found = errors.iter().find(|e| e.1.as_deref() == Some("X"));
-    let (_, _, message) = found.expect("an error with the element");
-    assert!(message.contains("(planned: M5)"), "{message}");
-}
-
 fn start(attributes: &str, inner: &str) -> String {
     process(&format!(
         r#"<bpmn:startEvent id="S" {attributes}>{inner}</bpmn:startEvent>"#
@@ -226,8 +214,14 @@ fn a_start_event_can_have_a_date_a_duration_or_a_cycle() {
         let process = accepted(&start_timer(&format!("<bpmn:{tag}>{text}</bpmn:{tag}>")));
         let start = process.element(process.by_id["S"]);
         let timer = start.behavior.start_timer().expect("a timer");
-        assert_eq!(matches!(timer, StartTimerDef::Date(_)), tag == "timeDate");
-        assert_eq!(matches!(timer, StartTimerDef::Cycle(_)), tag == "timeCycle");
+        assert_eq!(
+            matches!(timer, RepeatingTimerDef::Date(_)),
+            tag == "timeDate"
+        );
+        assert_eq!(
+            matches!(timer, RepeatingTimerDef::Cycle(_)),
+            tag == "timeCycle"
+        );
         let expression = process.expression(timer.expression());
         assert_eq!(expression.source, text.trim_start_matches('='));
         assert_eq!(expression.owner, Owner::Element(ElementIdx(0)));

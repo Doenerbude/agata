@@ -21,7 +21,7 @@ use agata_feel::{
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{Behavior, MapKey, MappingValue, StartTimerDef, TimerDef};
+use agata_model::model::{Behavior, MapKey, MappingValue, RepeatingTimerDef, TimerDef};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -69,7 +69,8 @@ pub struct ExprOptions {
     /// a warning; off by default (ADR-0039).
     pub strict_expressions: bool,
     /// Evaluation steps of all expressions of one command together, see
-    /// [`Evaluation`]; 5,000,000 by default (ADR-0059).
+    /// [`Evaluation`]; 5,000,000 by default (ADR-0059). The cycles of all boundary events
+    /// of a deployment may use as many when they are checked.
     pub max_command_steps: u64,
 }
 
@@ -94,7 +95,8 @@ impl Default for ExprOptions {
 /// The longest evaluated name of a task in bytes. A longer one is cut (ADR-0073).
 pub const MAX_NAME_LEN: usize = 1024;
 
-/// What looking for the first time of a cycle takes from [`Evaluation::budget`]. A cron
+/// What looking for the first time of a cycle takes from [`Evaluation::budget`]. The check of
+/// all boundary events of a deployment has its own budget, see [`CompileBudget`]. A cron
 /// expression that comes rarely needs many looks at the calendar. 1,000 processes, as many as
 /// a deployment has, get along with the default budget.
 const CYCLE_STEPS: u64 = 2_000;
@@ -188,9 +190,9 @@ pub struct Typed<T> {
     pub warnings: Vec<Warning>,
 }
 
-/// When a timer starts a process.
+/// When the timer of a start event or a boundary event fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartTimes {
+pub struct TimerTimes {
     /// `None` if a cycle is over before it has begun.
     pub first: Option<Timestamp>,
     /// The text of a `timeCycle`, which counts from the time of the evaluation.
@@ -852,54 +854,92 @@ impl CompiledExpressions {
     /// cycle and no cron expression, or for cron that never comes.
     pub fn start_timer(
         &self,
-        timer: &StartTimerDef,
+        timer: &RepeatingTimerDef,
         evaluation: &mut Evaluation<'_>,
-    ) -> Result<Typed<StartTimes>, ExprError> {
-        let variables = Context::new([]);
+    ) -> Result<Typed<TimerTimes>, ExprError> {
+        self.repeating_timer(timer, &Context::new([]), evaluation, true)
+    }
+
+    /// Evaluates when a boundary event fires. What a literal cycle should say in another
+    /// way is no warning here: the deployment has warned.
+    ///
+    /// # Errors
+    ///
+    /// As for [`start_timer`](Self::start_timer).
+    pub fn boundary_timer(
+        &self,
+        timer: &RepeatingTimerDef,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<TimerTimes>, ExprError> {
+        let text = self.get(timer.expression());
+        let is_literal = matches!(text, Some(CompiledExpression::Literal(_)));
+        self.repeating_timer(timer, variables, evaluation, !is_literal)
+    }
+
+    fn repeating_timer(
+        &self,
+        timer: &RepeatingTimerDef,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+        warns: bool,
+    ) -> Result<Typed<TimerTimes>, ExprError> {
         let once = match timer {
-            StartTimerDef::Date(time) => TimerDef::Date(*time),
-            StartTimerDef::Duration(time) => TimerDef::Duration(*time),
-            StartTimerDef::Cycle(time) => {
-                let instant = evaluation.clock.now();
-                let budget = &mut evaluation.budget;
-                let Evaluated {
-                    value,
-                    mut warnings,
-                    unknown_variable,
-                } = self.evaluate_at(*time, &variables, instant, budget)?;
-                let text = match (&value, unknown_variable) {
-                    (Value::String(text), _) => text.trim(),
-                    (Value::Null, Some(warning)) => {
-                        return Err(ExprError::UnknownVariable(Box::new(warning)));
-                    }
-                    (other, _) => return Err(wrong_type("string", other, warnings)),
-                };
-                budget.pay_text(text)?;
-                budget.pay(CYCLE_STEPS)?;
-                let times = Cycle::read(text, instant, &self.default_zone)
-                    .and_then(|cycle| Ok((cycle.first(instant)?, cycle)));
-                let (first, cycle) = match times {
-                    Ok(times) => times,
-                    Err(problem) => {
-                        let problem = Box::new(problem);
-                        return Err(ExprError::InvalidCycle { problem, warnings });
-                    }
-                };
-                warnings.extend(cycle.warnings().map(|warning| Warning {
-                    kind: WarningKind::NoResult,
-                    span: 0..0,
-                    message: warning.to_owned(),
-                }));
-                let cycle = Some(text.to_owned());
-                let value = StartTimes { first, cycle };
-                return Ok(Typed { value, warnings });
+            RepeatingTimerDef::Date(time) => TimerDef::Date(*time),
+            RepeatingTimerDef::Duration(time) => TimerDef::Duration(*time),
+            RepeatingTimerDef::Cycle(time) => {
+                return self.cycle(*time, variables, evaluation, warns);
             }
         };
-        let Typed { value, warnings } = self.timer(&once, &variables, evaluation)?;
-        let value = StartTimes {
+        let Typed { value, warnings } = self.timer(&once, variables, evaluation)?;
+        let value = TimerTimes {
             first: Some(value),
             cycle: None,
         };
+        Ok(Typed { value, warnings })
+    }
+
+    fn cycle(
+        &self,
+        time: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+        warns: bool,
+    ) -> Result<Typed<TimerTimes>, ExprError> {
+        let instant = evaluation.clock.now();
+        let budget = &mut evaluation.budget;
+        let Evaluated {
+            value,
+            mut warnings,
+            unknown_variable,
+        } = self.evaluate_at(time, variables, instant, budget)?;
+        let text = match (&value, unknown_variable) {
+            (Value::String(text), _) => text.trim(),
+            (Value::Null, Some(warning)) => {
+                return Err(ExprError::UnknownVariable(Box::new(warning)));
+            }
+            (other, _) => return Err(wrong_type("string", other, warnings)),
+        };
+        budget.pay_text(text)?;
+        budget.pay(CYCLE_STEPS)?;
+        let times = Cycle::read(text, instant, &self.default_zone)
+            .and_then(|cycle| Ok((cycle.first(instant)?, cycle)));
+        let (first, cycle) = match times {
+            Ok(times) => times,
+            Err(problem) => {
+                let problem = Box::new(problem);
+                return Err(ExprError::InvalidCycle { problem, warnings });
+            }
+        };
+        if warns {
+            warnings.extend(cycle.warnings().map(|warning| Warning {
+                kind: WarningKind::NoResult,
+                span: 0..0,
+                message: warning.to_owned(),
+            }));
+        }
+        let cycle = Some(text.to_owned());
+        let value = TimerTimes { first, cycle };
         Ok(Typed { value, warnings })
     }
 
@@ -1212,6 +1252,9 @@ pub(crate) struct CompileBudget {
     /// Bytes of source. `None` once a limit is reached: nothing more is compiled.
     source: Option<usize>,
     name_work: u64,
+    /// Steps for the first times of the cycles of boundary events. `None` once they are
+    /// used up: nothing more is looked for.
+    cycle_steps: Option<u64>,
 }
 
 impl CompileBudget {
@@ -1219,6 +1262,7 @@ impl CompileBudget {
         Self {
             source: Some(options.max_total_source),
             name_work: options.max_total_name_work,
+            cycle_steps: Some(options.max_command_steps),
         }
     }
 }
@@ -1254,6 +1298,7 @@ pub(crate) fn load_expressions(
     compiler.budget = CompileBudget {
         source: Some(usize::MAX),
         name_work: u64::MAX,
+        cycle_steps: Some(u64::MAX),
     };
     compiler.is_deployment = false;
     let expressions = compiler.table(process, |compiler, index, expression| {
@@ -1363,19 +1408,34 @@ impl<'a> Compiler<'a> {
             let date = "a date and time such as 2027-01-31T09:00:00";
             let duration = "a duration such as PT15M or P1D";
             let (problem, proposal) =
-                match (element.behavior.timer(), element.behavior.start_timer()) {
-                    (Some(TimerDef::Date(_)), _) | (_, Some(StartTimerDef::Date(_))) => (
+                match (element.behavior.timer(), element.behavior.repeating_timer()) {
+                    (Some(TimerDef::Date(_)), _) | (_, Some(RepeatingTimerDef::Date(_))) => (
                         is_date(text).err().map(|e| format!("<timeDate> is {e}")),
                         date,
                     ),
-                    (Some(TimerDef::Duration(_)), _) | (_, Some(StartTimerDef::Duration(_))) => {
+                    (Some(TimerDef::Duration(_)), _)
+                    | (_, Some(RepeatingTimerDef::Duration(_))) => {
                         let problem = is_duration(text).err();
                         (problem.map(|e| format!("<timeDuration> is {e}")), duration)
                     }
-                    (_, Some(StartTimerDef::Cycle(_))) => {
-                        // Whether it ever comes is seen when the deployment evaluates it,
-                        // within its budget.
-                        let problem = Cycle::read(text, day, &self.options.default_zone)
+                    (_, Some(RepeatingTimerDef::Cycle(_))) => {
+                        let cycle = Cycle::read(text, day, &self.options.default_zone);
+                        // The deployment evaluates that of a start event, within its budget,
+                        // and so it sees there what else is wrong.
+                        let cycle = cycle.and_then(|cycle| {
+                            if element.behavior.boundary().is_some() {
+                                if self.charge_cycle(process, expression) {
+                                    cycle.first(day)?;
+                                }
+                                let kind = (Severity::Warning, Code::InvalidAttribute);
+                                for warning in cycle.warnings() {
+                                    let message = format!("<timeCycle>: {warning}");
+                                    self.report.add(process, expression, kind, &message, 0);
+                                }
+                            }
+                            Ok(())
+                        });
+                        let problem = cycle
                             .err()
                             .map(|e| format!("<timeCycle> is not valid: {e}"));
                         (
@@ -1391,6 +1451,24 @@ impl<'a> Compiler<'a> {
                 self.report.add(process, expression, kind, &message, 0);
             }
         }
+    }
+
+    /// Takes the steps for the first time of a cycle, before it is looked for. The
+    /// expression that exceeds them is reported, and nothing is looked for from then on.
+    fn charge_cycle(&mut self, process: &CompiledProcess, expression: &Expression) -> bool {
+        let Some(left) = self.budget.cycle_steps else {
+            return false;
+        };
+        self.budget.cycle_steps = left.checked_sub(CYCLE_STEPS);
+        if self.budget.cycle_steps.is_none() {
+            let message = format!(
+                "the cycles of the boundary events need more than {} steps in total: the first times of this one and the rest are not checked",
+                self.options.max_command_steps
+            );
+            let kind = (Severity::Error, Code::FeelLimit);
+            self.report.add(process, expression, kind, &message, 0);
+        }
+        self.budget.cycle_steps.is_some()
     }
 
     /// One entry for each expression. `juel` makes those from JUEL.

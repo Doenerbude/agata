@@ -3151,6 +3151,14 @@
           "waitsFor"
         ],
         "properties": {
+          "attachedTo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Of a boundary event: the `id` of the activity where it waits, until the activity ends."
+          },
           "elementId": {
             "type": "string"
           },

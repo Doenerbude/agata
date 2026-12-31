@@ -115,6 +115,8 @@ struct Waiting {
     #[serde(default)]
     waits_for: String,
     topic: Option<String>,
+    /// The activity of a boundary event.
+    attached_to: Option<String>,
     job: Option<Job>,
     missing_flows: Option<AtMost<String, MAX_WAITING>>,
 }
@@ -363,6 +365,13 @@ fn read_instance(args: &InstanceArgs) -> Result<Report, Stop> {
         );
         if let Some(topic) = &waiting.topic {
             line += &format!(", topic '{topic}'");
+        }
+        if let Some(id) = &waiting.attached_to {
+            // It can be missing if more elements wait than the server shows.
+            let mut others = instance.waiting.kept.iter();
+            if let Some(activity) = others.find(|other| other.id == *id) {
+                line += &format!(", at '{}'", activity.element_id);
+            }
         }
         if let Some(due) = waiting.job.as_ref().and_then(|job| job.due_at.as_ref()) {
             line += &format!(", due {due}");

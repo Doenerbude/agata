@@ -28,6 +28,7 @@ const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
 const TIMERS: &str = "A mistake in a timer is found at the deployment";
 const STARTS: &str = "Timers that start a process";
+const AT_TASKS: &str = "Timers at a task";
 const CHANGED: &str = "A few retry cycles count differently";
 
 pub const EXPECTED: &[Expected] = &[
@@ -264,6 +265,96 @@ pub const EXPECTED: &[Expected] = &[
     entry("timer-method", "deploy", "ok", "refused", TIMERS),
     entry("timer-duration-minus", "deploy", "ok", "refused", TIMERS),
     entry("start-timer-cycle-over", "deploy", "refused", "ok", STARTS),
+    entry("boundary-cycle-over", "start", "refused", "ok", AT_TASKS),
+    entry(
+        "boundary-at-catch-event",
+        "deploy",
+        "ok",
+        "refused",
+        AT_TASKS,
+    ),
+    entry("boundary-at-gateway", "deploy", "ok", "refused", AT_TASKS),
+    entry("boundary-incoming", "deploy", "ok", "refused", AT_TASKS),
+    entry(
+        "boundary-at-task-missing",
+        "start",
+        "refused",
+        "ok",
+        AT_TASKS,
+    ),
+    entry(
+        "boundary-cycle-fails",
+        "0 job B",
+        "1 attempts left, in 1 h; 2 attempts left, in 5 h",
+        "1 attempts left, in 1 h",
+        AT_TASKS,
+    ),
+    entry("boundary-java", "element B", NOTHING, "completed", AT_TASKS),
+    entry("boundary-java", "element E", "completed", NOTHING, AT_TASKS),
+    entry("boundary-java", "element F", NOTHING, "completed", AT_TASKS),
+    entry(
+        "boundary-java",
+        "element X",
+        "completed",
+        "canceled",
+        AT_TASKS,
+    ),
+    entry(
+        "boundary-output-fails",
+        "0 job B",
+        "1 attempts left, in 1 h",
+        NOTHING,
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-output-fails",
+        "element B",
+        NOTHING,
+        "completed",
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-output-fails",
+        "element F",
+        NOTHING,
+        "completed",
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-output-fails",
+        "element X",
+        "active",
+        "canceled",
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-output-fails",
+        "external X: topic",
+        "X",
+        NOTHING,
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-output-fails",
+        "state",
+        "active",
+        "completed",
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-outputs",
+        "variable c",
+        "number 7",
+        NOTHING,
+        OUTPUTS,
+    ),
+    entry(
+        "boundary-outputs",
+        "variable d",
+        "text done",
+        NOTHING,
+        OUTPUTS,
+    ),
     entry(
         "job-cycle-comma-space",
         "0 job A",
@@ -653,6 +744,32 @@ pub const MEANT: &[Meant] = &[
         By::Both("invalid-model"),
     ),
     meant("start-timer-cycle-over", "deploy", "refused", By::Camunda),
+    meant("boundary-cycle-over", "start", "refused", By::Camunda),
+    meant("boundary-at-task-missing", "start", "refused", By::Camunda),
+    meant(
+        "boundary-at-catch-event",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
+    meant(
+        "boundary-at-gateway",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
+    meant(
+        "boundary-incoming",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
+    meant(
+        "boundary-wrong-text",
+        "start",
+        "refused",
+        By::Both("task-field B"),
+    ),
     meant("timer-null", "start", "refused", By::Both("task-field T")),
     meant(
         "timer-wrong-text",
@@ -897,6 +1014,31 @@ pub const PINS: &[Pin] = &[
         "no attempts left",
     ),
     pin("start-timer-cycle-over", Engine::Agata, "starts", "0"),
+    pin(
+        "boundary-cycle-over",
+        Engine::Agata,
+        "0 waiting user tasks",
+        "U",
+    ),
+    pin(
+        "boundary-at-task-missing",
+        Engine::Agata,
+        "state",
+        "completed",
+    ),
+    pin("boundary-at-gateway", Engine::Camunda, "state", "completed"),
+    pin(
+        "boundary-at-catch-event",
+        Engine::Camunda,
+        "0 job B",
+        "3 attempts left, in 5 h",
+    ),
+    pin(
+        "boundary-incoming",
+        Engine::Camunda,
+        "0 job B",
+        "3 attempts left, in 5 h",
+    ),
     pin("timer-wrong", Engine::Camunda, "start", "refused"),
     pin("timer-duration-minus", Engine::Camunda, "start", "refused"),
     pin(

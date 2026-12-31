@@ -10,8 +10,8 @@ use std::sync::LazyLock;
 
 use crate::common::{INSTANCE, cancel_part, definition, run_with_ids};
 use agata_engine::core::{
-    Cause, Command, CommandLimits, Definition, ElementInstance, HistoryEvent, InstanceState, Kind,
-    Outcome, RowChange, Start,
+    Cause, Command, CommandLimits, Definition, DueCycle, ElementInstance, HistoryEvent,
+    InstanceState, JobKind, JobRow, Kind, Outcome, RowChange, Start,
 };
 use agata_engine::variable::{Variable, VariableValue};
 use agata_model::model::{Behavior, ElementIdx, EndResult, FlowIdx, GatewayKind};
@@ -44,6 +44,18 @@ enum NodeKind {
     Exclusive,
     End,
     Terminate,
+    /// Attached to an activity; only from [`with_events`].
+    Event(Event),
+}
+
+/// A boundary event with a timer. No flow leads to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Event {
+    /// The node to which it is attached.
+    activity: usize,
+    interrupts: bool,
+    /// Whether it has a cycle, which is over after two times.
+    repeats: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +156,20 @@ impl Node {
             ),
             NodeKind::Parallel => format!("<bpmn:parallelGateway {attributes}/>"),
             NodeKind::Exclusive => format!("<bpmn:exclusiveGateway {attributes}/>"),
+            NodeKind::Event(event) => {
+                let Event {
+                    activity,
+                    interrupts,
+                    repeats,
+                } = event;
+                let time = match repeats {
+                    true => "<bpmn:timeCycle>R2/PT1M</bpmn:timeCycle>",
+                    false => "<bpmn:timeDuration>PT1M</bpmn:timeDuration>",
+                };
+                format!(
+                    r#"<bpmn:boundaryEvent {attributes} attachedToRef="N{activity}" cancelActivity="{interrupts}"><bpmn:timerEventDefinition>{time}</bpmn:timerEventDefinition></bpmn:boundaryEvent>"#
+                )
+            }
             NodeKind::End => format!("<bpmn:endEvent {attributes}/>"),
             NodeKind::Terminate => {
                 format!(
@@ -203,9 +229,77 @@ fn node(kind: impl Strategy<Value = NodeKind>) -> impl Strategy<Value = Node> {
         })
 }
 
+/// `models` with up to three boundary events. If they are `structured`, one that interrupts
+/// goes on where its activity does, and the others have a path that ends at once. So such a
+/// process still ends.
+fn with_events(
+    models: impl Strategy<Value = Model>,
+    structured: bool,
+) -> impl Strategy<Value = Model> {
+    let event = (
+        any_index(),
+        any::<(bool, bool)>(),
+        boundaries(),
+        prop::option::weighted(0.8, any_index()),
+    );
+    let events = prop_oneof![
+        3 => Just(Vec::new()),
+        2 => prop::collection::vec(event, 1..4),
+    ];
+    (models, events).prop_map(move |(mut model, events)| {
+        use NodeKind::{External, Manual, Parallel, Task, User};
+        let nodes = model.nodes.len();
+        let is = |n: usize, kinds: &[NodeKind]| kinds.contains(&model.nodes[n - 1].kind);
+        let waits = (1..=nodes).filter(|n| is(*n, &[User, External]));
+        // Those that never wait are rare here: their events never fire.
+        let activities: Vec<usize> = waits
+            .chain((1..=nodes).filter(|n| is(*n, &[Task, Manual])).take(1))
+            .collect();
+        if activities.is_empty() {
+            return model;
+        }
+        for (activity, (mut interrupts, repeats), (before, after), to) in events {
+            let activity = *pick(activity, &activities);
+            let mut to = to.map(|to| to % nodes + 1);
+            if structured {
+                let mut flows = model.flows.iter();
+                let next = flows.find(|flow| flow.from == activity).map(|flow| flow.to);
+                // One more flow into a parallel gateway makes it wait for one more path.
+                interrupts &= next.is_some_and(|n| model.nodes[n - 1].kind != Parallel);
+                to = next.filter(|_| interrupts);
+            }
+            model.nodes.push(Node {
+                kind: NodeKind::Event(Event {
+                    activity,
+                    interrupts,
+                    repeats,
+                }),
+                before,
+                after,
+                parameters: Vec::new(),
+            });
+            let from = model.nodes.len();
+            model.flows.extend(to.map(|to| Flow {
+                from,
+                to,
+                condition: None,
+            }));
+        }
+        model
+    })
+}
+
+pub fn any_model() -> impl Strategy<Value = Model> {
+    with_events(plain_model(), false)
+}
+
+pub fn tangled_model() -> impl Strategy<Value = Model> {
+    with_events(tangled_plain_model(), false)
+}
+
 /// Any process: every node can be reached, and flows can go back, join and split
 /// anywhere, also twice between the same nodes.
-pub fn any_model() -> impl Strategy<Value = Model> {
+fn plain_model() -> impl Strategy<Value = Model> {
     let kind = prop_oneof![
         2 => Just(NodeKind::Task),
         1 => Just(NodeKind::Manual),
@@ -435,8 +529,8 @@ fn structured_model(with_parameters: bool) -> impl Strategy<Value = (Model, usiz
 }
 
 /// A structured process with some flows and terminate end events more. Unlike in
-/// [`any_model`], its joins often get all their paths, also again in a loop.
-pub fn tangled_model() -> impl Strategy<Value = Model> {
+/// [`plain_model`], its joins often get all their paths, also again in a loop.
+fn tangled_plain_model() -> impl Strategy<Value = Model> {
     let condition = prop::option::weighted(0.4, prop::sample::select(CONDITIONS));
     let extra = (any_index(), any_index(), condition);
     (
@@ -498,8 +592,8 @@ enum Try {
     Cancel,
     /// One of those that wait, with everything in it and attached to it.
     CancelElement(usize),
-    /// Puts the first one into the second one, or attaches it there.
-    Nest(usize, usize, bool),
+    /// Puts the first one into the second one.
+    Nest(usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -580,8 +674,8 @@ fn attempt(parts: bool) -> impl Strategy<Value = Attempt> {
         1 => Just(Try::StartAgain),
         1 => Just(Try::Cancel),
         3 * parts => any_index().prop_map(Try::CancelElement),
-        16 * parts => (any_index(), any_index(), any::<bool>())
-            .prop_map(|(inner, outer, attached)| Try::Nest(inner, outer, attached)),
+        16 * parts => (any_index(), any_index())
+            .prop_map(|(inner, outer)| Try::Nest(inner, outer)),
     ];
     (
         what,
@@ -622,6 +716,7 @@ fn command(kind: usize, id: Uuid, values: &Values, local: &Values) -> Command {
         },
         _ => Command::FireTimer {
             element_instance: id,
+            due: None,
         },
     }
 }
@@ -662,6 +757,10 @@ pub struct Checker {
     /// IDs of elements that have ever started, and of boundaries ever stored.
     elements: HashSet<Uuid>,
     boundaries: HashSet<Uuid>,
+    /// IDs of events that have ever waited. They keep them when they fire.
+    events: HashSet<Uuid>,
+    /// What the jobs of the timers have for the next repetition.
+    cycles: HashMap<Uuid, DueCycle>,
     started: HashMap<ElementIdx, usize>,
     ended: HashMap<ElementIdx, usize>,
     /// By replaying the history.
@@ -684,7 +783,6 @@ pub struct Nested {
     pub before: usize,
     pub inner: Uuid,
     pub parent: Option<Uuid>,
-    pub attached_to: Option<Uuid>,
 }
 
 /// What the checker lets the core do.
@@ -707,7 +805,9 @@ impl Step {
                     element_instance, ..
                 }
                 | Command::ContinueAsync { element_instance }
-                | Command::FireTimer { element_instance },
+                | Command::FireTimer {
+                    element_instance, ..
+                },
             ) => Some(*element_instance),
             Self::Do(Command::Start(_) | Command::Cancel) | Self::CancelElement(_) => None,
         }
@@ -752,14 +852,30 @@ fn is_join(definition: &Definition, idx: ElementIdx) -> bool {
         && element.incoming.len() > 1
 }
 
-/// The elements behind `from`.
+/// The boundary events of an activity.
+fn events_of(definition: &Definition, activity: ElementIdx) -> Vec<ElementIdx> {
+    let all = (0..).map(ElementIdx).zip(&definition.process().elements);
+    let events = all.filter(|(_, element)| {
+        let event = element.behavior.boundary();
+        event.is_some_and(|event| event.attached_to == activity)
+    });
+    events.map(|(idx, _)| idx).collect()
+}
+
+/// Whether the row is an event that has not fired. The history does not know it.
+fn is_event(row: &ElementInstance) -> bool {
+    row.attached_to.is_some()
+}
+
+/// The elements behind `from`, also behind its events.
 fn reachable(definition: &Definition, from: ElementIdx) -> BTreeSet<ElementIdx> {
     let process = definition.process();
     let mut found = BTreeSet::new();
     let mut next = vec![from];
     while let Some(idx) = next.pop() {
-        for flow in &process.element(idx).outgoing {
-            let target = process.flow(*flow).target;
+        let flows = process.element(idx).outgoing.iter();
+        let targets = flows.map(|flow| process.flow(*flow).target);
+        for target in targets.chain(events_of(definition, idx)) {
             if found.insert(target) {
                 next.push(target);
             }
@@ -799,12 +915,21 @@ fn most_paths(definition: &Definition) -> Option<usize> {
         if idx == definition.start() {
             return 1;
         }
+        if let Some(event) = process.element(idx).behavior.boundary() {
+            // No cycle fires more often.
+            return into(definition, event.attached_to).saturating_mul(2);
+        }
         let incoming = process.element(idx).incoming.iter();
         let paths = incoming.map(|flow| into(definition, process.flow(*flow).source));
         paths.fold(0, usize::saturating_add)
     }
     let flows = definition.process().flows.iter();
-    let paths = flows.map(|flow| into(definition, flow.source));
+    let events = (0..).map(ElementIdx).zip(&definition.process().elements);
+    let events = events.filter(|(_, element)| element.behavior.boundary().is_some());
+    let paths = flows
+        .map(|flow| flow.source)
+        .chain(events.map(|(idx, _)| idx))
+        .map(|idx| into(definition, idx));
     Some(paths.fold(1, usize::saturating_add))
 }
 
@@ -839,6 +964,8 @@ impl Checker {
             open: HashMap::new(),
             elements: HashSet::new(),
             boundaries: HashSet::new(),
+            events: HashSet::new(),
+            cycles: HashMap::new(),
             started: HashMap::new(),
             ended: HashMap::new(),
             variables: BTreeMap::new(),
@@ -860,7 +987,15 @@ impl Checker {
         let state = self.state.clone();
         let result = match step {
             Step::Do(command) => {
-                run_with_ids(&self.definition, state, command.clone(), limits, &new_id)
+                let mut command = command.clone();
+                if let Command::FireTimer {
+                    element_instance,
+                    due,
+                } = &mut command
+                {
+                    *due = self.cycles.get(element_instance).cloned();
+                }
+                run_with_ids(&self.definition, state, command, limits, &new_id)
             }
             Step::CancelElement(id) => cancel_part(&self.definition, state, *id, limits),
         };
@@ -878,7 +1013,7 @@ impl Checker {
             let (enough, _) = self.execute(step, &ENOUGH);
             match (&result, &enough) {
                 (Err(cause), Ok(enough)) if is_limit(cause) => {
-                    self.check_limit_error(cause, enough);
+                    self.check_limit_error(step, cause, enough);
                 }
                 // The other error comes later, so there is nothing to compare.
                 (Err(cause), Err(_)) if is_limit(cause) => self.reached.add("limit not checked"),
@@ -933,7 +1068,7 @@ impl Checker {
     /// What it needs on the way is not always known exactly, but never more than
     /// what is counted here. Without joins, choices, variables and tasks, it is
     /// exact.
-    fn check_limit_error(&mut self, cause: &Cause, outcome: &Outcome) {
+    fn check_limit_error(&mut self, step: &Step, cause: &Cause, outcome: &Outcome) {
         let process = self.definition.process();
         let mut elements = self.open.clone();
         let (mut started, mut chosen, mut steps, mut texts) = (0, 0, 0, 0);
@@ -968,10 +1103,13 @@ impl Checker {
                         chosen += element.outgoing.len() - 1;
                     }
                 }
-                HistoryEvent::ExternalTaskCreated { .. } | HistoryEvent::UserTaskCreated { .. } => {
-                    begin += 1;
-                    // Its row, and at most four short texts, twice.
-                    texts += 9;
+                HistoryEvent::ExternalTaskCreated { id, .. }
+                | HistoryEvent::UserTaskCreated { id, .. } => {
+                    let events = events_of(&self.definition, elements[id]).len();
+                    begin += 1 + events;
+                    // Its row, and at most four short texts, twice. The jobs of the events
+                    // with their cycles.
+                    texts += 9 + 2 * events;
                 }
                 // The row, and at most four values and keys, twice.
                 HistoryEvent::VariableSet { .. } => texts += 10,
@@ -1000,6 +1138,14 @@ impl Checker {
                 }
                 HistoryEvent::InstanceEnded | HistoryEvent::FieldNotSet { .. } => {}
             }
+        }
+        if step
+            .goes_on()
+            .is_some_and(|id| self.cycles.contains_key(&id))
+        {
+            // The next repetition. It can be gone again, and nothing names it then.
+            begin += 1;
+            texts += 2;
         }
         for (id, change) in &outcome.changes.elements {
             match change {
@@ -1060,6 +1206,7 @@ impl Checker {
         self.check_canceled(step, outcome);
         self.follow_history(step, outcome);
         self.check_rows(step, outcome);
+        self.check_events(step, outcome);
         self.check_joins(outcome);
         if !self.interrupted {
             self.check_paths(&outcome.state);
@@ -1110,8 +1257,99 @@ impl Checker {
         }
     }
 
+    /// The activity that ends with this step, because its event interrupts it.
+    fn interrupted_by(&self, step: &Step) -> Option<Uuid> {
+        let Step::Do(Command::FireTimer {
+            element_instance, ..
+        }) = step
+        else {
+            return None;
+        };
+        let row = self.state.elements.get(element_instance)?;
+        let element = self.definition.process().element(row.element);
+        let event = element.behavior.boundary()?;
+        row.attached_to.filter(|_| event.interrupts)
+    }
+
+    /// A new activity waits with all its events. One that fires starts, or waits before
+    /// itself, and has its next repetition if it has one.
+    fn check_events(&mut self, step: &Step, outcome: &Outcome) {
+        let new = |id: &Uuid| !self.state.elements.contains_key(id);
+        let rows = &outcome.state.elements;
+        for (id, row) in rows.iter().filter(|(id, _)| new(id)) {
+            if matches!(row.kind, Kind::ExternalTask | Kind::UserTask) {
+                let events = rows.values().filter(|event| event.attached_to == Some(*id));
+                let mut waiting: Vec<_> = events.map(|event| event.element).collect();
+                waiting.sort();
+                assert_eq!(waiting, events_of(&self.definition, row.element));
+                if waiting.len() > 1 {
+                    self.reached.add("several events at an activity");
+                }
+                if row.parent.is_some() && !waiting.is_empty() {
+                    self.reached.add("events in a scope");
+                }
+            }
+        }
+        for (id, change) in &outcome.changes.jobs {
+            if let RowChange::Insert(JobRow {
+                kind:
+                    JobKind::Timer {
+                        at,
+                        repeat: Some(repeat),
+                        ..
+                    },
+                retry_cycle,
+                priority,
+            }) = change
+            {
+                let due = DueCycle {
+                    repeat: repeat.clone(),
+                    planned_at: *at,
+                    retry_cycle: retry_cycle.clone(),
+                    priority: *priority,
+                };
+                self.cycles.insert(*id, due);
+            }
+        }
+        // The activity ends without its events, too.
+        if let Some(id) = step.goes_on() {
+            let mut old = self.state.elements.values();
+            if old.any(|row| row.attached_to == Some(id)) {
+                self.reached.add("an activity ends before its event");
+            }
+        }
+        let Some(id) = step
+            .goes_on()
+            .filter(|id| is_event(&self.state.elements[id]))
+        else {
+            return;
+        };
+        let row = &self.state.elements[&id];
+        let starts = |event: &HistoryEvent| matches!(event, HistoryEvent::ElementStarted { id: started, .. } if *started == id);
+        let starts = outcome.history.iter().filter(|event| starts(event)).count();
+        let asynchrony = self.definition.process().element(row.element).asynchrony;
+        assert_eq!(starts, usize::from(!asynchrony.before), "it does not go on");
+        let activity = row.attached_to.expect("an event");
+        let next = |other: &&ElementInstance| {
+            other.element == row.element && other.attached_to == Some(activity)
+        };
+        let next = rows.values().filter(next).count();
+        if self.interrupted_by(step).is_some() {
+            assert!(!rows.contains_key(&activity), "the activity is still there");
+            assert_eq!(next, 0);
+            self.reached.add("an event interrupts");
+        } else if next > 0 {
+            assert_eq!(next, 1);
+            assert!(self.cycles.contains_key(&id));
+            self.reached.add("an event repeats");
+        } else {
+            self.reached.add("an event fires beside its activity");
+        }
+    }
+
     /// Each row of the old state that has to go is named once, except the one that goes on
-    /// and the joins that were completed before, and nothing else is.
+    /// and the joins that were completed before, and nothing else is. No event is named that
+    /// has not fired.
     fn check_canceled(&mut self, step: &Step, outcome: &Outcome) {
         let process = self.definition.process();
         let is_terminate = |idx: ElementIdx| {
@@ -1140,12 +1378,19 @@ impl Checker {
         terminates |= rows
             .any(|(id, row)| is_terminate(row.element) && !self.state.elements.contains_key(id));
         // Everything in the scope of the terminate end event, or in what is canceled.
-        let expected = match step {
+        let mut expected = match step {
             Step::Do(Command::Cancel) => everything_in(&self.state, None),
             Step::CancelElement(id) => everything_with(&self.state, *id),
             Step::Do(_) if terminates => everything_in(&self.state, self.scope_of(step)),
             Step::Do(_) => BTreeSet::new(),
         };
+        if let Some(activity) = self.interrupted_by(step) {
+            expected.extend(everything_with(&self.state, activity));
+        }
+        if let Step::CancelElement(id) = step {
+            self.count_part(*id, &expected, outcome);
+        }
+        expected.retain(|id| !is_event(&self.state.elements[id]));
         let goes_on = step.goes_on();
         let times = |canceled: &[Uuid], id| canceled.iter().filter(|other| *other == id).count();
         for (id, row) in &self.state.elements {
@@ -1165,14 +1410,12 @@ impl Checker {
                 "not canceled once"
             );
         }
-        if let Step::CancelElement(id) = step {
-            self.count_part(*id, &expected, outcome);
-        }
         if !terminates {
             let all = canceled_elements.iter().chain(&canceled_boundaries);
             assert_eq!(all.count(), expected.len(), "something else is canceled");
         } else {
-            if expected.len() < self.state.elements.len() {
+            let named = self.state.elements.values().filter(|row| !is_event(row));
+            if expected.len() < named.count() {
                 self.reached.add("terminate leaves other scopes");
             }
             for id in &canceled_elements {
@@ -1196,6 +1439,7 @@ impl Checker {
             Kind::Join { .. } => "a join",
             Kind::ExternalTask => "an external task",
             Kind::UserTask => "a user task",
+            Kind::Timer if is_event(&rows[&id]) => "an event",
             Kind::Timer => "a timer",
         };
         self.reached.add(format!("part: {kind}"));
@@ -1243,6 +1487,8 @@ impl Checker {
         let is_start = matches!(step, Step::Do(Command::Start(_)));
         let scope = self.scope_of(step);
         let last = outcome.history.len().saturating_sub(1);
+        // Then no path is lost: the one of the event goes on in its place.
+        let replaced = self.interrupted_by(step);
         // One command has one scope until there are subprocesses.
         let mut is_terminated = false;
         for (i, event) in outcome.history.iter().enumerate() {
@@ -1305,7 +1551,7 @@ impl Checker {
                 }
                 HistoryEvent::ElementCanceled { id } => {
                     self.close(*id);
-                    self.interrupted = true;
+                    self.interrupted |= replaced != Some(*id);
                 }
                 HistoryEvent::BoundaryCanceled { id, element } => {
                     assert!(!self.elements.contains(id), "a boundary with a used ID");
@@ -1391,7 +1637,15 @@ impl Checker {
             if command_kind(&row.kind) == Some(2) {
                 assert!(self.boundaries.insert(*id), "an ID is used twice");
             }
+            if is_event(row) {
+                assert!(!self.elements.contains(id), "an ID is used twice");
+                assert!(self.events.insert(*id), "an ID is used twice");
+            }
         }
+        assert!(
+            self.boundaries.is_disjoint(&self.events),
+            "an ID is used twice"
+        );
         assert!(
             self.boundaries.is_disjoint(&self.elements),
             "an ID is used twice"
@@ -1401,20 +1655,33 @@ impl Checker {
             let process = self.definition.process();
             let element = process.element(row.element);
             let old = self.state.elements.get(id);
-            let place = old.map_or((scope, None), |old| (old.parent, old.attached_to));
-            assert_eq!((row.parent, row.attached_to), place, "another place");
+            let boundary = element.behavior.boundary();
+            match old {
+                Some(old) => {
+                    let place = (old.parent, old.attached_to);
+                    assert_eq!((row.parent, row.attached_to), place, "another place");
+                }
+                None => {
+                    assert_eq!(row.parent, scope, "another scope");
+                    let waits = boundary.filter(|_| row.kind == Kind::Timer);
+                    let activity = row.attached_to.map(|id| state.elements[&id].element);
+                    assert_eq!(activity, waits.map(|event| event.attached_to));
+                }
+            }
             for outer in [row.parent, row.attached_to].into_iter().flatten() {
                 assert!(state.elements.contains_key(&outer), "left behind");
             }
             match &row.kind {
                 Kind::AsyncBefore { arrived_by } => {
                     let target = arrived_by.map(|flow| process.flow(flow).target);
-                    assert_eq!(target.unwrap_or(self.definition.start()), row.element);
+                    let first = boundary.map_or(self.definition.start(), |_| row.element);
+                    assert_eq!(target.unwrap_or(first), row.element);
                 }
                 Kind::AsyncAfter { flow: Some(flow) } => {
                     assert_eq!(process.flow(*flow).source, row.element);
                 }
                 Kind::AsyncAfter { flow: None } => assert!(element.outgoing.is_empty()),
+                Kind::Timer if is_event(row) => {}
                 Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
                     open.insert(*id, row.element);
                 }
@@ -1422,7 +1689,7 @@ impl Checker {
             match (&element.behavior, &row.kind) {
                 (Behavior::ServiceTask(_), Kind::ExternalTask)
                 | (Behavior::UserTask(_), Kind::UserTask)
-                | (Behavior::IntermediateCatchEvent(_), Kind::Timer)
+                | (Behavior::IntermediateCatchEvent(_) | Behavior::BoundaryEvent(_), Kind::Timer)
                 | (_, Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. }) => {}
                 (_, Kind::Join { .. }) => assert!(is_join(&self.definition, row.element)),
                 (_, kind) => panic!("{} waits as {kind:?}", element.id),
@@ -1432,7 +1699,8 @@ impl Checker {
                     self.reached.add("boundary at a join");
                 }
                 if row.kind == (Kind::AsyncBefore { arrived_by: None }) {
-                    self.reached.add("boundary before the start");
+                    let what = boundary.map_or("the start", |_| "an event");
+                    self.reached.add(format!("boundary before {what}"));
                 }
             }
             // A terminate end event is alone in its scope, also when it waits before it.
@@ -1518,7 +1786,10 @@ impl Checker {
             }
         }
         // The first path has started the process, or waits before it.
-        let at_start = |row: &ElementInstance| row.kind == Kind::AsyncBefore { arrived_by: None };
+        let at_start = |row: &ElementInstance| {
+            row.element == self.definition.start()
+                && row.kind == Kind::AsyncBefore { arrived_by: None }
+        };
         let waits = state.elements.values().filter(|row| at_start(row)).count();
         let started = count(&self.started, self.definition.start());
         assert_eq!(started + waits, 1, "the first path is lost");
@@ -1652,9 +1923,12 @@ impl Checker {
         for (group, outside) in &self.loops {
             let sources = outside.iter().map(|flow| process.flow(*flow).source);
             let from_outside: usize = sources.map(|idx| count(&self.ended, idx)).sum();
-            if group
-                .iter()
-                .any(|idx| count(&self.started, *idx) > from_outside)
+            // An event can fire more often than its activity starts.
+            let has_event = |idx| process.element(idx).behavior.boundary().is_some();
+            if !group.iter().any(|idx| has_event(*idx))
+                && group
+                    .iter()
+                    .any(|idx| count(&self.started, *idx) > from_outside)
             {
                 self.reached.add("loop");
             }
@@ -1716,11 +1990,13 @@ impl Checker {
                 self.assert_not_found(&result, id, is_running);
             }
             Try::UsedId(index, kind) => {
-                let used = self.elements.union(&self.boundaries).copied();
+                let used = self.elements.iter().chain(&self.boundaries);
+                let used = used.chain(&self.events).copied();
                 let mut used: Vec<_> = used
                     .filter(|id| !self.state.elements.contains_key(id))
                     .collect();
                 used.sort();
+                used.dedup();
                 if used.is_empty() {
                     return;
                 }
@@ -1743,13 +2019,13 @@ impl Checker {
                     self.run(&step, limits).expect("it can be canceled");
                 }
             }
-            Try::Nest(inner, outer, attached) => self.nest(*inner, *outer, *attached),
+            Try::Nest(inner, outer) => self.nest(*inner, *outer),
         }
     }
 
-    /// Puts something that waits into something else or attaches it there, as the scopes
-    /// and boundary events of M5 will do. No command does it yet.
-    fn nest(&mut self, inner: usize, outer: usize, attach: bool) {
+    /// Puts something that waits into something else, as the scopes of M5 will do. No
+    /// command does it yet. An activity stays where its events are.
+    fn nest(&mut self, inner: usize, outer: usize) {
         let rows = &self.state.elements;
         let is_attached = |id: &Uuid| rows[id].attached_to.is_some();
         let has_attached = |id: &Uuid| rows.values().any(|row| row.attached_to == Some(*id));
@@ -1770,18 +2046,14 @@ impl Checker {
             return;
         }
         let outer = *pick(outer, &others);
-        let (parent, attached_to) = match attach {
-            true => (rows[&outer].parent, Some(outer)),
-            false => (Some(outer), None),
-        };
+        let parent = Some(outer);
         if let Some(row) = self.state.elements.get_mut(&inner) {
-            (row.parent, row.attached_to) = (parent, attached_to);
+            row.parent = parent;
         }
         self.nested.push(Nested {
             before: self.outcomes.len(),
             inner,
             parent,
-            attached_to,
         });
     }
 
@@ -1858,7 +2130,7 @@ pub fn nested_case() -> impl Strategy<Value = Case> {
         prop_oneof![
             1 => any_model(),
             1 => tangled_model(),
-            3 => structured_model(true).prop_map(|(model, _)| model),
+            3 => with_events(structured_model(true).prop_map(|(model, _)| model), false),
         ],
         number(),
         number(),
@@ -1919,7 +2191,8 @@ pub struct Structured {
 
 pub fn structured() -> impl Strategy<Value = Structured> {
     (
-        structured_model(false),
+        structured_model(false)
+            .prop_flat_map(|(model, depth)| (with_events(Just(model), true), Just(depth))),
         number(),
         number(),
         prop::collection::vec((any_index(), some_values(number())), 1..30),
@@ -1946,8 +2219,8 @@ pub fn run_structured(case: &Structured) -> Checker {
         .run(&Step::Do(start(case.a, case.b)), None)
         .expect("it starts");
     // Every node waits at most once before it and once in it, and after it once
-    // for each flow. The start event is one more.
-    let most = 2 * (model.nodes.len() + 1) + model.flows.len();
+    // for each flow. The start event is one more. An event fires at most twice.
+    let most = 2 * (2 * (model.nodes.len() + 1) + model.flows.len());
     for (index, values) in case.order.iter().cycle().take(most) {
         if !checker.state.is_running() {
             break;

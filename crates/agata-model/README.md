@@ -10,7 +10,7 @@ let parsed = agata_model::parse_bpmn(xml.as_bytes(), &agata_model::ParseOptions:
 
 ## What M1a supports
 
-Start events (none), end events (none, terminate), none intermediate throw events (pass-through), exclusive and parallel gateways, `task`, `manualTask`, `userTask`, `serviceTask` and `businessRuleTask`, sequence flows with conditions and default flows. Extensions in the `camunda:`, `operaton:` and `agata:` namespaces mean the same: async flags, `failedJobRetryTimeCycle`, `inputOutput` (text, `list`, `map`), `properties`, forms, assignment and decision references. Java delegates become external tasks with a warning (ADR-0025). Events, boundary events, sub-processes, call activities and multi-instance are planned for M1b.
+Start events (none), end events (none, terminate), none intermediate throw events (pass-through), exclusive and parallel gateways, `task`, `manualTask`, `userTask`, `serviceTask` and `businessRuleTask`, sequence flows with conditions and default flows. Extensions in the `camunda:`, `operaton:` and `agata:` namespaces mean the same: async flags, `failedJobRetryTimeCycle`, `inputOutput` (text, `list`, `map`), `properties`, forms, assignment and decision references. Java delegates become external tasks with a warning (ADR-0025). Start events, intermediate catch events and boundary events at tasks can have a timer. Other events, sub-processes, call activities and multi-instance are planned for M1b.
 
 Expressions are stored as source text tagged `Literal`, `Feel` or `Juel` (ADR-0023). In value fields a leading `=` means FEEL. `agata-engine` compiles them; JUEL is translated to FEEL (ADR-0039). White space around the text of an element is removed, as Camunda 7 does for parameters and conditions, so `${x}` on a line of its own keeps its type. In attributes it stays part of the text.
 
@@ -55,6 +55,10 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `multiple-none-start-events` | The process has more than one none start event. |
 | `start-event-has-incoming` | A start event has an incoming flow. |
 | `end-event-has-outgoing` | An end event has an outgoing flow. |
+| `boundary-event-has-incoming` | A boundary event has an incoming flow. |
+| `boundary-event-never-fires` | W: the boundary event is attached to a `task` or `manualTask`, which never waits. |
+| `cycle-fires-once` | W: a boundary event that ends its activity has a `timeCycle`. It fires only the first time. |
+| `outputs-not-set` | W: the output parameters of the activity are not set if a boundary event ends it. |
 | `gateway-without-outgoing` | A gateway has no outgoing flow. |
 | `invalid-default-flow` | `default` does not name an outgoing flow of the same element. |
 | `exclusive-gateway-flows` | The conditions and default flow of an exclusive gateway are inconsistent (W when one flow has no condition and is not the default flow: it is taken if no flow before it matches, and the conditions after it are never evaluated). |

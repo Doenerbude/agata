@@ -111,7 +111,7 @@ pub struct ElementInstance {
     /// The scope around it; `None` is the process instance.
     pub parent: Option<Uuid>,
     /// The activity that a boundary event waits at (ADR-0079). It is in the same
-    /// scope. No event is one yet.
+    /// scope.
     pub attached_to: Option<Uuid>,
     pub kind: Kind,
 }
@@ -137,7 +137,8 @@ pub enum Kind {
     /// The boundary of `asyncBefore`. The element has not started: it gets an ID
     /// of its own when it does.
     AsyncBefore {
-        /// The flow the path came by; `None` at the start of the process.
+        /// The flow the path came by; `None` at the start of the process, and at a
+        /// boundary event, which has fired.
         arrived_by: Option<FlowIdx>,
     },
     /// The boundary of `asyncAfter`, once for each chosen flow. The element has
