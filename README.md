@@ -2,7 +2,7 @@
 
 Agata is an open-source workflow engine in Rust, in early development. The goal is an alternative to Camunda 7 and Operaton that runs BPMN 2.0 processes and DMN decisions, needs nothing but PostgreSQL, and comes with a modern web UI. Existing Camunda 7 models and external-task workers should keep working.
 
-> **Agata is not ready for production.** It runs processes with user tasks, external tasks, and exclusive and parallel gateways, timers that wait for a date or a duration, schedules that start processes, and deadlines at tasks, but messages, subprocesses and sign-in are missing.
+> **Agata is not ready for production.** It runs processes with user tasks, external tasks, and exclusive and parallel gateways, timers that wait for a date or a duration, schedules that start processes, deadlines at tasks, and send tasks and message throw and end events that workers do, but receiving messages, subprocesses and sign-in are missing.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/instance-dark.png">
@@ -13,8 +13,8 @@ Agata is an open-source workflow engine in Rust, in early development. The goal 
 
 | | |
 |---|---|
-| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks, timers for a date or a duration, processes that start on a schedule, deadlines and reminders at tasks, and async boundaries, runs them in PostgreSQL, runs jobs by priority, tries failed ones again, gives external tasks to workers in any language, repeats requests safely with idempotency keys, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The [web UI](docs/api.md#the-web-ui) deploys models, starts, finds, reads and cancels process instances, completes user tasks, shows where an instance is in its BPMN diagram, and finds failed jobs and tasks and tries them again |
-| **Planned** | Messages, BPMN errors and subprocesses. Forms in the UI. Sign-in and the Camunda 7 API for external tasks |
+| **Works today** | Reading and checking BPMN models, including Camunda 7 extensions. Evaluating FEEL expressions, including dates, loops, filters, text patterns, and functions for strings, numbers, lists, contexts and ranges. Translating the common JUEL expressions of Camunda 7 models to FEEL. Checking models and expressions from the [command line](docs/cli.md). A first [REST API](docs/api.md) deploys processes with exclusive and parallel gateways, user tasks, external tasks, send tasks and message events as external tasks, timers for a date or a duration, processes that start on a schedule, deadlines and reminders at tasks, and async boundaries, runs them in PostgreSQL, runs jobs by priority, tries failed ones again, gives external tasks to workers in any language, repeats requests safely with idempotency keys, lists instances, tasks and jobs, also those that need help, and returns the deployed processes with their XML. The [web UI](docs/api.md#the-web-ui) deploys models, starts, finds, reads and cancels process instances, completes user tasks, shows where an instance is in its BPMN diagram, and finds failed jobs and tasks and tries them again |
+| **Planned** | Receiving messages, BPMN errors and subprocesses. Forms in the UI. Sign-in and the Camunda 7 API for external tasks |
 | **Not scheduled yet** | DMN decision tables ([#20](https://github.com/Doenerbude/agata/issues/20)) |
 
 Changes are listed in the [changelog](CHANGELOG.md), and the detailed roadmap is in the [architecture](docs/03-architecture.md) (§12).

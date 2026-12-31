@@ -161,7 +161,7 @@ Both engines fill in the expressions in the name of a user task, such as `Approv
 
 ### Java delegates become external tasks
 
-**Camunda 7** runs a service task with `camunda:expression`, `camunda:delegateExpression` or `camunda:class` itself. **Agata** makes an external task of it that waits for a worker. The topic is the name of the class or of the bean, or the whole expression, such as `${a + 1}`. Deployment warns with `java-delegate-as-external-task`. `camunda:resultVariable` is ignored with the warning `ignored-extension`. The comparison covers only `camunda:expression`, because the other two need Java classes (*not compared*).
+**Camunda 7** runs a service task with `camunda:expression`, `camunda:delegateExpression` or `camunda:class` itself, also a send task and a message throw or end event. **Agata** makes an external task of it that waits for a worker. The topic is the name of the class or of the bean, or the whole expression, such as `${a + 1}`. Deployment warns with `java-delegate-as-external-task`. `camunda:resultVariable` is ignored with the warning `ignored-extension`. The comparison covers only `camunda:expression`, because the other two need Java classes (*not compared*).
 
 *Why:* Agata runs without Java. As an external task, the work can be done in any language.
 
@@ -310,6 +310,14 @@ Boundary events for messages, errors, signals, escalations and conditions are no
 *Why:* a deadline that was planned wrongly should not stop the work that it watches, and a reminder that has failed should not be lost.
 
 *What to do:* run `agata check`, and look at the warnings. Look at the paths behind repeating events, about which it does not warn. ([ADR-0077](adr/0077-timers-are-jobs.md), [ADR-0079](adr/0079-boundary-events-and-canceled-activities.md))
+
+### Sending messages
+
+Send tasks, message throw events and message end events work as in Camunda 7: with `camunda:type="external"`, they are external tasks; the implementation of an event is read at its `messageEventDefinition`; a throw or end event without one passes through; a send task without one is refused; and `messageRef` is not read, so neither engine sends anything by itself. Java delegates at them [become external tasks](#java-delegates-become-external-tasks), and `camunda:errorEventDefinition` is [refused](#error-definitions-of-external-tasks-are-refused).
+
+- **Another event definition beside the message** is refused by Agata. Camunda 7 takes one of them and does not say so (*not compared*).
+- **What neither engine reads,** such as input parameters or properties at the `messageEventDefinition`, or `camunda:type` at the event, gives a warning in Agata.
+- **During an upgrade from a version without them,** deploy such models only when all servers have the new version.
 
 ## How the list is checked
 

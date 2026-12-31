@@ -140,6 +140,8 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - A timer right after a timer, as in a loop and with no async boundary between them, waits at least one second. If `dueAt` is less than a second away, `nextAttemptAt` is later, and `dueAt` stays as it was computed. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
 - New retries do not fire a timer of tomorrow. A timer that has failed is tried again at once.
 
+**Sending a message** is the work of a worker: a send task, and a message throw or end event with `camunda:type="external"` or a Java delegate, are external tasks like any service task. Their `elementType` is `sendTask`, `intermediateThrowEvent` or `endEvent`, and an instance with such an end event ends only after a worker has completed it. Agata sends nothing itself.
+
 **A timer at the border of a task** (a boundary event with `timeDate`, `timeDuration` or `timeCycle`) waits beside its user task or external task. Under `waiting`, it is an element of its own, and `attachedTo` is the `id` of the task:
 
 ```json
