@@ -60,6 +60,8 @@ export type JobRetries = { retries: number }
 
 export type LockExtension = { lockDuration: number; workerId: string }
 
+export type MessageRequest = { businessKey?: string | null; correlationVariables?: Record<string, NewVariable> | null; localCorrelationVariables?: Record<string, NewVariable> | null; localVariables?: Record<string, NewVariable> | null; name: string; processInstanceId?: string | null; variables?: Record<string, NewVariable> | null }
+
 export type ModelDiagnostic = { code: string; column?: number | null; elementId?: string | null; file: string; line?: number | null; message: string; severity: string }
 
 export type NewDefinition = { file: string; id: string; key: string; version: number }
@@ -70,7 +72,9 @@ export type Problem = { cause?: string | null; code: string; detail: string; dia
 
 export type ProcessDefinition = { createdAt: string; deploymentId: string; id: string; key: string; name?: string | null; startable: boolean; version: number; versionTag?: string | null }
 
-export type ProcessDefinitionDetails = ProcessDefinition & { nextStartAt?: string | null; removedStarts: number }
+export type ProcessDefinitionDetails = ProcessDefinition & { messages?: Array<WaitingMessage> | null; moreMessages: boolean; nextStartAt?: string | null; removedStarts: number }
+
+export type SentMessage = { processInstanceId: string; result: string; state: string; stuck: boolean }
 
 export type StartedInstance = { definitionId: string; id: string; state: string; stuck: boolean }
 
@@ -84,6 +88,8 @@ export type Variable = { converted?: boolean; omitted?: string; size?: number; t
 
 export type Variables = { next?: string; variables: Record<string, Variable> }
 
-export type Waiting = { attachedTo?: string | null; elementId: string; elementType: string; id: string; job?: Job | null; missingFlows?: Array<string> | null; moreMissingFlows?: boolean | null; topic?: string | null; waitsFor: string }
+export type Waiting = { attachedTo?: string | null; elementId: string; elementType: string; id: string; job?: Job | null; messageName?: string | null; missingFlows?: Array<string> | null; moreMissingFlows?: boolean | null; topic?: string | null; waitsFor: string }
+
+export type WaitingMessage = { moreWaiting: boolean; name: string; waiting: number }
 
 export type WantedTopic = { lockDuration: number; topic: string; variables?: Array<string> }

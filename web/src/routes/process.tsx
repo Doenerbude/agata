@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { useRef, useState, type FormEvent } from 'react'
+import { Fragment, useRef, useState, type FormEvent } from 'react'
 import { Diagram } from '../components/diagram.tsx'
 import { InstanceList, InstancePreview, NothingChosen } from '../components/instances.tsx'
 import { Back } from '../components/shell.tsx'
@@ -40,6 +40,7 @@ function Version({ definition, error, search }: { definition: ProcessDefinitionD
             <span>Version {definition.version}{definition.versionTag && <>, <Plain>{definition.versionTag}</Plain></>}</span>
             {definition.name && <Plain mono>{definition.key}</Plain>}
             <span>Deployed <Time value={definition.createdAt} /></span>
+            {definition.messages && definition.messages.length > 0 && <Messages definition={definition} />}
             {definition.nextStartAt && <span>Next start by its timer <Time value={definition.nextStartAt} /></span>}
           </>}
           actions={<>
@@ -84,6 +85,19 @@ function Version({ definition, error, search }: { definition: ProcessDefinitionD
           empty={search.show ? 'No instance of this version has this state.' : `No instance of this version has run yet.${definition.startable ? ' Start one.' : ''}`} />
       </section>
     </Workspace>
+  )
+}
+
+/** What its elements wait for. The numbers are for all processes, because a name can be used in several. */
+function Messages({ definition: { messages, moreMessages } }: { definition: Pick<ProcessDefinitionDetails, 'messages' | 'moreMessages'> }) {
+  return (
+    <span>
+      Messages, and how many wait for them in all processes:{' '}
+      {messages?.map(({ name, waiting, moreWaiting }, index) => (
+        <Fragment key={name}>{index > 0 && ', '}<Plain mono>{name}</Plain> ({moreWaiting && 'more than '}{waiting.toLocaleString('en')})</Fragment>
+      ))}
+      {moreMessages && ' and others'}
+    </span>
   )
 }
 

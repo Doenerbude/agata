@@ -146,13 +146,14 @@ interface WaitingProps {
 }
 
 function WaitingItem({ waiting, name, activity, task, stuck, selected, isMissing, hasRetryInCard, onShow, onRetry }: WaitingProps) {
-  const { elementId, elementType, waitsFor, job, topic, missingFlows } = waiting
+  const { elementId, elementType, waitsFor, job, topic, messageName, missingFlows } = waiting
   const status = waitingStatus(waiting, task, stuck)
   const lines: ReactNode[] = []
   if (waitsFor === 'user') lines.push(<>For a person: <Link to="/tasks/$id" params={{ id: waiting.id }} className={linkClass}>open the task</Link></>)
   else if (waitsFor === 'worker') lines.push(<>For a worker of the topic <Plain mono>{topic ?? '?'}</Plain></>)
   else if (waitsFor === 'job') lines.push(status.icon === 'job-failed' ? 'For the server' : 'For the server, which goes on by itself')
   else if (waitsFor === 'timer') lines.push(job?.dueAt ? <>For a time: <Time value={job.dueAt} /></> : 'For a time')
+  else if (waitsFor === 'message') lines.push(<>For the message <Plain mono>{messageName ?? '?'}</Plain></>)
   else if (waitsFor === 'paths') lines.push(missingFlows?.length ? <>For the paths <Plain mono>{missingFlows.join(', ')}</Plain>{waiting.moreMissingFlows && ' and more'}</> : 'For other paths')
   else lines.push(<>For <Plain>{waitsFor}</Plain></>)
 

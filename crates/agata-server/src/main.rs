@@ -52,6 +52,8 @@ enum Command {
     Deploy(cli::DeployArgs),
     /// Start a process instance on a server
     Start(cli::StartArgs),
+    /// Send a message to the process instance of a server that waits for it
+    Message(cli::MessageArgs),
     /// List the process instances of a server
     Instances(cli::InstancesArgs),
     /// Show a process instance and what it waits for
@@ -75,6 +77,7 @@ fn main() -> anyhow::Result<ExitCode> {
         // These use the REST API of a server.
         Some(Command::Deploy(args)) => Ok(cli::deploy(&args)),
         Some(Command::Start(args)) => Ok(cli::start(&args)),
+        Some(Command::Message(args)) => Ok(cli::message(&args)),
         Some(Command::Instances(args)) => Ok(cli::instances(&args)),
         Some(Command::Instance(args)) => Ok(cli::instance(&args)),
         Some(Command::Tasks(args)) => Ok(cli::tasks(&args)),

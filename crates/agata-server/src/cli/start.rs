@@ -2,14 +2,12 @@
 
 use std::path::PathBuf;
 
-use agata_engine::expr::ExprOptions;
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::answer::Object;
 use super::server::{KeyArgs, Lines, Printed, Server, ServerArgs, Stop, done, report};
-use super::variables::{NewVariable, of_file, of_option};
-use super::{Failure, Report, read, to_json};
+use super::variables::{NewVariable, in_order, of_options};
+use super::{Failure, Report, to_json};
 
 #[derive(clap::Args)]
 pub struct StartArgs {
@@ -47,18 +45,6 @@ struct Request<'a> {
     variables: Vec<(String, NewVariable)>,
 }
 
-/// The same command always sends the same bytes: a repeated request needs that.
-fn in_order<S: Serializer>(
-    variables: &[(String, NewVariable)],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = serializer.serialize_map(Some(variables.len()))?;
-    for (name, variable) in variables {
-        map.serialize_entry(name, variable)?;
-    }
-    map.end()
-}
-
 #[derive(Deserialize)]
 struct Started {
     id: String,
@@ -80,7 +66,7 @@ fn start(args: &StartArgs) -> Result<Report, Stop> {
         definition_key: &args.key,
         definition_version: args.definition_version,
         business_key: args.business_key.as_deref(),
-        variables: variables(args)?,
+        variables: of_options("--var", &args.vars, args.vars_file.as_deref())?,
     };
     let body = serde_json::to_string(&request).map_err(|e| Failure::Internal(e.to_string()))?;
     let what = "started the process instance";
@@ -107,30 +93,4 @@ fn to_report(args: &StartArgs, started: &Object<Started>) -> Result<Report, Stop
         lines.push(super::query::STUCK)?;
     }
     Ok(lines.done())
-}
-
-fn variables(args: &StartArgs) -> Result<Vec<(String, NewVariable)>, Failure> {
-    let mut variables = match &args.vars_file {
-        Some(path) => {
-            let max = ExprOptions::default().max_variable_size;
-            let json = read(path, max)?;
-            if json.len() > max {
-                let message = format!("the variables are larger than {max} bytes");
-                return Err(Failure::Usage(message));
-            }
-            of_file(&json)?
-        }
-        None => Vec::new(),
-    };
-    let mut names: std::collections::HashSet<String> =
-        variables.iter().map(|(name, _)| name.clone()).collect();
-    for var in &args.vars {
-        let (name, variable) = of_option(var)?;
-        if !names.insert(name.clone()) {
-            let message = format!("there are two variables with the name '{name}'");
-            return Err(Failure::Usage(message));
-        }
-        variables.push((name, variable));
-    }
-    Ok(variables)
 }
