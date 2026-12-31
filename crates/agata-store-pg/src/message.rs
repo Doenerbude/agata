@@ -17,6 +17,10 @@ use sqlx::{FromRow, Postgres};
 /// The longest JSON of a variable that the index `variable_value` has.
 pub const MAX_INDEXED: usize = 256;
 
+/// With how many variables a search can begin: the first ones that the index has. Each one
+/// costs a count.
+const MAX_BEGINNINGS: usize = 10;
+
 /// What a receiver has to fit.
 ///
 /// No `Debug`: the texts can be personal data.
@@ -38,6 +42,8 @@ pub struct Value<'a> {
     pub kind: &'static str,
     /// The text of the `jsonb`.
     pub value: String,
+    /// The `json_size` that an equal variable can have, from and to.
+    pub sizes: (i64, i64),
     /// Whether the index has every variable with this value. Only those of the process
     /// instance can be the beginning of a search.
     pub is_indexed: bool,
@@ -61,10 +67,23 @@ pub struct Receiver {
     pub instance: Uuid,
 }
 
+/// The variables of the message. PostgreSQL reads the text of each value once, however many
+/// candidates there are.
+macro_rules! sent {
+    () => {
+        "WITH parsed AS MATERIALIZED (SELECT $6::text[]::jsonb[] AS jsons),
+         sent AS MATERIALIZED (
+             SELECT * FROM UNNEST($4::text[], $5::text[], $7::int8[], $8::int8[], $9::bool[])
+                 WITH ORDINALITY AS n (name, type, least, most, is_local, place))
+         "
+    };
+}
+
 /// The parameters `$1` to `$9` of every statement here:
-/// name, business key, instance, and the names, types and values of both lists.
+/// name, business key, instance, and of the variables their names, types, values, least and
+/// largest sizes, and whether they are local. It needs [`sent!`] before it.
 ///
-/// Every table is read by a key, once for each candidate and value. `OFFSET 0` and the
+/// A value is compared only if its size is possible, so that the others are not read. Every table is read by a key, once for each candidate and value. `OFFSET 0` and the
 /// scalar subqueries keep PostgreSQL from joining the tables in another order, which it does
 /// if it makes the plan while they are small.
 macro_rules! fits {
@@ -75,14 +94,16 @@ macro_rules! fits {
              SELECT p.business_key = $2 FROM process_instance p
              WHERE p.id = s.process_instance_id), false))
          AND NOT EXISTS (
-             SELECT FROM UNNEST($4::text[], $5::text[], $6::text[]) AS n (name, type, value)
-             WHERE NOT coalesce((
-                 SELECT v.type = n.type AND v.value = n.value::jsonb FROM variable v
+             SELECT FROM sent n
+             WHERE NOT n.is_local AND NOT coalesce((
+                 SELECT CASE WHEN v.type = n.type AND v.json_size BETWEEN n.least AND n.most
+                     THEN v.value = (SELECT p.jsons FROM parsed p)[n.place] ELSE false END
+                 FROM variable v
                  WHERE v.scope_id = s.process_instance_id AND v.name = n.name), false)
              OFFSET 0)
          AND NOT EXISTS (
-             SELECT FROM UNNEST($7::text[], $8::text[], $9::text[]) AS n (name, type, value)
-             WHERE NOT coalesce((
+             SELECT FROM sent n
+             WHERE n.is_local AND NOT coalesce((
                  WITH RECURSIVE around (id, parent_id, depth) AS (
                      SELECT coalesce(e.attached_to, e.id), e.parent_id, 0
                      FROM element_instance e WHERE e.id = s.element_instance_id
@@ -92,7 +113,8 @@ macro_rules! fits {
                          SELECT * FROM element_instance e WHERE e.id = a.parent_id OFFSET 0) AS e
                      WHERE a.depth < 1000
                  )
-                 SELECT v.type = n.type AND v.value = n.value::jsonb
+                 SELECT CASE WHEN v.type = n.type AND v.json_size BETWEEN n.least AND n.most
+                     THEN v.value = (SELECT p.jsons FROM parsed p)[n.place] ELSE false END
                  FROM around a CROSS JOIN LATERAL (
                      SELECT * FROM variable v WHERE v.scope_id = a.id AND v.name = n.name
                      OFFSET 0) AS v
@@ -133,6 +155,7 @@ pub const COUNTS: &str = concat!(
 macro_rules! from_instances {
     ($($sql:expr),+) => {
         concat!(
+            sent!(),
             "SELECT s.id, s.process_instance_id AS instance
              FROM (", $($sql),+, " OFFSET 0) AS b
              CROSS JOIN LATERAL (SELECT * FROM event_subscription s
@@ -153,6 +176,7 @@ macro_rules! from_instances {
 pub fn receivers_statement(beginning: Beginning) -> &'static str {
     match beginning {
         Beginning::Name => concat!(
+            sent!(),
             "SELECT s.id, s.process_instance_id AS instance FROM (
                  SELECT * FROM event_subscription
                  WHERE kind = 'message' AND name = $1
@@ -166,11 +190,12 @@ pub fn receivers_statement(beginning: Beginning) -> &'static str {
         Beginning::BusinessKey => {
             from_instances!("SELECT id FROM process_instance WHERE business_key = $2")
         }
-        // A process instance has a name only once.
+        // Another name can have the same hash, and a process instance would then be there
+        // twice. The coalesce keeps out the index for the name, see `indexed_variable!`.
         Beginning::Variable(_) => from_instances!(
             "SELECT v.process_instance_id AS id
              FROM (SELECT $10::text AS name, $11::text AS value) AS n
-             JOIN variable v ON ",
+             JOIN variable v ON coalesce(v.name = n.name, false) AND ",
             indexed_variable!()
         ),
     }
@@ -179,6 +204,7 @@ pub fn receivers_statement(beginning: Beginning) -> &'static str {
 /// The statement of [`still_fits`], with the receiver as `$10`.
 #[doc(hidden)]
 pub const STILL_FITS: &str = concat!(
+    sent!(),
     "SELECT EXISTS (SELECT FROM event_subscription s WHERE s.id = $10 AND ",
     fits!(),
     ")"
@@ -214,6 +240,7 @@ pub async fn counts(
         .iter()
         .enumerate()
         .filter(|(_, variable)| variable.is_indexed)
+        .take(MAX_BEGINNINGS)
         .collect();
     let names: Vec<_> = indexed.iter().map(|(_, variable)| variable.name).collect();
     let values: Vec<_> = indexed.iter().map(|(_, v)| v.value.as_str()).collect();
@@ -239,20 +266,18 @@ pub async fn counts(
 macro_rules! bind_wanted {
     ($query:expr, $wanted:expr) => {{
         let wanted: &Wanted<'_> = $wanted;
-        let column = |values: &[Value<'_>], text: fn(&Value<'_>) -> String| {
-            values.iter().map(text).collect::<Vec<String>>()
-        };
-        let mut query = $query
+        let all = || wanted.variables.iter().chain(&wanted.local_variables);
+        let is_local = (0..all().count()).map(|place| place >= wanted.variables.len());
+        $query
             .bind(wanted.name.to_owned())
             .bind(wanted.business_key.map(str::to_owned))
-            .bind(wanted.instance);
-        for values in [&wanted.variables, &wanted.local_variables] {
-            query = query
-                .bind(column(values, |v| v.name.to_owned()))
-                .bind(column(values, |v| v.kind.to_owned()))
-                .bind(column(values, |v| v.value.clone()));
-        }
-        query
+            .bind(wanted.instance)
+            .bind(all().map(|v| v.name.to_owned()).collect::<Vec<_>>())
+            .bind(all().map(|v| v.kind.to_owned()).collect::<Vec<_>>())
+            .bind(all().map(|v| v.value.clone()).collect::<Vec<_>>())
+            .bind(all().map(|v| v.sizes.0).collect::<Vec<_>>())
+            .bind(all().map(|v| v.sizes.1).collect::<Vec<_>>())
+            .bind(is_local.collect::<Vec<_>>())
     }};
 }
 

@@ -56,12 +56,17 @@ impl Message {
 
 fn values<'v>(variables: &'v BTreeMap<String, Variable>) -> Vec<rows::Value<'v>> {
     let value = |(name, variable): (&'v String, &'v Variable)| {
-        // `1` and `1.0` are equal, so another variable with this value can be longer.
-        let longest = variable.json_len() + ".0".len() * numbers(variable.stored());
+        // `1` and `1.0` are equal, so another variable with this value can be longer or
+        // shorter.
+        let points = ".0".len() * numbers(variable.stored());
+        let longest = variable.json_len().saturating_add(points);
+        let shortest = variable.json_len().saturating_sub(points);
+        let size = |size| i64::try_from(size).unwrap_or(i64::MAX);
         rows::Value {
             name,
             kind: variable.stored().type_tag(),
             value: variable.to_stored(),
+            sizes: (size(shortest), size(longest)),
             is_indexed: longest <= rows::MAX_INDEXED,
         }
     };
@@ -75,5 +80,31 @@ fn numbers(value: &VariableValue) -> usize {
         VariableValue::List(items) => items.iter().map(numbers).sum(),
         VariableValue::Object(entries) => entries.iter().map(|(_, value)| numbers(value)).sum(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The API makes an integer of `1.0`, but the engine reads both.
+    #[test]
+    fn an_equal_value_with_another_size_is_found() {
+        let list = |item: &str| {
+            let list = format!("[{}]", [item; 80].join(","));
+            let list = Variable::from_stored("json", &list).expect("a list");
+            BTreeMap::from([("v".to_owned(), list)])
+        };
+        let (short, long) = (list("1"), list("1.0"));
+        let [size, longer] = [&short, &long].map(|v| v["v"].json_len());
+        assert!(size <= rows::MAX_INDEXED && longer > rows::MAX_INDEXED);
+        for (sent, stored) in [(&short, longer), (&long, size)] {
+            let [value] = &values(sent)[..] else {
+                panic!("one value");
+            };
+            let stored = i64::try_from(stored).expect("small");
+            assert!((value.sizes.0..=value.sizes.1).contains(&stored));
+            assert!(!value.is_indexed);
+        }
     }
 }

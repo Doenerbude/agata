@@ -47,8 +47,8 @@ pub struct Limits {
     /// after another in the order in which they came, so a few of each client keep the
     /// queue short for others. The others of a client wait before the queue.
     pub lock_changes: (usize, usize),
-    /// Lists and files of definitions that are read at once, for all clients and for one. A
-    /// node reads only a few things at once, two by default. So those of one client run one
+    /// Lists, files of definitions and searches for the receiver of a message at once, for all
+    /// clients and for one. A node reads only a few things at once, two by default. So those of one client run one
     /// after another, and those that wait are not in the queue for the database, where other
     /// reads would have to wait behind them.
     pub lists: (usize, usize),

@@ -697,3 +697,87 @@ async fn a_message_that_could_never_arrive_is_refused() {
     })
     .await;
 }
+
+/// The plans of `pg_message_plans.rs` are those of the server: a connection that has read whole
+/// tables while they were small would go on with it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_search_never_reads_a_whole_table() {
+    const TIMES: i64 = 10;
+    with_server(async |test| {
+        let definition = test.deploy_xml(&task()).await;
+        test.start(json!({})).await;
+        test.sql("VACUUM ANALYZE event_subscription").await;
+        let pool = test.engine.pool();
+        // Scans of the table by all connections of the server, which report them now.
+        let scans = async || {
+            let mut connections = Vec::new();
+            while let Some(mut connection) = pool.try_acquire() {
+                sqlx::query("SELECT pg_stat_force_next_flush()")
+                    .execute(&mut *connection)
+                    .await
+                    .expect("flushed");
+                connections.push(connection);
+            }
+            drop(connections);
+            let scans = "SELECT seq_scan, idx_scan FROM pg_stat_user_tables
+                WHERE relid = 'event_subscription'::regclass";
+            let scans = sqlx::query_as::<_, (i64, i64)>(scans);
+            scans.fetch_one(&test.pool).await.expect("numbers")
+        };
+        let before = scans().await;
+        for _ in 0..TIMES {
+            let message = json!({"name": "paid", "businessKey": "nobody"});
+            test.send(&message).await.problem(404, "no-receiver");
+            test.get(&format!("/process-definitions/{definition}"))
+                .await
+                .ok(200);
+        }
+        until("all scans are reported", async || {
+            let (all, by_index) = scans().await;
+            assert!(
+                all - before.0 < TIMES,
+                "{} scans of the whole table",
+                all - before.0
+            );
+            by_index - before.1 >= 2 * TIMES
+        })
+        .await;
+    })
+    .await;
+}
+
+/// As with lists, those of one client take turns.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_search_waits_for_the_turn_of_its_client() {
+    let limits = Limits {
+        wait: std::time::Duration::from_millis(10),
+        ..Limits::default()
+    };
+    with_limits(limits, CommandOptions::default(), async |test| {
+        test.deploy_xml(&task()).await;
+        test.start(json!({})).await;
+        // So the first search lasts.
+        let mut transaction = test.pool.begin().await.expect("a transaction");
+        sqlx::query("LOCK TABLE event_subscription")
+            .execute(&mut *transaction)
+            .await
+            .expect("locked");
+        let waiting = "SELECT count(*) FROM pg_locks
+            WHERE NOT granted AND relation = 'event_subscription'::regclass";
+        let message = json!({"name": "paid"});
+        let first = async { test.send(&message).await.ok(200) };
+        let second = async {
+            until("the first one searches", async || {
+                test.number(waiting).await == 1
+            })
+            .await;
+            test.send(&message).await.problem(503, "busy");
+            assert_eq!(test.number(waiting).await, 1);
+            transaction.rollback().await.expect("rolled back");
+        };
+        tokio::join!(first, second);
+    })
+    .await;
+}

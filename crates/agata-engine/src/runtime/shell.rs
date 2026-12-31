@@ -527,9 +527,17 @@ impl Work {
                 ..
             } => memory_for(variables).saturating_add(memory_for(local_variables)),
             Self::UserTask { variables, .. } => memory_for(variables),
-            Self::Message { message, .. } => {
-                memory_for(&message.variables).saturating_add(memory_for(&message.local_variables))
-            }
+            // The check whether it still fits copies those of the correlation.
+            Self::Message { message, .. } => [
+                &message.variables,
+                &message.local_variables,
+                &message.correlation_variables,
+                &message.local_correlation_variables,
+            ]
+            .into_iter()
+            .fold(0, |sum, variables| {
+                sum.saturating_add(memory_for(variables))
+            }),
             Self::Cancel(_) | Self::Job { .. } => 0,
         }
     }

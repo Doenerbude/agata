@@ -162,6 +162,7 @@ pub async fn send(
         to_answer(StatusCode::OK, &answer)
     };
     let services = api.services();
-    let send = |once| services.send_message(api.caller(), message, once, share);
+    let turn = async |left| api.lists.take(client, 1, api.limits.wait.min(left)).await;
+    let send = |once| services.send_message(api.caller(), message, once, share, turn);
     api.once(client, key, answer, send).await
 }

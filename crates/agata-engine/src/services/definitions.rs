@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use agata_store_pg::begin_read;
 use agata_store_pg::definition as files;
 use agata_store_pg::list as rows;
 use agata_store_pg::message as messages;
@@ -187,7 +188,9 @@ impl Services {
         let counted = self.read(guard, move |connection| {
             Box::pin(async move {
                 let limit = i64::from(max).saturating_add(1);
-                let counts = messages::waiting(connection, &names, limit).await?;
+                let mut transaction = begin_read(connection).await?;
+                let counts = messages::waiting(&mut transaction, &names, limit).await?;
+                transaction.rollback().await?;
                 Ok((names, counts))
             })
         });

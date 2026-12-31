@@ -682,7 +682,18 @@ impl Services {
         guard: G,
         statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, T> + Send + 'static,
     ) -> Result<(T, G), ServiceError> {
-        let deadline = Instant::now() + READ_LIMIT;
+        self.read_until(Instant::now() + READ_LIMIT, guard, statement)
+            .await
+    }
+
+    /// The same for a request with its own `deadline`.
+    async fn read_until<T: Send + 'static, G: Send + 'static>(
+        &self,
+        deadline: Instant,
+        guard: G,
+        statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, T> + Send + 'static,
+    ) -> Result<(T, G), ServiceError> {
+        let deadline = deadline.min(Instant::now() + READ_LIMIT);
         let place = timeout_at(deadline, self.reads.clone().acquire_owned()).await;
         let Ok(Ok(place)) = place else {
             return Err(ServiceError::Busy);

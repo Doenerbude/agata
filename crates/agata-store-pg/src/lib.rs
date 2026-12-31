@@ -188,12 +188,21 @@ const UNTESTED: Duration = Duration::from_secs(1);
 ///
 /// Only [`StoreError::Begin`]. The connection must not be used again then.
 pub async fn begin(connection: &mut PgConnection) -> Result<PgTransaction<'_>, StoreError> {
+    begin_read(connection).await.map_err(StoreError::Begin)
+}
+
+/// The same for reads, which have only errors of the database. Without it, a statement can
+/// get another plan than the one that its test has seen.
+///
+/// # Errors
+///
+/// Only those of the database. The connection must not be used again then.
+pub async fn begin_read(connection: &mut PgConnection) -> Result<PgTransaction<'_>, sqlx::Error> {
     connection
         .begin_with(
             "BEGIN; SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL enable_seqscan = off",
         )
         .await
-        .map_err(StoreError::Begin)
 }
 
 /// A connection that surely still works, for whoever does not try again. A command

@@ -4,11 +4,15 @@
 mod common;
 
 use agata_store_pg::message::{Beginning, COUNTS, STILL_FITS, WAITING, receivers_statement};
-use agata_store_pg::{connect, migrate};
+use agata_store_pg::{begin_read, connect, migrate};
 use common::{Prepared, Small, with_new_plans, with_old_plans, with_schema};
+use sqlx::{AssertSqlSafe, Row};
 
 /// Instances that wait for the message `paid`.
 const ALL: u32 = 100_000;
+
+/// Of `$1` to `$9`.
+const TYPES: &str = "text, text, uuid, text[], text[], text[], int8[], int8[], bool[]";
 
 const TABLES: [&str; 5] = [
     "process_instance",
@@ -63,12 +67,14 @@ fn rows(from: u32, to: u32) -> String {
 /// The values of `$1` to `$9`: what a message for the instance `n` gives.
 fn wanted(name: &str, key: Option<&str>, instance: Option<&str>, pairs: &[(&str, &str)]) -> String {
     let text = |text: Option<&str>| text.map_or("NULL".to_owned(), |text| format!("'{text}'"));
+    // The last one is local.
+    let pairs: Vec<_> = pairs.iter().chain([&("item", "1")]).collect();
     let column = |of: fn(&(&str, &str)) -> String| {
-        let all: Vec<_> = pairs.iter().map(of).collect();
-        format!("ARRAY[{}]::text[]", all.join(", "))
+        let all: Vec<_> = pairs.iter().map(|pair| of(pair)).collect();
+        format!("ARRAY[{}]", all.join(", "))
     };
     format!(
-        "'{name}', {}, {}, {}, {}, {}, '{{item}}', '{{integer}}', '{{1}}'",
+        "'{name}', {}, {}, {}, {}, {}, {}, {}, {}",
         text(key),
         instance.map_or("NULL".to_owned(), str::to_owned),
         column(|(name, _)| format!("'{name}'")),
@@ -81,13 +87,16 @@ fn wanted(name: &str, key: Option<&str>, instance: Option<&str>, pairs: &[(&str,
             format!("'{kind}'")
         }),
         column(|(_, value)| format!("'{value}'")),
+        column(|(_, value)| value.len().to_string()),
+        column(|(_, value)| (value.len() + 2).to_string()),
+        column(|(name, _)| (*name == "item").to_string()),
     )
 }
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn a_receiver_is_found_by_index_among_100_000() {
-    let types = "text, text, uuid, text[], text[], text[], text[], text[], text[]";
+    let types = TYPES;
     let with_variable = format!("{types}, text, text");
     let with_id = format!("{types}, uuid");
     let (first, element) = (id(1, "1"), id(2, "1"));
@@ -187,6 +196,86 @@ async fn a_receiver_is_found_by_index_among_100_000() {
                 assert!(is_right, "after {small}: {rows} rows of {most}\n{plan}");
             }
         }
+        pool.close().await;
+    })
+    .await;
+}
+
+/// Each value of the message is read once, however many wait, and a stored one only if it has
+/// a size that fits.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_long_value_is_read_once_for_all_candidates() {
+    const WAITING: u32 = 300;
+    // Too long to stay in the row of its variable.
+    let long = "0123456789abcdef".repeat(4_000);
+    let statements = [
+        (Beginning::Name, TYPES.to_owned(), ""),
+        (
+            Beginning::Variable(0),
+            format!("{TYPES}, text, text"),
+            ", 'common', '1'",
+        ),
+    ];
+    with_schema(async |config| {
+        migrate(&config).await.expect("the tables");
+        let pool = connect(&config).await.expect("a pool");
+        let fill = format!(
+            "{};
+             ALTER TABLE variable ALTER value SET STORAGE EXTERNAL;
+             UPDATE variable SET value = to_jsonb('{long}'::text), json_size = 64002 WHERE name = 'text'",
+            rows(1, WAITING)
+        );
+        sqlx::raw_sql(AssertSqlSafe(fill))
+            .execute(&pool)
+            .await
+            .expect("the rows");
+        let mut connection = pool.acquire().await.expect("a connection");
+        for (beginning, types, more) in statements {
+            let statement = receivers_statement(beginning);
+            let explain = format!(
+                "PREPARE long ({types}) AS {statement};
+                 EXPLAIN (ANALYZE, BUFFERS, VERBOSE, TIMING OFF) EXECUTE long ('paid', NULL, NULL,
+                     '{{common,text}}', '{{integer,string}}', ARRAY['1', '\"{long}+\"'],
+                     '{{1,64003}}', '{{3,64003}}', '{{f,f}}'{more});
+                 DEALLOCATE long"
+            );
+            let mut transaction = begin_read(&mut connection).await.expect("a transaction");
+            let lines = sqlx::raw_sql(AssertSqlSafe(explain))
+                .fetch_all(&mut *transaction)
+                .await
+                .expect("a plan");
+            transaction.rollback().await.expect("rolled back");
+            let lines = lines.iter().filter_map(|row| row.try_get(0).ok());
+            let lines: Vec<String> = lines.collect();
+            let plan = lines.join("\n");
+            let number = |line: &str, label: &str| -> u32 {
+                let rest = line.rsplit_once(label).map_or("0", |(_, rest)| rest);
+                let end = rest.find(|c: char| !c.is_ascii_digit());
+                rest[..end.unwrap_or(rest.len())].parse().expect("a number")
+            };
+            // Of the part of the plan to which a line belongs.
+            let (mut loops, mut most_checks, mut casts) = (0, 0, 0);
+            for line in &lines {
+                if line.contains("loops=") {
+                    loops = number(line, "loops=");
+                    most_checks = most_checks.max(loops);
+                }
+                // The value that a search begins with is short.
+                if line.contains("::jsonb") && !line.contains("jsonb_hash") {
+                    assert_eq!(loops, 1, "{line}\n{plan}");
+                    casts += 1;
+                }
+            }
+            assert!(casts > 0 && most_checks >= WAITING, "{plan}");
+            let buffers = lines.iter().find(|line| line.contains("Buffers: shared"));
+            let buffers = buffers.expect("a number of buffers");
+            let buffers = number(buffers, "hit=") + number(buffers, "read=");
+            // One long value alone has 8.
+            assert!(buffers < 12 * WAITING, "{buffers} buffers\n{plan}");
+            println!("{buffers} buffers");
+        }
+        drop(connection);
         pool.close().await;
     })
     .await;
