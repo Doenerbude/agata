@@ -12,6 +12,8 @@ pub enum In {
     Double(f64),
     /// A moment in UTC, such as `2026-12-24T10:00:00`.
     Moment(&'static str),
+    /// The text of the time in two seconds. It differs, so nobody compares it.
+    Soon,
     /// A JSON variable of Camunda 7.
     Json(&'static str),
     /// A list or map of Java, sent as JSON.
@@ -391,7 +393,8 @@ fn event(id: &str, at: &str, attributes: &str, tag: &str, text: &str) -> String 
 
 /// Timers at a task (ADR-0077, ADR-0079). The task leads to `E`, its events `B` and `C` to
 /// the user task `L` and then to `F`. No case waits for a second repetition: which ones are
-/// missed depends on when an engine looks.
+/// missed depends on when an engine looks. A retry cycle with an hour keeps a job that has
+/// failed at rest.
 fn boundary_timers() -> Vec<Case> {
     const DURATION: &str = "timeDuration";
     const CYCLE: &str = "timeCycle";
@@ -413,6 +416,16 @@ fn boundary_timers() -> Vec<Case> {
     let in_time = || vec![Step::User("U", &[])];
     let mapped: &[&str] = &["in a=${b}", "out c=${a}", "out d=done"];
     let hidden = ["in wait=PT5H"];
+    let patient = |event: String| {
+        let cycle =
+            extension("<camunda:failedJobRetryTimeCycle>R2/PT1H</camunda:failedJobRetryTimeCycle>");
+        let definition = "<bpmn:timerEventDefinition>";
+        event.replace(definition, &format!("{cycle}{definition}"))
+    };
+    let ends_at = |name, node: String, event: String, flows| {
+        case(name, model(&[node, event, ends("E F")], flows), &[], vec![])
+    };
+    let catch = r#"<bpmn:intermediateCatchEvent id="T"><bpmn:timerEventDefinition><bpmn:timeDuration>PT5H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>"#;
     vec![
         at_user(
             "boundary-interrupts",
@@ -537,6 +550,64 @@ fn boundary_timers() -> Vec<Case> {
             &[event("B", "A", "", DURATION, "PT1S")],
             &[],
             vec![],
+        ),
+        of(
+            "boundary-at-task-missing",
+            task("A"),
+            "A",
+            &[event("B", "A", "", DURATION, "${missing}")],
+            &[],
+            vec![],
+        ),
+        at_user(
+            "boundary-cycle-fires",
+            &[b(BESIDE, CYCLE, "R/${start}/PT5H")],
+            &[("start", In::Soon)],
+            both(),
+        ),
+        case(
+            "boundary-cycle-fails",
+            model(
+                &[
+                    user("U", ""),
+                    patient(b(BESIDE, CYCLE, "R/${start}/PT5H")),
+                    user("L", r#"camunda:assignee="${missing}""#),
+                    ends("E F"),
+                ],
+                "S>U U>E B>L L>F",
+            ),
+            &[("start", In::Soon)],
+            in_time(),
+        ),
+        ends_at(
+            "boundary-output-fails",
+            external("X", "", &["out c=${missing}"]),
+            patient(event("B", "X", "", DURATION, "PT1S")),
+            "S>X X>E B>F",
+        ),
+        ends_at(
+            "boundary-java",
+            r#"<bpmn:serviceTask id="X" camunda:expression="${1 + 1}"/>"#.into(),
+            event("B", "X", "", DURATION, "PT1S"),
+            "S>X X>E B>F",
+        ),
+        ends_at(
+            "boundary-at-gateway",
+            choice("G", None),
+            event("B", "G", "", DURATION, "PT5H"),
+            "S>G G>E B>F",
+        ),
+        ends_at(
+            "boundary-at-catch-event",
+            catch.into(),
+            event("B", "T", "", DURATION, "PT5H"),
+            "S>T T>E B>F",
+        ),
+        ends_at(
+            "boundary-incoming",
+            user("U", ""),
+            event("B", "U", "", DURATION, "PT5H"),
+            "S>U U>E U>B B>F",
         ),
     ]
 }

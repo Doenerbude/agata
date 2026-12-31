@@ -228,6 +228,32 @@ fn async_boundaries_of_the_event_come_behind_its_timer() {
     assert_eq!(all, ["x", "+B -B", "+L !L"]);
 }
 
+/// The migration guide proposes this if a path that fails must not hold the cycle: the
+/// next repetition is there before the path begins.
+#[test]
+fn an_event_with_an_async_boundary_repeats_before_its_path_begins() {
+    let attributes = format!(r#"{BESIDE} camunda:asyncBefore="true""#);
+    let definition = process("", "", &event("B", &attributes, "timeCycle", "R/PT1H"));
+    let first = start(&definition);
+    let b = find(&definition, &first.state, "B");
+    let outcome = run(&definition, first.state.clone(), fire(&first, b)).expect("it fires");
+    assert_eq!(steps(&definition, &outcome), "");
+    let idx = definition.process().by_id["B"];
+    let events = outcome.state.elements.iter();
+    let mut kinds: Vec<_> = events
+        .filter(|(_, e)| e.element == idx)
+        .map(|(id, e)| match &job(&outcome, *id).kind {
+            JobKind::Async => ("path", e.attached_to.is_some()),
+            JobKind::Timer { repeat, .. } => {
+                assert!(repeat.is_some());
+                ("next", e.attached_to.is_some())
+            }
+        })
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, [("next", true), ("path", false)]);
+}
+
 /// ADR-0077 point 2: also the settings of the job.
 #[test]
 fn the_inputs_of_the_activity_set_the_time_and_the_job() {

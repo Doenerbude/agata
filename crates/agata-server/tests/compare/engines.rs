@@ -298,6 +298,10 @@ impl<A: Api> Run<'_, A> {
             results.insert(format!("element {element}"), sorted(states));
         }
         for (name, value) in api.variables(instance).await {
+            let is_it = |(other, value): &(&str, In)| *other == name && matches!(value, In::Soon);
+            if self.case.vars.iter().any(is_it) {
+                continue;
+            }
             results.insert(format!("variable {name}"), value);
         }
         // A worker of a later case must not get the tasks of this one.
@@ -408,6 +412,13 @@ fn object(vars: Vars, to_json: impl Fn(In) -> Value) -> Value {
         .into()
 }
 
+/// [`In::Soon`], without parts of a second.
+fn soon() -> String {
+    let seconds = Timestamp::now().as_second() + 2;
+    let at = Timestamp::from_second(seconds).expect("a moment");
+    at.to_string()
+}
+
 fn parsed(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|error| panic!("no JSON: {text:?}: {error}"))
 }
@@ -423,6 +434,7 @@ impl In {
             In::Int(value) => json!({"value": value}),
             In::Long(value) => json!({"value": value}),
             In::Double(value) => json!({"value": value}),
+            In::Soon => json!({"value": soon()}),
             In::Moment(value) => json!({"type": "datetime", "value": format!("{value}Z")}),
             In::Json(value) | In::Object(value) => json!({"type": "json", "value": parsed(value)}),
         }
@@ -436,6 +448,7 @@ impl In {
             In::Int(value) => json!({"type": "Integer", "value": value}),
             In::Long(value) => json!({"type": "Long", "value": value}),
             In::Double(value) => json!({"type": "Double", "value": value}),
+            In::Soon => json!({"type": "String", "value": soon()}),
             In::Moment(value) => json!({"type": "Date", "value": format!("{value}.000+0000")}),
             In::Json(value) => json!({"type": "Json", "value": value}),
             In::Object(value) => {
