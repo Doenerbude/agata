@@ -908,7 +908,14 @@ impl Checker {
                 if let Cause::LeftBehind(id) = &cause {
                     // Or it is new, and its scope was a join that this command completed.
                     if let Some(row) = self.state.elements.get(id) {
-                        assert!(row.parent.or(row.attached_to).is_some(), "{cause}");
+                        // Only what goes on or is a join can end and leave it behind.
+                        let ends = |outer: &Uuid| {
+                            let row = self.state.elements.get(outer);
+                            step.goes_on() == Some(*outer)
+                                || row.is_some_and(|row| matches!(row.kind, Kind::Join { .. }))
+                        };
+                        let mut outer = [row.parent, row.attached_to].into_iter().flatten();
+                        assert!(outer.any(|outer| ends(&outer)), "{cause}");
                     }
                 }
                 assert!(
@@ -1236,6 +1243,8 @@ impl Checker {
         let is_start = matches!(step, Step::Do(Command::Start(_)));
         let scope = self.scope_of(step);
         let last = outcome.history.len().saturating_sub(1);
+        // One command has one scope until there are subprocesses.
+        let mut is_terminated = false;
         for (i, event) in outcome.history.iter().enumerate() {
             match event {
                 HistoryEvent::InstanceStarted(_) => {
@@ -1254,6 +1263,7 @@ impl Checker {
                     parent,
                 } => {
                     assert_eq!(*parent, scope, "it starts in another scope");
+                    assert!(!is_terminated, "it starts after terminate");
                     assert!(self.elements.insert(*id), "an ID is used twice");
                     self.open.insert(*id, *element);
                     *self.started.entry(*element).or_default() += 1;
@@ -1267,6 +1277,7 @@ impl Checker {
                         assert_eq!(left.next(), None, "terminate is not alone");
                         self.interrupted = true;
                         self.reached.add("terminate");
+                        is_terminated = true;
                     }
                 }
                 HistoryEvent::ElementEnded { id } => {

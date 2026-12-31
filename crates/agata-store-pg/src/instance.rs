@@ -266,7 +266,8 @@ pub struct Element<'a> {
     /// The activity of a boundary event.
     pub attached_to: Option<Uuid>,
     /// Whether other elements can be in it or attached to it. For one where this is
-    /// false, the database refuses them.
+    /// false, the database refuses them. It counts only for new rows: a stored one keeps
+    /// what it has.
     pub is_outer: bool,
     pub element: &'a str,
     pub element_type: &'static str,
@@ -957,8 +958,9 @@ pub const END: &str = end_statement!(false);
 /// Ends an instance: deletes its rows, if it has any, and completes its history.
 /// Returns whether the history knows the instance.
 ///
-/// This never fails because of the rows of its elements and variables, whatever is
-/// wrong with them, and needs no memory for those that it does not get.
+/// This does not fail because of the rows of its own elements and variables, whatever is
+/// wrong with them, and needs no memory for those that it does not get. Only a damaged row
+/// of another instance that refers to an element of this one is an error.
 ///
 /// # Errors
 ///

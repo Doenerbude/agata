@@ -166,6 +166,21 @@ fn terminate_cancels_only_its_scope() {
     assert_eq!(waiting(&definition, &outcome.state), ["D", "O"]);
 }
 
+/// The path to B has not started when the terminate end event does, and never will.
+#[test]
+fn terminate_drops_the_paths_that_have_not_started_in_its_scope() {
+    let body = user_tasks(&["A", "B", "O"])
+        + r#"<bpmn:endEvent id="T"><bpmn:terminateEventDefinition/></bpmn:endEvent>"#;
+    let definition = process(&body, "S>A S>O A>T A>B B>E O>E");
+    let mut state = started(&definition);
+    let [scope, a] = ["O", "A"].map(|id| at(&definition, &state, id));
+    state.elements.get_mut(&a).expect("A").parent = Some(scope);
+    let command = complete(&definition, &state, "A");
+    let outcome = run(&definition, state, command).expect("it goes on");
+    assert_eq!(steps(&definition, &outcome), "- +T -T");
+    assert_eq!(waiting(&definition, &outcome.state), ["O"]);
+}
+
 /// A round of a join that is canceled takes the paths that have arrived with it, and no
 /// other ones: the next round then waits for the same flows as before.
 #[test]

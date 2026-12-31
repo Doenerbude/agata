@@ -237,8 +237,10 @@ Cycles and cron, and jobs that start an instance. Useful alone: processes on a s
 
 ### Feature 3: canceling a part of an instance (ENG-7, ENG-8, ADR-0079, ADR-0081)
 **Done** (#198). For later features:
-- `Run::cancel_part` in `core/cancel.rs` takes an element or everything in a scope. Whoever removes an element that can have others in it or at it calls it first, also when the activity ends normally: its boundary events have to go. Otherwise the command fails with `Cause::LeftBehind`.
-- Feature 4: a boundary event that has not fired has no entry in the history (ADR-0079 point 8), so its row needs no canceled step. Today every row gets one, because each one has started.
+- `Run::cancel_part` in `core/cancel.rs` takes an element or everything in a scope. Whoever removes an element that can have others in it or at it calls it first, or the command fails with `Cause::LeftBehind`. If an activity ends normally, that is one call for each event attached to it, and one for the scope of the activity if something can be left in it. A call with the activity itself would cancel it.
+- Feature 4: a boundary event that has not fired has no entry in the history (ADR-0079 point 8), so its row needs no canceled step. Today every row gets one, because each one has started. `Cancel` with 10,000 elements has to be measured again with boundary events, because PostgreSQL checks the keys of activities that have them.
+- No command can reach these cases yet, so features 4 and 9 have to test them: paths that have not started inside a canceled element, while paths of other scopes stay; a join whose round was canceled gets another path in the same command; a path that goes on after a canceled part keeps its scope.
+- Feature 9: canceling the only element in a scope leaves the scope empty, and the caller has to end it. `cancel_part` looks at all elements of the instance, so many scopes that end in one command need an index that stays.
 - Features 4, 6 and 8 call it with the activity, and then the path goes on from the event. Features 9, 14 and 15 call it with a scope.
 - Whatever starts gets the scope of the path that leads to it (`Run::scope`). Feature 9 has to set it when a path goes into a subprocess, and to count joins, the end and `stuck` for each scope: they still look at the whole instance.
 - An element has to be stored together with the first element in it or attached to it, or the database refuses the others (`outer_key`, ADR-0081).

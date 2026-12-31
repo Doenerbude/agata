@@ -993,6 +993,12 @@ async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
         let mut instance = Stored::start(&pool, definition, Start::default()).await;
         let mut connection = pool.acquire().await.expect("a connection");
         let [a, x, w, b] = ["A", "X", "W", "B"].map(|id| instance.waiting(id).0);
+        let wrong = sqlx::query("UPDATE element_instance SET outer_key = $1 WHERE id = $2")
+            .bind(b)
+            .bind(a)
+            .execute(&mut *connection)
+            .await;
+        wrong.expect_err("the key is the ID of its own row");
         for (sql, first, second) in [
             (
                 "UPDATE element_instance SET outer_key = $1 WHERE id = $2",
