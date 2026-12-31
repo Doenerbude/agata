@@ -52,6 +52,11 @@ pub(crate) fn vendor_attribute<'a, 'i>(
     })
 }
 
+/// Whether `node` has `camunda:type="external"`, in any case as in Camunda 7.
+pub(crate) fn has_external_type(node: Node<'_, '_>) -> bool {
+    vendor_attr(node, "type").is_some_and(|value| value.trim().eq_ignore_ascii_case("external"))
+}
+
 /// Checks the vendor attributes of `node`: the same name in two vendor
 /// namespaces is an error (`conflicting-extension`); a name in `ignored` is a
 /// warning (`ignored-extension`); a name in neither list is a warning

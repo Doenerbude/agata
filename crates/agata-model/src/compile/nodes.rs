@@ -183,10 +183,10 @@ pub(super) fn compile_nodes<'a, 'i>(
             graph.rejected.insert(id);
             continue;
         };
-        let audited = matches!(
-            local,
-            "startEvent" | "serviceTask" | "sendTask" | "userTask" | "businessRuleTask"
-        );
+        let audited = match local {
+            "startEvent" | "serviceTask" | "sendTask" | "userTask" | "businessRuleTask" => true,
+            _ => message_definition(local, child).is_some(),
+        };
         let ext = extensions::compile(child, idx, &behavior, audited, ctx, sink, process);
         process.elements.push(Element {
             id: id.to_owned(),
@@ -218,6 +218,15 @@ fn reject(sink: &mut Sink, code: Code, node: Node<'_, '_>, what: &str, hint: Opt
         None => format!("{what} is not supported"),
     };
     sink.error(code, message, node.attribute("id"), node.range().start);
+}
+
+/// The first message definition of a throw or end event.
+fn message_definition<'a, 'i>(local: &str, node: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    if !matches!(local, "endEvent" | "intermediateThrowEvent") {
+        return None;
+    }
+    let mut definitions = events::definitions(node).into_iter();
+    definitions.find(|n| n.tag_name().name() == "messageEventDefinition")
 }
 
 /// Compiles one flow node to its behavior. `None` means it was rejected (an
@@ -294,29 +303,22 @@ fn classify<'a>(
         })
     };
     // Camunda 7 reads the implementation at this definition.
-    if matches!(local, "endEvent" | "intermediateThrowEvent") {
-        let definitions = events::definitions(node);
-        let message = definitions
-            .iter()
-            .find(|n| n.tag_name().name() == "messageEventDefinition");
-        if let Some(&definition) = message {
-            if definitions.len() > 1 {
-                sink.error(
-                    Code::UnsupportedEventDefinition,
-                    format!("<{local}> with more than one event definition is not supported"),
-                    node.attribute("id"),
-                    node.range().start,
-                );
-                return None;
-            }
-            if let Some(task) =
-                tasks::compile_message_event(node, definition, idx, ctx, sink, process)
-            {
-                result = Some(match local {
-                    "endEvent" => Behavior::EndEvent(EndResult::Message(task)),
-                    _ => Behavior::MessageThrowEvent(task),
-                });
-            }
+    if let Some(definition) = message_definition(local, node) {
+        if events::definitions(node).len() > 1 {
+            sink.error(
+                Code::UnsupportedEventDefinition,
+                format!("<{local}> with more than one event definition is not supported"),
+                node.attribute("id"),
+                node.range().start,
+            );
+            return None;
+        }
+        if let Some(task) = tasks::compile_message_event(node, definition, idx, ctx, sink, process)
+        {
+            result = Some(match local {
+                "endEvent" => Behavior::EndEvent(EndResult::Message(task)),
+                _ => Behavior::MessageThrowEvent(task),
+            });
         }
     }
     for child in node.children().filter(|n| n.is_element()) {

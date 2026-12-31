@@ -18,7 +18,9 @@ use crate::expr::{
     Dialect, ExprId, Owner, can_be_expression, classify_value, language_dialect, split_list,
     split_owner_list,
 };
-use crate::ext::{VendorNs, audit_attributes, audit_attributes_of, vendor_attribute};
+use crate::ext::{
+    VendorNs, audit_attributes, audit_attributes_of, has_external_type, vendor_attribute,
+};
 use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
     FormDef, MapDecisionResult, StartEventDef, TopicOrigin, UserTaskDef,
@@ -34,6 +36,9 @@ const SERVICE_ATTRS: &[&str] = &[
     "delegateExpression",
     "expression",
 ];
+
+/// Those of [`SERVICE_ATTRS`] that are an implementation.
+const IMPLEMENTATION_ATTRS: &[&str] = &["type", "class", "delegateExpression", "expression"];
 
 const DECISION_ATTRS: &[&str] = &[
     "decisionRef",
@@ -247,13 +252,13 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
     /// (rule 12, ADR-0025). `None` if none is set or the choice is invalid.
     fn external_task(&mut self, others: usize) -> Option<ExternalTaskDef> {
         let mut found: Vec<(&str, Attribute<'a, 'i>)> = Vec::new();
-        for name in ["type", "class", "delegateExpression", "expression"] {
+        for &name in IMPLEMENTATION_ATTRS {
             if let Some(attr) = self.present(name) {
                 found.push((name, attr));
             }
         }
         if let Some(&("type", attr)) = found.first()
-            && attr.value().trim() != "external"
+            && !has_external_type(self.attrs)
         {
             let value = attr.value().trim().to_owned();
             self.error_at(
@@ -751,19 +756,33 @@ pub(super) fn compile_message_event<'a, 'i>(
     );
     reject_text(sink, id, definition);
     let connector = extensions::message_definition(sink, id, definition);
-    let implemented = ["type", "class", "delegateExpression", "expression"]
+    let implemented = IMPLEMENTATION_ATTRS
         .iter()
         .any(|name| vendor_attribute(definition, name).is_some());
-    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
-    tc.attrs = definition;
+    let at_event = "is read only at the messageEventDefinition";
+    warn_service_attributes(sink, id, node, at_event);
+    audit_attributes(node, &[ASYNC_ATTRS, SERVICE_ATTRS].concat(), &[], sink);
+    audit_attributes_of(definition, id, SERVICE_ATTRS, &[], sink);
     if !implemented {
-        audit_attributes_of(definition, id, &[], &[], tc.sink);
+        let alone = "is ignored without an implementation, such as camunda:type=\"external\"";
+        warn_service_attributes(sink, id, definition, alone);
         return None;
     }
-    audit_attributes_of(definition, id, SERVICE_ATTRS, &[], tc.sink);
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
+    tc.attrs = definition;
     tc.warn_result_variable();
     let task = tc.external_task(0);
     task.filter(|_| tc.ok && !connector)
+}
+
+/// Warns about each of [`SERVICE_ATTRS`] at `node`, where it has no effect.
+fn warn_service_attributes(sink: &mut Sink, id: Option<&str>, node: Node<'_, '_>, why: &str) {
+    for name in SERVICE_ATTRS {
+        if let Some((attr, _)) = vendor_attribute(node, name) {
+            let message = format!("attribute '{name}' {why}");
+            sink.warning(Code::IgnoredExtension, message, id, attr.range().start);
+        }
+    }
 }
 
 /// `camunda:taskPriority` or `camunda:jobPriority` of a process (ADR-0062, ADR-0075).
@@ -804,15 +823,14 @@ pub(super) fn compile_task(
 ) -> Behavior {
     let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
     let behavior = match local {
-        "serviceTask" => {
+        "serviceTask" | "sendTask" => {
             tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS]);
             tc.warn_result_variable();
-            tc.external_task(0).map(Behavior::ServiceTask)
-        }
-        "sendTask" => {
-            tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS]);
-            tc.warn_result_variable();
-            tc.external_task(0).map(Behavior::SendTask)
+            let behavior = match local {
+                "sendTask" => Behavior::SendTask,
+                _ => Behavior::ServiceTask,
+            };
+            tc.external_task(0).map(behavior)
         }
         "userTask" => {
             tc.audit(&[ASYNC_ATTRS, FORM_ATTRS, USER_ATTRS]);

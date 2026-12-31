@@ -12,7 +12,7 @@ use super::tasks::{Content, Tc};
 use super::{Sink, text_of};
 use crate::diagnostics::{Code, quote};
 use crate::expr::{Dialect, ExprId, Owner, classify_value};
-use crate::ext::{VendorNs, audit_attributes, parse_bool, vendor_attribute};
+use crate::ext::{VendorNs, audit_attributes, has_external_type, parse_bool, vendor_attribute};
 use crate::model::{
     Async, Behavior, CompiledProcess, ElementIdx, IoMapping, IoParam, MapKey, MappingValue,
 };
@@ -41,7 +41,7 @@ pub(super) struct Extensions {
 }
 
 /// Reads the extensions of `node`. `audited` is true for elements whose
-/// attributes were already audited (tasks and start events).
+/// attributes were already audited (tasks, start events and message events).
 pub(super) fn compile(
     node: Node<'_, '_>,
     idx: ElementIdx,
@@ -115,15 +115,7 @@ pub(super) fn compile(
                     out.retry_time_cycle = tc.retry_time_cycle(child, vendor_of(child));
                 }
             }
-            // It turns a failure of the task into a BPMN error, so ignoring it
-            // would send the process another way (#145).
-            "errorEventDefinition" if is_external_task(tc.node) => tc.sink.error(
-                Code::UnsupportedElement,
-                "<errorEventDefinition> is not supported (planned: M5)".into(),
-                id,
-                child.range().start,
-            ),
-            _ => report_extension(tc.sink, id, child),
+            _ => report_extension(tc.sink, id, child, is_external_task(tc.node)),
         }
     }
     out
@@ -135,7 +127,7 @@ fn is_external_task(node: Node<'_, '_>) -> bool {
     matches!(
         node.tag_name().name(),
         "serviceTask" | "sendTask" | "businessRuleTask"
-    ) && vendor_attribute(node, "type").is_some_and(|(a, _)| a.value().trim() == "external")
+    ) && has_external_type(node)
 }
 
 /// Reads the children of a `messageEventDefinition` at a throw or end event.
@@ -147,8 +139,7 @@ pub(super) fn message_definition(
     definition: Node<'_, '_>,
 ) -> bool {
     let mut connector = false;
-    let external =
-        vendor_attribute(definition, "type").is_some_and(|(a, _)| a.value().trim() == "external");
+    let external = has_external_type(definition);
     for container in definition.children().filter(|n| n.is_element()) {
         if !is_bpmn(container, "extensionElements") {
             let skipped = is_bpmn(container, "documentation") || is_bpmn(container, "operationRef");
@@ -165,23 +156,16 @@ pub(super) fn message_definition(
                 }
                 continue;
             }
-            let at = child.range().start;
             match child.tag_name().name() {
                 name @ ("inputOutput" | "properties" | "failedJobRetryTimeCycle") => sink.warning(
                     Code::IgnoredExtension,
                     format!("<{name}> is read only at the event, not at its definition"),
                     id,
-                    at,
-                ),
-                "errorEventDefinition" if external => sink.error(
-                    Code::UnsupportedElement,
-                    "<errorEventDefinition> is not supported (planned: M5)".into(),
-                    id,
-                    at,
+                    child.range().start,
                 ),
                 name => {
                     connector |= name == "connector";
-                    report_extension(sink, id, child);
+                    report_extension(sink, id, child, external);
                 }
             }
         }
@@ -200,7 +184,7 @@ pub(super) fn report_unread(sink: &mut Sink, id: Option<&str>, container: Node<'
                 reject_child(sink, id, child);
             }
         } else if child.tag_name().name() != "properties" {
-            report_extension(sink, id, child);
+            report_extension(sink, id, child, false);
         }
     }
 }
@@ -221,14 +205,23 @@ pub(super) fn is_known_extension(name: &str) -> bool {
     )
 }
 
-/// Reports a vendor extension that is not read (ADR-0024 point 4).
-fn report_extension(sink: &mut Sink, id: Option<&str>, node: Node<'_, '_>) {
+/// Reports a vendor extension that is not read (ADR-0024 point 4). `external` is
+/// whether it is at an external task.
+fn report_extension(sink: &mut Sink, id: Option<&str>, node: Node<'_, '_>, external: bool) {
     let name = quote(node.tag_name().name());
     let at = node.range().start;
     match node.tag_name().name() {
         "connector" | "script" => sink.error(
             Code::UnsupportedElement,
             format!("<{name}> is not supported"),
+            id,
+            at,
+        ),
+        // It turns a failure of the task into a BPMN error, so ignoring it would
+        // send the process another way (#145).
+        "errorEventDefinition" if external => sink.error(
+            Code::UnsupportedElement,
+            format!("<{name}> is not supported (planned: M5)"),
             id,
             at,
         ),
