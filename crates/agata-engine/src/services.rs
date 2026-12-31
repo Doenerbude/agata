@@ -142,6 +142,10 @@ pub enum ServiceError {
     TooManyCandidates { max: u32 },
     #[error("the name of the message cannot be used: {0}")]
     MessageName(IdentifierError),
+    #[error("the business key cannot be used: {0}")]
+    BusinessKey(IdentifierError),
+    #[error("the name of a variable cannot be used: {0}")]
+    VariableName(IdentifierError),
     #[error("a message names its receiver by at most {max} variables")]
     TooManyCorrelationVariables { max: usize },
     /// Only a lock that has not expired can be extended.

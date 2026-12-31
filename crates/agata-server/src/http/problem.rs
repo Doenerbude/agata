@@ -265,6 +265,8 @@ impl From<ServiceError> for Problem {
                 ),
             ),
             ServiceError::MessageName(error) => Self::message_name(&error),
+            ServiceError::BusinessKey(error) => Self::business_key(&error),
+            ServiceError::VariableName(error) => Cause::VariableName(error).into(),
             ServiceError::TooManyCorrelationVariables { max } => Self::malformed(format!(
                 "'correlationVariables' and 'localCorrelationVariables' have more than {max} variables together."
             )),
@@ -342,6 +344,17 @@ impl From<LoadError> for Problem {
             LoadError::Db(error) => Self::of_database(is_away(&error)),
             _ => Self::internal(),
         }
+    }
+}
+
+/// The error is about a text of the request.
+impl From<Cause> for Problem {
+    fn from(cause: Cause) -> Self {
+        ExecutionError {
+            element: None,
+            cause,
+        }
+        .into()
     }
 }
 

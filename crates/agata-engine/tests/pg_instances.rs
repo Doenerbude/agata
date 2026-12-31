@@ -27,8 +27,8 @@ use common::{INSTANCE, OnceClock, cancel_part, definition, flows, run, run_with}
 use database::{with_options, with_schema};
 use proptest::strategy::Strategy;
 use random::{
-    Checker, NOTHING, Reached, assert_reached, case, nested_case, reach, run_case, run_structured,
-    structured,
+    Checker, NOTHING, Reached, assert_reached, case, nested_case, reach_in, run_case,
+    run_structured, structured,
 };
 use sqlx::{Acquire, AssertSqlSafe, PgConnection, PgTransaction};
 use uuid::Uuid;
@@ -543,14 +543,17 @@ async fn check_other_rows(connection: &mut PgConnection) {
     assert_eq!(wrong, [""; 0]);
 }
 
-/// Runs all cases in memory, and then replays them in two schemas at once.
+/// Fewer than in memory: the database takes most of the time.
+const REPLAYED_CASES: usize = 1_500;
+
+/// Runs the cases in memory, and then replays them in two schemas at once.
 async fn replay_all<S: Strategy>(
     strategy: S,
     run: fn(&S::Value) -> Checker,
     cancel: bool,
 ) -> Reached {
     let checkers = RefCell::new(Vec::new());
-    let mut reached = reach(strategy, |case| {
+    let mut reached = reach_in(REPLAYED_CASES, strategy, |case| {
         let checker = run(case);
         let reached = checker.reached.clone();
         checkers.borrow_mut().push(checker);
@@ -1772,7 +1775,7 @@ async fn a_new_instance_with_rows_to_change_or_delete_is_an_error() {
             );
             tried += 1;
         }
-        assert_eq!(tried, 7);
+        assert_eq!(tried, 8);
     })
     .await;
 }

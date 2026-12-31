@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agata_model::identifier::{self, IdentifierError};
+use agata_model::identifier;
 use agata_model::model::MAX_MESSAGE_NAME;
 use agata_store_pg::message::{self as rows, Beginning, Counted};
 use sqlx::PgConnection;
@@ -39,7 +39,8 @@ impl Services {
     ///
     /// [`ServiceError::NoReceiver`], [`ServiceError::SeveralReceivers`] or
     /// [`ServiceError::TooManyCandidates`], and nothing has changed then;
-    /// [`ServiceError::MessageName`] and [`ServiceError::TooManyCorrelationVariables`] for a
+    /// [`ServiceError::MessageName`], [`ServiceError::BusinessKey`],
+    /// [`ServiceError::VariableName`] and [`ServiceError::TooManyCorrelationVariables`] for a
     /// message that could never arrive. The others are those of a command.
     pub async fn send_message(
         &self,
@@ -48,7 +49,7 @@ impl Services {
         once: Option<Once<Completed>>,
         guard: impl Any + Send + Sync,
     ) -> Result<Completed, ServiceError> {
-        check_name(&mut message).map_err(ServiceError::MessageName)?;
+        self.check_texts(&mut message)?;
         let count = message.correlation_variables.len() + message.local_correlation_variables.len();
         if count > MAX_CORRELATION_VARIABLES {
             return Err(ServiceError::TooManyCorrelationVariables {
@@ -83,14 +84,24 @@ impl Services {
             pause = (pause * 2).min(PAUSE.1);
         }
     }
-}
 
-fn check_name(message: &mut Message) -> Result<(), IdentifierError> {
-    let name = identifier::check(&message.name, MAX_MESSAGE_NAME)?;
-    if name.len() < message.name.len() {
-        message.name = name.to_owned();
+    /// Only texts that something can have. The database would not even read some others.
+    fn check_texts(&self, message: &mut Message) -> Result<(), ServiceError> {
+        let name = identifier::check(&message.name, MAX_MESSAGE_NAME);
+        let name = name.map_err(ServiceError::MessageName)?;
+        if name.len() < message.name.len() {
+            message.name = name.to_owned();
+        }
+        let max = self.deployment_options().expressions.max_identifier_len;
+        if let Some(key) = &message.business_key {
+            identifier::check_exact(key, max).map_err(ServiceError::BusinessKey)?;
+        }
+        let names = message.correlation_variables.keys();
+        for name in names.chain(message.local_correlation_variables.keys()) {
+            identifier::check_exact(name, max).map_err(ServiceError::VariableName)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Begins with whatever has the fewest rows. Nothing here has to see the same moment: the

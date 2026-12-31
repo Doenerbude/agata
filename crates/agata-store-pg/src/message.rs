@@ -161,6 +161,21 @@ pub fn receivers_statement(beginning: Beginning) -> &'static str {
     }
 }
 
+/// The statement of [`still_fits`], with the receiver as `$10`.
+#[doc(hidden)]
+pub const STILL_FITS: &str = concat!(
+    "SELECT EXISTS (SELECT FROM event_subscription s WHERE s.id = $10 AND ",
+    fits!(),
+    ")"
+);
+
+/// The statement of [`waiting`].
+#[doc(hidden)]
+pub const WAITING: &str = "SELECT (SELECT count(*) FROM (SELECT FROM event_subscription s
+         WHERE s.kind = 'message' AND s.name = n.name AND s.process_instance_id IS NOT NULL
+         LIMIT $2) AS found)
+     FROM UNNEST($1::text[]) WITH ORDINALITY AS n (name, place) ORDER BY n.place";
+
 /// How many rows a search would have to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counted {
@@ -258,11 +273,7 @@ pub async fn still_fits(
     wanted: &Wanted<'_>,
     receiver: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let query: QueryScalar<'_, Postgres, bool, PgArguments> = sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT FROM event_subscription s WHERE s.id = $10 AND ",
-        fits!(),
-        ")"
-    ));
+    let query: QueryScalar<'_, Postgres, bool, PgArguments> = sqlx::query_scalar(STILL_FITS);
     let query = bind_wanted!(query, wanted);
     query.bind(receiver).fetch_one(connection).await
 }
@@ -277,14 +288,9 @@ pub async fn waiting(
     names: &[String],
     limit: i64,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM (SELECT FROM event_subscription s
-             WHERE s.kind = 'message' AND s.name = n.name AND s.process_instance_id IS NOT NULL
-             LIMIT $2) AS found)
-         FROM UNNEST($1::text[]) WITH ORDINALITY AS n (name, place) ORDER BY n.place",
-    )
-    .bind(names)
-    .bind(limit)
-    .fetch_all(connection)
-    .await
+    sqlx::query_scalar(WAITING)
+        .bind(names)
+        .bind(limit)
+        .fetch_all(connection)
+        .await
 }

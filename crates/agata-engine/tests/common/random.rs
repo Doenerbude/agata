@@ -2405,9 +2405,18 @@ impl<T: std::fmt::Debug> Drop for PrintOnFailure<'_, T> {
 
 /// What [`REACH_CASES`] cases reach. They are always the same.
 pub fn reach<S: Strategy>(strategy: S, check: impl Fn(&S::Value) -> Reached) -> Reached {
+    reach_in(REACH_CASES, strategy, check)
+}
+
+/// What the first `cases` of them reach.
+pub fn reach_in<S: Strategy>(
+    cases: usize,
+    strategy: S,
+    check: impl Fn(&S::Value) -> Reached,
+) -> Reached {
     let mut runner = TestRunner::deterministic();
     let mut reached = Reached::default();
-    for _ in 0..REACH_CASES {
+    for _ in 0..cases {
         let tree = strategy.new_tree(&mut runner).expect("a case");
         let case = tree.current();
         let _print = PrintOnFailure(&case);
