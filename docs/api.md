@@ -151,6 +151,7 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - **An event with `cancelActivity="false"`** leaves the task alone and begins a path beside it. With a `timeCycle` such as `R/P1D`, it does so again and again as long as the task waits. Repetitions that were missed while all servers were down come once.
 - If the path behind the event fails until no attempts are left, the task can still be completed. The timer goes on after [new retries](#what-has-failed).
 - The history has an entry for the event only when it has fired.
+- An event that waits counts towards the 100 elements that `waiting` shows. If there are more, `moreWaiting` is `true`.
 
 **A process that starts by itself** has a timer at its start event:
 

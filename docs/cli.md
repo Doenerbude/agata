@@ -102,7 +102,7 @@ Both can be used together, but each name only once. A name with a colon needs it
 
 ### `agata instances`, `agata instance <id>` and `agata tasks`
 
-`instances` lists process instances, the newest first, also those that have ended. The filters are `--state` (`active`, `completed` or `terminated`), `--key` for a process or `--business-key`, but not these two together. `tasks` lists the user tasks that wait, with the filter `--instance` or `--assignee`. `instance` shows one process instance and what it waits for.
+`instances` lists process instances, the newest first, also those that have ended. The filters are `--state` (`active`, `completed` or `terminated`), `--key` for a process or `--business-key`, but not these two together. `tasks` lists the user tasks that wait, with the filter `--instance` or `--assignee`. `instance` shows one process instance and what it waits for; at a boundary event, also the task that it belongs to.
 
 A list has at most `--limit` entries, 50 by default and up to 1,000. If there can be more, it says how to go on with `--after`.
 
