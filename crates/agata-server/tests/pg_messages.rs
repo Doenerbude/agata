@@ -119,6 +119,40 @@ async fn a_waiting_end_event_can_be_canceled() {
         let canceled = test.post(&path, &json!({})).await.ok(200);
         assert_eq!(canceled["state"], "terminated");
         assert_eq!(test.rows("external_task").await, 0);
+        let entries = "hist_element_instance WHERE element_id = 'End'";
+        assert_eq!(test.rows(entries).await, 1);
+        let ended = format!("{entries} AND state = 'canceled' AND ended_at IS NOT NULL");
+        assert_eq!(test.rows(&ended).await, 1);
+    })
+    .await;
+}
+
+/// The history says which expression was `null`, as for a service task.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_priority_that_is_null_is_in_the_history() {
+    with_server(async |test| {
+        let body = r#"<bpmn:startEvent id="S"/>
+            <bpmn:sendTask id="Task" camunda:type="external" camunda:topic="mail" camunda:taskPriority="${x}"/>
+            <bpmn:endEvent id="End"><bpmn:messageEventDefinition camunda:type="external" camunda:topic="mail" camunda:taskPriority="${y}"/></bpmn:endEvent>
+            <bpmn:sequenceFlow id="f0" sourceRef="S" targetRef="Task"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="Task" targetRef="End"/>"#;
+        test.deploy(body).await;
+        test.start(json!({"x": {"value": null}, "y": {"value": null}}))
+            .await;
+        test.work("mail", "Task").await;
+        let not_set: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT element_id, expression FROM hist_warning WHERE source = 'field_not_set'
+             ORDER BY element_id",
+        )
+        .fetch_all(&test.pool)
+        .await
+        .expect("the warnings");
+        let expected = [("End", "${y}"), ("Task", "${x}")];
+        assert_eq!(
+            not_set,
+            expected.map(|(element, of)| (element.into(), Some(of.into())))
+        );
     })
     .await;
 }

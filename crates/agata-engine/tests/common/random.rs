@@ -130,6 +130,8 @@ impl Node {
         let parameters: String = self
             .parameters
             .iter()
+            // An end event has no outputs.
+            .filter(|parameter| self.kind != NodeKind::MessageEnd || !parameter.starts_with('>'))
             .map(|parameter| {
                 let (tag, rest) = match parameter.strip_prefix('>') {
                     Some(output) => ("outputParameter", output),
@@ -165,17 +167,9 @@ impl Node {
             NodeKind::Message => format!(
                 r#"<bpmn:intermediateThrowEvent {attributes}>{io}<bpmn:messageEventDefinition camunda:type="external" camunda:topic="t"/></bpmn:intermediateThrowEvent>"#
             ),
-            // An end event has no outputs.
-            NodeKind::MessageEnd => {
-                let io = if io.contains("outputParameter") {
-                    ""
-                } else {
-                    &io
-                };
-                format!(
-                    r#"<bpmn:endEvent {attributes}>{io}<bpmn:messageEventDefinition camunda:type="external" camunda:topic="t"/></bpmn:endEvent>"#
-                )
-            }
+            NodeKind::MessageEnd => format!(
+                r#"<bpmn:endEvent {attributes}>{io}<bpmn:messageEventDefinition camunda:type="external" camunda:topic="t"/></bpmn:endEvent>"#
+            ),
             NodeKind::Parallel => format!("<bpmn:parallelGateway {attributes}/>"),
             NodeKind::Exclusive => format!("<bpmn:exclusiveGateway {attributes}/>"),
             NodeKind::Event(event) => {

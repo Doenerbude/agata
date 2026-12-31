@@ -5,7 +5,9 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use agata_engine::core::{Command, Definition, InstanceState, Kind, Outcome, RowChange, Start};
+use agata_engine::core::{
+    Cause, Command, Definition, HistoryEvent, InstanceState, Kind, Outcome, RowChange, Start,
+};
 use agata_engine::variable::{Variable, VariableValue};
 use common::{INSTANCE, definition, flows, run, steps};
 use uuid::Uuid;
@@ -182,8 +184,10 @@ fn a_terminate_end_event_and_cancel_remove_the_waiting_task() {
         for outcome in [terminated, canceled] {
             assert_eq!(outcome.changes.external_tasks[&task], RowChange::Delete);
             assert!(!outcome.state.is_running());
-            // The task of `M` started in an earlier command, so it has no name here.
-            assert!(steps(&definition, &outcome).contains('x'));
+            let canceled = outcome.history.iter().filter(
+                |event| matches!(event, HistoryEvent::ElementCanceled { id, .. } if *id == task),
+            );
+            assert_eq!(canceled.count(), 1, "{waits}");
         }
     }
 }
@@ -217,6 +221,30 @@ fn async_boundaries_of_an_end_event_surround_the_task() {
     };
     outcome = run(&definition, outcome.state, command).expect("continued");
     assert!(!outcome.state.is_running());
+}
+
+/// Without an implementation, a throw event does not wait, so a loop has to end
+/// at the limit (NFR-15).
+#[test]
+fn a_loop_through_an_event_without_an_implementation_ends_at_the_limit() {
+    let passes = |id: &str| {
+        format!(
+            r#"<bpmn:intermediateThrowEvent id="{id}"><bpmn:messageEventDefinition/></bpmn:intermediateThrowEvent>"#
+        )
+    };
+    let definition = model(&format!("{}{}", passes("M"), passes("N")), "S>M M>N N>M");
+    let state = InstanceState::new(INSTANCE);
+    let error = run(&definition, state, Command::Start(Start::default())).expect_err("a limit");
+    assert!(matches!(
+        error.cause,
+        Cause::TooManyElements { max: 10_000 }
+    ));
+
+    // With one, it waits in every round.
+    let definition = model(&format!("{}{}", throw("M"), passes("N")), "S>M M>N N>M");
+    let outcome = start(&definition);
+    let outcome = complete(&definition, &outcome.state, "M");
+    assert_eq!(topic(&definition, &outcome, "M"), "mail");
 }
 
 /// Inputs are set for the worker, also at an end event; outputs run when it is done.
