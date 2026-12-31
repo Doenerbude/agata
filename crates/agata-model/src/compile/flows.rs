@@ -136,6 +136,7 @@ pub(super) fn compile_flows<'a>(
                 | Behavior::ManualTask
                 | Behavior::UserTask(_)
                 | Behavior::ServiceTask(_)
+                | Behavior::SendTask(_)
                 | Behavior::BusinessRuleTask(_)
                 | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Inclusive)
         );
@@ -180,6 +181,7 @@ pub(super) fn compile_flows<'a>(
             Behavior::StartEvent(_)
             | Behavior::EndEvent(_)
             | Behavior::IntermediateThrowEvent
+            | Behavior::MessageThrowEvent(_)
             | Behavior::Gateway(_) => false,
             _ => source.default_flow == Some(FlowIdx(to_u32(fi))),
         };

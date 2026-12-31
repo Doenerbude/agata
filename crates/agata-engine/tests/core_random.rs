@@ -171,6 +171,9 @@ fn the_structured_cases_reach_everything() {
         ("an event interrupts", 45),
         ("an event fires beside its activity", 110),
         ("an event repeats", 65),
+        ("a send task waits", 200),
+        ("a throw event waits", 200),
+        ("an end event waits", 100),
     ];
     assert_reached(&reach(structured(), check_structured), &least);
 }

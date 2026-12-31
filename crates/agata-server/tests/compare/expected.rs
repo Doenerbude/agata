@@ -28,6 +28,7 @@ const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
 const TIMERS: &str = "A mistake in a timer is found at the deployment";
 const STARTS: &str = "Timers that start a process";
+const SENDING: &str = "Sending messages";
 const AT_TASKS: &str = "Timers at a task";
 const CHANGED: &str = "A few retry cycles count differently";
 
@@ -216,6 +217,78 @@ pub const EXPECTED: &[Expected] = &[
     entry("java-expression", "state", "completed", "active", JAVA),
     entry("java-expression", "variable b", "number 2", NOTHING, JAVA),
     entry(
+        "send-task-expression",
+        "element E",
+        "completed",
+        NOTHING,
+        JAVA,
+    ),
+    entry(
+        "send-task-expression",
+        "element X",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "send-task-expression",
+        "external X: topic",
+        NOTHING,
+        "${1 + 1}",
+        JAVA,
+    ),
+    entry("send-task-expression", "state", "completed", "active", JAVA),
+    entry(
+        "message-throw-expression",
+        "element E",
+        "completed",
+        NOTHING,
+        JAVA,
+    ),
+    entry(
+        "message-throw-expression",
+        "element X",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "message-throw-expression",
+        "external X: topic",
+        NOTHING,
+        "${1 + 1}",
+        JAVA,
+    ),
+    entry(
+        "message-throw-expression",
+        "state",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "message-end-expression",
+        "element X",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "message-end-expression",
+        "external X: topic",
+        NOTHING,
+        "${1 + 1}",
+        JAVA,
+    ),
+    entry(
+        "message-end-expression",
+        "state",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry("message-throw-signal", "deploy", "ok", "refused", SENDING),
+    entry(
         "java-listener",
         "variable seen",
         "bool true",
@@ -394,6 +467,36 @@ pub const EXPECTED: &[Expected] = &[
 
 /// The failures that the cases are about, by engine, with the cause in Agata.
 pub const MEANT: &[Meant] = &[
+    meant(
+        "send-task-none",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-throw-no-topic",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-throw-empty-class",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-end-outputs",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-throw-signal",
+        "deploy",
+        "refused",
+        By::Agata("invalid-model"),
+    ),
     meant("cancel-outputs-unknown", "1 cancel", "refused", By::Camunda),
     meant(
         "condition-null",
@@ -807,6 +910,13 @@ pub const MEANT: &[Meant] = &[
 
 /// What the engine that goes on does if only the other one refuses the start.
 pub const PINS: &[Pin] = &[
+    // The signal wins, so no worker is asked.
+    pin(
+        "message-throw-signal",
+        Engine::Camunda,
+        "element X",
+        "completed",
+    ),
     pin(
         "user-name-equals",
         Engine::Agata,

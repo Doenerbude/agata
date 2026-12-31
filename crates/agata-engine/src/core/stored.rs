@@ -48,7 +48,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// | 5 | intermediate catch events with a timer |
 /// | 6 | start events with a timer |
 /// | 7 | boundary events with a timer |
-pub const STORED_FORMAT: i16 = 7;
+/// | 8 | send tasks, and message throw and end events with an implementation |
+pub const STORED_FORMAT: i16 = 8;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -614,15 +615,17 @@ impl Uses {
                     None => {}
                 }
             }
-            Behavior::EndEvent(result) => self.format(match result {
-                EndResult::None | EndResult::Terminate => 1,
-            }),
+            Behavior::EndEvent(result) => match result {
+                EndResult::None | EndResult::Terminate => self.format(1),
+                EndResult::Message(task) => self.message(task),
+            },
             Behavior::Gateway(kind) => self.format(match kind {
                 GatewayKind::Exclusive | GatewayKind::Parallel => 1,
                 GatewayKind::Inclusive => return Err("an inclusive gateway"),
                 GatewayKind::EventBased => return Err("an event-based gateway"),
             }),
             Behavior::ServiceTask(task) => self.external_task(task),
+            Behavior::SendTask(task) | Behavior::MessageThrowEvent(task) => self.message(task),
             Behavior::UserTask(task) => self.user_task(task),
             Behavior::BusinessRuleTask(rule) => match rule {
                 BusinessRule::External(task) => self.external_task(task),
@@ -667,6 +670,12 @@ impl Uses {
             line: _,
         } = flow;
         self.expressions.extend(condition);
+    }
+
+    /// Sending a message: older nodes cannot read the variant.
+    fn message(&mut self, task: &ExternalTaskDef) {
+        self.format(8);
+        self.external_task(task);
     }
 
     fn external_task(&mut self, task: &ExternalTaskDef) {

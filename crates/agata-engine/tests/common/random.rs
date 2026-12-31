@@ -40,6 +40,11 @@ enum NodeKind {
     Timer,
     User,
     External,
+    /// A send task, a message throw event and a message end event, which wait
+    /// for a worker.
+    Send,
+    Message,
+    MessageEnd,
     Parallel,
     Exclusive,
     End,
@@ -125,6 +130,8 @@ impl Node {
         let parameters: String = self
             .parameters
             .iter()
+            // An end event has no outputs.
+            .filter(|parameter| self.kind != NodeKind::MessageEnd || !parameter.starts_with('>'))
             .map(|parameter| {
                 let (tag, rest) = match parameter.strip_prefix('>') {
                     Some(output) => ("outputParameter", output),
@@ -153,6 +160,15 @@ impl Node {
             ),
             NodeKind::External => format!(
                 r#"<bpmn:serviceTask {attributes} camunda:type="external" camunda:topic="t">{io}</bpmn:serviceTask>"#
+            ),
+            NodeKind::Send => format!(
+                r#"<bpmn:sendTask {attributes} camunda:type="external" camunda:topic="t">{io}</bpmn:sendTask>"#
+            ),
+            NodeKind::Message => format!(
+                r#"<bpmn:intermediateThrowEvent {attributes}>{io}<bpmn:messageEventDefinition camunda:type="external" camunda:topic="t"/></bpmn:intermediateThrowEvent>"#
+            ),
+            NodeKind::MessageEnd => format!(
+                r#"<bpmn:endEvent {attributes}>{io}<bpmn:messageEventDefinition camunda:type="external" camunda:topic="t"/></bpmn:endEvent>"#
             ),
             NodeKind::Parallel => format!("<bpmn:parallelGateway {attributes}/>"),
             NodeKind::Exclusive => format!("<bpmn:exclusiveGateway {attributes}/>"),
@@ -218,8 +234,11 @@ fn node(kind: impl Strategy<Value = NodeKind>) -> impl Strategy<Value = Node> {
         prop_oneof![3 => Just(Vec::new()), 1 => parameters],
     )
         .prop_map(|(kind, (before, after), parameters)| {
-            use NodeKind::{External, Manual, Task, Timer, User};
-            let has_io = matches!(kind, Task | Manual | Timer | User | External);
+            use NodeKind::{External, Manual, Message, MessageEnd, Send, Task, Timer, User};
+            let has_io = matches!(
+                kind,
+                Task | Manual | Timer | User | External | Send | Message | MessageEnd
+            );
             Node {
                 kind,
                 before,
@@ -247,10 +266,10 @@ fn with_events(
         2 => prop::collection::vec(event, 1..4),
     ];
     (models, events).prop_map(move |(mut model, events)| {
-        use NodeKind::{External, Manual, Parallel, Task, User};
+        use NodeKind::{External, Manual, Parallel, Send, Task, User};
         let nodes = model.nodes.len();
         let is = |n: usize, kinds: &[NodeKind]| kinds.contains(&model.nodes[n - 1].kind);
-        let waits = (1..=nodes).filter(|n| is(*n, &[User, External]));
+        let waits = (1..=nodes).filter(|n| is(*n, &[User, External, Send]));
         // Those that never wait are rare here: their events never fire.
         let activities: Vec<usize> = waits
             .chain((1..=nodes).filter(|n| is(*n, &[Task, Manual])).take(1))
@@ -307,6 +326,9 @@ fn plain_model() -> impl Strategy<Value = Model> {
         1 => Just(NodeKind::Timer),
         4 => Just(NodeKind::User),
         4 => Just(NodeKind::External),
+        1 => Just(NodeKind::Send),
+        1 => Just(NodeKind::Message),
+        1 => Just(NodeKind::MessageEnd),
         7 => Just(NodeKind::Parallel),
         3 => Just(NodeKind::Exclusive),
         1 => Just(NodeKind::End),
@@ -329,7 +351,8 @@ fn plain_model() -> impl Strategy<Value = Model> {
         .prop_map(|(linked, extra, start)| {
             let nodes: Vec<Node> = linked.iter().map(|(node, _)| node.clone()).collect();
             let is_end = |n: &usize| {
-                *n > 0 && matches!(nodes[n - 1].kind, NodeKind::End | NodeKind::Terminate)
+                use NodeKind::{End, MessageEnd, Terminate};
+                *n > 0 && matches!(nodes[n - 1].kind, End | MessageEnd | Terminate)
             };
             let mut flows = Vec::new();
             for (i, (_, (from, condition, ..))) in linked.iter().enumerate() {
@@ -368,8 +391,10 @@ fn plain_model() -> impl Strategy<Value = Model> {
                     leaving.iter().for_each(|f| flows[*f].condition = None);
                     continue;
                 }
-                let can_have_default =
-                    !matches!(kind, None | Some(NodeKind::Throw | NodeKind::Timer));
+                let can_have_default = !matches!(
+                    kind,
+                    None | Some(NodeKind::Throw | NodeKind::Message | NodeKind::Timer)
+                );
                 if leaving.len() > 1 && can_have_default && linked[n - 1].1.3 {
                     let default = leaving.remove(next(n) % leaving.len());
                     flows[default].condition = None;
@@ -476,6 +501,8 @@ fn structured_model(with_parameters: bool) -> impl Strategy<Value = (Model, usiz
         NodeKind::User,
         NodeKind::External,
         NodeKind::External,
+        NodeKind::Send,
+        NodeKind::Message,
         NodeKind::Timer,
     ]);
     // Parameters could change `a` and `b` to something that fails.
@@ -509,7 +536,8 @@ fn structured_model(with_parameters: bool) -> impl Strategy<Value = (Model, usiz
             2 => split,
         ]
     });
-    (block, boundaries()).prop_map(|(block, start)| {
+    let last = prop::sample::select(vec![NodeKind::End, NodeKind::End, NodeKind::MessageEnd]);
+    (block, boundaries(), last).prop_map(|(block, start, end_kind)| {
         let mut model = Model {
             start,
             nodes: Vec::new(),
@@ -518,7 +546,7 @@ fn structured_model(with_parameters: bool) -> impl Strategy<Value = (Model, usiz
         };
         let last = block.add(&mut model, 0, None);
         let end = Block::Leaf(Node {
-            kind: NodeKind::End,
+            kind: end_kind,
             before: false,
             after: false,
             parameters: Vec::new(),
@@ -1687,8 +1715,18 @@ impl Checker {
                 }
             }
             match (&element.behavior, &row.kind) {
-                (Behavior::ServiceTask(_), Kind::ExternalTask)
-                | (Behavior::UserTask(_), Kind::UserTask)
+                (behavior, Kind::ExternalTask) if behavior.external_task().is_some() => {
+                    let what = match behavior {
+                        Behavior::SendTask(_) => Some("a send task waits"),
+                        Behavior::MessageThrowEvent(_) => Some("a throw event waits"),
+                        Behavior::EndEvent(_) => Some("an end event waits"),
+                        _ => None,
+                    };
+                    if let Some(what) = what.filter(|_| old.is_none()) {
+                        self.reached.add(what);
+                    }
+                }
+                (Behavior::UserTask(_), Kind::UserTask)
                 | (Behavior::IntermediateCatchEvent(_) | Behavior::BoundaryEvent(_), Kind::Timer)
                 | (_, Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. }) => {}
                 (_, Kind::Join { .. }) => assert!(is_join(&self.definition, row.element)),

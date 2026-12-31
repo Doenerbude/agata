@@ -100,6 +100,7 @@ const NODE_ATTRS: &[&str] = &[
     "completionQuantity",
     "implementation",
     "operationRef",
+    "messageRef",
     "gatewayDirection",
     "instantiate",
     "eventGatewayType",
@@ -115,7 +116,7 @@ const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
 /// Rejected flow nodes and their hints.
 fn rejected_element(local: &str) -> Option<Option<&'static str>> {
     match local {
-        "receiveTask" | "sendTask" | "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
+        "receiveTask" | "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
         "scriptTask" | "complexGateway" | "transaction" | "adHocSubProcess" => Some(None),
         _ => None,
     }
@@ -182,10 +183,10 @@ pub(super) fn compile_nodes<'a, 'i>(
             graph.rejected.insert(id);
             continue;
         };
-        let audited = matches!(
-            local,
-            "startEvent" | "serviceTask" | "userTask" | "businessRuleTask"
-        );
+        let audited = match local {
+            "startEvent" | "serviceTask" | "sendTask" | "userTask" | "businessRuleTask" => true,
+            _ => message_definition(local, child).is_some(),
+        };
         let ext = extensions::compile(child, idx, &behavior, audited, ctx, sink, process);
         process.elements.push(Element {
             id: id.to_owned(),
@@ -217,6 +218,15 @@ fn reject(sink: &mut Sink, code: Code, node: Node<'_, '_>, what: &str, hint: Opt
         None => format!("{what} is not supported"),
     };
     sink.error(code, message, node.attribute("id"), node.range().start);
+}
+
+/// The first message definition of a throw or end event.
+fn message_definition<'a, 'i>(local: &str, node: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    if !matches!(local, "endEvent" | "intermediateThrowEvent") {
+        return None;
+    }
+    let mut definitions = events::definitions(node).into_iter();
+    definitions.find(|n| n.tag_name().name() == "messageEventDefinition")
 }
 
 /// Compiles one flow node to its behavior. `None` means it was rejected (an
@@ -276,7 +286,7 @@ fn classify<'a>(
             }
             "task" => Behavior::Task,
             "manualTask" => Behavior::ManualTask,
-            "userTask" | "serviceTask" | "businessRuleTask" => {
+            "userTask" | "serviceTask" | "sendTask" | "businessRuleTask" => {
                 tasks::compile_task(local, node, idx, ctx, sink, process)
             }
             _ => {
@@ -292,6 +302,25 @@ fn classify<'a>(
             }
         })
     };
+    // Camunda 7 reads the implementation at this definition.
+    if let Some(definition) = message_definition(local, node) {
+        if events::definitions(node).len() > 1 {
+            sink.error(
+                Code::UnsupportedEventDefinition,
+                format!("<{local}> with more than one event definition is not supported"),
+                node.attribute("id"),
+                node.range().start,
+            );
+            return None;
+        }
+        if let Some(task) = tasks::compile_message_event(node, definition, idx, ctx, sink, process)
+        {
+            result = Some(match local {
+                "endEvent" => Behavior::EndEvent(EndResult::Message(task)),
+                _ => Behavior::MessageThrowEvent(task),
+            });
+        }
+    }
     for child in node.children().filter(|n| n.is_element()) {
         let name = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
@@ -347,8 +376,12 @@ fn classify<'a>(
                     (local, name),
                     ("intermediateCatchEvent" | "boundaryEvent", _)
                         | ("startEvent", "timerEventDefinition")
+                        | (
+                            "endEvent" | "intermediateThrowEvent",
+                            "messageEventDefinition"
+                        )
                 ) {
-                    // `events` has read or refused it.
+                    // It has been read or refused.
                 } else if let Some(hint) = event_definition_rejection(local, name) {
                     reject(
                         sink,
@@ -380,8 +413,7 @@ fn child_of<'a, 'i>(owner: Node<'a, 'i>, _child: Node<'a, 'i>) -> Node<'a, 'i> {
 fn event_definition_rejection(event: &str, definition: &str) -> Option<Option<&'static str>> {
     let planned = match (event, definition) {
         ("startEvent", "messageEventDefinition") => true,
-        ("endEvent", "errorEventDefinition" | "messageEventDefinition") => true,
-        ("intermediateThrowEvent", "messageEventDefinition") => true,
+        ("endEvent", "errorEventDefinition") => true,
         ("endEvent", "terminateEventDefinition") => return None,
         _ => false,
     };

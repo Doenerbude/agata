@@ -268,6 +268,12 @@ On user tasks and external tasks; interrupting or not; cycles. Deadlines and rem
 - a warning at the deployment for an activity with outputs and an interrupting event
 
 ### Feature 5: sending messages as external tasks (ENG-3, ENG-5, ENG-6)
+**Done** (#200). For later features:
+- `Behavior::external_task` is the one place that says which elements a worker does. A new element that waits for a worker goes there.
+- Send tasks are activities, so boundary events of features 6 and 8 work at them without more. The two events are not.
+- Feature 6 reads the `bpmn:message` elements. Throw and end events keep ignoring `messageRef`, as Camunda 7 does.
+- A message end event with a send of Agata's own (feature 19) would be a new variant with its own format.
+
 Send task, message throw and message end. Can come at any time after feature 1, which gives external tasks their format.
 - with `camunda:type="external"` or a Java delegate they are external tasks, with every field that a service task has
 - throw and end without one pass through; a send task without one is an error, as in Camunda 7 (`parseSendTask`)

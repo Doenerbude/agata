@@ -184,11 +184,6 @@ fn unsupported_elements_rejected_with_hint() {
             Some(m5),
         ),
         (
-            r#"<bpmn:sendTask id="X"/>"#,
-            Code::UnsupportedElement,
-            Some(m5),
-        ),
-        (
             r#"<bpmn:subProcess id="X"/>"#,
             Code::UnsupportedElement,
             Some(m5),
@@ -215,16 +210,6 @@ fn unsupported_elements_rejected_with_hint() {
         ),
         (
             r#"<bpmn:endEvent id="X"><bpmn:errorEventDefinition/></bpmn:endEvent>"#,
-            Code::UnsupportedEventDefinition,
-            Some(m5),
-        ),
-        (
-            r#"<bpmn:endEvent id="X"><bpmn:messageEventDefinition/></bpmn:endEvent>"#,
-            Code::UnsupportedEventDefinition,
-            Some(m5),
-        ),
-        (
-            r#"<bpmn:intermediateThrowEvent id="X"><bpmn:messageEventDefinition/></bpmn:intermediateThrowEvent>"#,
             Code::UnsupportedEventDefinition,
             Some(m5),
         ),

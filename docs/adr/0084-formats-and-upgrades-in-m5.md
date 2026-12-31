@@ -33,6 +33,10 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 
 - **Timer start events have the format 6.** A node that knows only format 5 takes no job of the kind `timer_start`, and shows such a definition as not startable. During an upgrade, its list of failed instances can have failed starts, as instances that cannot be read; the instances do not exist, and the list of a node with the new version does not have them.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#200):
+
+- **Send tasks, and message throw and end events with an implementation, have the format 8.** Older nodes cannot read them. A throw or end event without an implementation is stored as a none event and keeps its format. No migration is needed.
+
 **Decided during the implementation, reported to the owner on 2026-12-31** (#199):
 
 - **Boundary events with a timer have the format 7.** A node that knows only format 6 leaves their instances, jobs and tasks alone. No migration is needed: the columns came with the formats 5 and 6 and with ADR-0081.
