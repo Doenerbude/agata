@@ -414,7 +414,7 @@ fn object(vars: Vars, to_json: impl Fn(In) -> Value) -> Value {
 
 /// [`In::Soon`], without parts of a second.
 fn soon() -> String {
-    let seconds = Timestamp::now().as_second() + 2;
+    let seconds = Timestamp::now().as_second() + 4;
     let at = Timestamp::from_second(seconds).expect("a moment");
     at.to_string()
 }

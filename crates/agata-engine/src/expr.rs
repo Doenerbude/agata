@@ -1462,7 +1462,7 @@ impl<'a> Compiler<'a> {
         self.budget.cycle_steps = left.checked_sub(CYCLE_STEPS);
         if self.budget.cycle_steps.is_none() {
             let message = format!(
-                "the cycles of the boundary events need more than {} steps in total: this one and the rest are not checked",
+                "the cycles of the boundary events need more than {} steps in total: the first times of this one and the rest are not checked",
                 self.options.max_command_steps
             );
             let kind = (Severity::Error, Code::FeelLimit);
