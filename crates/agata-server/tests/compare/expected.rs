@@ -1020,6 +1020,25 @@ pub const PINS: &[Pin] = &[
         "0 waiting user tasks",
         "U",
     ),
+    pin(
+        "boundary-at-task-missing",
+        Engine::Agata,
+        "state",
+        "completed",
+    ),
+    pin("boundary-at-gateway", Engine::Camunda, "state", "completed"),
+    pin(
+        "boundary-at-catch-event",
+        Engine::Camunda,
+        "0 job B",
+        "3 attempts left, in 5 h",
+    ),
+    pin(
+        "boundary-incoming",
+        Engine::Camunda,
+        "0 job B",
+        "3 attempts left, in 5 h",
+    ),
     pin("timer-wrong", Engine::Camunda, "start", "refused"),
     pin("timer-duration-minus", Engine::Camunda, "start", "refused"),
     pin(
