@@ -128,6 +128,7 @@ pub enum LoadedRow<'r> {
 pub struct LoadedElement {
     pub id: Uuid,
     pub parent: Option<Uuid>,
+    pub attached_to: Option<Uuid>,
     pub element: String,
     pub element_type: String,
     pub kind: String,
@@ -155,10 +156,10 @@ pub async fn load<E: From<sqlx::Error>>(
 ) -> Result<(), E> {
     let mut rows = sqlx::query(
         "SELECT false AS is_variable, id, parent_id, element_id AS name, element_type AS type,
-                kind, flow_id, join_arrivals, NULL AS value
+                kind, flow_id, join_arrivals, attached_to, NULL AS value
          FROM element_instance WHERE process_instance_id = $1
          UNION ALL
-         SELECT true, scope_id, NULL, name, type, NULL, NULL, NULL, value::text
+         SELECT true, scope_id, NULL, name, type, NULL, NULL, NULL, NULL, value::text
          FROM variable WHERE process_instance_id = $1 AND $2",
     )
     .bind(instance)
@@ -182,6 +183,7 @@ fn loaded(row: &PgRow) -> Result<LoadedRow<'_>, sqlx::Error> {
         LoadedRow::Element(LoadedElement {
             id: row.try_get("id")?,
             parent: row.try_get("parent_id")?,
+            attached_to: row.try_get("attached_to")?,
             element: row.try_get("name")?,
             element_type: row.try_get("type")?,
             kind: row.try_get("kind")?,
@@ -261,6 +263,12 @@ pub const TERMINATED: &str = "terminated";
 pub struct Element<'a> {
     pub id: Uuid,
     pub parent: Option<Uuid>,
+    /// The activity of a boundary event.
+    pub attached_to: Option<Uuid>,
+    /// Whether other elements can be in it or attached to it. For one where this is
+    /// false, the database refuses them. It counts only for new rows: a stored one keeps
+    /// what it has.
+    pub is_outer: bool,
     pub element: &'a str,
     pub element_type: &'static str,
     pub kind: &'static str,
@@ -405,7 +413,7 @@ macro_rules! only_if_not {
 ///
 /// Every part sees the rows as they were before the statement, and the parts have
 /// no fixed order. So no row may be in two of them. Foreign keys are checked when
-/// all parts are done.
+/// all parts are done: an element cannot go without everything in it and attached to it.
 ///
 /// The history of an instance that exists is no reason to fail: a row of it that is
 /// missing is only counted. `removal_time IS NULL` keeps its updates in the open
@@ -434,15 +442,17 @@ macro_rules! write_statement {
     )"),
             ", new_elements AS (
         INSERT INTO element_instance
-            (id, process_instance_id, parent_id, element_id, element_type, kind, flow_id,
-             join_arrivals, started_at)
-        SELECT n.id, $1, n.parent_id, n.element_id, n.element_type, n.kind, n.flow_id,
+            (id, process_instance_id, parent_id, attached_to, outer_key, element_id,
+             element_type, kind, flow_id, join_arrivals, started_at)
+        SELECT n.id, $1, n.parent_id, n.attached_to, CASE WHEN n.is_outer THEN n.id END,
+               n.element_id, n.element_type, n.kind, n.flow_id,
                CASE WHEN n.arrivals IS NOT NULL THEN ",
     texts!("n.arrivals"),
     " END, $10
         FROM UNNEST($11::uuid[], $12::uuid[], $13::text[], $14::text[], $15::text[], $16::text[],
-                    $17::jsonb[])
-            AS n (id, parent_id, element_id, element_type, kind, flow_id, arrivals)
+                    $17::jsonb[], $75::uuid[], $76::boolean[])
+            AS n (id, parent_id, element_id, element_type, kind, flow_id, arrivals, attached_to,
+                  is_outer)
     )",
             only_if_not!($new, ", changed_elements AS (
         UPDATE element_instance e
@@ -552,7 +562,9 @@ macro_rules! write_statement {
             history_of_started!("$59", "$60", "$61", "$62", "$63", "$10"),
             only_if_not!($new, ", hist_ended AS (
         UPDATE hist_element_instance
-        SET state = CASE WHEN id = ANY($65) THEN 'canceled' ELSE 'completed' END, ended_at = $10
+        SET state = CASE WHEN id IN (SELECT unnest($65::uuid[])) THEN 'canceled'
+                ELSE 'completed' END,
+            ended_at = $10
         WHERE id = ANY($64) AND coalesce(process_instance_id = $1, false)
             AND ended_at IS NULL AND removal_time IS NULL
         RETURNING 1
@@ -829,6 +841,9 @@ async fn write_as(
         .bind(column(&write.new_jobs, |j| {
             i64::try_from(j.pause.as_millis()).unwrap_or(i64::MAX)
         }))
+        // $75
+        .bind(column(&write.new_elements, |e| e.attached_to))
+        .bind(column(&write.new_elements, |e| e.is_outer))
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {
@@ -943,8 +958,9 @@ pub const END: &str = end_statement!(false);
 /// Ends an instance: deletes its rows, if it has any, and completes its history.
 /// Returns whether the history knows the instance.
 ///
-/// This never fails because of the rows of its elements and variables, whatever is
-/// wrong with them, and needs no memory for those that it does not get.
+/// This does not fail because of the rows of its own elements and variables, whatever is
+/// wrong with them, and needs no memory for those that it does not get. Only a damaged row
+/// of another instance that refers to an element of this one is an error.
 ///
 /// # Errors
 ///

@@ -646,6 +646,135 @@ async fn the_version_without_start_timers_goes_on_with_the_new_tables() {
     .await;
 }
 
+/// Statements of the last version before an element could be attached to another one: how it
+/// writes a command that adds an element and deletes one, and how it ends an instance.
+const BEFORE_ATTACHED: [&str; 3] = [
+    "WITH instance AS (
+         INSERT INTO process_instance (id, definition_id, root_instance_id, state, stuck,
+             variables_size, variables_json_size)
+         SELECT $1, id, $1, 'active', false, 0, 0 FROM process_definition RETURNING 1)
+     INSERT INTO element_instance (id, process_instance_id, parent_id, element_id, element_type,
+         kind, flow_id, join_arrivals, started_at)
+     SELECT gen_random_uuid(), $1, NULL, 'A', 'userTask', 'user_task', NULL, NULL, now()
+     FROM generate_series(1, 3)",
+    "WITH deleted AS (
+         DELETE FROM element_instance WHERE id = (
+             SELECT id FROM element_instance WHERE process_instance_id = $1 LIMIT 1)
+         RETURNING 1)
+     INSERT INTO element_instance (id, process_instance_id, parent_id, element_id, element_type,
+         kind, flow_id, join_arrivals, started_at)
+     SELECT gen_random_uuid(), $1, NULL, 'B', 'userTask', 'user_task', NULL, NULL, now()
+     FROM deleted",
+    "WITH jobs AS (DELETE FROM job WHERE process_instance_id = $1)
+     DELETE FROM process_instance WHERE id = $1",
+];
+
+/// Nodes of the last version start instances, go on and end them, on connections that keep
+/// their plans: before, while and after the tables change (#198). No statement fails.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_version_without_attached_elements_works_during_the_migration() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    with_schema(async |config| {
+        tables_of(&config, 20261231000004).await;
+        let pool = connect(&config).await.expect("a pool");
+        sqlx::raw_sql(
+            "INSERT INTO deployment (id, name) VALUES (gen_random_uuid(), 'd');
+             INSERT INTO resource (id, deployment_id, name, content, sha256)
+             SELECT gen_random_uuid(), id, 'r', '', '' FROM deployment;
+             INSERT INTO process_definition (id, key, version, deployment_id, resource_id,
+                 compiled, compiled_format)
+             SELECT gen_random_uuid(), 'P', 1, d.id, r.id, '', 6 FROM deployment d, resource r",
+        )
+        .execute(&pool)
+        .await
+        .expect("a deployment");
+        let left = uuid::Uuid::from_u128(1);
+        sqlx::query(BEFORE_ATTACHED[0])
+            .bind(left)
+            .execute(&pool)
+            .await
+            .expect("an instance");
+        let is_migrated = AtomicBool::new(false);
+        let rounds = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        // Each instance has all its statements in transactions of their own, as commands do.
+        let node = async |number: u128| {
+            let mut connection = pool.acquire().await.expect("a connection");
+            let mut after = 0;
+            let mut round = 0;
+            while after < 20 {
+                round += 1;
+                let id = uuid::Uuid::from_u128((number << 64) + round);
+                let is_after = is_migrated.load(Ordering::Relaxed);
+                for (statement, rows) in BEFORE_ATTACHED.into_iter().zip([3, 1, 1]) {
+                    let mut command = connection.begin().await.expect("a transaction");
+                    sqlx::query("SELECT FROM process_instance WHERE id = $1 FOR UPDATE")
+                        .bind(id)
+                        .execute(&mut *command)
+                        .await
+                        .expect("locked");
+                    let done = sqlx::query(statement).bind(id).execute(&mut *command).await;
+                    assert_eq!(done.expect(statement).rows_affected(), rows);
+                    command.commit().await.expect("stored");
+                }
+                after += usize::from(is_after);
+                rounds[usize::from(is_after)].fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let migrated = async {
+            // Until both nodes have plans of the old tables.
+            while rounds[0].load(Ordering::Relaxed) < 20 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            migrate(&config).await.expect("migrated");
+            is_migrated.store(true, Ordering::Relaxed);
+        };
+        tokio::join!(migrated, node(2), node(3));
+        // What was there before can be changed and ended, too.
+        for (statement, rows) in BEFORE_ATTACHED[1..].iter().zip([1, 1]) {
+            let done = sqlx::query(*statement).bind(left).execute(&pool).await;
+            assert_eq!(done.expect("done").rows_affected(), rows);
+        }
+        let elements: i64 = sqlx::query_scalar("SELECT count(*) FROM element_instance")
+            .fetch_one(&pool)
+            .await
+            .expect("counted");
+        assert_eq!(elements, 0);
+        pool.close().await;
+    })
+    .await;
+}
+
+/// The keys between elements have no action, so a forgotten child is an error (ADR-0081
+/// point 6; `pg_instances.rs` of the engine tries it), and no row was left unchecked.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_keys_between_elements_do_not_cascade() {
+    with_schema(async |config| {
+        migrate(&config).await.expect("the tables");
+        let mut connection = plain_connection().await;
+        let keys: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT conname::text, confdeltype::text, convalidated FROM pg_constraint
+             WHERE contype = 'f' AND connamespace = $1::regnamespace
+                 AND confrelid = conrelid AND conrelid = ($1 || '.element_instance')::regclass
+             ORDER BY 1",
+        )
+        .bind(&config.schema)
+        .fetch_all(&mut connection)
+        .await
+        .expect("the foreign keys");
+        let key = |column| {
+            (
+                format!("element_instance_{column}_fkey"),
+                "a".to_owned(),
+                true,
+            )
+        };
+        assert_eq!(keys, [key("attached_to"), key("parent_id")]);
+    })
+    .await;
+}
+
 /// If a migration and somebody else wait for each other, PostgreSQL ends one of them. That
 /// is no reason for a node not to start.
 #[tokio::test]

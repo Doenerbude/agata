@@ -23,11 +23,12 @@ use agata_store_pg::{
     instance::{self, END, Shape, Step, Steps, Write, write, write_all_parts},
     migrate,
 };
-use common::{INSTANCE, OnceClock, definition, flows, run, run_with};
+use common::{INSTANCE, OnceClock, cancel_part, definition, flows, run, run_with};
 use database::{with_options, with_schema};
 use proptest::strategy::Strategy;
 use random::{
-    Checker, NOTHING, Reached, assert_reached, case, reach, run_case, run_structured, structured,
+    Checker, NOTHING, Reached, assert_reached, case, nested_case, reach, run_case, run_structured,
+    structured,
 };
 use sqlx::{Acquire, AssertSqlSafe, PgConnection, PgTransaction};
 use uuid::Uuid;
@@ -424,7 +425,25 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
     let definition = &checker.definition;
     let mut told = Told::default();
     let mut transaction = pool.begin().await.expect("a transaction");
-    for outcome in &checker.outcomes {
+    for (number, outcome) in checker.outcomes.iter().enumerate() {
+        for nested in checker.nested.iter().filter(|n| n.before == number) {
+            sqlx::query("UPDATE element_instance SET outer_key = id WHERE id IN ($1, $2)")
+                .bind(nested.parent)
+                .bind(nested.attached_to)
+                .execute(&mut *transaction)
+                .await
+                .expect("outer ones");
+            sqlx::query(
+                "UPDATE element_instance SET parent_id = $2, attached_to = $3 WHERE id = $1",
+            )
+            .bind(nested.inner)
+            .bind(nested.parent)
+            .bind(nested.attached_to)
+            .execute(&mut *transaction)
+            .await
+            .expect("nested");
+            reached.add("nested");
+        }
         store_kept(&mut transaction, definition, outcome).await;
         told.add(definition, outcome);
         told.check(&mut transaction, definition, outcome, reached)
@@ -546,6 +565,21 @@ impl Drop for PrintOnFailure {
             println!("The case that fails: {}", self.0);
         }
     }
+}
+
+/// The cases with scopes and attached events. A `Cancel` ends most of the instances.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn random_instances_go_on_after_any_part_was_canceled() {
+    let least = [
+        ("nested", 700),
+        ("part: the instance goes on", 300),
+        ("part: with others inside", 65),
+        ("part: with others attached", 70),
+        ("part: with a grandchild", 10),
+        ("compared", 1_500),
+    ];
+    assert_reached(&replay_all(nested_case(), run_case, false).await, &least);
 }
 
 /// The cases of `core_random.rs`, which cancels each instance at the end.
@@ -938,6 +972,118 @@ async fn an_instance_that_ends_leaves_no_row() {
     .await;
 }
 
+fn assert_foreign_key(error: RuntimeError) {
+    let RuntimeError::Store(StoreError::Db(sqlx::Error::Database(database))) = &error else {
+        panic!("{error}");
+    };
+    assert!(database.is_foreign_key_violation(), "{error}");
+}
+
+/// A part of an instance goes with its tasks, jobs and variables, and nothing else does:
+/// not the rest of the instance, and nothing of another one (ADR-0081 point 6).
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
+    with_store(async |pool| {
+        let elements = user_task("A", "")
+            + &external_task("X", "")
+            + &external_task("B", "")
+            + r#"<bpmn:task id="W" camunda:asyncBefore="true"/>"#;
+        let definition = process(&elements, "S>A S>X S>W S>B A>E X>E W>E B>E");
+        let mut instance = Stored::start(&pool, definition, Start::default()).await;
+        let mut connection = pool.acquire().await.expect("a connection");
+        let [a, x, w, b] = ["A", "X", "W", "B"].map(|id| instance.waiting(id).0);
+        let wrong = sqlx::query("UPDATE element_instance SET outer_key = $1 WHERE id = $2")
+            .bind(b)
+            .bind(a)
+            .execute(&mut *connection)
+            .await;
+        wrong.expect_err("the key is the ID of its own row");
+        for (sql, first, second) in [
+            (
+                "UPDATE element_instance SET outer_key = $1 WHERE id = $2",
+                a,
+                a,
+            ),
+            (
+                "UPDATE element_instance SET parent_id = $1 WHERE id = $2",
+                a,
+                x,
+            ),
+            (
+                "UPDATE element_instance SET attached_to = $1 WHERE id = $2",
+                a,
+                w,
+            ),
+        ] {
+            let changed = sqlx::query(sql).bind(first).bind(second);
+            changed.execute(&mut *connection).await.expect("nested");
+        }
+        // A variable of each task, and another instance with a row in every table.
+        for (scope, size) in [(a, 65_i64), (x, 65), (b, 65)] {
+            sqlx::query(
+                "WITH v AS (
+                     INSERT INTO variable
+                         (id, process_instance_id, scope_id, name, type, value, size, json_size)
+                     VALUES (gen_random_uuid(), $1, $2, 'v', 'null', 'null', $3, 4))
+                 UPDATE process_instance SET variables_size = variables_size + $3,
+                     variables_json_size = variables_json_size + 4 WHERE id = $1",
+            )
+            .bind(INSTANCE)
+            .bind(scope)
+            .bind(size)
+            .execute(&mut *connection)
+            .await
+            .expect("a variable");
+        }
+        sqlx::raw_sql(
+            "INSERT INTO process_instance
+                 (id, definition_id, root_instance_id, state, stuck, variables_size,
+                  variables_json_size)
+             SELECT '00000000-0000-0000-0000-000000000009', definition_id, id, 'active', false, 0, 0
+             FROM process_instance;
+             INSERT INTO element_instance (id, process_instance_id, element_id, element_type, kind)
+             SELECT id, id, 'A', 'userTask', 'user_task' FROM process_instance
+             WHERE id = '00000000-0000-0000-0000-000000000009';",
+        )
+        .execute(&mut *connection)
+        .await
+        .expect("another instance");
+        assert_eq!(rows(&mut connection).await, [2, 5, 3, 1, 2, 1, 0, 0]);
+
+        let state = loaded(&pool, &instance.definition).await;
+        let part = cancel_part(&instance.definition, state, a, &NOTHING).expect("canceled");
+        commit(&pool, &instance.definition, &part).await;
+        instance.last = part;
+        instance.check().await;
+        assert_eq!(rows(&mut connection).await, [2, 2, 1, 0, 1, 0, 0, 0]);
+        let states: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT element_id, state, ended_at IS NULL FROM hist_element_instance
+             WHERE element_id <> 'S' ORDER BY element_id",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .expect("the history");
+        let row = |id: &str, state: &str| (id.to_owned(), state.to_owned(), state == "active");
+        // `W` has never started: it waited before.
+        let expected = [
+            row("A", "canceled"),
+            row("B", "active"),
+            row("X", "canceled"),
+        ];
+        assert_eq!(states, expected);
+        sqlx::raw_sql(
+            "DELETE FROM process_instance WHERE id = '00000000-0000-0000-0000-000000000009'",
+        )
+        .execute(&mut *connection)
+        .await
+        .expect("the other instance is deleted");
+        instance.go_on("B").await;
+        assert!(instance.last.end.is_some());
+    })
+    .await;
+}
+
 /// Scopes come with subprocesses, but the rows can have them already.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -949,11 +1095,16 @@ async fn an_element_and_the_one_in_it_can_end_in_one_command() {
         let outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
         let ids: Vec<Uuid> = outcome.state.elements.keys().copied().collect();
         // Either one can be written first.
-        for (outer, inner) in [(ids[0], ids[1]), (ids[1], ids[0])] {
+        let orders = [(ids[0], ids[1]), (ids[1], ids[0])];
+        for ((outer, inner), attached) in orders.iter().flat_map(|o| [(*o, false), (*o, true)]) {
             let mut transaction = pool.begin().await.expect("a transaction");
             let mut nested = outcome.clone();
             let element = nested.state.elements.get_mut(&inner).expect("it waits");
-            element.parent = Some(outer);
+            if attached {
+                element.attached_to = Some(outer);
+            } else {
+                element.parent = Some(outer);
+            }
             let row = RowChange::Insert(element.clone());
             nested.changes.elements.insert(inner, row);
             store(&mut transaction, DEFINITION, &definition, &nested)
@@ -968,6 +1119,24 @@ async fn an_element_and_the_one_in_it_can_end_in_one_command() {
                 nested.changes.elements.insert(id, RowChange::Delete);
                 nested.changes.user_tasks.insert(id, RowChange::Delete);
             }
+            // Only what had something in it from the start can get more.
+            for (to, fits) in [(ids[2], false), (outer, true)] {
+                let mut savepoint = transaction.begin().await.expect("a savepoint");
+                let update = "UPDATE element_instance SET parent_id = $1 WHERE id = $2";
+                let done = sqlx::query(update).bind(to).bind(inner);
+                let done = done.execute(&mut *savepoint).await;
+                assert_eq!(done.is_ok(), fits, "{done:?}");
+                savepoint.rollback().await.expect("a rollback");
+            }
+            // A command that forgets the inner one fails.
+            let mut forgets = nested.clone();
+            forgets.changes.elements.remove(&inner);
+            forgets.changes.user_tasks.remove(&inner);
+            let mut savepoint = transaction.begin().await.expect("a savepoint");
+            let error = store(&mut savepoint, DEFINITION, &definition, &forgets).await;
+            assert_foreign_key(error.expect_err("the inner one is forgotten"));
+            savepoint.rollback().await.expect("a rollback");
+
             store(&mut transaction, DEFINITION, &definition, &nested)
                 .await
                 .expect("stored");
@@ -1201,6 +1370,8 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
     let element = |id, kind, arrivals| instance::Element {
         id,
         parent: None,
+        attached_to: None,
+        is_outer: false,
         element: "A",
         element_type: "task",
         kind,
@@ -1592,6 +1763,18 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
             ("UPDATE element_instance SET join_arrivals = '{f4,f5,f6}' WHERE kind = 'join'", "at the join 'J' do not fit"),
             ("UPDATE element_instance SET kind = 'join', join_arrivals = '{f4}' WHERE element_id = 'A'", "at the join 'A' do not fit"),
             ("UPDATE element_instance SET parent_id = id WHERE element_id = 'A'", "unknown scope"),
+            // Each in the other one.
+            ("UPDATE element_instance e SET parent_id = o.id FROM element_instance o
+              WHERE (e.element_id, o.element_id) IN (('A', 'B'), ('B', 'A'))", "unknown scope"),
+            ("UPDATE element_instance SET attached_to = id WHERE element_id = 'A'", "cannot be attached"),
+            // In another scope than its activity.
+            ("UPDATE element_instance e SET attached_to = a.id,
+                  parent_id = CASE e.element_id WHEN 'B' THEN a.id END
+              FROM element_instance a WHERE a.element_id = 'A' AND e.element_id = 'B'",
+             "cannot be attached"),
+            // To one that is attached itself.
+            ("UPDATE element_instance e SET attached_to = o.id FROM element_instance o
+              WHERE (e.element_id, o.element_id) IN (('A', 'B'), ('B', 'W'))", "cannot be attached"),
             ("UPDATE variable SET type = 'blob'", "variable 'v' cannot be read: the type is unknown"),
             ("UPDATE variable SET type = 'number'", "variable 'v' cannot be read: not the stored form"),
             ("UPDATE variable SET value = NULL", "variable 'v' cannot be read: the field 'value' is missing"),
@@ -1608,7 +1791,10 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
             ("DELETE FROM element_instance", "nothing waits"),
         ] {
             let mut transaction = pool.begin().await.expect("a transaction");
-            sqlx::query(sql).execute(&mut *transaction).await.expect(sql);
+            // The keys refuse any other place.
+            for sql in ["UPDATE element_instance SET outer_key = id", sql] {
+                sqlx::query(sql).execute(&mut *transaction).await.expect(sql);
+            }
             let error = try_loaded(&mut transaction, definition).await.expect_err(sql);
             let message = error.to_string();
             assert!(matches!(error, RuntimeError::Damaged { instance: INSTANCE, .. }), "{sql}");
@@ -1759,12 +1945,12 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 74];
+        let mut going_on = vec!["NULL".to_owned(); 76];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
         going_on[64] = ids.to_owned();
-        for (statement, values, lists) in [("ending", ending, 2), ("going_on", going_on, 0)] {
+        for (statement, values, lists) in [("ending", ending, 2), ("going_on", going_on, 1)] {
             // The deletes of the foreign keys are no part of this plan.
             let explain = format!(
                 "EXPLAIN (VERBOSE) EXECUTE {statement} ({})",
@@ -1809,6 +1995,9 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
             println!("{table}: {sequential} sequential, {by_index} by index, {deleted} deleted");
             assert_eq!(sequential, 0, "{table}");
             assert!(by_index > 0, "{table}");
+            // Nothing is in these elements, so no key looks for it (`outer_key`).
+            let is_searched = table == "element_instance" && by_index >= 1_000;
+            assert!(!is_searched, "{by_index} searches for inner elements");
             let expected = if table == "process_instance" {
                 1
             } else {
@@ -1988,7 +2177,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 74];
+            let mut values = vec!["NULL".to_owned(); 76];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

@@ -142,6 +142,7 @@ fn inputs_run_only_after_the_boundary_before() {
     let row = ElementInstance {
         element: definition.process().by_id["A"],
         parent: None,
+        attached_to: None,
         kind: Kind::AsyncBefore {
             arrived_by: Some(FlowIdx(0)),
         },

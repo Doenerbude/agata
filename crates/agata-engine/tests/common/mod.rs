@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use agata_engine::Clock;
 use agata_engine::core::{
     Changes, Command, CommandLimits, Ctx, Definition, DefinitionError, ElementInstance,
-    ExecutionError, HistoryEvent, InstanceState, Kind, Outcome, RowChange, execute,
+    ExecutionError, HistoryEvent, InstanceState, Kind, Outcome, RowChange, cancel_element, execute,
 };
 use agata_engine::expr::ExprOptions;
 use agata_model::{CompiledProcess, ParseOptions, parse_bpmn};
@@ -99,26 +99,43 @@ pub fn run_with_ids(
     limits: &CommandLimits,
     new_id: &dyn Fn() -> Uuid,
 ) -> Result<Outcome, ExecutionError> {
-    let before = state.clone();
-    let outcome = execute(
-        definition,
-        state.clone(),
-        command,
-        &Ctx {
-            clock: &OnceClock::new(),
-            new_id,
-            limits,
-        },
-    )?;
+    let ctx = Ctx {
+        clock: &OnceClock::new(),
+        new_id,
+        limits,
+    };
+    let outcome = execute(definition, state.clone(), command, &ctx)?;
+    check_outcome(state, &outcome);
+    Ok(outcome)
+}
+
+/// Cancels an element with everything in it and attached to it, as [`run_with_ids`].
+pub fn cancel_part(
+    definition: &Definition,
+    state: InstanceState,
+    element_instance: Uuid,
+    limits: &CommandLimits,
+) -> Result<Outcome, ExecutionError> {
+    let ctx = Ctx {
+        clock: &OnceClock::new(),
+        new_id: &|| panic!("nothing new"),
+        limits,
+    };
+    let outcome = cancel_element(definition, state.clone(), element_instance, &ctx)?;
+    check_outcome(state, &outcome);
+    Ok(outcome)
+}
+
+/// The changes, the new state and `stuck` agree.
+fn check_outcome(before: InstanceState, outcome: &Outcome) {
+    check_tasks(&before, &outcome.changes);
     assert!(
-        apply(state, &outcome.changes) == outcome.state,
+        apply(before, &outcome.changes) == outcome.state,
         "the changes do not lead to the new state"
     );
-    check_tasks(&before, &outcome.changes);
     let is_join = |e: &ElementInstance| matches!(e.kind, Kind::Join { .. });
     let only_joins = outcome.state.is_running() && outcome.state.elements.values().all(is_join);
     assert_eq!(outcome.stuck.is_some(), only_joins, "stuck");
-    Ok(outcome)
 }
 
 pub fn run(

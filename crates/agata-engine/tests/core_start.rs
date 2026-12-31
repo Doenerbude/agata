@@ -471,6 +471,7 @@ fn a_running_instance_cannot_start_again() {
     let task = ElementInstance {
         element: ElementIdx(0),
         parent: None,
+        attached_to: None,
         kind: Kind::UserTask,
     };
     waiting.elements.insert(Uuid::from_u128(1), task);

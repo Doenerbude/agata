@@ -134,9 +134,10 @@ pub enum HistoryEvent {
     ElementEnded {
         id: Uuid,
     },
-    /// The element `id` was waiting when a terminate end event or
-    /// [`Cancel`](super::Command::Cancel) ended everything. Its outputs do not
-    /// run (ADR-0058).
+    /// The element `id` was waiting in a part of the instance that was canceled, by a
+    /// terminate end event or [`Cancel`](super::Command::Cancel). Its outputs do not
+    /// run (ADR-0058, ADR-0079). Each canceled element has a step of its own, in the
+    /// order of the IDs.
     ElementCanceled {
         id: Uuid,
     },

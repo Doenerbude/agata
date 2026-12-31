@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use crate::common::{INSTANCE, definition, run_with_ids};
+use crate::common::{INSTANCE, cancel_part, definition, run_with_ids};
 use agata_engine::core::{
     Cause, Command, CommandLimits, Definition, ElementInstance, HistoryEvent, InstanceState, Kind,
     Outcome, RowChange, Start,
@@ -496,6 +496,10 @@ enum Try {
     UsedId(usize, u8),
     StartAgain,
     Cancel,
+    /// One of those that wait, with everything in it and attached to it.
+    CancelElement(usize),
+    /// Puts the first one into the second one, or attaches it there.
+    Nest(usize, usize, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -565,7 +569,9 @@ fn limits() -> impl Strategy<Value = CommandLimits> {
     })
 }
 
-fn attempt() -> impl Strategy<Value = Attempt> {
+/// `parts` also cancels parts of the instance.
+fn attempt(parts: bool) -> impl Strategy<Value = Attempt> {
+    let parts = u32::from(parts);
     let what = prop_oneof![
         24 => any_index().prop_map(Try::GoOn),
         2 => any_index().prop_map(Try::WrongKind),
@@ -573,6 +579,9 @@ fn attempt() -> impl Strategy<Value = Attempt> {
         2 => (any_index(), any::<u8>()).prop_map(|(index, kind)| Try::UsedId(index, kind)),
         1 => Just(Try::StartAgain),
         1 => Just(Try::Cancel),
+        3 * parts => any_index().prop_map(Try::CancelElement),
+        16 * parts => (any_index(), any_index(), any::<bool>())
+            .prop_map(|(inner, outer, attached)| Try::Nest(inner, outer, attached)),
     ];
     (
         what,
@@ -666,6 +675,75 @@ pub struct Checker {
     pub reached: Reached,
     /// Of all commands that had no error, in order.
     pub outcomes: Vec<Outcome>,
+    pub nested: Vec<Nested>,
+}
+
+/// A row that got another place between two commands.
+pub struct Nested {
+    /// The number of the outcomes before it.
+    pub before: usize,
+    pub inner: Uuid,
+    pub parent: Option<Uuid>,
+    pub attached_to: Option<Uuid>,
+}
+
+/// What the checker lets the core do.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Do(Command),
+    /// Cancels one element with everything in it and attached to it.
+    CancelElement(Uuid),
+}
+
+impl Step {
+    /// The element instance that goes on.
+    fn goes_on(&self) -> Option<Uuid> {
+        match self {
+            Self::Do(
+                Command::CompleteExternalTask {
+                    element_instance, ..
+                }
+                | Command::CompleteUserTask {
+                    element_instance, ..
+                }
+                | Command::ContinueAsync { element_instance }
+                | Command::FireTimer { element_instance },
+            ) => Some(*element_instance),
+            Self::Do(Command::Start(_) | Command::Cancel) | Self::CancelElement(_) => None,
+        }
+    }
+
+    fn is_cancel(&self) -> bool {
+        matches!(self, Self::Do(Command::Cancel) | Self::CancelElement(_))
+    }
+}
+
+/// `found`, and what is in one of them or attached to it, until nothing is new.
+fn with_inner(state: &InstanceState, mut found: BTreeSet<Uuid>) -> BTreeSet<Uuid> {
+    loop {
+        let rows = state.elements.iter();
+        let inner = rows.filter(|(_, row)| {
+            let mut outer = [row.parent, row.attached_to].into_iter().flatten();
+            outer.any(|outer| found.contains(&outer))
+        });
+        let more: Vec<_> = inner.map(|(id, _)| *id).collect();
+        let before = found.len();
+        found.extend(more);
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+fn everything_with(state: &InstanceState, id: Uuid) -> BTreeSet<Uuid> {
+    with_inner(state, [id].into())
+}
+
+/// Without the scope itself; `None` is the process instance.
+fn everything_in(state: &InstanceState, scope: Option<Uuid>) -> BTreeSet<Uuid> {
+    let rows = state.elements.iter();
+    let first = rows.filter(|(_, row)| scope.is_none() || row.parent == scope);
+    with_inner(state, first.map(|(id, _)| *id).collect())
 }
 
 fn is_join(definition: &Definition, idx: ElementIdx) -> bool {
@@ -767,31 +845,37 @@ impl Checker {
             interrupted: false,
             reached: Reached::default(),
             outcomes: Vec::new(),
+            nested: Vec::new(),
         }
     }
 
     /// Runs `command` and returns the outcome or the cause of the error, also
     /// with how many IDs it took.
-    fn execute(&self, command: &Command, limits: &CommandLimits) -> (Result<Outcome, Cause>, u64) {
+    fn execute(&self, step: &Step, limits: &CommandLimits) -> (Result<Outcome, Cause>, u64) {
         let next = Cell::new(self.ids);
         let new_id = || {
             next.set(next.get() + 1);
             Uuid::from_u128(next.get().wrapping_mul(self.mix).into())
         };
         let state = self.state.clone();
-        let result = run_with_ids(&self.definition, state, command.clone(), limits, &new_id);
+        let result = match step {
+            Step::Do(command) => {
+                run_with_ids(&self.definition, state, command.clone(), limits, &new_id)
+            }
+            Step::CancelElement(id) => cancel_part(&self.definition, state, *id, limits),
+        };
         (result.map_err(|error| error.cause), next.get())
     }
 
     /// Runs `command`, checks everything and keeps the new state. After an
     /// error, the next command starts from the old one.
-    fn run(&mut self, command: &Command, limits: Option<&CommandLimits>) -> Result<(), Cause> {
+    fn run(&mut self, step: &Step, limits: Option<&CommandLimits>) -> Result<(), Cause> {
         let limits = limits.unwrap_or(&ENOUGH);
-        let (result, ids) = self.execute(command, limits);
-        let (again, _) = self.execute(command, limits);
+        let (result, ids) = self.execute(step, limits);
+        let (again, _) = self.execute(step, limits);
         assert_same(&result, &again, "the same input gives another result");
         if *limits != *ENOUGH {
-            let (enough, _) = self.execute(command, &ENOUGH);
+            let (enough, _) = self.execute(step, &ENOUGH);
             match (&result, &enough) {
                 (Err(cause), Ok(enough)) if is_limit(cause) => {
                     self.check_limit_error(cause, enough);
@@ -804,7 +888,7 @@ impl Checker {
         match result {
             Ok(outcome) => {
                 self.ids = ids;
-                self.check(command, &outcome, limits);
+                self.check(step, &outcome, limits);
                 self.state = outcome.state.clone();
                 self.outcomes.push(outcome);
                 Ok(())
@@ -820,6 +904,19 @@ impl Checker {
                         "{cause}, without a loop"
                     );
                     self.reached.add("limit in a loop");
+                }
+                if let Cause::LeftBehind(id) = &cause {
+                    // Or it is new, and its scope was a join that this command completed.
+                    if let Some(row) = self.state.elements.get(id) {
+                        // Only what goes on or is a join can end and leave it behind.
+                        let ends = |outer: &Uuid| {
+                            let row = self.state.elements.get(outer);
+                            step.goes_on() == Some(*outer)
+                                || row.is_some_and(|row| matches!(row.kind, Kind::Join { .. }))
+                        };
+                        let mut outer = [row.parent, row.attached_to].into_iter().flatten();
+                        assert!(outer.any(|outer| ends(&outer)), "{cause}");
+                    }
                 }
                 assert!(
                     !matches!(cause, Cause::NotSupported(_) | Cause::DamagedJoin),
@@ -958,11 +1055,11 @@ impl Checker {
         }
     }
 
-    fn check(&mut self, command: &Command, outcome: &Outcome, limits: &CommandLimits) {
-        self.check_limits(command, outcome, limits);
-        self.check_canceled(command, outcome);
-        self.follow_history(command, outcome);
-        self.check_rows(outcome);
+    fn check(&mut self, step: &Step, outcome: &Outcome, limits: &CommandLimits) {
+        self.check_limits(step, outcome, limits);
+        self.check_canceled(step, outcome);
+        self.follow_history(step, outcome);
+        self.check_rows(step, outcome);
         self.check_joins(outcome);
         if !self.interrupted {
             self.check_paths(&outcome.state);
@@ -971,7 +1068,7 @@ impl Checker {
         if outcome.state.is_running() {
             assert_eq!(outcome.state.business_key.as_deref(), Some("key"));
         } else {
-            if !matches!(command, Command::Cancel) {
+            if !step.is_cancel() {
                 self.reached.add("ended by itself");
             }
             assert!(
@@ -983,7 +1080,7 @@ impl Checker {
         }
     }
 
-    fn check_limits(&self, command: &Command, outcome: &Outcome, limits: &CommandLimits) {
+    fn check_limits(&self, step: &Step, outcome: &Outcome, limits: &CommandLimits) {
         // Whatever goes on makes room for one path.
         let before = paths(&self.state).saturating_sub(1);
         let waiting = paths(&outcome.state);
@@ -1008,15 +1105,14 @@ impl Checker {
         }
         assert!(entered <= limits.max_elements, "{entered} entered");
         assert!(written <= limits.max_written, "{written} bytes written");
-        if matches!(command, Command::Cancel) {
+        if step.is_cancel() {
             assert_eq!(written, 0, "canceling does more than to end");
         }
     }
 
-    /// Only `Cancel` and a terminate end event cancel, and then everything: each
-    /// row of the old state is named once, except the one that goes on and the
-    /// joins that were completed before.
-    fn check_canceled(&mut self, command: &Command, outcome: &Outcome) {
+    /// Each row of the old state that has to go is named once, except the one that goes on
+    /// and the joins that were completed before, and nothing else is.
+    fn check_canceled(&mut self, step: &Step, outcome: &Outcome) {
         let process = self.definition.process();
         let is_terminate = |idx: ElementIdx| {
             let behavior = &process.element(idx).behavior;
@@ -1043,25 +1139,14 @@ impl Checker {
         let mut rows = outcome.state.elements.iter();
         terminates |= rows
             .any(|(id, row)| is_terminate(row.element) && !self.state.elements.contains_key(id));
-        let is_cancel = matches!(command, Command::Cancel);
-        if !is_cancel && !terminates {
-            assert!(
-                canceled_elements.is_empty() && canceled_boundaries.is_empty(),
-                "something is canceled without a reason"
-            );
-            return;
-        }
-        let goes_on = match command {
-            Command::CompleteExternalTask {
-                element_instance, ..
-            }
-            | Command::CompleteUserTask {
-                element_instance, ..
-            }
-            | Command::ContinueAsync { element_instance }
-            | Command::FireTimer { element_instance } => Some(*element_instance),
-            Command::Start(_) | Command::Cancel => None,
+        // Everything in the scope of the terminate end event, or in what is canceled.
+        let expected = match step {
+            Step::Do(Command::Cancel) => everything_in(&self.state, None),
+            Step::CancelElement(id) => everything_with(&self.state, *id),
+            Step::Do(_) if terminates => everything_in(&self.state, self.scope_of(step)),
+            Step::Do(_) => BTreeSet::new(),
         };
+        let goes_on = step.goes_on();
         let times = |canceled: &[Uuid], id| canceled.iter().filter(|other| *other == id).count();
         for (id, row) in &self.state.elements {
             let is_boundary = command_kind(&row.kind) == Some(2);
@@ -1073,9 +1158,23 @@ impl Checker {
             assert_eq!(times(there, id), 0, "canceled as something else");
             let is_done =
                 goes_on == Some(*id) || matches!(row.kind, Kind::Join { .. }) && ended.contains(id);
-            assert_eq!(times(here, id), usize::from(!is_done), "not canceled once");
+            let is_expected = expected.contains(id) && !is_done;
+            assert_eq!(
+                times(here, id),
+                usize::from(is_expected),
+                "not canceled once"
+            );
         }
-        if !is_cancel {
+        if let Step::CancelElement(id) = step {
+            self.count_part(*id, &expected, outcome);
+        }
+        if !terminates {
+            let all = canceled_elements.iter().chain(&canceled_boundaries);
+            assert_eq!(all.count(), expected.len(), "something else is canceled");
+        } else {
+            if expected.len() < self.state.elements.len() {
+                self.reached.add("terminate leaves other scopes");
+            }
             for id in &canceled_elements {
                 let row = self.state.elements.get(id);
                 let is_join = row.is_some_and(|row| matches!(row.kind, Kind::Join { .. }));
@@ -1089,11 +1188,63 @@ impl Checker {
         }
     }
 
+    /// What the canceled parts were like.
+    fn count_part(&mut self, id: Uuid, canceled: &BTreeSet<Uuid>, outcome: &Outcome) {
+        let rows = &self.state.elements;
+        let kind = match rows[&id].kind {
+            Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => "a boundary",
+            Kind::Join { .. } => "a join",
+            Kind::ExternalTask => "an external task",
+            Kind::UserTask => "a user task",
+            Kind::Timer => "a timer",
+        };
+        self.reached.add(format!("part: {kind}"));
+        let is = |place: fn(&ElementInstance) -> Option<Uuid>| {
+            canceled
+                .iter()
+                .any(|other| *other != id && place(&rows[other]).is_some())
+        };
+        for (what, reached) in [
+            ("part: with others inside", is(|row| row.parent)),
+            ("part: with others attached", is(|row| row.attached_to)),
+            (
+                "part: with a grandchild",
+                canceled.iter().any(|other| {
+                    let parent = rows[other].parent.filter(|_| *other != id);
+                    parent.is_some_and(|parent| parent != id && canceled.contains(&parent))
+                }),
+            ),
+            (
+                "part: variables",
+                self.state
+                    .variables
+                    .keys()
+                    .any(|(scope, _)| canceled.contains(scope)),
+            ),
+            ("part: the instance goes on", outcome.state.is_running()),
+            ("part: the instance ends", !outcome.state.is_running()),
+            ("part: only joins are left", outcome.stuck.is_some()),
+        ] {
+            if reached {
+                self.reached.add(what);
+            }
+        }
+    }
+
+    /// The scope that the step works in.
+    fn scope_of(&self, step: &Step) -> Option<Uuid> {
+        step.goes_on()
+            .and_then(|id| self.state.elements.get(&id)?.parent)
+    }
+
     /// Follows the steps: every element starts once, then ends once or is
     /// canceled once, and nothing happens to it before or after.
-    fn follow_history(&mut self, command: &Command, outcome: &Outcome) {
-        let is_start = matches!(command, Command::Start(_));
+    fn follow_history(&mut self, step: &Step, outcome: &Outcome) {
+        let is_start = matches!(step, Step::Do(Command::Start(_)));
+        let scope = self.scope_of(step);
         let last = outcome.history.len().saturating_sub(1);
+        // One command has one scope until there are subprocesses.
+        let mut is_terminated = false;
         for (i, event) in outcome.history.iter().enumerate() {
             match event {
                 HistoryEvent::InstanceStarted(_) => {
@@ -1106,15 +1257,27 @@ impl Checker {
                     );
                     self.variables.insert((*scope, name.clone()), value.clone());
                 }
-                HistoryEvent::ElementStarted { id, element, .. } => {
+                HistoryEvent::ElementStarted {
+                    id,
+                    element,
+                    parent,
+                } => {
+                    assert_eq!(*parent, scope, "it starts in another scope");
+                    assert!(!is_terminated, "it starts after terminate");
                     assert!(self.elements.insert(*id), "an ID is used twice");
                     self.open.insert(*id, *element);
                     *self.started.entry(*element).or_default() += 1;
                     let behavior = &self.definition.process().element(*element).behavior;
                     if matches!(behavior, Behavior::EndEvent(EndResult::Terminate)) {
-                        assert_eq!(self.open.len(), 1, "terminate is not alone");
+                        let inside = everything_in(&self.state, scope);
+                        let old = &self.state.elements;
+                        let others = self.open.keys().filter(|other| *other != id);
+                        let mut left = others
+                            .filter(|other| inside.contains(other) || !old.contains_key(other));
+                        assert_eq!(left.next(), None, "terminate is not alone");
                         self.interrupted = true;
                         self.reached.add("terminate");
+                        is_terminated = true;
                     }
                 }
                 HistoryEvent::ElementEnded { id } => {
@@ -1167,7 +1330,7 @@ impl Checker {
                 HistoryEvent::InstanceEnded => {
                     assert_eq!(i, last, "a step after the end");
                     assert!(!outcome.state.is_running(), "it ends and still runs");
-                    self.check_end(command, outcome);
+                    self.check_end(step, outcome);
                     self.variables.clear();
                 }
             }
@@ -1184,7 +1347,7 @@ impl Checker {
 
     /// What is known of the end: the variables of the instance as the history has
     /// left them, and which of them this command has set.
-    fn check_end(&mut self, command: &Command, outcome: &Outcome) {
+    fn check_end(&mut self, step: &Step, outcome: &Outcome) {
         let end = outcome.end.as_ref().expect("an end");
         let left = self.variables.iter();
         let left = left.map(|((scope, name), value)| {
@@ -1199,9 +1362,9 @@ impl Checker {
             _ => None,
         });
         assert_eq!(end.changed, set.collect(), "other changed variables");
-        let is_start = matches!(command, Command::Start(_));
+        let is_start = matches!(step, Step::Do(Command::Start(_)));
         assert_eq!(end.started.is_some(), is_start);
-        assert_eq!(end.canceled, matches!(command, Command::Cancel));
+        assert_eq!(end.canceled, *step == Step::Do(Command::Cancel));
         assert_eq!(end.element.is_none(), end.canceled);
         if end.changed.len() < end.variables.len() && !end.canceled {
             self.reached.add("ended with an unchanged variable");
@@ -1218,8 +1381,9 @@ impl Checker {
     }
 
     /// The state holds what the history has left open, and the new IDs are new.
-    fn check_rows(&mut self, outcome: &Outcome) {
+    fn check_rows(&mut self, step: &Step, outcome: &Outcome) {
         let state = &outcome.state;
+        let scope = self.scope_of(step);
         for (id, change) in &outcome.changes.elements {
             let RowChange::Insert(row) = change else {
                 continue;
@@ -1236,7 +1400,12 @@ impl Checker {
         for (id, row) in &state.elements {
             let process = self.definition.process();
             let element = process.element(row.element);
-            assert_eq!(row.parent, None);
+            let old = self.state.elements.get(id);
+            let place = old.map_or((scope, None), |old| (old.parent, old.attached_to));
+            assert_eq!((row.parent, row.attached_to), place, "another place");
+            for outer in [row.parent, row.attached_to].into_iter().flatten() {
+                assert!(state.elements.contains_key(&outer), "left behind");
+            }
             match &row.kind {
                 Kind::AsyncBefore { arrived_by } => {
                     let target = arrived_by.map(|flow| process.flow(flow).target);
@@ -1266,9 +1435,11 @@ impl Checker {
                     self.reached.add("boundary before the start");
                 }
             }
-            // A terminate end event is alone, also when it waits before it.
-            if matches!(element.behavior, Behavior::EndEvent(EndResult::Terminate)) {
-                assert_eq!(state.elements.len(), 1, "terminate is not alone");
+            // A terminate end event is alone in its scope, also when it waits before it.
+            if old.is_none() && matches!(element.behavior, Behavior::EndEvent(EndResult::Terminate))
+            {
+                let inside = everything_in(state, scope);
+                assert_eq!(inside, [*id].into(), "terminate is not alone");
                 self.interrupted = true;
             }
         }
@@ -1500,7 +1671,7 @@ impl Checker {
             limits,
         } = attempt;
         let limits = limits.as_ref();
-        let command = |kind, id| command(kind, id, variables, local_variables);
+        let command = |kind, id| Step::Do(command(kind, id, variables, local_variables));
         let is_running = self.state.is_running();
         match what {
             Try::GoOn(index) => {
@@ -1517,7 +1688,9 @@ impl Checker {
                         cause,
                         Cause::Condition { .. } | Cause::Mapping { .. } | Cause::NoMatchingFlow
                     );
-                    assert!(possible || is_limit(&cause), "{cause}");
+                    // `run` has checked it.
+                    let left_behind = matches!(cause, Cause::LeftBehind(_));
+                    assert!(possible || left_behind || is_limit(&cause), "{cause}");
                 } else {
                     self.reached.add("went on");
                     if kind == 3 {
@@ -1556,14 +1729,60 @@ impl Checker {
                 self.assert_not_found(&result, id, is_running);
             }
             Try::StartAgain if is_running => {
-                let again = start(Small::Null, Small::Null);
+                let again = Step::Do(start(Small::Null, Small::Null));
                 let result = self.run(&again, limits);
                 assert!(matches!(result, Err(Cause::AlreadyStarted)), "{result:?}");
             }
             // The ID of an ended instance is not used again.
             Try::StartAgain => {}
             Try::Cancel => self.cancel(limits),
+            Try::CancelElement(index) => {
+                let ids: Vec<_> = self.state.elements.keys().copied().collect();
+                if !ids.is_empty() {
+                    let step = Step::CancelElement(*pick(*index, &ids));
+                    self.run(&step, limits).expect("it can be canceled");
+                }
+            }
+            Try::Nest(inner, outer, attached) => self.nest(*inner, *outer, *attached),
         }
+    }
+
+    /// Puts something that waits into something else or attaches it there, as the scopes
+    /// and boundary events of M5 will do. No command does it yet.
+    fn nest(&mut self, inner: usize, outer: usize, attach: bool) {
+        let rows = &self.state.elements;
+        let is_attached = |id: &Uuid| rows[id].attached_to.is_some();
+        let has_attached = |id: &Uuid| rows.values().any(|row| row.attached_to == Some(*id));
+        let alone = rows
+            .keys()
+            .filter(|id| !is_attached(id) && !has_attached(id));
+        let alone: Vec<_> = alone.copied().collect();
+        if alone.is_empty() {
+            return;
+        }
+        let inner = *pick(inner, &alone);
+        let inside = everything_with(&self.state, inner);
+        let others = rows
+            .keys()
+            .filter(|id| !inside.contains(id) && !is_attached(id));
+        let others: Vec<_> = others.copied().collect();
+        if others.is_empty() {
+            return;
+        }
+        let outer = *pick(outer, &others);
+        let (parent, attached_to) = match attach {
+            true => (rows[&outer].parent, Some(outer)),
+            false => (Some(outer), None),
+        };
+        if let Some(row) = self.state.elements.get_mut(&inner) {
+            (row.parent, row.attached_to) = (parent, attached_to);
+        }
+        self.nested.push(Nested {
+            before: self.outcomes.len(),
+            inner,
+            parent,
+            attached_to,
+        });
     }
 
     fn assert_not_found(&self, result: &Result<(), Cause>, unknown: Uuid, is_running: bool) {
@@ -1577,7 +1796,7 @@ impl Checker {
     /// Always works on an instance that runs, whatever the limits are.
     fn cancel(&mut self, limits: Option<&CommandLimits>) {
         let is_running = self.state.is_running();
-        let result = self.run(&Command::Cancel, limits);
+        let result = self.run(&Step::Do(Command::Cancel), limits);
         if is_running {
             result.expect("it can be canceled");
             assert!(!self.state.is_running());
@@ -1621,7 +1840,29 @@ pub fn case() -> impl Strategy<Value = Case> {
         prop_oneof![any_model(), tangled_model()],
         value(),
         value(),
-        prop::collection::vec(attempt(), 0..40),
+        prop::collection::vec(attempt(false), 0..40),
+        any::<u64>(),
+    )
+        .prop_map(|(model, a, b, attempts, mix)| Case {
+            model,
+            a,
+            b,
+            attempts,
+            mix,
+        })
+}
+
+/// Cases with scopes and attached events, whose parts are canceled.
+pub fn nested_case() -> impl Strategy<Value = Case> {
+    (
+        prop_oneof![
+            1 => any_model(),
+            1 => tangled_model(),
+            3 => structured_model(true).prop_map(|(model, _)| model),
+        ],
+        number(),
+        number(),
+        prop::collection::vec(attempt(true), 10..60),
         any::<u64>(),
     )
         .prop_map(|(model, a, b, attempts, mix)| Case {
@@ -1641,7 +1882,7 @@ pub fn run_case(case: &Case) -> Checker {
     let mut checker = Checker::new(case.model.definition(), case.mix);
     // Before the start, there is nothing to cancel.
     checker.cancel(None);
-    if let Err(cause) = checker.run(&start(case.a, case.b), None) {
+    if let Err(cause) = checker.run(&Step::Do(start(case.a, case.b)), None) {
         let possible = matches!(
             cause,
             Cause::Condition { .. } | Cause::Mapping { .. } | Cause::NoMatchingFlow
@@ -1702,7 +1943,7 @@ pub fn run_structured(case: &Structured) -> Checker {
     let model = &case.model;
     let mut checker = Checker::new(model.definition(), case.mix);
     checker
-        .run(&start(case.a, case.b), None)
+        .run(&Step::Do(start(case.a, case.b)), None)
         .expect("it starts");
     // Every node waits at most once before it and once in it, and after it once
     // for each flow. The start event is one more.
@@ -1721,7 +1962,7 @@ pub fn run_structured(case: &Structured) -> Checker {
         }
         let (id, kind) = *pick(*index, &waiting);
         let command = command(kind, id, values, &Values::new());
-        checker.run(&command, None).expect("it goes on");
+        checker.run(&Step::Do(command), None).expect("it goes on");
     }
     assert!(!checker.state.is_running(), "its work is done, but it runs");
     match case.parallel_depth {

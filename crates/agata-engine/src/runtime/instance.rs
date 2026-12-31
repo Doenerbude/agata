@@ -8,7 +8,7 @@
 //! like this is an error that names it, and never a panic. The messages contain
 //! no values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -81,6 +81,8 @@ pub enum Damage {
     Arrivals { element: String },
     #[error("the element instance {id} is in an unknown scope")]
     ElementScope { id: Uuid },
+    #[error("the element instance {id} cannot be attached where it is")]
+    Attached { id: Uuid },
     #[error("the variable '{}' belongs to an unknown scope", quote(.name))]
     VariableScope { name: String },
     #[error("the variable '{}' cannot be read: {error}", quote(.name))]
@@ -291,6 +293,7 @@ fn element(process: &CompiledProcess, row: LoadedElement) -> Result<ElementInsta
     let ElementInstance {
         element,
         parent,
+        attached_to,
         kind,
     } = element_to_cancel(process, &row)?;
     let LoadedElement {
@@ -338,6 +341,7 @@ fn element(process: &CompiledProcess, row: LoadedElement) -> Result<ElementInsta
     Ok(ElementInstance {
         element,
         parent,
+        attached_to,
         kind,
     })
 }
@@ -369,6 +373,7 @@ fn element_to_cancel(
     Ok(ElementInstance {
         element,
         parent: row.parent,
+        attached_to: row.attached_to,
         kind,
     })
 }
@@ -418,9 +423,19 @@ fn check(state: &InstanceState, definition: &Definition) -> Result<(), Damage> {
                 kind: kind_name(&instance.kind),
             });
         }
-        // An element is never in itself.
-        let scope = instance.parent.unwrap_or(state.id);
-        if scope != state.id && (scope == *id || !state.elements.contains_key(&scope)) {
+        // An event is in the scope of its activity, and that is no attached event itself.
+        if let Some(activity) = instance.attached_to {
+            let activity = state.elements.get(&activity);
+            let fits = |a: &ElementInstance| a.parent == instance.parent && a.attached_to.is_none();
+            if !activity.is_some_and(fits) {
+                return Err(Damage::Attached { id: *id });
+            }
+        }
+    }
+    if state.elements.values().any(|e| e.parent.is_some()) {
+        // Every scope is there, and none is in itself.
+        let known = state.with_inner(|_, instance| instance.parent.is_none());
+        if let Some(id) = state.elements.keys().find(|id| !known.contains(id)) {
             return Err(Damage::ElementScope { id: *id });
         }
     }
@@ -780,10 +795,18 @@ fn changed_rows<'a>(
         deleted_variables: Vec::new(),
         history,
     };
+    // Whatever has others in it or attached to it gets the first of them together with its
+    // row. So this finds all of them, and for one that it did not, storing is an error.
+    let new = elements.values().filter_map(|change| match change {
+        RowChange::Insert(row) => Some(row.outer()),
+        RowChange::Update(_) | RowChange::Delete => None,
+    });
+    let outer: BTreeSet<Uuid> = new.flatten().collect();
     for (id, change) in elements {
+        let row = |row| element_row(process, *id, row, outer.contains(id));
         match change {
-            RowChange::Insert(row) => write.new_elements.push(element_row(process, *id, row)?),
-            RowChange::Update(row) => write.changed_elements.push(element_row(process, *id, row)?),
+            RowChange::Insert(new) => write.new_elements.push(row(new)?),
+            RowChange::Update(changed) => write.changed_elements.push(row(changed)?),
             RowChange::Delete => write.deleted_elements.push(*id),
         }
     }
@@ -856,6 +879,7 @@ fn element_row<'a>(
     process: &'a CompiledProcess,
     id: Uuid,
     instance: &ElementInstance,
+    is_outer: bool,
 ) -> Option<rows::Element<'a>> {
     let element = process.get_element(instance.element)?;
     let flow_id = |flow: FlowIdx| Some(process.get_flow(flow)?.id.as_str());
@@ -867,6 +891,8 @@ fn element_row<'a>(
     Some(rows::Element {
         id,
         parent: instance.parent,
+        attached_to: instance.attached_to,
+        is_outer,
         element: &element.id,
         element_type: type_name(&element.behavior),
         kind: kind_name(&instance.kind),

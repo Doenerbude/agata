@@ -14,6 +14,7 @@ use agata_model::model::{
 use jiff::Timestamp;
 use uuid::Uuid;
 
+use super::cancel::Part;
 use super::changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 use super::definition::Definition;
 use super::joins::{Joins, Stuck, is_join};
@@ -198,6 +199,10 @@ pub enum Cause {
     NoSuchElementInstance(Uuid),
     #[error("the element does not wait as {expected}")]
     WrongKind { expected: &'static str },
+    /// A mistake of the engine: the command has removed what the element with this ID
+    /// is in or attached to, but not the element itself.
+    #[error("the element instance {0} would be left behind")]
+    LeftBehind(Uuid),
     /// The state is damaged, or one of another process.
     #[error("the paths that wait at the parallel join do not fit its incoming flows")]
     DamagedJoin,
@@ -304,6 +309,31 @@ pub(crate) fn cancel(
     finish(run, Ok(()))
 }
 
+/// Cancels one element instance with everything in it and attached to it, and goes on
+/// with the rest of the instance. No command does only this, so it is public only for
+/// tests: boundary events (M5) cancel their activity like this.
+///
+/// # Errors
+///
+/// [`Cause::NoSuchElementInstance`] and [`Cause::NotRunning`], as for a command.
+#[doc(hidden)]
+pub fn cancel_element(
+    definition: &Definition,
+    state: InstanceState,
+    element_instance: Uuid,
+    ctx: &Ctx<'_>,
+) -> Result<Outcome, ExecutionError> {
+    let now = ctx.clock.now();
+    let mut run = Run::new(definition, state, ctx, &now);
+    let result = if run.state.is_running() {
+        let found = run.waiting(element_instance).map(|_| ());
+        found.map(|()| run.cancel_part(Part::Element(element_instance)))
+    } else {
+        Err(Cause::NotRunning)
+    };
+    finish(run, result)
+}
+
 /// Follows what the command has begun, and checks the end.
 fn finish(mut run: Run<'_>, result: Result<(), Cause>) -> Result<Outcome, ExecutionError> {
     let result = result.and_then(|()| run.follow_flows());
@@ -335,7 +365,7 @@ pub(super) struct Run<'a> {
     pub(super) changes: Changes,
     history: Vec<HistoryEvent>,
     end: Option<End>,
-    not_started: Paths<'a>,
+    pub(super) not_started: Paths<'a>,
     /// Loaded when the first path arrives at a join.
     pub(super) joins: Option<Joins>,
     /// The element that an error names.
@@ -347,8 +377,10 @@ pub(super) struct Run<'a> {
     /// The paths that wait now, see [`CommandLimits::max_waiting`].
     pub(super) waiting: usize,
     pub(super) size: VariablesSize,
-    /// Whether [`cancel_all`](Self::cancel_all) has run.
-    canceled: bool,
+    /// The scope of what runs now; `None` is the process instance.
+    pub(super) scope: Option<Uuid>,
+    /// Whether [`cancel_part`](Self::cancel_part) has run.
+    pub(super) canceled: bool,
     /// Whether the command is [`Command::Cancel`].
     is_cancel: bool,
     /// Whether the command is [`Command::FireTimer`].
@@ -382,6 +414,7 @@ impl<'a> Run<'a> {
             names_written: 0,
             waiting,
             size,
+            scope: None,
             canceled: false,
             is_cancel: false,
             fires_timer: false,
@@ -451,13 +484,15 @@ impl<'a> Run<'a> {
     /// Runs every path that has not started, and ends the instance if nothing
     /// waits then. Returns the joins if nothing else waits.
     fn follow_flows(&mut self) -> Result<Option<Stuck>, Cause> {
-        while let Some(flow) = self.not_started.next() {
+        while let Some((flow, scope)) = self.not_started.next() {
+            self.scope = scope;
             self.arrive(self.definition.process().flow(flow).target, Some(flow))?;
         }
         if self.state.elements.is_empty() {
             self.end_instance()?;
             return Ok(None);
         }
+        self.check_nothing_left_behind()?;
         self.stuck()
     }
 
@@ -504,7 +539,7 @@ impl<'a> Run<'a> {
             0,
             HistoryEvent::ElementStarted {
                 id,
-                parent: None,
+                parent: self.scope,
                 element: idx,
             },
         )
@@ -513,36 +548,7 @@ impl<'a> Run<'a> {
     /// Runs [`Command::Cancel`].
     fn cancel(&mut self) {
         self.is_cancel = true;
-        self.cancel_all();
-    }
-
-    /// Cancels everything that waits, and drops the paths that have not started.
-    /// The steps, and the end of the instance after them, do not count as
-    /// written, so that an instance can be canceled under any limits. There are
-    /// at most as many as elements that wait, and one more.
-    pub(super) fn cancel_all(&mut self) {
-        self.canceled = true;
-        self.not_started.clear();
-        self.joins = None;
-        let waiting: Vec<_> = self
-            .state
-            .elements
-            .iter()
-            .map(|(id, instance)| match instance.kind {
-                Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
-                    let element = instance.element;
-                    (*id, HistoryEvent::BoundaryCanceled { id: *id, element })
-                }
-                Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
-                    (*id, HistoryEvent::ElementCanceled { id: *id })
-                }
-            })
-            .collect();
-        for (id, event) in waiting {
-            self.remove_scope(id);
-            self.remove_waiting(id);
-            self.record_charged(event);
-        }
+        self.cancel_part(Part::In(None));
     }
 
     pub(super) fn check_supported(&self, idx: ElementIdx) -> Result<(), Cause> {
@@ -568,7 +574,7 @@ impl<'a> Run<'a> {
             return self.wait_after(idx, &flows);
         }
         let max = self.ctx.limits.max_elements;
-        if !self.not_started.add(flows, max) {
+        if !self.not_started.add(flows, self.scope, max) {
             return Err(Cause::TooManyElements { max });
         }
         Ok(())
