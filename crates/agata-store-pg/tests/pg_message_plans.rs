@@ -34,8 +34,8 @@ fn rows(from: u32, to: u32) -> String {
          INSERT INTO process_definition (id, key, version, deployment_id, resource_id, compiled,
              compiled_format)
          VALUES ({definition}, 'P', 1, {definition}, {definition}, '', 9) ON CONFLICT DO NOTHING;
-         INSERT INTO process_instance (id, definition_id, business_key)
-         SELECT {instance}, {definition}, 'key' || n FROM generate_series({from}, {to}) n;
+         INSERT INTO process_instance (id, root_instance_id, definition_id, business_key, state, stuck, variables_size, variables_json_size)
+         SELECT {instance}, {instance}, {definition}, 'key' || n, 'active', false, 0, 0 FROM generate_series({from}, {to}) n;
          INSERT INTO element_instance (id, process_instance_id, element_id, element_type, kind)
          SELECT {element}, {instance}, 'A', 'receiveTask', 'message'
          FROM generate_series({from}, {to}) n;

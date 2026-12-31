@@ -63,17 +63,23 @@ pub struct Receiver {
 
 /// The parameters `$1` to `$9` of every statement here:
 /// name, business key, instance, and the names, types and values of both lists.
+///
+/// Every table is read by a key, once for each candidate and value. `OFFSET 0` and the
+/// scalar subqueries keep PostgreSQL from joining the tables in another order, which it does
+/// if it makes the plan while they are small.
 macro_rules! fits {
     () => {
         "s.kind = 'message' AND s.name = $1 AND s.process_instance_id IS NOT NULL
          AND ($3::uuid IS NULL OR s.process_instance_id = $3)
-         AND ($2::text IS NULL OR EXISTS (SELECT FROM process_instance p
-             WHERE p.id = s.process_instance_id AND p.business_key = $2))
+         AND ($2::text IS NULL OR coalesce((
+             SELECT p.business_key = $2 FROM process_instance p
+             WHERE p.id = s.process_instance_id), false))
          AND NOT EXISTS (
              SELECT FROM UNNEST($4::text[], $5::text[], $6::text[]) AS n (name, type, value)
-             WHERE NOT EXISTS (SELECT FROM variable v
-                 WHERE v.scope_id = s.process_instance_id AND v.name = n.name
-                     AND v.type = n.type AND v.value = n.value::jsonb))
+             WHERE NOT coalesce((
+                 SELECT v.type = n.type AND v.value = n.value::jsonb FROM variable v
+                 WHERE v.scope_id = s.process_instance_id AND v.name = n.name), false)
+             OFFSET 0)
          AND NOT EXISTS (
              SELECT FROM UNNEST($7::text[], $8::text[], $9::text[]) AS n (name, type, value)
              WHERE NOT coalesce((
@@ -82,19 +88,25 @@ macro_rules! fits {
                      FROM element_instance e WHERE e.id = s.element_instance_id
                      UNION ALL
                      SELECT e.id, e.parent_id, a.depth + 1
-                     FROM around a JOIN element_instance e ON e.id = a.parent_id
+                     FROM around a CROSS JOIN LATERAL (
+                         SELECT * FROM element_instance e WHERE e.id = a.parent_id OFFSET 0) AS e
                      WHERE a.depth < 1000
                  )
                  SELECT v.type = n.type AND v.value = n.value::jsonb
-                 FROM around a JOIN variable v ON v.scope_id = a.id AND v.name = n.name
-                 ORDER BY a.depth LIMIT 1), false))"
+                 FROM around a CROSS JOIN LATERAL (
+                     SELECT * FROM variable v WHERE v.scope_id = a.id AND v.name = n.name
+                     OFFSET 0) AS v
+                 ORDER BY a.depth LIMIT 1), false)
+             OFFSET 0)"
     };
 }
 
-/// The rows of the index `variable_value` with the value of `n`.
+/// The rows of the index `variable_value` with the name and the value of `n`. Others with the
+/// same hash are possible, so this is only where a search begins.
 macro_rules! indexed_variable {
     () => {
-        "v.name = n.name AND jsonb_hash_extended(v.value, 0) = jsonb_hash_extended(n.value::jsonb, 0)
+        "jsonb_hash_extended(v.value, hashtextextended(v.name, 0))
+                 = jsonb_hash_extended(n.value::jsonb, hashtextextended(n.name, 0))
              AND v.scope_id = v.process_instance_id AND v.json_size <= 256"
     };
 }
@@ -103,7 +115,8 @@ macro_rules! indexed_variable {
 #[doc(hidden)]
 pub const COUNTS: &str = concat!(
     "SELECT (SELECT count(*) FROM (SELECT FROM event_subscription
-                WHERE kind = 'message' AND name = $1 AND process_instance_id IS NOT NULL
+                WHERE kind = 'message' AND name = $1
+                    AND coalesce(process_instance_id IS NOT NULL, false)
                 LIMIT $5) AS found),
             CASE WHEN $2::text IS NOT NULL THEN
                 (SELECT count(*) FROM (SELECT FROM process_instance WHERE business_key = $2
@@ -124,6 +137,7 @@ macro_rules! from_instances {
              FROM (", $($sql),+, " OFFSET 0) AS b
              CROSS JOIN LATERAL (SELECT * FROM event_subscription s
                  WHERE s.kind = 'message' AND s.name = $1 AND s.process_instance_id = b.id
+                     AND coalesce(s.process_instance_id IS NOT NULL, false)
                  OFFSET 0) AS s
              WHERE ",
             fits!(),
@@ -141,7 +155,8 @@ pub fn receivers_statement(beginning: Beginning) -> &'static str {
         Beginning::Name => concat!(
             "SELECT s.id, s.process_instance_id AS instance FROM (
                  SELECT * FROM event_subscription
-                 WHERE kind = 'message' AND name = $1 AND process_instance_id IS NOT NULL
+                 WHERE kind = 'message' AND name = $1
+                     AND coalesce(process_instance_id IS NOT NULL, false)
                  OFFSET 0) AS s
              WHERE ",
             fits!(),
@@ -172,7 +187,8 @@ pub const STILL_FITS: &str = concat!(
 /// The statement of [`waiting`].
 #[doc(hidden)]
 pub const WAITING: &str = "SELECT (SELECT count(*) FROM (SELECT FROM event_subscription s
-         WHERE s.kind = 'message' AND s.name = n.name AND s.process_instance_id IS NOT NULL
+         WHERE s.kind = 'message' AND s.name = n.name
+             AND coalesce(s.process_instance_id IS NOT NULL, false)
          LIMIT $2) AS found)
      FROM UNNEST($1::text[]) WITH ORDINALITY AS n (name, place) ORDER BY n.place";
 
