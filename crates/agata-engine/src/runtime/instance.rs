@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use agata_model::CompiledProcess;
 use agata_model::diagnostics::quote;
-use agata_model::model::{Behavior, BusinessRule, ElementIdx, FlowIdx, GatewayKind};
+use agata_model::model::{Behavior, ElementIdx, FlowIdx, GatewayKind};
 use agata_store_pg::StoreError;
 use agata_store_pg::instance::{self as rows, LoadedElement, LoadedRow, LoadedVariable, Target};
 use jiff::Timestamp;
@@ -478,10 +478,7 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
                 }
         }
         Kind::Join { .. } => true,
-        Kind::ExternalTask => matches!(
-            element.behavior,
-            Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(BusinessRule::External(_))
-        ),
+        Kind::ExternalTask => element.behavior.external_task().is_some(),
         Kind::UserTask => matches!(element.behavior, Behavior::UserTask(_)),
         Kind::Timer if instance.attached_to.is_some() => element.behavior.boundary().is_some(),
         Kind::Timer => element.behavior.timer().is_some(),
@@ -1030,13 +1027,14 @@ fn kind_name(kind: &Kind) -> &'static str {
     }
 }
 
-/// The element of BPMN that behaves like this. A send task is a `serviceTask`,
-/// as the compiled process does not tell them apart.
+/// The element of BPMN that behaves like this.
 pub(super) fn type_name(behavior: &Behavior) -> &'static str {
     match behavior {
         Behavior::StartEvent(_) => "startEvent",
         Behavior::EndEvent(_) => "endEvent",
-        Behavior::IntermediateThrowEvent => "intermediateThrowEvent",
+        Behavior::IntermediateThrowEvent | Behavior::MessageThrowEvent(_) => {
+            "intermediateThrowEvent"
+        }
         Behavior::IntermediateCatchEvent(_) => "intermediateCatchEvent",
         Behavior::BoundaryEvent(_) => "boundaryEvent",
         Behavior::Gateway(GatewayKind::Exclusive) => "exclusiveGateway",
@@ -1044,6 +1042,7 @@ pub(super) fn type_name(behavior: &Behavior) -> &'static str {
         Behavior::Gateway(GatewayKind::Inclusive) => "inclusiveGateway",
         Behavior::Gateway(GatewayKind::EventBased) => "eventBasedGateway",
         Behavior::ServiceTask(_) => "serviceTask",
+        Behavior::SendTask(_) => "sendTask",
         Behavior::UserTask(_) => "userTask",
         Behavior::BusinessRuleTask(_) => "businessRuleTask",
         Behavior::ManualTask => "manualTask",
@@ -1091,8 +1090,8 @@ pub(super) fn field_name(field: Field) -> &'static str {
 mod tests {
     use agata_model::expr::ExprId;
     use agata_model::model::{
-        BoundaryEventDef, BoundaryTrigger, EndResult, ExternalTaskDef, RepeatingTimerDef,
-        StartEventDef, TopicOrigin, UserTaskDef,
+        BoundaryEventDef, BoundaryTrigger, BusinessRule, EndResult, ExternalTaskDef,
+        RepeatingTimerDef, StartEventDef, TopicOrigin, UserTaskDef,
     };
 
     use super::*;
@@ -1176,7 +1175,13 @@ mod tests {
                 Behavior::Gateway(GatewayKind::EventBased),
                 "eventBasedGateway",
             ),
-            (Behavior::ServiceTask(task), "serviceTask"),
+            (Behavior::ServiceTask(task.clone()), "serviceTask"),
+            (Behavior::SendTask(task.clone()), "sendTask"),
+            (
+                Behavior::MessageThrowEvent(task.clone()),
+                "intermediateThrowEvent",
+            ),
+            (Behavior::EndEvent(EndResult::Message(task)), "endEvent"),
             (Behavior::UserTask(UserTaskDef::default()), "userTask"),
             (Behavior::BusinessRuleTask(rule), "businessRuleTask"),
             (Behavior::ManualTask, "manualTask"),

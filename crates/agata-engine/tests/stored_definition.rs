@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` to `format-7` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-8` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -40,6 +40,7 @@ const PRIORITIES: &[u8] = include_bytes!("fixtures/format-4/priorities.json");
 const TIMERS: &[u8] = include_bytes!("fixtures/format-5/timers.json");
 const START_TIMER: &[u8] = include_bytes!("fixtures/format-6/start-timer.json");
 const BOUNDARY_TIMERS: &[u8] = include_bytes!("fixtures/format-7/boundary-timers.json");
+const MESSAGES: &[u8] = include_bytes!("fixtures/format-8/messages.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -55,6 +56,9 @@ fn encode(definition: &Definition) -> Vec<u8> {
     let elements = definition.process().elements.iter();
     let of_process = definition.process().job_priority.map(|_| 4);
     let needed = elements.map(|e| match &e.behavior {
+        Behavior::SendTask(_)
+        | Behavior::MessageThrowEvent(_)
+        | Behavior::EndEvent(EndResult::Message(_)) => 8,
         Behavior::BoundaryEvent(_) => 7,
         Behavior::StartEvent(start) if start.timer.is_some() => 6,
         Behavior::IntermediateCatchEvent(_) => 5,
@@ -497,6 +501,23 @@ fn start_timer() -> CompiledProcess {
     ))
 }
 
+/// Each element that sends a message once, and both events without an
+/// implementation, which are stored as the none events.
+fn messages() -> CompiledProcess {
+    let external = r#"camunda:type="external" camunda:topic="mail""#;
+    let throw = |id: &str, attributes: &str| {
+        format!(
+            r#"<bpmn:intermediateThrowEvent id="{id}"><bpmn:messageEventDefinition {attributes}/></bpmn:intermediateThrowEvent>"#
+        )
+    };
+    parse(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:sendTask id="Send" {external} camunda:taskPriority="7"/>{}{}<bpmn:endEvent id="E"><bpmn:messageEventDefinition camunda:class="a.Mail"/></bpmn:endEvent>{}"#,
+        throw("Throw", external),
+        throw("None", ""),
+        flows("S>Send Send>Throw Throw>None None>E")
+    ))
+}
+
 /// Each kind of time once, at a user task and an external task.
 fn boundary_timers() -> CompiledProcess {
     let event = |id: &str, attributes: &str, tag: &str, time: &str| {
@@ -574,6 +595,7 @@ fn the_samples_do_not_change() {
             boundary_timers(),
             "Europe/Berlin",
         ),
+        ("messages", MESSAGES, messages(), "Z"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -696,8 +718,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 7);
-    for format in [i16::MIN, -1, 0, 8, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 8);
+    for format in [i16::MIN, -1, 0, 9, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -730,6 +752,9 @@ fn a_format_that_is_too_low_is_an_error() {
     let error = read(6, BOUNDARY_TIMERS).unwrap_err();
     assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
     assert!(read(7, BOUNDARY_TIMERS).is_ok());
+    let error = read(7, MESSAGES).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(8, MESSAGES).is_ok());
 }
 
 /// ADR-0073 point 4: such a name is only text, so the definition is stored as before.
@@ -978,6 +1003,27 @@ fn an_event_belongs_to_an_activity_in_its_scope() {
         let late = ids.iter().position(|e| e["id"] == "Late");
         json["process"]["flows"][0]["target"] = json!(late);
     }));
+}
+
+/// Older nodes cannot read the new variants, so each of them needs format 8.
+#[test]
+fn what_sends_a_message_needs_format_8() {
+    let external = r#"camunda:type="external" camunda:topic="mail""#;
+    for element in [
+        format!(r#"<bpmn:sendTask id="M" {external}/>"#),
+        format!(
+            r#"<bpmn:intermediateThrowEvent id="M"><bpmn:messageEventDefinition {external}/></bpmn:intermediateThrowEvent>"#
+        ),
+        format!(
+            r#"<bpmn:endEvent id="M"><bpmn:messageEventDefinition {external}/></bpmn:endEvent>"#
+        ),
+    ] {
+        let body = format!(r#"<bpmn:startEvent id="S"/>{element}{}"#, flows("S>M"));
+        let stored = definition(&body).encode().expect("it can be stored");
+        assert_eq!(stored.format, 8, "{element}");
+        let error = Definition::decode(7, &stored.json, &options("UTC"));
+        assert!(matches!(error, Err(DecodeError::Damaged(_))), "{error:?}");
+    }
 }
 
 /// Otherwise a node without support for them would take their instances one day,

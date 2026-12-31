@@ -9,7 +9,7 @@ use std::fmt;
 use agata_feel::{Value, Warning};
 use agata_model::expr::ExprId;
 use agata_model::identifier;
-use agata_model::model::{Behavior, BusinessRule, Element, ElementIdx, IoParam, MappingValue};
+use agata_model::model::{Behavior, Element, ElementIdx, IoParam, MappingValue};
 use uuid::Uuid;
 
 use super::changes::{HistoryEvent, RowChange};
@@ -167,12 +167,8 @@ impl Run<'_> {
     /// The scopes of the element instance `id`: it has one of its own if it is a
     /// user or external task or has parameters (ADR-0058 point 1).
     pub(super) fn scopes(&self, element: &Element, id: Uuid) -> Vec<Uuid> {
-        let is_task = matches!(
-            element.behavior,
-            Behavior::ServiceTask(_)
-                | Behavior::BusinessRuleTask(BusinessRule::External(_))
-                | Behavior::UserTask(_)
-        );
+        let is_task = element.behavior.external_task().is_some()
+            || matches!(element.behavior, Behavior::UserTask(_));
         if is_task || !element.io.inputs.is_empty() || !element.io.outputs.is_empty() {
             vec![id, self.state.id]
         } else {

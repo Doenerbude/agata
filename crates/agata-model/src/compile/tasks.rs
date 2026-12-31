@@ -7,18 +7,18 @@
 use roxmltree::{Attribute, Node};
 
 use super::content::{
-    EXPRESSION_ATTRS, check_attributes, expression_text, is_bpmn, is_foreign, reject_child,
-    reject_text,
+    EXPRESSION_ATTRS, check_attributes, check_names, expression_text, is_bpmn, is_foreign,
+    reject_child, reject_text,
 };
-use super::extensions::ASYNC_ATTRS;
+use super::extensions::{self, ASYNC_ATTRS};
 use super::process::{Context, NewExpression, add_expression};
 use super::{Sink, check_identifier};
-use crate::diagnostics::{Code, quote};
+use crate::diagnostics::{Code, Severity, quote};
 use crate::expr::{
     Dialect, ExprId, Owner, can_be_expression, classify_value, language_dialect, split_list,
     split_owner_list,
 };
-use crate::ext::{VendorNs, audit_attributes, vendor_attribute};
+use crate::ext::{VendorNs, audit_attributes, audit_attributes_of, vendor_attribute};
 use crate::model::{
     Behavior, Binding, BusinessRule, CompiledProcess, DecisionRefDef, ElementIdx, ExternalTaskDef,
     FormDef, MapDecisionResult, StartEventDef, TopicOrigin, UserTaskDef,
@@ -68,6 +68,8 @@ pub(super) enum Content {
 /// `extensions.rs`.
 pub(super) struct Tc<'a, 'i, 'c, 'l> {
     pub(super) node: Node<'a, 'i>,
+    /// Where the vendor attributes are: the node, or at a message event its definition.
+    attrs: Node<'a, 'i>,
     pub(super) owner: Owner,
     pub(super) ctx: &'c mut Context<'l>,
     pub(super) sink: &'c mut Sink,
@@ -85,6 +87,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
     ) -> Self {
         Self {
             node,
+            attrs: node,
             owner,
             ctx,
             sink,
@@ -193,7 +196,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
 
     /// A vendor attribute that is a value field (literal or expression).
     pub(super) fn value(&mut self, name: &str) -> Option<ExprId> {
-        let (attr, vendor) = vendor_attribute(self.node, name)?;
+        let (attr, vendor) = vendor_attribute(self.attrs, name)?;
         self.classify(
             Content::Identifier,
             &format!("attribute '{name}'"),
@@ -205,7 +208,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
 
     /// A vendor attribute that is never an expression (ADR-0023).
     fn literal(&mut self, name: &str) -> Option<String> {
-        let (attr, _) = vendor_attribute(self.node, name)?;
+        let (attr, _) = vendor_attribute(self.attrs, name)?;
         let value = attr.value().trim();
         if value.is_empty() {
             return None;
@@ -229,7 +232,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
 
     /// The non-empty, trimmed value of a vendor attribute with its position.
     fn present(&self, name: &str) -> Option<Attribute<'a, 'i>> {
-        let (attr, _) = vendor_attribute(self.node, name)?;
+        let (attr, _) = vendor_attribute(self.attrs, name)?;
         (!attr.value().trim().is_empty()).then_some(attr)
     }
 
@@ -272,10 +275,16 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
         }
         let Some(&(name, attr)) = found.first() else {
             if others == 0 {
+                let decision = if is_bpmn(self.node, "businessRuleTask") {
+                    " or decisionRef"
+                } else {
+                    ""
+                };
                 self.error(
                     Code::ServiceTaskWithoutImplementation,
-                    "the task has no implementation (camunda:type=\"external\" with camunda:topic, class, delegateExpression, expression or decisionRef)"
-                        .into(),
+                    format!(
+                        "no implementation (camunda:type=\"external\" with camunda:topic, class, delegateExpression or expression{decision})"
+                    ),
                 );
             }
             return None;
@@ -335,7 +344,7 @@ impl<'a, 'i, 'c, 'l> Tc<'a, 'i, 'c, 'l> {
     /// The enum attribute `name` (`None` if absent). An unknown value is an
     /// `invalid-attribute` error.
     fn choice(&mut self, name: &str, allowed: &[&'static str]) -> Option<&'static str> {
-        let (attr, _) = vendor_attribute(self.node, name)?;
+        let (attr, _) = vendor_attribute(self.attrs, name)?;
         let value = attr.value().trim();
         if value.is_empty() {
             return None;
@@ -720,6 +729,43 @@ fn delegate_topic<'t>(attribute: &str, value: &'t str) -> (TopicOrigin, &'t str)
     }
 }
 
+/// The external task of a message throw or message end event, `None` if it has
+/// no implementation and passes through, or if it has errors, which are
+/// reported then. As Camunda 7 (`isServiceTaskLike`), it looks for the
+/// implementation at the definition; `messageRef` is not read.
+pub(super) fn compile_message_event<'a, 'i>(
+    node: Node<'a, 'i>,
+    definition: Node<'a, 'i>,
+    idx: ElementIdx,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Option<ExternalTaskDef> {
+    let id = node.attribute("id");
+    check_names(
+        sink,
+        id,
+        definition,
+        &["id", "messageRef", "operationRef"],
+        Severity::Error,
+    );
+    reject_text(sink, id, definition);
+    let connector = extensions::message_definition(sink, id, definition);
+    let implemented = ["type", "class", "delegateExpression", "expression"]
+        .iter()
+        .any(|name| vendor_attribute(definition, name).is_some());
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
+    tc.attrs = definition;
+    if !implemented {
+        audit_attributes_of(definition, id, &[], &[], tc.sink);
+        return None;
+    }
+    audit_attributes_of(definition, id, SERVICE_ATTRS, &[], tc.sink);
+    tc.warn_result_variable();
+    let task = tc.external_task(0);
+    task.filter(|_| tc.ok && !connector)
+}
+
 /// `camunda:taskPriority` or `camunda:jobPriority` of a process (ADR-0062, ADR-0075).
 pub(super) fn process_priority(
     name: &str,
@@ -762,6 +808,11 @@ pub(super) fn compile_task(
             tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS]);
             tc.warn_result_variable();
             tc.external_task(0).map(Behavior::ServiceTask)
+        }
+        "sendTask" => {
+            tc.audit(&[ASYNC_ATTRS, SERVICE_ATTRS]);
+            tc.warn_result_variable();
+            tc.external_task(0).map(Behavior::SendTask)
         }
         "userTask" => {
             tc.audit(&[ASYNC_ATTRS, FORM_ATTRS, USER_ATTRS]);

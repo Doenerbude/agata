@@ -525,11 +525,10 @@ impl<'a> Run<'a> {
         let scopes = self.scopes(element, id);
         self.run_inputs(&element.io.inputs, (idx, id), &scopes)?;
         self.wait_at_events(idx, id, &scopes)?;
+        if let Some(def) = element.behavior.external_task() {
+            return self.create_external_task(idx, id, def, &scopes);
+        }
         match &element.behavior {
-            Behavior::ServiceTask(def)
-            | Behavior::BusinessRuleTask(BusinessRule::External(def)) => {
-                self.create_external_task(idx, id, def, &scopes)
-            }
             Behavior::UserTask(def) => self.create_user_task(idx, id, def, &scopes),
             Behavior::IntermediateCatchEvent(CatchEvent::Timer(timer)) => {
                 self.create_timer(idx, id, timer, &scopes)
@@ -761,12 +760,14 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         // `Definition::new` refuses it.
         Behavior::BusinessRuleTask(BusinessRule::Decision(_)) => Some("a DMN decision"),
         Behavior::StartEvent(_)
-        | Behavior::EndEvent(EndResult::None | EndResult::Terminate)
+        | Behavior::EndEvent(EndResult::None | EndResult::Terminate | EndResult::Message(_))
         | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Parallel)
         | Behavior::IntermediateThrowEvent
         | Behavior::IntermediateCatchEvent(CatchEvent::Timer(_))
         | Behavior::BoundaryEvent(_)
         | Behavior::ServiceTask(_)
+        | Behavior::SendTask(_)
+        | Behavior::MessageThrowEvent(_)
         | Behavior::BusinessRuleTask(BusinessRule::External(_))
         | Behavior::UserTask(_)
         | Behavior::ManualTask

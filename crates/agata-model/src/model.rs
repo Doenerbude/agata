@@ -199,6 +199,11 @@ pub enum Behavior {
     Gateway(GatewayKind),
     /// An external task; Java delegates map here too (ADR-0025).
     ServiceTask(ExternalTaskDef),
+    /// An external task, as a service task (`BpmnParse.parseSendTask`).
+    SendTask(ExternalTaskDef),
+    /// A message throw event with an implementation; without one, it is an
+    /// [`Behavior::IntermediateThrowEvent`].
+    MessageThrowEvent(ExternalTaskDef),
     UserTask(UserTaskDef),
     BusinessRuleTask(BusinessRule),
     ManualTask,
@@ -246,10 +251,23 @@ impl Behavior {
         self.timer().map(TimerDef::expression).or_else(repeating)
     }
 
+    /// The external task that runs this element, if a worker does.
+    pub fn external_task(&self) -> Option<&ExternalTaskDef> {
+        match self {
+            Self::ServiceTask(task)
+            | Self::SendTask(task)
+            | Self::MessageThrowEvent(task)
+            | Self::EndEvent(EndResult::Message(task))
+            | Self::BusinessRuleTask(BusinessRule::External(task)) => Some(task),
+            _ => None,
+        }
+    }
+
     /// Whether boundary events can be attached to it.
     pub fn is_activity(&self) -> bool {
         match self {
             Self::ServiceTask(_)
+            | Self::SendTask(_)
             | Self::UserTask(_)
             | Self::BusinessRuleTask(_)
             | Self::ManualTask
@@ -257,6 +275,7 @@ impl Behavior {
             Self::StartEvent(_)
             | Self::EndEvent(_)
             | Self::IntermediateThrowEvent
+            | Self::MessageThrowEvent(_)
             | Self::IntermediateCatchEvent(_)
             | Self::BoundaryEvent(_)
             | Self::Gateway(_) => false,
@@ -477,9 +496,12 @@ pub enum MapDecisionResult {
     ResultList,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EndResult {
     None,
     Terminate,
+    /// A message end event with an implementation; without one, it is a
+    /// [`EndResult::None`].
+    Message(ExternalTaskDef),
 }

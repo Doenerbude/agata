@@ -100,6 +100,7 @@ const NODE_ATTRS: &[&str] = &[
     "completionQuantity",
     "implementation",
     "operationRef",
+    "messageRef",
     "gatewayDirection",
     "instantiate",
     "eventGatewayType",
@@ -115,7 +116,7 @@ const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
 /// Rejected flow nodes and their hints.
 fn rejected_element(local: &str) -> Option<Option<&'static str>> {
     match local {
-        "receiveTask" | "sendTask" | "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
+        "receiveTask" | "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
         "scriptTask" | "complexGateway" | "transaction" | "adHocSubProcess" => Some(None),
         _ => None,
     }
@@ -184,7 +185,7 @@ pub(super) fn compile_nodes<'a, 'i>(
         };
         let audited = matches!(
             local,
-            "startEvent" | "serviceTask" | "userTask" | "businessRuleTask"
+            "startEvent" | "serviceTask" | "sendTask" | "userTask" | "businessRuleTask"
         );
         let ext = extensions::compile(child, idx, &behavior, audited, ctx, sink, process);
         process.elements.push(Element {
@@ -276,7 +277,7 @@ fn classify<'a>(
             }
             "task" => Behavior::Task,
             "manualTask" => Behavior::ManualTask,
-            "userTask" | "serviceTask" | "businessRuleTask" => {
+            "userTask" | "serviceTask" | "sendTask" | "businessRuleTask" => {
                 tasks::compile_task(local, node, idx, ctx, sink, process)
             }
             _ => {
@@ -292,6 +293,32 @@ fn classify<'a>(
             }
         })
     };
+    // Camunda 7 reads the implementation at this definition.
+    if matches!(local, "endEvent" | "intermediateThrowEvent") {
+        let definitions = events::definitions(node);
+        let message = definitions
+            .iter()
+            .find(|n| n.tag_name().name() == "messageEventDefinition");
+        if let Some(&definition) = message {
+            if definitions.len() > 1 {
+                sink.error(
+                    Code::UnsupportedEventDefinition,
+                    format!("<{local}> with more than one event definition is not supported"),
+                    node.attribute("id"),
+                    node.range().start,
+                );
+                return None;
+            }
+            if let Some(task) =
+                tasks::compile_message_event(node, definition, idx, ctx, sink, process)
+            {
+                result = Some(match local {
+                    "endEvent" => Behavior::EndEvent(EndResult::Message(task)),
+                    _ => Behavior::MessageThrowEvent(task),
+                });
+            }
+        }
+    }
     for child in node.children().filter(|n| n.is_element()) {
         let name = child.tag_name().name();
         if child.tag_name().namespace() != Some(ns::BPMN) {
@@ -347,8 +374,12 @@ fn classify<'a>(
                     (local, name),
                     ("intermediateCatchEvent" | "boundaryEvent", _)
                         | ("startEvent", "timerEventDefinition")
+                        | (
+                            "endEvent" | "intermediateThrowEvent",
+                            "messageEventDefinition"
+                        )
                 ) {
-                    // `events` has read or refused it.
+                    // It has been read or refused.
                 } else if let Some(hint) = event_definition_rejection(local, name) {
                     reject(
                         sink,
@@ -380,8 +411,7 @@ fn child_of<'a, 'i>(owner: Node<'a, 'i>, _child: Node<'a, 'i>) -> Node<'a, 'i> {
 fn event_definition_rejection(event: &str, definition: &str) -> Option<Option<&'static str>> {
     let planned = match (event, definition) {
         ("startEvent", "messageEventDefinition") => true,
-        ("endEvent", "errorEventDefinition" | "messageEventDefinition") => true,
-        ("intermediateThrowEvent", "messageEventDefinition") => true,
+        ("endEvent", "errorEventDefinition") => true,
         ("endEvent", "terminateEventDefinition") => return None,
         _ => false,
     };

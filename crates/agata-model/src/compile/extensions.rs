@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 
 use roxmltree::{Children, Node};
 
-use super::content::{expression_text, is_foreign, reject_child};
+use super::content::{expression_text, is_bpmn, is_foreign, reject_child};
 use super::process::Context;
 use super::tasks::{Content, Tc};
 use super::{Sink, text_of};
@@ -136,6 +136,57 @@ fn is_external_task(node: Node<'_, '_>) -> bool {
         node.tag_name().name(),
         "serviceTask" | "sendTask" | "businessRuleTask"
     ) && vendor_attribute(node, "type").is_some_and(|(a, _)| a.value().trim() == "external")
+}
+
+/// Reads the children of a `messageEventDefinition` at a throw or end event.
+/// Camunda 7 reads connectors and error definitions there, and nothing else:
+/// whether it has a connector, which is an error as error definitions are.
+pub(super) fn message_definition(
+    sink: &mut Sink,
+    id: Option<&str>,
+    definition: Node<'_, '_>,
+) -> bool {
+    let mut connector = false;
+    let external =
+        vendor_attribute(definition, "type").is_some_and(|(a, _)| a.value().trim() == "external");
+    for container in definition.children().filter(|n| n.is_element()) {
+        if !is_bpmn(container, "extensionElements") {
+            let skipped = is_bpmn(container, "documentation") || is_bpmn(container, "operationRef");
+            if !skipped && !is_foreign(container, &[]) {
+                reject_child(sink, id, container);
+            }
+            continue;
+        }
+        sink.set_read(container);
+        for child in container.children().filter(|n| n.is_element()) {
+            if vendor_of(child).is_none() {
+                if !is_foreign(child, &[]) {
+                    reject_child(sink, id, child);
+                }
+                continue;
+            }
+            let at = child.range().start;
+            match child.tag_name().name() {
+                name @ ("inputOutput" | "properties" | "failedJobRetryTimeCycle") => sink.warning(
+                    Code::IgnoredExtension,
+                    format!("<{name}> is read only at the event, not at its definition"),
+                    id,
+                    at,
+                ),
+                "errorEventDefinition" if external => sink.error(
+                    Code::UnsupportedElement,
+                    "<errorEventDefinition> is not supported (planned: M5)".into(),
+                    id,
+                    at,
+                ),
+                name => {
+                    connector |= name == "connector";
+                    report_extension(sink, id, child);
+                }
+            }
+        }
+    }
+    connector
 }
 
 /// Reports what is in the `extensionElements` of a sequence flow or its

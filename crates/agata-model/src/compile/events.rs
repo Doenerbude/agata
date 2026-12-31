@@ -24,7 +24,7 @@ const WITHOUT_DEFINITION: &str =
     "without an event definition, such as <timerEventDefinition>, is not possible";
 
 /// The definitions of an event, such as `timerEventDefinition`.
-fn definitions<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+pub(super) fn definitions<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
     node.children()
         .filter(|n| n.is_element() && n.tag_name().namespace() == Some(ns::BPMN))
         .filter(|n| n.tag_name().name().ends_with("EventDefinition"))

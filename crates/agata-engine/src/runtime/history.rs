@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agata_model::CompiledProcess;
 use agata_model::expr::ExprId;
-use agata_model::model::{Behavior, Binding, BusinessRule, ElementIdx, FormDef, UserTaskDef};
+use agata_model::model::{Behavior, Binding, ElementIdx, FormDef, UserTaskDef};
 use agata_store_pg::instance as rows;
 use uuid::Uuid;
 
@@ -230,15 +230,15 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
         Field::ProcessJobPriority => return process.job_priority,
         _ => {}
     }
+    if let Some(task) = element.behavior.external_task() {
+        return match field {
+            Field::Topic => Some(task.topic),
+            Field::Priority => task.priority,
+            Field::ProcessPriority => process.task_priority,
+            _ => None,
+        };
+    }
     match &element.behavior {
-        Behavior::ServiceTask(task) | Behavior::BusinessRuleTask(BusinessRule::External(task)) => {
-            match field {
-                Field::Topic => Some(task.topic),
-                Field::Priority => task.priority,
-                Field::ProcessPriority => process.task_priority,
-                _ => None,
-            }
-        }
         Behavior::UserTask(task) => {
             let UserTaskDef {
                 name,
