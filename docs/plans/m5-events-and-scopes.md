@@ -279,6 +279,12 @@ Send task, message throw and message end. Can come at any time after feature 1, 
 - throw and end without one pass through; a send task without one is an error, as in Camunda 7 (`parseSendTask`)
 
 ### Feature 6: receiving messages (ENG-6, ENG-7, MSG-1, MSG-5, API-4, ADR-0078)
+**Done** (#201). For later features:
+- Feature 7: rows of message start events have no `process_instance_id`. The index `event_subscription_name` leaves them out, so they need one of their own. `Services::send_message` ends with `NoReceiver` where a start comes next.
+- Feature 9: the search follows `parent_id` from the element that waits, so local variables of a subprocess are found. Tests for this need nested scopes.
+- Feature 19 and `all`: `max_message_candidates` is there, and `STILL_FITS` checks a receiver under the lock.
+- The statements in `agata-store-pg/src/message.rs` force the order of their joins. `pg_message_plans.rs` checks them with 100,000 instances and with plans from when the tables were small; a new condition belongs into this test.
+
 Catch event, receive task, boundary message; `POST /messages`, CLI.
 - by business key, variables, ID and all together; none; several; `correlationVariables` do not see a variable of a scope, `localCorrelationVariables` do, and only those
 - two equal messages at once, two different ones for one receiver, a message during a completion

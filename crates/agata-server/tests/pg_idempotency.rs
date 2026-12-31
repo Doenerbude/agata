@@ -518,6 +518,7 @@ async fn a_key_has_1_to_255_visible_characters_and_only_some_requests_can_have_o
             [
                 "/api/v1/deployments",
                 "/api/v1/external-tasks/{id}/complete",
+                "/api/v1/messages",
                 "/api/v1/process-instances",
                 "/api/v1/user-tasks/{id}/complete",
             ]

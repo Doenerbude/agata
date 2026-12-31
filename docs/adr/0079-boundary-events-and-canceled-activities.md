@@ -33,6 +33,11 @@ A boundary event waits as long as its activity does. An activity can have severa
 - **`Cancel` with boundary events** takes about 1.6 times as long as with the same number of rows without them, because PostgreSQL checks the keys of the activities (10,000 tasks with one event each, against 20,000 tasks, PostgreSQL 17, in turns). It grows with the number of rows, and an instance has at most `max_waiting` of them.
 - **The warning about outputs** comes once for each activity, not for each event.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#201):
+
+- **A message that does not interrupt** leaves the waiting row as it is. Each path that it starts has an event with an ID of its own in the history. This differs from a repeating timer, whose next repetition is a new row.
+- **Receive tasks can have boundary events,** also with a timer, as a deadline for the message.
+
 ## Consequences
 
 - One rule for all canceled work, the same as the owner confirmed for tasks in #144.

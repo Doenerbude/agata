@@ -61,7 +61,7 @@ fn execute(state: InstanceState, cmd: Command, ctx: &Ctx /* clock, ids, defs */)
 ```
 
 - `InstanceState` holds the process instance row, its active element instances (the token/scope tree) and its variables.
-- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, … *(A timer is `FireTimer`. Planned for M5: messages, BPMN errors and ended calls are `ReceiveMessage`, `ThrowError` and `CallEnded`.)*
+- `Command` is one of `Start`, `ContinueAsync`, `TriggerTimer`, `CompleteExternalTask`, `FailExternalTask`, `ThrowBpmnError`, `CompleteUserTask`, `CorrelateMessage`, `BroadcastSignal`, `ChildCompleted`, `Cancel`, `Modify`, `Migrate`, `Suspend`, … *(A timer is `FireTimer`, a message `ReceiveMessage`. Planned for M5: BPMN errors and ended calls are `ThrowError` and `CallEnded`.)*
 - `Outcome` holds the new state, the changes (rows to write, for example a job, an external task, a user task or a subscription; an outbox event; the start of a child instance) and the history events in order.
 
 The core advances tokens until every token is in a **wait state**: a user task, external task, receive task, catch event, async boundary or join. The shell (`agata-engine::runtime`) then writes changes and history in **one PostgreSQL transaction**.
@@ -170,7 +170,7 @@ RETURNING *;
   3. Run `CorrelateMessage`.
   - If there is no match and `ttl > 0`, the message goes into `message_buffer`, and a new subscription checks the buffer when it is created [MSG-2].
   - `message_id` is unique, which makes correlation idempotent [MSG-5].
-  - *Planned for M5 (ADR-0078):* the receiver is found by name, business key and variables; exactly one gets the message, none or several are an error, and idempotency keys cover MSG-5. `message_buffer` stays unused until MSG-2.
+  - *In M5 (ADR-0078):* the receiver is found by name, business key, ID and variables, without a lock; `ReceiveMessage` locks its instance and checks again. Exactly one gets the message, none or several are an error, and idempotency keys cover MSG-5. `message_buffer` stays unused until MSG-2.
 - **Signals** produce one job per subscriber (fan-out), so a broadcast never holds a lock on many instances.
 
 ## 7. History and retention [HIS-*]

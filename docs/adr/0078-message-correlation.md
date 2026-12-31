@@ -27,14 +27,33 @@ A message names its receiver by business key, variables or ID. Between looking f
 10. **Searching by variables uses an index** on name and hash of the value, for variables of the process instance with at most 256 bytes; then the value itself is compared. A search begins with whatever is smallest: the instance ID if it is given, else the name, the business key or one of these variables. Each of them is read by index up to the limit of point 11 plus one, and the rest is checked for what the smallest one has found. Longer values and local variables only narrow down what something else has found.
 11. **Limits:** a search begins with at most `max_message_candidates` rows (10,000); rows of variables count like waiting events. Only if everything that it could begin with has more, it is `422 too-many-candidates`, never a guess. The same number limits `all`. The API shows how many wait for a name. Names have at most 256 bytes, at the deployment and at run time.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#201):
+
+- **The index has one hash of name and value together** (`jsonb_hash_extended(value, hashtextextended(name, 0))`), not the name and a hash. An entry stays at 8 bytes however long the name is, and a plan from when the table was small cannot take another index that begins with the name. Name, type and value are compared afterwards.
+- **Values are equal** if their types and their JSON are: `1` and `1.0`, but not `1` and `"1"`. `null` is equal only to a variable that is there and is `null`. The order of the fields of an object counts, as it does everywhere in Agata.
+- **The search counts first up to 100 rows** for each thing that it can begin with, and up to the limit only if all have more. So a rare value ends the counting early.
+- **With an instance ID, the search always begins there.** One instance has at most `max_waiting` elements that wait.
+- **An answer of `404`, `409` or `too-many-candidates` first looks for the idempotency key again:** the same request may have been done meanwhile by another node.
+- **An instance that this node cannot run** is `503 node-cannot-run`, as for every command.
+- **A name** is a text in the model; with `=` or `${…}` it is an expression, which has to be translated (ADR-0085). At run time, `null`, a number, a blank text and more than 256 bytes are errors of the command that reaches the element. Whitespace around it does not count.
+- **The same name twice at one activity,** itself or with its boundary events, is refused at the deployment (`duplicate-message-name`), as in Camunda 7: no message could be sent to one of them. An expression is compared as its text.
+- **A receive task without a message** is refused: nothing could end it, because Agata has no `signal`.
+- **Local variables** are in a scope of the event. Its outputs and the conditions of its flows see them. With `asyncBefore`, they wait there with the event.
+- **At an event that interrupts,** the variables of the message start outside of the activity, because its scope is gone (ADR-0079). At one that does not, they start at the activity.
+- **A correlation has at most 100 variables,** both kinds together.
+- **The definition in the API shows** at most 20 names of its messages and how many wait for each, in all processes. Names that are expressions are not shown.
+- **Waiting is not in the history** as an event of its own: the element is there with its start and end.
+
 ## Consequences
 
 - `/engine-rest/message` (M7) can use the same service.
 - Searching by a business key or a variable that few instances share always finds its receiver, however many wait and however common the other values are. A search meets the limit only if the name and all indexed values that it gives are shared by very many.
-- The index of point 10 makes writing small variables of the process more expensive. The feature measures it.
-- It uses `jsonb_hash_extended`, which PostgreSQL has but does not document. Hash partitioning depends on it, so a change is unlikely. After a new major version of PostgreSQL, the index should be built again; the release notes say so.
+- The index of point 10 makes writing small variables of the process more expensive. MEASURED
+- It uses `jsonb_hash_extended` and `hashtextextended`, which PostgreSQL has but does not document. Hash partitioning depends on it, so a change is unlikely. After a new major version of PostgreSQL, the index should be built again; `docs/api.md` (Upgrades) says so.
 - **Deviation from Camunda 7:** `all` is not one transaction. An instance can receive the message a moment later than another one, and one that fails does not stop the others.
 - **Deviation from Camunda 7:** an instance ID that fits nothing never starts a process. There it does, unless `executionsOnly` is set.
+- **Deviation from Camunda 7:** `correlationVariables` compare only variables of the process instance. There, `correlationKeys` also match a variable of any other scope, such as an input of another task (`processVariableValueEquals`, `Execution.xml`). Found in the comparison run of #201.
+- **Deviation from Camunda 7:** numbers are equal by value, not by Java type, and JSON values can be compared.
 - `processVariablesToTriggeredScope` of Camunda 7 is an error until event subprocesses exist.
 - A message that comes before its receiver waits is refused, and the sender tries again. Buffering (MSG-2) can be added with a new field of the request without changing this.
 

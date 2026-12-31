@@ -37,6 +37,10 @@ During a rolling upgrade, nodes of two versions work on one database. ADR-0063 p
 
 - **Send tasks, and message throw and end events with an implementation, have the format 8.** Older nodes cannot read them. A throw or end event without an implementation is stored as a none event and keeps its format. No migration is needed.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#201):
+
+- **Elements that receive a message have the format 9.** A node that knows only format 8 leaves their instances alone, and a search on it cannot be asked for: it does not have the request. Three migrations: an index on the empty table `event_subscription`, an index on `variable`, and the removal of an index that nothing used.
+
 **Decided during the implementation, reported to the owner on 2026-12-31** (#199):
 
 - **Boundary events with a timer have the format 7.** A node that knows only format 6 leaves their instances, jobs and tasks alone. No migration is needed: the columns came with the formats 5 and 6 and with ADR-0081.

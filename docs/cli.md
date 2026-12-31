@@ -100,15 +100,34 @@ Both can be used together, but each name only once. A name with a colon needs it
 
 > **Others on the same computer can see `--var`** in the list of processes, and the shell keeps it in its history. Use `--vars-file` for values that nobody should see.
 
+### `agata message <name>`
+
+Sends a message to the one element that [waits for it](api.md#messages):
+
+```console
+$ agata message 'payment received' --business-key order-17 --var amount:number=1500
+received by 019b…: active
+```
+
+| Option | Meaning |
+|---|---|
+| `--business-key <key>`, `--instance <id>` | The process instance that should receive it |
+| `--match name=value` | A variable that the process instance has to have |
+| `--local-match name=value` | The same for what the waiting element sees in its own scope, such as an input parameter |
+| `--var`, `--vars-file` | Variables for the process, as with `agata start` |
+| `--local-var name=value` | A variable that only the element that receives the message sees |
+
+All variables have the forms of `--var`. If nobody or more than one waits for the message, the exit code is 1.
+
 ### `agata instances`, `agata instance <id>` and `agata tasks`
 
-`instances` lists process instances, the newest first, also those that have ended. The filters are `--state` (`active`, `completed` or `terminated`), `--key` for a process or `--business-key`, but not these two together. `tasks` lists the user tasks that wait, with the filter `--instance` or `--assignee`. `instance` shows one process instance and what it waits for; at a boundary event, also the task that it belongs to.
+`instances` lists process instances, the newest first, also those that have ended. The filters are `--state` (`active`, `completed` or `terminated`), `--key` for a process or `--business-key`, but not these two together. `tasks` lists the user tasks that wait, with the filter `--instance` or `--assignee`. `instance` shows one process instance and what it waits for; at a boundary event, also the task that it belongs to, and for a message its name.
 
 A list has at most `--limit` entries, 50 by default and up to 1,000. If there can be more, it says how to go on with `--after`.
 
 ### When the connection breaks
 
-If the connection drops or the server is busy, the command sends the same request again, up to 5 times. Deploying and starting have an [`Idempotency-Key`](api.md#repeating-a-request-safely), so nothing happens twice.
+If the connection drops or the server is busy, the command sends the same request again, up to 5 times. Deploying, starting and sending a message have an [`Idempotency-Key`](api.md#repeating-a-request-safely), so nothing happens twice.
 
 If there is still no answer, nobody knows whether something has happened. The exit code is then 6, and the message has the key. Run the same command with it, within 24 hours and with the same files and variables:
 
@@ -133,7 +152,7 @@ A script that can be stopped itself gives a key of its own from the beginning. A
 | 2 | Wrong usage, also variables that cannot be used: not a valid JSON object, a number with too many digits, or over a limit |
 | 3 | A file cannot be read, the result cannot be written, or Agata has an internal error, so the model was not judged |
 
-Codes 2 and 3 print a message to stderr. Ignore stdout then: it is empty, or incomplete if writing failed halfway, for example because the disk is full. If a command for a server has already changed something, code 3 can also mean that only its output is missing. After `deploy` and `start`, stderr then says what the server has done, with the ID and the key.
+Codes 2 and 3 print a message to stderr. Ignore stdout then: it is empty, or incomplete if writing failed halfway, for example because the disk is full. If a command for a server has already changed something, code 3 can also mean that only its output is missing. After `deploy`, `start` and `message`, stderr then says what the server has done, with the ID and the key.
 
 The commands for a server have more codes. Their errors are on stderr, or in the JSON on stdout with `--json`:
 
@@ -142,7 +161,7 @@ The commands for a server have more codes. Their errors are on stderr, or in the
 | 1 | The server has refused the request, for example because a model has errors or there is no such process instance. Or a file is not UTF-8 or too large. This run has changed nothing | correct it |
 | 4 | The server cannot be reached. This run has changed nothing | check the address, or try later |
 | 5 | The server cannot do it now, or something else than Agata has answered while reading or has refused the request. This run has changed nothing | try later, or check the address |
-| 6 | It is unknown whether `deploy` or `start` has worked, also after an error in the server (`500`) or in a proxy (`502`, `503`, `504`), or if the answer to a request that was not refused is not one of Agata | [run it again with its key](#when-the-connection-breaks) |
+| 6 | It is unknown whether `deploy`, `start` or `message` has worked, also after an error in the server (`500`) or in a proxy (`502`, `503`, `504`), or if the answer to a request that was not refused is not one of Agata | [run it again with its key](#when-the-connection-breaks) |
 
 ## JSON output
 
@@ -213,6 +232,7 @@ $ agata instance 019b0000-0000-7000-8000-000000000000 --json
 | `error` | all | `null`, or what went wrong. The result is `null` then |
 | `deployment` | `deploy` | The answer of `POST /deployments`, with `definitions` and `warnings` |
 | `instance` | `start`, `instance` | The answer of `POST /process-instances` or `GET /process-instances/{id}` |
+| `message` | `message` | The answer of `POST /messages` |
 | `instances`, `tasks` | `instances`, `tasks` | The entries of the list in the REST API |
 | `next` | `instances`, `tasks` | The value for `--after`, or `null` if there is no more |
 
@@ -226,7 +246,7 @@ The results are the objects of the [REST API](api.md), which [openapi.json](open
 | `elementId`, `cause` | As in the REST API, or `null` |
 | `diagnostics` | The problems of the models with `invalid-model`, as in the REST API, at most 1,000 |
 | `omittedDiagnostics` | How many more problems the server has sent |
-| `idempotencyKey` | The key that `deploy` or `start` has used, or `null` |
+| `idempotencyKey` | The key that `deploy`, `start` or `message` has used, or `null` |
 | `earlierRunMayHaveWorked` | `true` if the key was given with `--idempotency-key`. This run may have changed nothing, but an earlier one with the same key may have |
 
 ## Text from models

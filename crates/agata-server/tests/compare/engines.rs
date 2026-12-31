@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 
-use super::cases::{Case, In, Next, Step, Vars};
+use super::cases::{Case, In, Next, Sent, Step, Vars};
 use super::common::{self, Answer, Test, text, until};
 use super::result::{
     NOTHING, Refusal, Refusals, Results, due, moment, number, sorted, text_or_nothing,
@@ -80,6 +80,7 @@ pub trait Api {
     async fn topics(&self, instance: &str) -> Vec<(String, String)>;
     /// Camunda 7 can skip the output parameters of the tasks that still wait.
     async fn cancel(&self, instance: &str, skip_outputs: bool) -> Done;
+    async fn message(&self, instance: &str, sent: &Sent) -> Done;
     /// `active`, `completed` or `terminated`.
     async fn state(&self, instance: &str) -> String;
     /// Each element that ran, with the state of each run.
@@ -209,6 +210,10 @@ impl<A: Api> Run<'_, A> {
                         .await;
                     }
                     (format!("again {element}"), done)
+                }
+                Step::Message(sent) => {
+                    let done = api.message(&instance, sent).await;
+                    (format!("message {}", sent.name), done)
                 }
                 Step::Cancel => ("cancel".to_owned(), api.cancel(&instance, false).await),
                 Step::CancelWithoutOutputs => {
@@ -487,6 +492,8 @@ fn agata_refusal(answer: &Answer) -> Refusal {
         "execution-failed" | "invalid-model" => "refused",
         "task-not-locked" => "not locked",
         "no-such-task" => "no such task",
+        "no-receiver" => "nobody waits",
+        "several-receivers" => "several wait",
         other => panic!("{other} is no result of a case: {answer:?}"),
     };
     let part = |name: &str| problem[name].as_str();
@@ -623,6 +630,18 @@ impl Api for Test {
     async fn cancel(&self, instance: &str, _: bool) -> Done {
         let path = format!("/process-instances/{instance}/cancel");
         agata_done(&self.post(&path, &json!({})).await).map(drop)
+    }
+
+    async fn message(&self, instance: &str, sent: &Sent) -> Done {
+        let body = json!({
+            "name": sent.name,
+            "processInstanceId": instance,
+            "correlationVariables": object(sent.find, In::to_agata),
+            "localCorrelationVariables": object(sent.find_local, In::to_agata),
+            "variables": object(sent.vars, In::to_agata),
+            "localVariables": object(sent.local, In::to_agata),
+        });
+        agata_done(&self.post("/messages", &body).await).map(drop)
     }
 
     async fn state(&self, instance: &str) -> String {
@@ -784,6 +803,10 @@ impl Camunda {
         let message = text_or_nothing(&answer.json()["message"]);
         let kind = if message.contains("It is locked by worker") {
             "not locked"
+        } else if message.contains("No process definition or execution matches") {
+            "nobody waits"
+        } else if message.contains("executions match the correlation keys") {
+            "several wait"
         } else if answer.status == 404 || message.contains("Cannot find task") {
             "no such task"
         } else if message.contains("Could not parse BPMN process") {
@@ -929,6 +952,18 @@ impl Api for Camunda {
     async fn cancel(&self, instance: &str, skip_outputs: bool) -> Done {
         let path = format!("/process-instance/{instance}?skipIoMappings={skip_outputs}");
         Self::done(self.send("DELETE", &path, "application/json", "").await).map(drop)
+    }
+
+    async fn message(&self, instance: &str, sent: &Sent) -> Done {
+        let body = json!({
+            "messageName": sent.name,
+            "processInstanceId": instance,
+            "correlationKeys": object(sent.find, In::to_camunda),
+            "localCorrelationKeys": object(sent.find_local, In::to_camunda),
+            "processVariables": object(sent.vars, In::to_camunda),
+            "processVariablesLocal": object(sent.local, In::to_camunda),
+        });
+        self.post("/message", &body).await.map(drop)
     }
 
     async fn state(&self, instance: &str) -> String {

@@ -48,9 +48,9 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-2 | Start events: none, message, timer, signal *(M5: timer)* | M (none/message/timer), S (signal) |
 | ENG-3 | End events: none, terminate, error, message, escalation, signal *(M3: none and terminate in the engine core, in memory; M5: message, as an external task)* | M (none/terminate/error), S (rest) |
 | ENG-4 | Gateways: exclusive, parallel, inclusive, event-based *(M3: exclusive and parallel in the engine core, in memory)* | M (excl/par), S (incl/event) |
-| ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory; M5: send, as an external task)* | M (service/user/receive/none/BR), S (script/send) |
-| ENG-6 | Intermediate catch/throw events: timer, message, signal, link, error, escalation, conditional, compensation *(M5: timer catch events with a date or a duration; message throw events)* | M (timer/message), S (signal/link/escalation/compensation), C (conditional) |
-| ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation *(M5: timer, at user tasks and external tasks)* | M (timer/message/error), S (rest) |
+| ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory; M5: send, as an external task, and receive)* | M (service/user/receive/none/BR), S (script/send) |
+| ENG-6 | Intermediate catch/throw events: timer, message, signal, link, error, escalation, conditional, compensation *(M5: timer catch events with a date or a duration; message catch and throw events)* | M (timer/message), S (signal/link/escalation/compensation), C (conditional) |
+| ENG-7 | Boundary events (interrupting and non-interrupting): timer, message, error, signal, escalation *(M5: timer and message, at user tasks, external tasks and receive tasks)* | M (timer/message/error), S (rest) |
 | ENG-8 | Subprocesses: embedded, event subprocess, call activity (with variable mapping), transaction | M (embedded/call), S (event), C (transaction) |
 | ENG-9 | Multi-instance (parallel and sequential) with collection, completion condition and output aggregation | M |
 | ENG-10 | Async before/after markers on all activities, so transaction boundaries can be configured *(done in M4 for all elements that the engine executes)* | M |
@@ -80,11 +80,11 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 
 | ID | Req | Prio |
 |---|---|---|
-| MSG-1 | Correlate messages by name with business key and/or variable matches (single or all) | M |
+| MSG-1 | Correlate messages by name with business key and/or variable matches (single or all) *(M5: single, for elements that wait)* | M |
 | MSG-2 | Buffer messages with a TTL when no subscription exists yet | S |
 | MSG-3 | Broadcast signals (global or tenant-scoped) | S |
 | MSG-4 | Correlate asynchronously as a batch | C |
-| MSG-5 | Make correlation idempotent with a message ID (deduplication) | S |
+| MSG-5 | Make correlation idempotent with a message ID (deduplication) *(M5: with idempotency keys, API-4)* | S |
 
 ### 3.5 Jobs, timers & scheduler
 
@@ -181,7 +181,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | API-1 | Versioned REST API (`/api/v1`) with an OpenAPI 3.1 spec generated from code *(M4: the first routes are done, see `api.md`)* | M |
 | API-2 | Consistent pagination (cursor-based), filtering and sorting on all list endpoints *(M4: instances, user tasks, external tasks, jobs and process definitions, sorted by creation; the latest definitions by key)* | M |
 | API-3 | Problem+JSON errors (RFC 9457) with stable error codes. Optimistic-locking conflicts return 409 | M |
-| API-4 | Idempotency keys for start instance, correlate message and complete task *(M4: deploy, start instance, complete user task and external task; messages come with M5)* | S |
+| API-4 | Idempotency keys for start instance, correlate message and complete task *(M4: deploy, start instance, complete user task and external task; M5: messages)* | S |
 | API-5 | Event stream (SSE/WebSocket) for live UI updates and integrations | S |
 | API-6 | gRPC API for high-throughput workers | S |
 | API-7 | **Camunda 7 REST compatibility layer** (`/engine-rest`) for the most important endpoints (process-definition/start, message, task, external-task, deployment), so existing clients and external task workers keep working | M (external-task, start, message), S (rest) |
