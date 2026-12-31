@@ -190,6 +190,10 @@ async fn exactly_one_that_fits_everything_receives_it() {
                 Nobody,
             ),
             (
+                json!({"processInstanceId": "ID1", "correlationVariables": of(&[("item", "y")])}),
+                Nobody,
+            ),
+            (
                 json!({"localCorrelationVariables": of(&[("item", "y")])}),
                 One(1),
             ),

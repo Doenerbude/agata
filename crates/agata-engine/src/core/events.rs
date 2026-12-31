@@ -148,10 +148,9 @@ impl Run<'_> {
             return Err(Cause::NoSuchElementInstance(id));
         };
         let activity_element = process.element(event.attached_to);
-        let mut scopes = self.scopes(activity_element, activity);
+        let scopes = self.scopes(activity_element, activity);
         let event_id = if event.interrupts {
-            // What the activity has for itself goes with it, and must not take a variable.
-            scopes.retain(|scope| *scope != activity);
+            // First, so that what the activity has for itself cannot take a variable.
             self.remove_waiting(id);
             self.cancel_part(Part::Element(activity));
             id
