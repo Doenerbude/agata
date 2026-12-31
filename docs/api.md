@@ -191,12 +191,12 @@ curl -s "$api/messages" --json '{
   - `businessKey` and `processInstanceId` are those of the process instance.
   - `correlationVariables` are equal to variables of the process instance.
   - `localCorrelationVariables` are equal to what the waiting element sees in its own scope, such as the input parameters of its task. Variables of the process instance do not count here.
-- **Equal** means: the same type and value. `1` and `1.0` are the same number, `"1"` is a text. `null` finds only a variable that is there and is `null`. Objects are equal if their fields are also in the same order.
+- **Equal** means: the same type and value. `1` and `1.0` are the same number, `"1"` is a text. `null` finds only a variable that is there and is `null`. Objects are equal if their fields are also in the same order. Values of the types `date`, `datetime` and `decimal` are compared as the text that was sent: `…Z` does not find `…+00:00`, and `1.50` not `1.5`.
 - **Nobody or several:** `404 no-receiver` and `409 several-receivers`. Nothing has changed then. Agata does not keep a message for later: if its receiver can come after it, send it again after a moment.
 - **Variables:** `variables` go to the process, as from a task. `localVariables` are only for the conditions and output parameters of the element that receives the message, and are gone afterwards.
 - **If the process cannot go on,** the answer is `422 execution-failed`, and the element still waits.
 - **Repeating:** with an [`Idempotency-Key`](#repeating-a-request-safely), the same request has its effect once. Without one, the second message can find another receiver, such as the next step that waits for the same name.
-- **Too many candidates:** `422 too-many-candidates` means that more than 10,000 process instances wait for the name and share every value that the request gives. Give one that few have: the business key, the ID, or a variable. Variables of the process instance with more than 256 bytes and local ones only narrow down what something else has found.
+- **Too many candidates:** `422 too-many-candidates` means that more than 10,000 process instances wait for the name and share every value that the request gives. Give one that few have: the business key, the ID, or a variable. A search begins with one of the first 10 `correlationVariables` in the order of their names that have at most 256 bytes. The others and local ones only narrow down what something else has found.
 
 An element that waits has `"waitsFor": "message"` and its `messageName` under `waiting`. A boundary event also has `attachedTo`, the `id` of its task; if it does not interrupt the task, each message starts another path. A [process definition](#process-definitions) shows in `messages` how many elements wait for its messages.
 
@@ -267,7 +267,7 @@ curl -s "$api/process-definitions/$definition/xml" -o order.bpmn
 
 - **Order:** all definitions come as they were deployed, and with `key` by version, the newest first. With `latest=true`, they come by key, from the first to the last; `order=desc` begins with the last. So each process comes once, also if somebody deploys a new version while you read.
 - `startable` says whether the server that answers can start it. It cannot if a newer version of Agata has stored the process in a form that this one does not know, or if the process belongs to a tenant, which this version of Agata does not support. A tenant's definition also has no `name` and no `versionTag`, and its XML is `503 node-cannot-run`. A damaged definition is only found when it is started.
-- `messages`, only for a single definition, has the names of the messages that its elements receive, at most 20, or `moreMessages` is `true`. `waiting` is how many wait for the name in **all** processes; with `moreWaiting`, there are more. Names that are expressions are not there. It is `null` if the server cannot read the definition.
+- `messages`, only for a single definition, has the names of the messages that its elements receive, at most 20, or `moreMessages` is `true`. `waiting` is how many wait for the name in **all** processes, counted up to 1,000; with `moreWaiting`, there are more. Names that are expressions are not there. It is `null` if the server cannot read the definition.
 - A `name` or `versionTag` of more than 1 KiB is cut and ends with `…`. The XML has all of it.
 - `/xml` returns the file byte for byte, with all processes in it. It is a download (`application/octet-stream`) with the name of the file, always ending with `.bpmn` and without special characters, so a browser never shows it as a page. A script reads it as any other answer.
 - One client reads one list or file at a time; others wait for their turn.
@@ -399,6 +399,16 @@ Nodes of two consecutive minor versions work together on one database, so you ca
 - **Older nodes can also start again** after that, for example on another machine. They change no tables and log one warning: `a newer version of Agata has migrated the database`. Versions from before this rule stop with `was previously applied but is missing` instead, so do not restart them during an upgrade. With `auto_migrate = false`, a node checks nothing and logs no warning.
 - **If a node stops** with `was previously applied but is missing` or `is older than the latest applied migration`, another line of versions has changed the database. Use a version that has all migrations of both.
 - **Deploy models with new elements only when all nodes are new.** A node leaves alone what needs a later version, and answers `503 node-cannot-run`.
-- **After a new major version of PostgreSQL,** build one index again: `REINDEX INDEX CONCURRENTLY variable_value`. Messages find process instances by their variables with it, and it uses a function whose results PostgreSQL does not promise to keep.
+- **A large table `variable`** takes long to get its new index `variable_value`, and commands wait meanwhile; after 30 seconds they fail. Make it before the upgrade, while the old version runs:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS variable_value
+      ON variable (jsonb_hash_extended(value, hashtextextended(name, 0)))
+      WHERE scope_id = process_instance_id AND json_size <= 256;
+  SELECT indisvalid FROM pg_index WHERE indexrelid = 'variable_value'::regclass;
+  ```
+
+  If the last statement says `f`, making it has failed: `DROP INDEX variable_value` and do it again. The upgrade does not notice this.
+- **After a new major version of PostgreSQL,** build this index again before the nodes start: `REINDEX INDEX variable_value`. Messages find process instances by their variables with it, and it uses a function whose results PostgreSQL does not promise to keep.
 - **Rolling back** means starting the version before again. The tables stay as they are, because migrations only move forward. Instances, jobs and external tasks that need the new version wait until a node of it runs again.
 - **Do not skip a minor version, and do not go back by more than one.** A later version can remove what an older one needs. A node does not find this out: it starts with the same warning, and its requests can fail.

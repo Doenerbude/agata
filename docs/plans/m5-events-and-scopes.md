@@ -82,7 +82,7 @@ New migrations, one table each, all columns with a default or `NULL` (ADR-0084).
 | `process_instance` | `required_format` (feature 1), `call_depth`, `caught_errors`, a mark that a part is stuck; the columns for parent and root exist. An index on `root_instance_id` for called instances |
 | `job` | `planned_at` for timers, `repeat_from` (start of a cycle), `caller_instance_id` for `call_start` with a partial index for `retries <= 0`, `message_id` with a partial index; `repeat` and `payload` exist. A unique index on `definition_id` and `planned_at` for `timer_start`. The index for the list of failed instances leaves out the kinds that start an instance |
 | `process_definition` | `removed_starts`, the number of failed starts that its schedule has removed (feature 2) |
-| `event_subscription` | the ID is that of the element instance, or a new one for start events; `definition_key`; indexes for waiting instances (`name`, `id`) and for start events (`name`, unique). The unused `event_subscription_lookup` goes. Autovacuum as for `job` |
+| `event_subscription` | the ID is that of the element instance, or a new one for start events; `definition_key`; indexes for waiting instances (`name`, `id`) and for start events (`name`, unique). The unused `event_subscription_lookup` goes. Autovacuum as for `job`, also for `variable` |
 | `variable` | an index on `name` and the hash of the value, for variables of the process with at most 256 bytes (ADR-0078) |
 | `message_to_all` | new, feature 19: a message for many receivers, stored once; a periodic task deletes those without a job |
 | `external_task` | `compiled_format`, `scopes` (the IDs around the task, from the inside), `error_code`, the variables of an error that nobody caught |

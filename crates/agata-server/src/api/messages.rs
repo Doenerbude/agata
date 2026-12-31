@@ -132,7 +132,7 @@ struct SentMessage {
         (status = 200, description = "It was received", body = SentMessage),
         (status = 404, description = "`no-receiver`: nothing that fits waits for it", body = Details, content_type = "application/problem+json"),
         (status = 409, description = "`several-receivers`: more than one fits", body = Details, content_type = "application/problem+json"),
-        (status = 422, description = "`too-many-candidates`: too many have this name, and the business key and each of the short `correlationVariables` that it gives. `execution-failed`: the process cannot go on, and the element still waits. `idempotency-key-reused`: the key was used for another request", body = Details, content_type = "application/problem+json"),
+        (status = 422, description = "`too-many-candidates`: too many have this name, and the business key and each of the first 10 short `correlationVariables` that it gives. `execution-failed`: the process cannot go on, and the element still waits. `idempotency-key-reused`: the key was used for another request", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
 )]

@@ -343,12 +343,15 @@ These are different:
 
 - **Whether something receives the message:** in Agata, the answer is `404 no-receiver` if nothing waits for it and `409 several-receivers` if more than one does. In Camunda 7, it is `400` for both. If there are more than 10,000 for everything that the message names, Agata answers `422 too-many-candidates`; add the business key or the ID.
 - **Numbers** are equal if their values are: `7` finds a variable with `7.0`. Camunda 7 also compares the Java types, so an `Integer` does not find a `Long` or a `Double` with the same value. In both engines, a number never finds a text, and `null` finds only a variable that is there and is `null`.
+- **Dates and decimals** are compared as the text that was sent: `2026-01-02T00:00:00Z` does not find `2026-01-02T00:00:00+00:00`, and `1.50` not `1.5`. Camunda 7 compares a `Date` as a point in time (*not compared*). Send them in the form in which the process has them.
 - **JSON values** can be compared in Agata; the order of the fields counts. Camunda 7 refuses them.
 - **Correlation variables** are compared only with the variables of the process instance. Camunda 7 also finds a variable with this name anywhere in the instance, such as an input parameter of another task. For a value that only the waiting element or its task has, use `localCorrelationVariables`.
 - **Local correlation variables** find what the waiting element sees in its own scope, such as input parameters of the task with the boundary event, but never the variables of the process instance, as in Camunda 7. Agata will also look in the scopes between them, such as a subprocess, when it supports these.
 - **Variables of the message at a boundary event that interrupts:** Agata sets them outside of the task that has ended. Camunda 7 sets them from the task on, so a variable with the name of an input parameter of the task is lost with it.
+- **Local variables of the message at a boundary event that does not interrupt** end with the event in Agata. Camunda 7 keeps them at the task, where the task and its output parameters see them. Use `variables` for what the task needs.
 - **Local variables of the message at a boundary event** can decide which path follows it in Agata. In Camunda 7, the conditions behind an event that interrupts do not see them.
 - **The name:** in Agata, `null`, a blank text and a number are errors when the element is reached. Camunda 7 waits for a message that nobody can send if the name is `null` or blank; for a number, it also gives an error.
+- **When the name is evaluated:** in Agata, an expression in the name sees the input parameters of the element, because it is evaluated after them. Camunda 7 evaluates it before (*not compared*).
 - **A receive task without a message** is refused by Agata, because nothing can end it. In Camunda 7, it waits for `signal` of the Java API or `POST /execution/{id}/signal`. Give it a message.
 - **`instantiate`** at a receive task has no effect in either engine.
 - **Message start events,** event-based gateways, and `all` are not supported yet. Agata refuses to deploy the elements.

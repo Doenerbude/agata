@@ -478,7 +478,7 @@ fn receivers() -> Vec<Case> {
         at_user(
             "receive-boundary-beside-local",
             user_with("U", "", &mappings(&["out y=${x}"])),
-            boundary(BESIDE, &mappings(&["out z=${x}"])),
+            boundary(BESIDE, ""),
             vec![
                 send(Sent { local: X1, ..PAID }),
                 late(),

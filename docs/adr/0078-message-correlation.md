@@ -29,10 +29,12 @@ A message names its receiver by business key, variables or ID. Between looking f
 
 **Decided during the implementation, reported to the owner on 2026-12-31** (#201):
 
-- **Measured with 100,000 instances that wait for one name** (`pg_message_plans.rs`): a search by business key, ID or a variable of its own reads at most 13 rows and 38 pages after the counting, and the counting 306 rows and 51 pages. Only if everything is common does it count up to the limit, with 30,006 rows and about 2,700 pages.
+- **Measured with 100,000 instances that wait for one name** (`pg_message_plans.rs`): a search by business key, ID or a variable of its own reads at most 17 rows and 38 pages after the counting, and the counting 306 rows and 51 pages. Only if everything is common does it count up to the limit, with 30,006 rows and about 2,700 pages.
 - **The index has one hash of name and value together** (`jsonb_hash_extended(value, hashtextextended(name, 0))`), not the name and a hash. An entry stays at 8 bytes however long the name is, and a plan from when the table was small cannot take another index that begins with the name. Name, type and value are compared afterwards.
 - **Values are equal** if their types and their JSON are: `1` and `1.0`, but not `1` and `"1"`. `null` is equal only to a variable that is there and is `null`. The order of the fields of an object counts, because objects are stored with it (ADR-0048).
-- **The search counts first up to 100 rows** for each thing that it can begin with, and up to the limit only if all have more. So a rare value ends the counting early.
+- **The search counts first up to 100 rows** for each thing that it can begin with, then up to 1,000, and up to the limit only if all have more. So a rare value ends the counting early. Only the first 10 indexed variables, by name, can be a beginning; the others are checked.
+- **The work of a search is limited:** the values of the message are read once, a stored value is compared only if its size fits, the searches of one client take turns with its lists, and all of them end with the deadline of the request. They run in a transaction with the settings of commands, so that their plans are those of the tests.
+- **When sign-in and permissions come,** counts and searches need their filters for tenants and permissions, too: how many wait is counted over all processes now.
 - **With an instance ID, the search always begins there.** One instance has at most `max_waiting` elements that wait.
 - **An answer of `404`, `409` or `too-many-candidates` first looks for the idempotency key again:** the same request may have been done meanwhile by another node.
 - **An instance that this node cannot run** is `503 node-cannot-run`, as for every command.
@@ -42,7 +44,7 @@ A message names its receiver by business key, variables or ID. Between looking f
 - **Local variables** are in a scope of the event. Its outputs and the conditions of its flows see them. With `asyncBefore`, they wait there with the event.
 - **At an event that interrupts,** the variables of the message start outside of the activity, because its scope is gone (ADR-0079). At one that does not, they start at the activity.
 - **A correlation has at most 100 variables,** both kinds together.
-- **The definition in the API shows** at most 20 names of its messages and how many wait for each, in all processes. Names that are expressions are not shown.
+- **The definition in the API shows** at most 20 names of its messages and how many wait for each, in all processes, counted up to 1,000. Names that are expressions are not shown.
 - **Waiting is not in the history** as an event of its own: the element is there with its start and end.
 
 ## Consequences

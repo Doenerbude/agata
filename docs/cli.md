@@ -117,7 +117,7 @@ received by 019b…: active
 | `--var`, `--vars-file` | Variables for the process, as with `agata start` |
 | `--local-var name=value` | A variable that only the element that receives the message sees |
 
-All variables have the forms of `--var`. If nobody or more than one waits for the message, the exit code is 1.
+All variables have the forms of `--var`, and others on the same computer can see them, too; only `--vars-file` hides its values. If nobody or more than one waits for the message, the exit code is 1.
 
 ### `agata instances`, `agata instance <id>` and `agata tasks`
 
