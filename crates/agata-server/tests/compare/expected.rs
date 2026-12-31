@@ -216,6 +216,28 @@ pub const EXPECTED: &[Expected] = &[
     entry("java-expression", "state", "completed", "active", JAVA),
     entry("java-expression", "variable b", "number 2", NOTHING, JAVA),
     entry(
+        "send-task-expression",
+        "element E",
+        "completed",
+        NOTHING,
+        JAVA,
+    ),
+    entry(
+        "send-task-expression",
+        "element X",
+        "completed",
+        "active",
+        JAVA,
+    ),
+    entry(
+        "send-task-expression",
+        "external X: topic",
+        NOTHING,
+        "${1 + 1}",
+        JAVA,
+    ),
+    entry("send-task-expression", "state", "completed", "active", JAVA),
+    entry(
         "java-listener",
         "variable seen",
         "bool true",
@@ -394,6 +416,24 @@ pub const EXPECTED: &[Expected] = &[
 
 /// The failures that the cases are about, by engine, with the cause in Agata.
 pub const MEANT: &[Meant] = &[
+    meant(
+        "send-task-none",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-throw-no-topic",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "message-throw-empty-class",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
     meant("cancel-outputs-unknown", "1 cancel", "refused", By::Camunda),
     meant(
         "condition-null",
