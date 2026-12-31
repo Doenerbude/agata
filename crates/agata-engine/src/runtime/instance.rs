@@ -24,8 +24,8 @@ use uuid::Uuid;
 use super::history;
 use crate::core::{
     Changes, Ctx, Definition, ElementInstance, End, ExecutionError, ExternalTaskRow, Field, Form,
-    FormBinding, InstanceState, JobKind, JobRow, Kind, Outcome, RowChange, UserTaskRow, cancel,
-    check_joins,
+    FormBinding, InstanceState, JobKind, JobRow, Kind, Outcome, RowChange, SubscriptionRow,
+    UserTaskRow, cancel, check_joins,
 };
 use crate::id::new_id;
 use crate::variable::{JsonError, Variable};
@@ -328,7 +328,7 @@ fn element(process: &CompiledProcess, row: LoadedElement) -> Result<ElementInsta
                 arrivals: arrivals.collect::<Result<_, _>>()?,
             }
         }
-        kind @ (Kind::ExternalTask | Kind::UserTask | Kind::Timer) => kind,
+        kind @ (Kind::ExternalTask | Kind::UserTask | Kind::Timer | Kind::Message) => kind,
     };
     let expected = process.get_element(element).map(|e| type_name(&e.behavior));
     if expected != Some(&element_type) {
@@ -365,6 +365,7 @@ fn element_to_cancel(
         EXTERNAL_TASK => Kind::ExternalTask,
         USER_TASK => Kind::UserTask,
         TIMER => Kind::Timer,
+        MESSAGE => Kind::Message,
         _ => {
             let kind = row.kind.clone();
             return Err(Damage::UnknownKind { id, kind });
@@ -431,7 +432,7 @@ fn check(state: &InstanceState, definition: &Definition) -> Result<(), Damage> {
             let fits = |a: &ElementInstance| {
                 a.parent == instance.parent
                     && a.attached_to.is_none()
-                    && matches!(a.kind, Kind::ExternalTask | Kind::UserTask)
+                    && matches!(a.kind, Kind::ExternalTask | Kind::UserTask | Kind::Message)
                     && event.is_some_and(|event| event.attached_to == a.element)
             };
             if !activity.is_some_and(fits) {
@@ -480,8 +481,14 @@ fn can_wait(definition: &Definition, instance: &ElementInstance) -> bool {
         Kind::Join { .. } => true,
         Kind::ExternalTask => element.behavior.external_task().is_some(),
         Kind::UserTask => matches!(element.behavior, Behavior::UserTask(_)),
-        Kind::Timer if instance.attached_to.is_some() => element.behavior.boundary().is_some(),
+        Kind::Timer if instance.attached_to.is_some() => {
+            element.behavior.boundary().is_some() && element.behavior.time().is_some()
+        }
         Kind::Timer => element.behavior.timer().is_some(),
+        Kind::Message => {
+            let is_event = element.behavior.boundary().is_some();
+            element.behavior.message().is_some() && is_event == instance.attached_to.is_some()
+        }
     }
 }
 
@@ -583,6 +590,7 @@ fn written(changes: &Changes) -> usize {
         + changes.external_tasks.len()
         + changes.user_tasks.len()
         + changes.jobs.len()
+        + changes.subscriptions.len()
         + changes.variables.len()
         + 1;
     let variables = changes.variables.iter().map(|((_, name), change)| {
@@ -625,8 +633,10 @@ fn written(changes: &Changes) -> usize {
         };
         job.retry_cycle.as_str().len() + repeat
     });
+    let messages = new(&changes.subscriptions).map(|row| row.name.len());
     variables
         .chain(cycles)
+        .chain(messages)
         .chain(arrivals)
         .chain(topics)
         .chain(tasks)
@@ -778,6 +788,7 @@ fn changed_rows<'a>(
         external_tasks,
         user_tasks,
         jobs,
+        subscriptions,
         variables,
     } = changes;
     let start = match instance {
@@ -804,6 +815,8 @@ fn changed_rows<'a>(
         deleted_user_tasks: Vec::new(),
         new_jobs: Vec::new(),
         deleted_jobs: Vec::new(),
+        new_subscriptions: Vec::new(),
+        deleted_subscriptions: Vec::new(),
         new_variables: Vec::new(),
         changed_variables: Vec::new(),
         deleted_variables: Vec::new(),
@@ -824,7 +837,7 @@ fn changed_rows<'a>(
             RowChange::Delete => write.deleted_elements.push(*id),
         }
     }
-    // The core only creates and deletes tasks and jobs.
+    // The core only creates and deletes tasks, jobs and subscriptions.
     let element = |id: &Uuid| element_id(process, state.elements.get(id)?.element);
     for (id, change) in external_tasks {
         match change {
@@ -877,6 +890,19 @@ fn changed_rows<'a>(
             RowChange::Delete => write.deleted_jobs.push(*id),
         }
     }
+    for (id, change) in subscriptions {
+        match change {
+            RowChange::Insert(SubscriptionRow { name }) => {
+                write.new_subscriptions.push(rows::Subscription {
+                    id: *id,
+                    element: element(id)?,
+                    name,
+                });
+            }
+            RowChange::Update(_) => return None,
+            RowChange::Delete => write.deleted_subscriptions.push(*id),
+        }
+    }
     for ((scope, name), change) in variables {
         match change {
             RowChange::Insert(row) => {
@@ -904,7 +930,7 @@ fn element_row<'a>(
     let (flow, arrivals) = match &instance.kind {
         Kind::AsyncBefore { arrived_by: flow } | Kind::AsyncAfter { flow } => (*flow, None),
         Kind::Join { arrivals } => (None, Some(arrivals)),
-        Kind::ExternalTask | Kind::UserTask | Kind::Timer => (None, None),
+        Kind::ExternalTask | Kind::UserTask | Kind::Timer | Kind::Message => (None, None),
     };
     Some(rows::Element {
         id,
@@ -1015,6 +1041,7 @@ const JOIN: &str = "join";
 const EXTERNAL_TASK: &str = "external_task";
 const USER_TASK: &str = "user_task";
 const TIMER: &str = "timer";
+const MESSAGE: &str = "message";
 
 fn kind_name(kind: &Kind) -> &'static str {
     match kind {
@@ -1024,6 +1051,7 @@ fn kind_name(kind: &Kind) -> &'static str {
         Kind::ExternalTask => EXTERNAL_TASK,
         Kind::UserTask => USER_TASK,
         Kind::Timer => TIMER,
+        Kind::Message => MESSAGE,
     }
 }
 
@@ -1043,6 +1071,7 @@ pub(super) fn type_name(behavior: &Behavior) -> &'static str {
         Behavior::Gateway(GatewayKind::EventBased) => "eventBasedGateway",
         Behavior::ServiceTask(_) => "serviceTask",
         Behavior::SendTask(_) => "sendTask",
+        Behavior::ReceiveTask(_) => "receiveTask",
         Behavior::UserTask(_) => "userTask",
         Behavior::BusinessRuleTask(_) => "businessRuleTask",
         Behavior::ManualTask => "manualTask",
@@ -1083,6 +1112,7 @@ pub(super) fn field_name(field: Field) -> &'static str {
         Field::TimerDate => "timer_date",
         Field::TimerDuration => "timer_duration",
         Field::TimerCycle => "timer_cycle",
+        Field::MessageName => "message_name",
     }
 }
 
@@ -1107,6 +1137,7 @@ mod tests {
             (Kind::ExternalTask, "external_task"),
             (Kind::UserTask, "user_task"),
             (Kind::Timer, "timer"),
+            (Kind::Message, "message"),
         ] {
             assert_eq!(kind_name(&kind), name);
         }

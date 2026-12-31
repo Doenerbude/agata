@@ -204,6 +204,8 @@ pub enum Behavior {
     /// A message throw event with an implementation; without one, it is an
     /// [`Behavior::IntermediateThrowEvent`].
     MessageThrowEvent(ExternalTaskDef),
+    /// Waits for a message, as a message catch event does.
+    ReceiveTask(MessageDef),
     UserTask(UserTaskDef),
     BusinessRuleTask(BusinessRule),
     ManualTask,
@@ -237,10 +239,10 @@ impl Behavior {
     /// The timer of a start event or a boundary event, which can fire more than once.
     pub fn repeating_timer(&self) -> Option<&RepeatingTimerDef> {
         match self {
-            Self::BoundaryEvent(event) => {
-                let BoundaryTrigger::Timer(timer) = &event.trigger;
-                Some(timer)
-            }
+            Self::BoundaryEvent(event) => match &event.trigger {
+                BoundaryTrigger::Timer(timer) => Some(timer),
+                BoundaryTrigger::Message(_) => None,
+            },
             _ => self.start_timer(),
         }
     }
@@ -249,6 +251,19 @@ impl Behavior {
     pub fn time(&self) -> Option<ExprId> {
         let repeating = || self.repeating_timer().map(RepeatingTimerDef::expression);
         self.timer().map(TimerDef::expression).or_else(repeating)
+    }
+
+    /// The message that an element waits for, also at a boundary event.
+    pub fn message(&self) -> Option<&MessageDef> {
+        match self {
+            Self::ReceiveTask(message)
+            | Self::IntermediateCatchEvent(CatchEvent::Message(message))
+            | Self::BoundaryEvent(BoundaryEventDef {
+                trigger: BoundaryTrigger::Message(message),
+                ..
+            }) => Some(message),
+            _ => None,
+        }
     }
 
     /// The external task that runs this element, if a worker does.
@@ -268,6 +283,7 @@ impl Behavior {
         match self {
             Self::ServiceTask(_)
             | Self::SendTask(_)
+            | Self::ReceiveTask(_)
             | Self::UserTask(_)
             | Self::BusinessRuleTask(_)
             | Self::ManualTask
@@ -288,6 +304,20 @@ impl Behavior {
 #[serde(rename_all = "camelCase")]
 pub enum CatchEvent {
     Timer(TimerDef),
+    Message(MessageDef),
+}
+
+/// The longest name of a message in bytes, in a model and at run time (ADR-0078). It is the
+/// same on every node, because the names are in an index.
+pub const MAX_MESSAGE_NAME: usize = 256;
+
+/// A message that an element waits for (ADR-0078).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MessageDef {
+    /// The `name` of the `bpmn:message`. The engine evaluates it once, when the element begins
+    /// to wait.
+    pub name: ExprId,
 }
 
 /// When a timer fires (ADR-0077). The engine evaluates it when the element begins to
@@ -331,6 +361,7 @@ fn yes() -> bool {
 #[serde(rename_all = "camelCase")]
 pub enum BoundaryTrigger {
     Timer(RepeatingTimerDef),
+    Message(MessageDef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

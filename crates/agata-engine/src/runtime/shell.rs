@@ -50,6 +50,7 @@ use agata_model::diagnostics::quote;
 use agata_store_pg::external_task;
 use agata_store_pg::instance::{self as rows, Target};
 use agata_store_pg::job as job_rows;
+use agata_store_pg::message as messages;
 use agata_store_pg::schedule::{self as schedules, Turn as Turned};
 use agata_store_pg::{Pool, StoreError, begin, sqlstate};
 use sqlx::{Connection, PgConnection, PgTransaction};
@@ -67,6 +68,7 @@ use super::instance::{
     lock_target, memory_for, store_rows, store_warnings,
 };
 use super::logged::Logged;
+use super::message::Message;
 use super::once::{NotKept, Record};
 use super::places::Places;
 use super::slots::ComputingSlots;
@@ -133,6 +135,10 @@ pub struct CommandOptions {
     /// limit of the server for a statement is shorter, so this is for a server that
     /// does not answer.
     pub max_store: Duration,
+    /// The most rows with which a search for the receiver of a message begins; 10,000 by
+    /// default (ADR-0078). It fails only if its name, its business key and every variable
+    /// that it could begin with has more.
+    pub max_message_candidates: u32,
     /// The limits of the core.
     pub limits: CommandLimits,
 }
@@ -145,6 +151,7 @@ impl Default for CommandOptions {
             memory: 64 * 1024 * 1024,
             max_wait: Duration::from_secs(10),
             max_store: Duration::from_secs(40),
+            max_message_candidates: 10_000,
             limits: CommandLimits::default(),
         }
     }
@@ -212,6 +219,10 @@ pub enum CommandError {
     /// it, somebody has unlocked the task, or another worker has fetched it since.
     #[error("the task {0} is not locked by this worker")]
     NotLocked(Uuid),
+    /// What was found for a message does not wait any more, or does not fit any more. The
+    /// search has to begin again.
+    #[error("the receiver {0} of the message has changed")]
+    ReceiverChanged(Uuid),
     /// Somebody has done the job, or its instance has ended.
     #[error("there is no job {0}")]
     NoSuchJob(Uuid),
@@ -442,6 +453,11 @@ enum Work {
         id: Uuid,
         variables: BTreeMap<String, Variable>,
     },
+    /// A message for whoever waits with this ID.
+    Message {
+        id: Uuid,
+        message: Arc<Message>,
+    },
     Cancel(Uuid),
     Job {
         id: Uuid,
@@ -482,6 +498,7 @@ impl Work {
             Self::Start { .. } => None,
             Self::ExternalTask { id, .. } => Some(Target::ExternalTask(*id)),
             Self::UserTask { id, .. } => Some(Target::UserTask(*id)),
+            Self::Message { id, .. } => Some(Target::Subscription(*id)),
             Self::Cancel(id) => Some(Target::Instance(*id)),
             Self::Job { id, .. } => Some(Target::Job(*id)),
         }
@@ -492,6 +509,7 @@ impl Work {
         match self {
             Self::ExternalTask { id, .. }
             | Self::UserTask { id, .. }
+            | Self::Message { id, .. }
             | Self::Cancel(id)
             | Self::Job { id, .. }
             | Self::Start { definition: id, .. } => *id,
@@ -509,6 +527,9 @@ impl Work {
                 ..
             } => memory_for(variables).saturating_add(memory_for(local_variables)),
             Self::UserTask { variables, .. } => memory_for(variables),
+            Self::Message { message, .. } => {
+                memory_for(&message.variables).saturating_add(memory_for(&message.local_variables))
+            }
             Self::Cancel(_) | Self::Job { .. } => 0,
         }
     }
@@ -526,6 +547,7 @@ impl Work {
             Self::ExternalTask { id, .. } | Self::UserTask { id, .. } => {
                 CommandError::NoSuchTask(*id)
             }
+            Self::Message { id, .. } => CommandError::ReceiverChanged(*id),
             Self::Cancel(id) => CommandError::NoSuchInstance(*id),
             Self::Job { id, .. } => CommandError::NoSuchJob(*id),
             Self::Start { definition, .. } => LoadError::NotFound(*definition).into(),
@@ -550,6 +572,11 @@ impl Work {
             Self::UserTask { id, variables } => Command::CompleteUserTask {
                 element_instance: *id,
                 variables: variables.clone(),
+            },
+            Self::Message { id, message } => Command::ReceiveMessage {
+                element_instance: *id,
+                variables: message.variables.clone(),
+                local_variables: message.local_variables.clone(),
             },
             Self::Cancel(_) => Command::Cancel,
             // A job has the ID of what waits for it.
@@ -728,12 +755,16 @@ impl Commands {
     }
 
     async fn run(&self, work: Work) -> Result<Completed, CommandError> {
+        self.run_until(work, Instant::now() + self.max_wait()).await
+    }
+
+    async fn run_until(&self, work: Work, deadline: Instant) -> Result<Completed, CommandError> {
         let guarded = Guarded {
             work,
             record: self.record.clone(),
             _guard: self.guard.clone(),
         };
-        self.node.clone().run(Arc::new(guarded)).await
+        self.node.clone().run(Arc::new(guarded), deadline).await
     }
 
     /// Starts an instance of a definition, with an ID that nobody can choose.
@@ -805,6 +836,24 @@ impl Commands {
             variables,
         };
         self.run(work).await
+    }
+
+    /// Gives a message to the receiver that a search has found, if it still waits and fits.
+    /// The search and all attempts share one `deadline`.
+    pub(crate) async fn receive(
+        &self,
+        receiver: Uuid,
+        message: Arc<Message>,
+        deadline: Instant,
+    ) -> Result<Completed, CommandError> {
+        let id = receiver;
+        self.run_until(Work::Message { id, message }, deadline)
+            .await
+    }
+
+    /// See [`CommandOptions::max_message_candidates`].
+    pub(crate) fn max_message_candidates(&self) -> u32 {
+        self.node.options.max_message_candidates
     }
 
     /// Ends an instance at once. This needs no room for variables, and works with
@@ -912,8 +961,11 @@ fn most_to_write(memory: usize) -> usize {
 }
 
 impl Node {
-    async fn run(self: Arc<Self>, work: Arc<Guarded>) -> Result<Completed, CommandError> {
-        let deadline = Instant::now() + self.options.max_wait;
+    async fn run(
+        self: Arc<Self>,
+        work: Arc<Guarded>,
+        deadline: Instant,
+    ) -> Result<Completed, CommandError> {
         let _command = self.enter(&work)?;
         let mut turn: Option<Turn> = None;
         let mut needs = Needs::Cached;
@@ -1300,6 +1352,11 @@ impl Node {
                 }
                 None => return Err(work.not_found()),
             }
+        }
+        if let Work::Message { id, message } = work
+            && !messages::still_fits(transaction, &message.wanted(), *id).await?
+        {
+            return Err(work.not_found());
         }
         let mut due = None;
         if let Work::Job { id, token, .. } = work {

@@ -171,8 +171,8 @@ fn a_catch_event_waits_for_exactly_one_timer() {
             "more than one event definition",
         ),
         (
-            "<bpmn:messageEventDefinition/>".into(),
-            "<messageEventDefinition> is not supported (planned: M5)",
+            "<bpmn:linkEventDefinition/>".into(),
+            "<linkEventDefinition> is not supported (planned: M5)",
         ),
         (
             "<bpmn:signalEventDefinition/>".into(),

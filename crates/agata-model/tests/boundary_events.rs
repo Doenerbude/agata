@@ -58,7 +58,9 @@ fn an_event_knows_its_activity_its_timer_and_whether_it_interrupts() {
         let event = element.behavior.boundary().expect("a boundary event");
         assert_eq!(event.attached_to, process.by_id["A"]);
         assert_eq!(event.interrupts, interrupts, "{attribute}");
-        let BoundaryTrigger::Timer(timer) = &event.trigger;
+        let BoundaryTrigger::Timer(timer) = &event.trigger else {
+            panic!("{event:?}");
+        };
         let is_date = matches!(timer, RepeatingTimerDef::Date(_));
         assert_eq!(is_date, tag == "timeDate");
         let is_cycle = matches!(timer, RepeatingTimerDef::Cycle(_));
@@ -156,8 +158,8 @@ fn what_no_boundary_event_can_be_is_refused() {
         ),
         (
             at_a("<bpmn:messageEventDefinition/>"),
-            UnsupportedEventDefinition,
-            "(planned: M5)",
+            MissingAttribute,
+            "messageRef is missing",
         ),
         (
             at_a("<bpmn:errorEventDefinition/>"),

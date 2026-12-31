@@ -169,18 +169,13 @@ fn unsupported_elements_rejected_with_hint() {
             None,
         ),
         (
-            r#"<bpmn:intermediateCatchEvent id="X"><bpmn:messageEventDefinition/></bpmn:intermediateCatchEvent>"#,
+            r#"<bpmn:intermediateCatchEvent id="X"><bpmn:linkEventDefinition/></bpmn:intermediateCatchEvent>"#,
             Code::UnsupportedEventDefinition,
             Some(m5),
         ),
         (
-            r#"<bpmn:boundaryEvent id="X" attachedToRef="T"><bpmn:messageEventDefinition/></bpmn:boundaryEvent>"#,
+            r#"<bpmn:boundaryEvent id="X" attachedToRef="T"><bpmn:errorEventDefinition/></bpmn:boundaryEvent>"#,
             Code::UnsupportedEventDefinition,
-            Some(m5),
-        ),
-        (
-            r#"<bpmn:receiveTask id="X"/>"#,
-            Code::UnsupportedElement,
             Some(m5),
         ),
         (

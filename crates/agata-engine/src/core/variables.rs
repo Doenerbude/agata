@@ -165,9 +165,10 @@ impl Run<'_> {
     }
 
     /// The scopes of the element instance `id`: it has one of its own if it is a
-    /// user or external task or has parameters (ADR-0058 point 1).
+    /// user or external task, waits for a message or has parameters (ADR-0058 point 1).
     pub(super) fn scopes(&self, element: &Element, id: Uuid) -> Vec<Uuid> {
         let is_task = element.behavior.external_task().is_some()
+            || element.behavior.message().is_some()
             || matches!(element.behavior, Behavior::UserTask(_));
         if is_task || !element.io.inputs.is_empty() || !element.io.outputs.is_empty() {
             vec![id, self.state.id]
@@ -265,6 +266,18 @@ impl Run<'_> {
             }
             RowChange::Delete.add_to(&mut self.changes.variables, key);
         }
+    }
+
+    /// Removes the scope and returns its variables.
+    pub(super) fn take_scope(&mut self, scope: Uuid) -> BTreeMap<String, Variable> {
+        let first = (scope, String::new());
+        let variables = self.state.variables.range(first..);
+        let variables = variables
+            .take_while(|((of, _), _)| *of == scope)
+            .map(|((_, name), value)| (name.clone(), value.clone()))
+            .collect();
+        self.remove_scope(scope);
+        variables
     }
 
     /// The value of a parameter, evaluated in `scopes`.

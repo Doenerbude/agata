@@ -21,7 +21,9 @@ use agata_feel::{
 use agata_model::diagnostics::quote;
 use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::identifier::{self, IdentifierError};
-use agata_model::model::{Behavior, MapKey, MappingValue, RepeatingTimerDef, TimerDef};
+use agata_model::model::{
+    Behavior, MAX_MESSAGE_NAME, MapKey, MappingValue, RepeatingTimerDef, TimerDef,
+};
 use agata_model::{Code, CompiledProcess, Diagnostic, Severity};
 use jiff::Timestamp;
 
@@ -137,6 +139,9 @@ const NAME_STAYS: &str = "the name of the task stays as it is written";
 /// What to write instead of a method call in a timer (ADR-0085 point 4).
 const TIMER_PROPOSAL: &str =
     "write a duration such as P1D, or a FEEL expression, which begins with '='";
+
+/// The same for the name of a message.
+const MESSAGE_PROPOSAL: &str = "write a text, or a FEEL expression, which begins with '='";
 
 /// One entry per [`CompiledProcess::expressions`], indexed by [`ExprId`].
 #[derive(Debug, Clone)]
@@ -505,24 +510,10 @@ impl CompiledExpressions {
 
     fn to_identifier(
         &self,
-        Evaluated {
-            value, warnings, ..
-        }: Evaluated,
+        evaluated: Evaluated,
         budget: &mut StepBudget,
     ) -> Result<Typed<String>, ExprError> {
-        match value {
-            Value::String(text) => {
-                budget.pay_text(&text)?;
-                match identifier::check(&text, self.max_identifier_len) {
-                    Ok(checked) => Ok(Typed {
-                        value: checked.to_owned(),
-                        warnings,
-                    }),
-                    Err(problem) => Err(ExprError::Identifier { problem, warnings }),
-                }
-            }
-            other => Err(wrong_type("string", &other, warnings)),
-        }
+        to_identifier(evaluated, self.max_identifier_len, budget)
     }
 
     /// Evaluates the candidates of one field, which has one expression per
@@ -798,6 +789,28 @@ impl CompiledExpressions {
         unless_null(evaluated, self.missing_key(id), |evaluated| {
             self.to_timestamp(evaluated, instant, budget)
         })
+    }
+
+    /// Evaluates the name of a message (ADR-0078), which is an identifier of at most
+    /// [`MAX_MESSAGE_NAME`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// As for [`identifier`](Self::identifier); [`ExprError::UnknownVariable`] if the result
+    /// is `null` because a variable does not exist.
+    pub fn message_name(
+        &self,
+        id: ExprId,
+        variables: &dyn Variables,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Typed<String>, ExprError> {
+        let mut evaluated = self.evaluate(id, variables, evaluation)?;
+        if let (Value::Null, Some(warning)) = (&evaluated.value, evaluated.unknown_variable.take())
+        {
+            return Err(ExprError::UnknownVariable(Box::new(warning)));
+        }
+        let max = MAX_MESSAGE_NAME.min(self.max_identifier_len);
+        to_identifier(evaluated, max, &mut evaluation.budget)
     }
 
     /// Evaluates when a timer fires, which can be in the past (ADR-0077 point 3).
@@ -1310,14 +1323,44 @@ pub(crate) fn load_expressions(
     (expressions, compiler.report.finish())
 }
 
-/// Whether the expression says when a timer fires.
-fn is_timer(process: &CompiledProcess, expression: &Expression) -> bool {
+fn to_identifier(
+    Evaluated {
+        value, warnings, ..
+    }: Evaluated,
+    max_len: usize,
+    budget: &mut StepBudget,
+) -> Result<Typed<String>, ExprError> {
+    match value {
+        Value::String(text) => {
+            budget.pay_text(&text)?;
+            match identifier::check(&text, max_len) {
+                Ok(checked) => Ok(Typed {
+                    value: checked.to_owned(),
+                    warnings,
+                }),
+                Err(problem) => Err(ExprError::Identifier { problem, warnings }),
+            }
+        }
+        other => Err(wrong_type("string", &other, warnings)),
+    }
+}
+
+/// What to write instead of JUEL without a translation, in a field that is new since M5 and
+/// so always needs one (ADR-0085): when a timer fires, and the name of a message.
+fn proposal(process: &CompiledProcess, expression: &Expression) -> Option<&'static str> {
     let Owner::Element(idx) = expression.owner else {
-        return false;
+        return None;
     };
-    let time = process.get_element(idx).and_then(|e| e.behavior.time());
-    let time = time.and_then(|time| process.get_expression(time));
-    time.is_some_and(|time| std::ptr::eq(time, expression))
+    let behavior = &process.get_element(idx)?.behavior;
+    let is = |id: ExprId| {
+        let found = process.get_expression(id);
+        found.is_some_and(|found| std::ptr::eq(found, expression))
+    };
+    if behavior.time().is_some_and(is) {
+        return Some(TIMER_PROPOSAL);
+    }
+    let message = behavior.message().is_some_and(|message| is(message.name));
+    message.then_some(MESSAGE_PROPOSAL)
 }
 
 struct Compiler<'a> {
@@ -1616,12 +1659,14 @@ impl<'a> Compiler<'a> {
                     let at = error.span.start;
                     return self.text(process, expression, Code::FeelLimit, &error.message, at);
                 }
-                let is_timer = is_timer(process, expression);
-                let (severity, code, entry) = self.untranslated(error.reason, is_timer);
-                let message = match error.reason {
-                    juel::Reason::Internal => format!("a mistake in Agata: {}", error.message),
-                    _ if is_timer && code == Code::JuelUntranslatable => {
-                        format!("{}: {TIMER_PROPOSAL}", error.message)
+                let proposal = proposal(process, expression);
+                let (severity, code, entry) = self.untranslated(error.reason, proposal.is_some());
+                let message = match (error.reason, proposal) {
+                    (juel::Reason::Internal, _) => {
+                        format!("a mistake in Agata: {}", error.message)
+                    }
+                    (_, Some(proposal)) if code == Code::JuelUntranslatable => {
+                        format!("{}: {proposal}", error.message)
                     }
                     _ => error.message,
                 };

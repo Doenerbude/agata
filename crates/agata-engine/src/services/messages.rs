@@ -1,0 +1,132 @@
+//! Sending messages to whatever waits for them (MSG-1, ADR-0078).
+
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agata_model::identifier::{self, IdentifierError};
+use agata_model::model::MAX_MESSAGE_NAME;
+use agata_store_pg::message::{self as rows, Beginning, Counted};
+use sqlx::PgConnection;
+use tokio::time::{Instant, sleep};
+use uuid::Uuid;
+
+use super::{Caller, ServiceError, Services};
+use crate::runtime::{CommandError, Completed, Message, Once};
+
+/// The most variables with which a message can name its receiver, those of both kinds
+/// together. Each one is a search in the index.
+pub const MAX_CORRELATION_VARIABLES: usize = 100;
+
+/// If something has fewer rows, the search begins with it and counts no further.
+const FEW: i64 = 100;
+
+/// The pause before a search begins again, longer each time.
+const PAUSE: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(200));
+
+/// What a search has found.
+enum Found {
+    Nobody,
+    One(Uuid),
+    Several,
+    TooMany,
+}
+
+impl Services {
+    /// Gives a message to the one receiver that waits for it and fits.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NoReceiver`], [`ServiceError::SeveralReceivers`] or
+    /// [`ServiceError::TooManyCandidates`], and nothing has changed then;
+    /// [`ServiceError::MessageName`] and [`ServiceError::TooManyCorrelationVariables`] for a
+    /// message that could never arrive. The others are those of a command.
+    pub async fn send_message(
+        &self,
+        caller: Caller,
+        mut message: Message,
+        once: Option<Once<Completed>>,
+        guard: impl Any + Send + Sync,
+    ) -> Result<Completed, ServiceError> {
+        check_name(&mut message).map_err(ServiceError::MessageName)?;
+        let count = message.correlation_variables.len() + message.local_correlation_variables.len();
+        if count > MAX_CORRELATION_VARIABLES {
+            return Err(ServiceError::TooManyCorrelationVariables {
+                max: MAX_CORRELATION_VARIABLES,
+            });
+        }
+        let deadline = Instant::now() + self.commands.max_wait();
+        let commands = self.commands.with_guard(Arc::new(guard));
+        let commands = commands.with_record(caller.record(once));
+        let max = self.commands.max_message_candidates();
+        let message = Arc::new(message);
+        let mut pause = PAUSE.0;
+        loop {
+            let wanted = message.clone();
+            let found = self.read((), move |connection| {
+                Box::pin(async move { find(connection, &wanted, i64::from(max)).await })
+            });
+            let receiver = match found.await?.0 {
+                Found::One(receiver) => receiver,
+                Found::Nobody => return Err(ServiceError::NoReceiver),
+                Found::Several => return Err(ServiceError::SeveralReceivers),
+                Found::TooMany => return Err(ServiceError::TooManyCandidates { max }),
+            };
+            match commands.receive(receiver, message.clone(), deadline).await {
+                Err(CommandError::ReceiverChanged(_)) => {}
+                result => return self.logged(result),
+            }
+            if Instant::now() + pause >= deadline {
+                return Err(ServiceError::Busy);
+            }
+            sleep(pause).await;
+            pause = (pause * 2).min(PAUSE.1);
+        }
+    }
+}
+
+fn check_name(message: &mut Message) -> Result<(), IdentifierError> {
+    let name = identifier::check(&message.name, MAX_MESSAGE_NAME)?;
+    if name.len() < message.name.len() {
+        message.name = name.to_owned();
+    }
+    Ok(())
+}
+
+/// Begins with whatever has the fewest rows. Nothing here has to see the same moment: the
+/// last statement alone decides.
+async fn find(
+    connection: &mut PgConnection,
+    message: &Message,
+    max: i64,
+) -> Result<Found, sqlx::Error> {
+    let wanted = message.wanted();
+    let beginning = if wanted.instance.is_some() {
+        // It has no more than the paths that can wait in one instance.
+        Beginning::Instance
+    } else {
+        // Most searches have something rare, and then this reads little.
+        let mut smallest = None;
+        for limit in [FEW.min(max), max] {
+            let counts = rows::counts(connection, &wanted, limit.saturating_add(1)).await?;
+            smallest = counts
+                .into_iter()
+                .min_by_key(|counted| counted.rows)
+                .filter(|counted| counted.rows <= limit);
+            if smallest.is_some() {
+                break;
+            }
+        }
+        match smallest {
+            Some(Counted { rows: 0, .. }) => return Ok(Found::Nobody),
+            Some(Counted { beginning, .. }) => beginning,
+            None => return Ok(Found::TooMany),
+        }
+    };
+    let receivers = rows::receivers(connection, &wanted, beginning).await?;
+    Ok(match receivers[..] {
+        [] => Found::Nobody,
+        [receiver] => Found::One(receiver.id),
+        _ => Found::Several,
+    })
+}

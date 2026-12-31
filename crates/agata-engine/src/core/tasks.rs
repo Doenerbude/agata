@@ -228,6 +228,8 @@ pub enum Field {
     TimerDuration,
     /// The same, from `timeCycle`.
     TimerCycle,
+    /// The name of the message that an element waits for.
+    MessageName,
 }
 
 impl fmt::Display for Field {
@@ -251,6 +253,7 @@ impl fmt::Display for Field {
             Self::TimerDate => "date of the timer",
             Self::TimerDuration => "duration of the timer",
             Self::TimerCycle => "cycle of the timer",
+            Self::MessageName => "name of the message",
         })
     }
 }
@@ -459,7 +462,7 @@ impl Run<'_> {
         };
         let activity = self.state.elements.get(&id).and_then(|e| e.attached_to);
         match activity {
-            Some(activity) => self.fire_event(idx, id, activity, due),
+            Some(activity) => self.fire_timer_event(idx, id, activity, due),
             None => self.leave(idx, id),
         }
     }
@@ -543,8 +546,8 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Removes the row of the element instance `id` and of its task or job, if it
-    /// waits.
+    /// Removes the row of the element instance `id` and of its task, job or subscription, if
+    /// it waits.
     pub(super) fn remove_waiting(&mut self, id: Uuid) {
         let Some(instance) = self.state.elements.remove(&id) else {
             return;
@@ -557,6 +560,7 @@ impl Run<'_> {
             Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } | Kind::Timer => {
                 RowChange::Delete.add_to(&mut self.changes.jobs, id);
             }
+            Kind::Message => RowChange::Delete.add_to(&mut self.changes.subscriptions, id),
             Kind::Join { .. } => {}
         }
     }

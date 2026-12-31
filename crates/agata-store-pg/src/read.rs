@@ -36,6 +36,8 @@ pub struct Waiting {
     pub attached_to: Option<Uuid>,
     /// Only of an external task.
     pub topic: Option<String>,
+    /// The name of the message that it waits for.
+    pub message: Option<String>,
     /// The flows that have arrived at a join. `None` if there are too many or if the
     /// list is damaged, and for everything else.
     #[sqlx(skip)]
@@ -121,6 +123,7 @@ pub async fn instance(
     // Each entry of a list takes about 64 bytes besides its text.
     let rows = sqlx::query(
         "SELECT e.id, e.element_id, e.element_type, e.kind, e.attached_to, t.topic,
+                m.name AS message,
                 CASE WHEN sum(octet_length(array_to_string(e.join_arrivals, ''))
                               + 64 * cardinality(e.join_arrivals)) OVER (ORDER BY e.id) <= $3
                      THEN e.join_arrivals END AS join_arrivals,
@@ -130,6 +133,7 @@ pub async fn instance(
                ORDER BY id LIMIT $2) e
          LEFT JOIN external_task t ON t.id = e.id
          LEFT JOIN job j ON j.id = e.id AND e.kind IN ('async_before', 'async_after', 'timer')
+         LEFT JOIN event_subscription m ON m.id = e.id AND e.kind = 'message'
          ORDER BY e.id",
     )
     .bind(id)

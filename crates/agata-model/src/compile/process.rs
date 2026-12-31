@@ -10,7 +10,7 @@ use super::flows::compile_flows;
 use super::nodes::{FLOW_ELEMENTS, compile_nodes};
 use super::tasks::process_priority;
 use super::validate::validate;
-use super::{Compiled, Sink, check_identifier, to_u32, unread};
+use super::{Compiled, Sink, check_identifier, events, to_u32, unread};
 use crate::diagnostics::{Code, Severity, is_unsafe_char, quote};
 use crate::expr::{Dialect, ExprId, Expression, Owner};
 use crate::ext::{audit_attributes, parse_bool, vendor_attr, vendor_attribute};
@@ -66,6 +66,9 @@ pub(super) fn compile_document(
         limit_reported: false,
         expressions: 0,
         expression_limit_reported: false,
+        messages: events::messages(root),
+        target_namespace: root.attribute("targetNamespace").map(str::to_owned),
+        message_name_bytes: 0,
     };
     let mut compiled = Vec::new();
     let mut executable = 0_usize;
@@ -199,6 +202,11 @@ pub(super) struct Context<'l> {
     pub(super) limit_reported: bool,
     pub(super) expressions: u32,
     pub(super) expression_limit_reported: bool,
+    /// The messages of the document by their ID.
+    pub(super) messages: HashMap<String, events::Message>,
+    pub(super) target_namespace: Option<String>,
+    /// The length of the message names so far. Each element has its own copy.
+    pub(super) message_name_bytes: usize,
 }
 
 /// The process `versionTag`, a literal (ADR-0023): trimmed, absent if empty,

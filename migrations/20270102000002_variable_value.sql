@@ -1,0 +1,13 @@
+-- Finds process instances by the value of a variable (ADR-0078 point 10): only variables of
+-- the process instance itself, and only those with at most 256 bytes of JSON, so that an
+-- entry is always small. A search has to name the same condition and the same function, and
+-- compares the value itself afterwards.
+--
+-- Making it reads the whole table once. While it does, everybody can read the table, and
+-- writing variables waits, so commands wait too; this takes longer with many variables. See
+-- 20261225000002_list_instances.sql.
+--
+-- After an upgrade to a new major version of PostgreSQL, build it again (REINDEX INDEX
+-- variable_value): PostgreSQL does not document jsonb_hash_extended.
+CREATE INDEX variable_value ON variable (name, jsonb_hash_extended(value, 0))
+    WHERE scope_id = process_instance_id AND json_size <= 256;

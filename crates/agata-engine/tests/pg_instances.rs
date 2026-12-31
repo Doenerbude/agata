@@ -205,6 +205,11 @@ impl<'a> Stored<'a> {
                 element_instance,
                 due: None,
             },
+            Kind::Message => Command::ReceiveMessage {
+                element_instance,
+                variables,
+                local_variables: BTreeMap::new(),
+            },
             _ => Command::ContinueAsync { element_instance },
         };
         self.run(command).await;
@@ -519,6 +524,13 @@ async fn check_other_rows(connection: &mut PgConnection) {
             (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind = 'timer')
             IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM job
                 WHERE element_instance_id = id AND kind = 'timer')
+         UNION ALL SELECT 'messages' WHERE
+            (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind = 'message')
+            IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM event_subscription s
+                WHERE element_instance_id = id AND kind = 'message'
+                    AND name = 'm' || substr(element_id, 2)
+                    AND element_id = (SELECT element_id FROM element_instance e WHERE e.id = s.id)
+                    AND definition_id = (SELECT definition_id FROM process_instance))
          UNION ALL SELECT 'sums' WHERE
             (SELECT (variables_size, variables_json_size) FROM process_instance) IS DISTINCT FROM
             (SELECT (coalesce(sum(size), 0)::bigint, coalesce(sum(octet_length(value::text)), 0)::bigint)
@@ -589,6 +601,7 @@ async fn random_instances_go_on_after_any_part_was_canceled() {
         ("an event interrupts", 75),
         ("an event repeats", 30),
         ("events in a scope", 15),
+        ("an event waits on", 40),
         ("part: with a grandchild", 10),
         ("compared", 1_500),
     ];
@@ -606,6 +619,9 @@ async fn random_instances_are_loaded_as_they_were_stored() {
         ("several rounds", 380),
         ("changed join", 70),
         ("variables of a task", 150),
+        ("message received", 100),
+        ("an event waits on", 40),
+        ("local variables at a boundary", 10),
         ("canceled", 1_800),
         ("compared", 1_800),
         ("boundary before the start", 70),
@@ -1436,6 +1452,11 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         priority: 0,
         repeat: Some(("R/PT1H", "2026-12-30T11:00:00Z".parse().expect("a time"))),
     };
+    let subscription = |id| instance::Subscription {
+        id,
+        element: "A",
+        name: "paid",
+    };
     let step = |id, state| Step {
         id,
         parent: None,
@@ -1467,6 +1488,8 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         deleted_user_tasks: vec![old(3, 1)],
         new_jobs: vec![job(id(6, 1)), job(id(6, 2))],
         deleted_jobs: vec![old(6, 1)],
+        new_subscriptions: vec![subscription(id(7, 1)), subscription(id(7, 2))],
+        deleted_subscriptions: vec![old(7, 1)],
         new_variables: vec![
             (id(4, 1), variable(names[0], "1")),
             (id(4, 2), variable(names[1], "2")),
@@ -1520,6 +1543,12 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
     if left_out(11) {
         write.deleted_jobs.clear();
     }
+    if left_out(12) {
+        write.new_subscriptions.clear();
+    }
+    if left_out(13) {
+        write.deleted_subscriptions.clear();
+    }
     // The others are written by every shape, too.
     if left_out(0) {
         write.history.started.clear();
@@ -1534,8 +1563,8 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
 }
 
 /// How many lists `some_rows` has, and those with new rows.
-const LISTS: u32 = 12;
-const NEW_ROWS: u32 = 0b0100_1010_1001;
+const LISTS: u32 = 14;
+const NEW_ROWS: u32 = 0b01_0100_1010_1001;
 
 /// Every row of every table that a command writes, with all columns.
 async fn all_rows(connection: &mut PgConnection) -> Vec<Vec<Row>> {
@@ -1566,9 +1595,9 @@ fn combinations(is_new: bool) -> impl Iterator<Item = u32> {
         if is_new {
             lists & !NEW_ROWS == 0
         } else {
-            // Jobs have a part of the statement for themselves, so some of the
-            // combinations with them are enough. All shapes are among them.
-            lists >> 10 == 0 || lists % (1 << 10) % 7 == 0
+            // Jobs and subscriptions have a part of the statement for themselves, so some of
+            // the combinations with them are enough. All shapes are among them.
+            lists >> 10 == 0 || lists % (1 << 10) % 17 == 0
         }
     })
 }
@@ -1672,7 +1701,7 @@ async fn every_shape_writes_the_same(part: usize) {
                     2 * list(10) - list(11),
                     2 * list(3) - list(4),
                     2 * list(5) - list(6),
-                    0,
+                    2 * list(12) - list(13),
                     0,
                 ];
                 let history = &written[RUNTIME.len()..];
@@ -2037,7 +2066,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 78];
+        let mut going_on = vec!["NULL".to_owned(); 82];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -2269,7 +2298,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 78];
+            let mut values = vec!["NULL".to_owned(); 82];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));

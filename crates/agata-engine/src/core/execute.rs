@@ -62,6 +62,17 @@ pub enum Command {
         /// The cycle that its job has. `None` for every other timer.
         due: Option<DueCycle>,
     },
+    /// A message has arrived for the element that waits for it. Whether it fits is not
+    /// checked: that is a question to the rows (ADR-0078).
+    ReceiveMessage {
+        element_instance: Uuid,
+        /// Each one changes the nearest variable of its name, from the element on, or creates
+        /// one in the process instance. At a boundary event, from its activity on, or from
+        /// outside of it if the event ends it.
+        variables: BTreeMap<String, Variable>,
+        /// Only the conditions and outputs of the element see them.
+        local_variables: BTreeMap<String, Variable>,
+    },
     /// Ends the instance at once: nothing that waits goes on. The history names
     /// each element that was waiting.
     Cancel,
@@ -299,6 +310,11 @@ pub fn execute(
             element_instance,
             due,
         } => run.fire_timer(element_instance, due),
+        Command::ReceiveMessage {
+            element_instance,
+            variables,
+            local_variables,
+        } => run.receive(element_instance, variables, local_variables),
         Command::Cancel => {
             run.cancel();
             Ok(())
@@ -533,6 +549,10 @@ impl<'a> Run<'a> {
             Behavior::IntermediateCatchEvent(CatchEvent::Timer(timer)) => {
                 self.create_timer(idx, id, timer, &scopes)
             }
+            Behavior::ReceiveTask(message)
+            | Behavior::IntermediateCatchEvent(CatchEvent::Message(message)) => {
+                self.wait_for_message((idx, id), message, &scopes, None)
+            }
             _ => self.leave(idx, id),
         }
     }
@@ -763,10 +783,11 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         | Behavior::EndEvent(EndResult::None | EndResult::Terminate | EndResult::Message(_))
         | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Parallel)
         | Behavior::IntermediateThrowEvent
-        | Behavior::IntermediateCatchEvent(CatchEvent::Timer(_))
+        | Behavior::IntermediateCatchEvent(CatchEvent::Timer(_) | CatchEvent::Message(_))
         | Behavior::BoundaryEvent(_)
         | Behavior::ServiceTask(_)
         | Behavior::SendTask(_)
+        | Behavior::ReceiveTask(_)
         | Behavior::MessageThrowEvent(_)
         | Behavior::BusinessRuleTask(BusinessRule::External(_))
         | Behavior::UserTask(_)

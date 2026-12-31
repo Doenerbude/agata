@@ -137,6 +137,7 @@ pub(super) fn compile_flows<'a>(
                 | Behavior::UserTask(_)
                 | Behavior::ServiceTask(_)
                 | Behavior::SendTask(_)
+                | Behavior::ReceiveTask(_)
                 | Behavior::BusinessRuleTask(_)
                 | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Inclusive)
         );

@@ -269,6 +269,7 @@ fn expression_of(process: &CompiledProcess, element: ElementIdx, field: Field) -
         }
         behavior => match field {
             Field::TimerDate | Field::TimerDuration | Field::TimerCycle => behavior.time(),
+            Field::MessageName => behavior.message().map(|message| message.name),
             _ => None,
         },
     }

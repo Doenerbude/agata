@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` to `format-8` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-9` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -41,6 +41,7 @@ const TIMERS: &[u8] = include_bytes!("fixtures/format-5/timers.json");
 const START_TIMER: &[u8] = include_bytes!("fixtures/format-6/start-timer.json");
 const BOUNDARY_TIMERS: &[u8] = include_bytes!("fixtures/format-7/boundary-timers.json");
 const MESSAGES: &[u8] = include_bytes!("fixtures/format-8/messages.json");
+const RECEIVERS: &[u8] = include_bytes!("fixtures/format-9/receivers.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -56,6 +57,7 @@ fn encode(definition: &Definition) -> Vec<u8> {
     let elements = definition.process().elements.iter();
     let of_process = definition.process().job_priority.map(|_| 4);
     let needed = elements.map(|e| match &e.behavior {
+        behavior if behavior.message().is_some() => 9,
         Behavior::SendTask(_)
         | Behavior::MessageThrowEvent(_)
         | Behavior::EndEvent(EndResult::Message(_)) => 8,
@@ -227,6 +229,11 @@ fn drive(definition: &Definition, steps: usize) -> Result<usize, Cause> {
                 Kind::Timer => Command::FireTimer {
                     element_instance,
                     due: Some(last_repetition.clone()),
+                },
+                Kind::Message => Command::ReceiveMessage {
+                    element_instance,
+                    variables: variables.clone(),
+                    local_variables: variables.clone(),
                 },
                 Kind::Join { .. } => return None,
             })
@@ -518,6 +525,20 @@ fn messages() -> CompiledProcess {
     ))
 }
 
+/// Everything that waits for a message, and an event at a task that does.
+fn receivers() -> CompiledProcess {
+    let definition = |id: u8| format!(r#"<bpmn:messageEventDefinition messageRef="M{id}"/>"#);
+    parse(&format!(
+        r#"<bpmn:message id="M1" name="paid"/><bpmn:message id="M2" name="shipped-${{order}}"/><bpmn:message id="M3" name="= &quot;stop&quot;"/>
+<bpmn:startEvent id="S"/><bpmn:intermediateCatchEvent id="Catch">{}</bpmn:intermediateCatchEvent><bpmn:receiveTask id="Receive" messageRef="M2"/>
+<bpmn:boundaryEvent id="Stop" attachedToRef="Receive">{}</bpmn:boundaryEvent><bpmn:boundaryEvent id="Note" attachedToRef="Receive" cancelActivity="false">{}</bpmn:boundaryEvent><bpmn:endEvent id="E"/>{}"#,
+        definition(1),
+        definition(3),
+        definition(1),
+        flows("S>Catch Catch>Receive Receive>E")
+    ))
+}
+
 /// Each kind of time once, at a user task and an external task.
 fn boundary_timers() -> CompiledProcess {
     let event = |id: &str, attributes: &str, tag: &str, time: &str| {
@@ -596,6 +617,7 @@ fn the_samples_do_not_change() {
             "Europe/Berlin",
         ),
         ("messages", MESSAGES, messages(), "Z"),
+        ("receivers", RECEIVERS, receivers(), "Z"),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -718,8 +740,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 8);
-    for format in [i16::MIN, -1, 0, 9, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 9);
+    for format in [i16::MIN, -1, 0, 10, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -1022,6 +1044,40 @@ fn what_sends_a_message_needs_format_8() {
         let stored = definition(&body).encode().expect("it can be stored");
         assert_eq!(stored.format, 8, "{element}");
         let error = Definition::decode(7, &stored.json, &options("UTC"));
+        assert!(matches!(error, Err(DecodeError::Damaged(_))), "{error:?}");
+    }
+}
+
+/// Older nodes would leave their instances waiting for ever, so each of them needs format 9.
+#[test]
+fn what_waits_for_a_message_needs_format_9() {
+    let definition_of = r#"<bpmn:messageEventDefinition messageRef="Msg"/>"#;
+    for (elements, flow) in [
+        (
+            r#"<bpmn:receiveTask id="M" messageRef="Msg"/>"#.to_owned(),
+            "S>M",
+        ),
+        (
+            format!(
+                r#"<bpmn:intermediateCatchEvent id="M">{definition_of}</bpmn:intermediateCatchEvent>"#
+            ),
+            "S>M",
+        ),
+        (
+            format!(
+                r#"<bpmn:userTask id="T"/><bpmn:boundaryEvent id="M" attachedToRef="T">{definition_of}</bpmn:boundaryEvent>"#
+            ),
+            "S>T",
+        ),
+    ] {
+        let message = r#"<bpmn:message id="Msg" name="paid"/>"#;
+        let body = format!(
+            r#"{message}<bpmn:startEvent id="S"/>{elements}{}"#,
+            flows(flow)
+        );
+        let stored = definition(&body).encode().expect("it can be stored");
+        assert_eq!(stored.format, 9, "{elements}");
+        let error = Definition::decode(8, &stored.json, &options("UTC"));
         assert!(matches!(error, Err(DecodeError::Damaged(_))), "{error:?}");
     }
 }

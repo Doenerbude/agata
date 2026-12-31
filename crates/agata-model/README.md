@@ -59,6 +59,7 @@ The strings are public API: a code may be added, never renamed. "W" marks codes 
 | `boundary-event-never-fires` | W: the boundary event is attached to a `task` or `manualTask`, which never waits. |
 | `cycle-fires-once` | W: a boundary event that ends its activity has a `timeCycle`. It fires only the first time. |
 | `outputs-not-set` | W: the output parameters of the activity are not set if a boundary event ends it. |
+| `duplicate-message-name` | E: an activity waits for the same message more than once, itself or with its boundary events. |
 | `gateway-without-outgoing` | A gateway has no outgoing flow. |
 | `invalid-default-flow` | `default` does not name an outgoing flow of the same element. |
 | `exclusive-gateway-flows` | The conditions and default flow of an exclusive gateway are inconsistent (W when one flow has no condition and is not the default flow: it is taken if no flow before it matches, and the conditions after it are never evaluated). |

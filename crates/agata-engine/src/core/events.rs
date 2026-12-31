@@ -1,20 +1,25 @@
-//! Boundary events (ENG-7, ADR-0079).
+//! Boundary events (ENG-7, ADR-0079) and messages (ENG-5, ENG-6, ADR-0078).
 //!
 //! An event waits in a row of its own beside its activity, from the inputs of the activity
 //! to its end. It has started only when it fires, so the history does not show one that
 //! has not.
 
+use std::collections::BTreeMap;
+
 use agata_feel::{Warning, WarningKind};
-use agata_model::model::{BoundaryEventDef, BoundaryTrigger, ElementIdx, RepeatingTimerDef};
+use agata_model::model::{
+    BoundaryEventDef, BoundaryTrigger, ElementIdx, MessageDef, RepeatingTimerDef,
+};
 use jiff::SignedDuration;
 use uuid::Uuid;
 
 use super::cancel::Part;
-use super::changes::HistoryEvent;
+use super::changes::{HistoryEvent, RowChange, SubscriptionRow};
 use super::execute::{Cause, Run, warnings_size};
 use super::state::Kind;
 use super::tasks::{DueCycle, Field, JobKind, JobRow, Repeat, Task};
 use crate::cycle::Cycle;
+use crate::variable::Variable;
 
 impl Run<'_> {
     /// Lets the events of the activity `id` wait. Their times and the settings of their
@@ -44,8 +49,13 @@ impl Run<'_> {
         activity: Uuid,
         scopes: &[Uuid],
     ) -> Result<(), Cause> {
-        let BoundaryTrigger::Timer(timer) = &event.trigger;
         let id = (self.ctx.new_id)();
+        let timer = match &event.trigger {
+            BoundaryTrigger::Timer(timer) => timer,
+            BoundaryTrigger::Message(message) => {
+                return self.wait_for_message((idx, id), message, scopes, Some(activity));
+            }
+        };
         let task = &mut Task::new(id, idx, scopes);
         let field = match timer {
             RepeatingTimerDef::Date(_) => Field::TimerDate,
@@ -82,8 +92,81 @@ impl Run<'_> {
         self.create_job(task, JobKind::Timer { at, pause, repeat })
     }
 
-    /// Goes on behind the event `id`, which waits at `activity`.
-    pub(super) fn fire_event(
+    /// Lets the element instance wait for its message. The name is evaluated once, now, in
+    /// `scopes`.
+    pub(super) fn wait_for_message(
+        &mut self,
+        (idx, id): (ElementIdx, Uuid),
+        message: &MessageDef,
+        scopes: &[Uuid],
+        attached_to: Option<Uuid>,
+    ) -> Result<(), Cause> {
+        self.wait_attached(idx, id, Kind::Message, attached_to)?;
+        let task = Task::new(id, idx, scopes);
+        let name = self.field(
+            &task,
+            Field::MessageName,
+            |expressions, visible, evaluation| {
+                expressions.message_name(message.name, visible, evaluation)
+            },
+        )?;
+        self.charge(name.len())?;
+        let row = SubscriptionRow { name };
+        RowChange::Insert(row).add_to(&mut self.changes.subscriptions, id);
+        Ok(())
+    }
+
+    /// Gives a message to the element that waits for one with the ID `id`. The variables
+    /// come before the local ones, as at a task.
+    pub(super) fn receive(
+        &mut self,
+        id: Uuid,
+        variables: BTreeMap<String, Variable>,
+        local_variables: BTreeMap<String, Variable>,
+    ) -> Result<(), Cause> {
+        let (idx, Kind::Message) = self.waiting(id)? else {
+            return Err(Cause::WrongKind {
+                expected: "a receiver of a message",
+            });
+        };
+        let process = self.definition.process();
+        let element = process.element(idx);
+        let attached_to = self.state.elements.get(&id).and_then(|e| e.attached_to);
+        let Some(activity) = attached_to else {
+            let scopes = self.scopes(element, id);
+            for (name, value) in variables {
+                self.set_variable(&scopes, name, value)?;
+            }
+            for (name, value) in local_variables {
+                self.set_local(id, name, value)?;
+            }
+            return self.leave(idx, id);
+        };
+        let Some(event) = element.behavior.boundary() else {
+            // A state of another process.
+            self.current = None;
+            return Err(Cause::NoSuchElementInstance(id));
+        };
+        let activity_element = process.element(event.attached_to);
+        let mut scopes = self.scopes(activity_element, activity);
+        let event_id = if event.interrupts {
+            // What the activity has for itself goes with it, and must not take a variable.
+            scopes.retain(|scope| *scope != activity);
+            self.remove_waiting(id);
+            self.cancel_part(Part::Element(activity));
+            id
+        } else {
+            // It waits on for the next message, in the same row.
+            (self.ctx.new_id)()
+        };
+        for (name, value) in variables {
+            self.set_variable(&scopes, name, value)?;
+        }
+        self.go_on_behind(idx, event_id, local_variables)
+    }
+
+    /// Goes on behind the event `id` with a timer, which waits at `activity`.
+    pub(super) fn fire_timer_event(
         &mut self,
         idx: ElementIdx,
         id: Uuid,
@@ -102,15 +185,38 @@ impl Run<'_> {
         } else if let BoundaryTrigger::Timer(RepeatingTimerDef::Cycle(_)) = event.trigger {
             self.repeat(idx, activity, due.ok_or(Cause::DamagedCycle)?)?;
         }
-        if element.asynchrony.before {
-            return self.wait_at_boundary(idx, Kind::AsyncBefore { arrived_by: None });
-        }
-        self.pass_event(idx, id)
+        self.go_on_behind(idx, id, BTreeMap::new())
     }
 
-    /// Starts an event that has fired and leaves it at once.
-    pub(super) fn pass_event(&mut self, idx: ElementIdx, id: Uuid) -> Result<(), Cause> {
+    /// Passes the event `id`, which has fired, or waits before it.
+    fn go_on_behind(
+        &mut self,
+        idx: ElementIdx,
+        id: Uuid,
+        local_variables: BTreeMap<String, Variable>,
+    ) -> Result<(), Cause> {
+        if !self.definition.process().element(idx).asynchrony.before {
+            return self.pass_event(idx, id, local_variables);
+        }
+        let boundary = self.wait_at_boundary(idx, Kind::AsyncBefore { arrived_by: None })?;
+        for (name, value) in local_variables {
+            self.set_local(boundary, name, value)?;
+        }
+        Ok(())
+    }
+
+    /// Starts an event that has fired and leaves it at once. Only the conditions of its flows
+    /// see the local variables.
+    pub(super) fn pass_event(
+        &mut self,
+        idx: ElementIdx,
+        id: Uuid,
+        local_variables: BTreeMap<String, Variable>,
+    ) -> Result<(), Cause> {
         self.begin(idx, id)?;
+        for (name, value) in local_variables {
+            self.set_local(id, name, value)?;
+        }
         self.leave(idx, id)
     }
 

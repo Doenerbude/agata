@@ -23,11 +23,12 @@ const MAX_KEY: usize = 255;
 
 /// The routes whose `POST` accepts a key. All others refuse it, because a client that
 /// sends one relies on it.
-const ROUTES: [&str; 4] = [
+const ROUTES: [&str; 5] = [
     "/api/v1/deployments",
     "/api/v1/process-instances",
     "/api/v1/user-tasks/{id}/complete",
     "/api/v1/external-tasks/{id}/complete",
+    "/api/v1/messages",
 ];
 
 /// Refuses the header where nothing would store the key.
@@ -133,8 +134,15 @@ impl Api {
         };
         match run(Some(once)).await {
             Ok(result) => send(&result),
-            // The same request may have been faster, and has completed the task.
-            Err(error @ (ServiceError::KeyUsed | ServiceError::NoSuchTask(_))) => {
+            // The same request may have been faster, and has completed the task or given the
+            // message to the only one that has waited.
+            Err(
+                error @ (ServiceError::KeyUsed
+                | ServiceError::NoSuchTask(_)
+                | ServiceError::NoReceiver
+                | ServiceError::SeveralReceivers
+                | ServiceError::TooManyCandidates { .. }),
+            ) => {
                 let stored = self.stored(client, &key).await?;
                 stored.ok_or_else(|| error.into())
             }

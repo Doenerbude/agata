@@ -128,6 +128,11 @@ impl Problem {
         Self::new(StatusCode::BAD_REQUEST, "invalid-business-key", detail)
     }
 
+    pub fn message_name(error: &IdentifierError) -> Self {
+        let detail = format!("The name of the message cannot be used: {error}.");
+        Self::new(StatusCode::BAD_REQUEST, "invalid-message-name", detail)
+    }
+
     pub fn busy() -> Self {
         let detail = "The server is busy. This request has changed nothing; try again later, with the same Idempotency-Key if it has one.";
         Self::unavailable("busy", detail)
@@ -243,6 +248,26 @@ impl From<ServiceError> for Problem {
                     "The lock of the task {id} has expired, so it cannot be extended. The task can still be completed until another worker gets it."
                 ),
             ),
+            ServiceError::NoReceiver => not_found(
+                "no-receiver",
+                "Nothing that fits waits for this message. Nothing has changed; if its receiver comes later, send the message again.".into(),
+            ),
+            ServiceError::SeveralReceivers => Self::new(
+                StatusCode::CONFLICT,
+                "several-receivers",
+                "More than one that fits waits for this message. Nothing has changed; give more, such as the business key or the ID of the process instance.",
+            ),
+            ServiceError::TooManyCandidates { max } => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "too-many-candidates",
+                format!(
+                    "More than {max} have the name of this message, and as many each value that it gives. Nothing has changed; give a value that fewer share, or the ID of the process instance."
+                ),
+            ),
+            ServiceError::MessageName(error) => Self::message_name(&error),
+            ServiceError::TooManyCorrelationVariables { max } => Self::malformed(format!(
+                "'correlationVariables' and 'localCorrelationVariables' have more than {max} variables together."
+            )),
             ServiceError::TooManyWaiting => Self::unavailable(
                 TOO_MANY_LONG_POLLS,
                 "Too many requests wait for tasks. There is no task now; try again later, or without waiting.",

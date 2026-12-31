@@ -9,6 +9,7 @@ pub mod idempotency;
 pub mod instance;
 pub mod job;
 pub mod list;
+pub mod message;
 pub mod read;
 pub mod schedule;
 

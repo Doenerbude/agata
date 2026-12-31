@@ -28,8 +28,8 @@ use agata_model::expr::{Dialect, ExprId, Expression, Owner};
 use agata_model::model::{
     Async, Behavior, Binding, BoundaryEventDef, BoundaryTrigger, BusinessRule, CatchEvent, Element,
     ElementIdx, EndResult, ExternalTaskDef, FlowIdx, FormDef, GatewayKind, IoMapping, IoParam,
-    MapKey, MappingValue, RepeatingTimerDef, SequenceFlow, StartEventDef, TimerDef, TopicOrigin,
-    UserTaskDef,
+    MapKey, MappingValue, MessageDef, RepeatingTimerDef, SequenceFlow, StartEventDef, TimerDef,
+    TopicOrigin, UserTaskDef,
 };
 use agata_model::{CompiledProcess, Diagnostic};
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,8 @@ use crate::expr::{CompiledExpression, ExprOptions};
 /// | 6 | start events with a timer |
 /// | 7 | boundary events with a timer |
 /// | 8 | send tasks, and message throw and end events with an implementation |
-pub const STORED_FORMAT: i16 = 8;
+/// | 9 | receive tasks, and message catch and boundary events |
+pub const STORED_FORMAT: i16 = 9;
 
 /// The longest stored form in bytes. A model at the default limits of the parser
 /// stays below it.
@@ -626,6 +627,7 @@ impl Uses {
             }),
             Behavior::ServiceTask(task) => self.external_task(task),
             Behavior::SendTask(task) | Behavior::MessageThrowEvent(task) => self.message(task),
+            Behavior::ReceiveTask(message) => self.receiver(message),
             Behavior::UserTask(task) => self.user_task(task),
             Behavior::BusinessRuleTask(rule) => match rule {
                 BusinessRule::External(task) => self.external_task(task),
@@ -637,6 +639,7 @@ impl Uses {
                     self.format(5);
                     self.expressions.push(*time);
                 }
+                CatchEvent::Message(message) => self.receiver(message),
             },
             Behavior::BoundaryEvent(BoundaryEventDef {
                 attached_to: _,
@@ -650,6 +653,7 @@ impl Uses {
                         | RepeatingTimerDef::Duration(time)
                         | RepeatingTimerDef::Cycle(time),
                     ) => self.expressions.push(*time),
+                    BoundaryTrigger::Message(message) => self.receiver(message),
                 }
             }
             Behavior::IntermediateThrowEvent | Behavior::ManualTask | Behavior::Task => {
@@ -657,6 +661,12 @@ impl Uses {
             }
         }
         Ok(())
+    }
+
+    /// What waits for a message.
+    fn receiver(&mut self, MessageDef { name }: &MessageDef) {
+        self.format(9);
+        self.expressions.push(*name);
     }
 
     fn flow(&mut self, flow: &SequenceFlow) {
