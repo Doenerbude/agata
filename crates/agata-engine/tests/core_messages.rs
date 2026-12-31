@@ -244,3 +244,25 @@ fn mappings_work_as_at_a_service_task() {
         "{steps}"
     );
 }
+
+/// A deadline at a send task works as at any external task.
+#[test]
+fn a_boundary_timer_of_a_send_task_fires() {
+    let late = r#"<bpmn:boundaryEvent id="Late" attachedToRef="M"><bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>"#;
+    let elements = format!(
+        r#"{}{late}<bpmn:userTask id="N"/><bpmn:userTask id="L"/>"#,
+        send_task("M")
+    );
+    let definition = model(&elements, "S>M M>N Late>L");
+
+    let outcome = start(&definition);
+    let task = find(&definition, &outcome.state, "M");
+    let event = find(&definition, &outcome.state, "Late");
+    let command = Command::FireTimer {
+        element_instance: event,
+        due: None,
+    };
+    let outcome = run(&definition, outcome.state, command).expect("the timer fires");
+    assert_eq!(outcome.changes.external_tasks[&task], RowChange::Delete);
+    find(&definition, &outcome.state, "L");
+}
