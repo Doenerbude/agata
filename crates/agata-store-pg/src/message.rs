@@ -83,9 +83,10 @@ macro_rules! sent {
 /// name, business key, instance, and of the variables their names, types, values, least and
 /// largest sizes, and whether they are local. It needs [`sent!`] before it.
 ///
-/// A value is compared only if its size is possible, so that the others are not read. Every table is read by a key, once for each candidate and value. `OFFSET 0` and the
-/// scalar subqueries keep PostgreSQL from joining the tables in another order, which it does
-/// if it makes the plan while they are small.
+/// A value is compared only if its size is possible, so that the others are not read. Every
+/// table is read by a key, once for each candidate and value. `OFFSET 0` and the scalar
+/// subqueries keep PostgreSQL from joining the tables in another order, which it does if it
+/// makes the plan while they are small.
 macro_rules! fits {
     () => {
         "s.kind = 'message' AND s.name = $1 AND s.process_instance_id IS NOT NULL
