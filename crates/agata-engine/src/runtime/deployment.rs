@@ -1089,13 +1089,14 @@ mod tests {
     use std::time::Duration;
 
     use agata_model::model::{Behavior, GatewayKind};
-    use agata_model::{Code, CompiledProcess, ParseOptions, parse_bpmn};
+    use agata_model::{Code, CompiledProcess, ParseOptions, Severity, parse_bpmn};
 
     use super::{
         DeployError, DeploymentOptions, Deployments, ModelFile, NewDeployment, Prepared,
         check_model, prepare, unsupported,
     };
     use crate::SystemClock;
+    use crate::cycle::SEARCHES;
     use crate::retry::RetryCycle;
 
     /// Also from a later parser that would accept them.
@@ -1150,6 +1151,77 @@ mod tests {
         let cycle = RetryCycle::default();
         let prepared = prepare(deployment, &options, &SystemClock, &cycle).expect("accepted");
         assert_eq!(prepared.warnings[0].diagnostics, checked.diagnostics);
+    }
+
+    /// A file with a process that has `count` boundary events with a cycle.
+    /// Each has a warning.
+    fn cycles(key: &str, count: usize) -> ModelFile {
+        let events: String = (0..count)
+            .map(|n| {
+                format!(
+                    r#"
+<bpmn:boundaryEvent id="B{n}" attachedToRef="T"><bpmn:timerEventDefinition><bpmn:timeCycle>0 0 9 * * 2</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:boundaryEvent>"#
+                )
+            })
+            .collect();
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+<bpmn:process id="{key}" isExecutable="true"><bpmn:startEvent id="S"/><bpmn:userTask id="T"/>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="T"/>{events}</bpmn:process></bpmn:definitions>"#
+        );
+        ModelFile {
+            name: key.into(),
+            content: xml.into(),
+        }
+    }
+
+    /// The files share the steps for the first times of all cycles, and one error says so.
+    #[test]
+    fn the_boundary_events_of_a_deployment_share_their_steps() {
+        let mut options = DeploymentOptions::default();
+        options.expressions.max_command_steps = 10_000;
+        let searches = |work: &dyn Fn()| {
+            SEARCHES.set(0);
+            work();
+            SEARCHES.get()
+        };
+        let deploy = |options: &DeploymentOptions| {
+            let deployment = NewDeployment {
+                name: "d".into(),
+                files: vec![cycles("P", 4), cycles("Q", 4), cycles("R", 4)],
+            };
+            let cycle = RetryCycle::default();
+            match prepare(deployment, options, &SystemClock, &cycle) {
+                Err(DeployError::Rejected(files)) => files,
+                other => panic!("not rejected: {:?}", other.err()),
+            }
+        };
+        let is_limit = |d: &agata_model::Diagnostic| d.code == Code::FeelLimit;
+        let count = searches(&|| {
+            let files = deploy(&options);
+            let found: Vec<_> = files
+                .iter()
+                .flat_map(|f| f.diagnostics.iter().map(|d| (f.file.as_str(), d)))
+                .filter(|(_, d)| d.severity == Severity::Error)
+                .collect();
+            let [(file, limit)] = found[..] else {
+                panic!("{found:?}");
+            };
+            assert!(is_limit(limit), "{limit:?}");
+            assert_eq!((file, limit.element_id.as_deref()), ("Q", Some("B1")));
+        });
+        assert_eq!(count, 5);
+        // `agata check` has the same limit.
+        let count = searches(&|| {
+            let checked = check_model(&cycles("P", 12), &options).expect("checked");
+            let limits = checked.diagnostics.iter().filter(|d| is_limit(d));
+            assert_eq!(limits.count(), 1, "{:?}", checked.diagnostics);
+        });
+        assert_eq!(count, 5);
+        // It does not depend on how many problems are listed.
+        options.max_diagnostics = 1;
+        options.expressions.max_diagnostics = 1;
+        assert_eq!(searches(&|| drop(deploy(&options))), 5);
     }
 
     /// There is no database here, so the next one ends there.

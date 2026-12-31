@@ -72,6 +72,12 @@ struct Steps {
     most: Option<i64>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has looked for the first time of a cycle.
+    pub(crate) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Cycle {
     /// Reads the `text`. One without a start begins at `from`. Times without an offset are
     /// in `zone`.
@@ -115,6 +121,8 @@ impl Cycle {
 
     /// The first time after `now`. `None` if a cycle of ISO 8601 is over.
     pub fn first(&self, now: Timestamp) -> Result<Option<Timestamp>, CycleError> {
+        #[cfg(test)]
+        SEARCHES.with(|count| count.set(count.get() + 1));
         match (self.after(now), &self.form) {
             (None, Form::Cron(_)) => Err(CycleError::Never),
             (time, _) => Ok(time),

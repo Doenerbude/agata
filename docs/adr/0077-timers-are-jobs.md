@@ -80,6 +80,7 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 - **A job that has lost too many leases is stopped** also if it has the cycle of a boundary event. Only the schedule of a start event always goes on.
 - **A cycle at an interrupting event** fires once, at its first time, with a warning at the deployment.
 - **What the text of a cycle should say in another way** is a warning at the deployment. The history has it only for a cycle that comes from an expression.
+- **The deployment looks for the first time of each literal cycle at a boundary event,** which takes 2,000 steps, too. All files of a deployment share one budget for it, as large as that of a command and separate from that of the start timers. When it is used up, that is one error, and no more cycles are looked at.
 
 ## Consequences
 
