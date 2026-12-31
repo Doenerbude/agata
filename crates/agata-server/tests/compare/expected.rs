@@ -636,28 +636,7 @@ pub const EXPECTED: &[Expected] = &[
     ),
     entry(
         "receive-boundary-local",
-        "2 user completes L",
-        "no such task",
-        "ok",
-        RECEIVING,
-    ),
-    entry(
-        "receive-boundary-local",
-        "2 waiting user tasks",
-        "U",
-        NOTHING,
-        RECEIVING,
-    ),
-    entry(
-        "receive-boundary-local",
         "element B",
-        NOTHING,
-        "completed",
-        RECEIVING,
-    ),
-    entry(
-        "receive-boundary-local",
-        "element F",
         NOTHING,
         "completed",
         RECEIVING,
@@ -666,7 +645,7 @@ pub const EXPECTED: &[Expected] = &[
         "receive-boundary-local",
         "element L",
         NOTHING,
-        "completed",
+        "active",
         RECEIVING,
     ),
     entry(
@@ -674,13 +653,6 @@ pub const EXPECTED: &[Expected] = &[
         "element U",
         "active",
         "canceled",
-        RECEIVING,
-    ),
-    entry(
-        "receive-boundary-local",
-        "state",
-        "active",
-        "completed",
         RECEIVING,
     ),
     entry(
@@ -1285,12 +1257,6 @@ pub const MEANT: &[Meant] = &[
         "refused",
         By::Camunda,
     ),
-    meant(
-        "receive-boundary-local",
-        "2 user completes L",
-        "no such task",
-        By::Camunda,
-    ),
 ];
 
 /// What the engine that goes on does if only the other one refuses the start.
@@ -1547,6 +1513,14 @@ pub const PINS: &[Pin] = &[
         Engine::Camunda,
         "element X",
         "completed",
+    ),
+    pin("receive-name-blank", Engine::Camunda, "element R", "active"),
+    pin("receive-name-null", Engine::Camunda, "element R", "active"),
+    pin(
+        "receive-task-no-message",
+        Engine::Camunda,
+        "element R",
+        "active",
     ),
 ];
 

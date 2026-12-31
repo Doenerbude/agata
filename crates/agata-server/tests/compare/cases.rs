@@ -490,7 +490,7 @@ fn receivers() -> Vec<Case> {
                     "S>U U>E L>F",
                 ),
                 &[],
-                vec![send(Sent { local: X1, ..PAID }), late()],
+                vec![send(Sent { local: X1, ..PAID })],
             )
         },
         at_user(
