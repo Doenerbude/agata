@@ -275,7 +275,7 @@ The zone, and the forms that Agata does not read, are those of the [dates of use
 
 If a cycle is already over at the deployment, such as `R3/2020-01-01T00:00:00Z/PT1H`, **Camunda 7** refuses the model. **Agata** deploys it with a warning, and the process does not start by itself. A few more differences; the times come from the classes of Camunda 7.24.0, not from this comparison:
 
-- **The end of the month:** `R/2027-01-31T09:00:00/P1M` starts on January 31, February 28 and March 31 in Agata. In Camunda 7, the day stays at 28 after February.
+- **The end of the month:** `R/2027-01-31T09:00:00/P1M` starts on January 31, February 28 and March 31 in Agata. In Camunda 7, the day stays at 28 after February. Other periods with months and days, such as `P1M14D`, can also differ by a day or so after some repetitions, because Camunda 7 counts from the time before and Agata from the start.
 - **A cycle without repetitions:** `R0/PT5M` and `R-1/PT5M` start the process once at the deployment in Camunda 7. In Agata, `R0/PT5M` never does, with a warning, and `R-1/PT5M` is an error. Write a `timeDate` or start the process by hand.
 - **Weeks in a cycle:** `R/P5W` is 1 month and 4 days in Camunda 7, and always 35 days in Agata.
 - **The clocks go forward:** cron at 02:30 starts at 03:30 on that day in Agata. Camunda 7 leaves the day out. A cycle of days, such as `R/2026-03-01T02:30:00/P1D`, starts at 03:30 on that day in both; afterwards Agata goes back to 02:30, and Camunda 7 stays at another hour.

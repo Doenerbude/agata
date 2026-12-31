@@ -2596,6 +2596,60 @@ async fn lost_leases_stop_a_start_but_not_its_schedule() {
     .await;
 }
 
+/// A start that ends with an error has not taken its node down either.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_start_that_fails_by_itself_clears_the_suspicion() {
+    with_api(async |config, api| {
+        api.schedule("R/PT1H").await;
+        api.break_starts().await;
+        api.make_due().await;
+        api.sql("UPDATE job SET lost_leases = 1").await;
+        let node = worker(config).await;
+        api.until_jobs(1, "retries = 0 AND repeat IS NULL AND lock_owner IS NULL")
+            .await;
+        stop(node).await;
+        let next = format!("{SCHEDULE} AND planned_at > now()");
+        assert_eq!(api.jobs(&next).await, 1);
+        assert_eq!(api.jobs(&format!("{next} AND lost_leases = 0")).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_schedule_without_attempts_pauses_until_it_gets_new_ones() {
+    with_api(async |config, api| {
+        let definition = api.schedule("R/PT1H").await;
+        let path = format!("/process-definitions/{definition}");
+        let job = "SELECT id::text FROM job";
+        let job: String = sqlx::query_scalar(job)
+            .fetch_one(&api.pool)
+            .await
+            .expect("the job of the schedule");
+        api.set_retries(&job, r#"{"retries": 0}"#).await.ok(200);
+        assert_eq!(api.get(&path).await.ok(200)["nextStartAt"], Value::Null);
+
+        // The job of another process shows that the node has looked.
+        let other = scheduled("Other", &cycle("R/PT1H"), USER_TASK);
+        api.post("/deployments", &other).await.ok(201);
+        api.make_due().await;
+        let node = worker(config).await;
+        until("the other one has started", async || {
+            api.number(INSTANCES).await == 1
+        })
+        .await;
+        api.until_jobs(1, &format!("{SCHEDULE} AND retries = 0"))
+            .await;
+
+        api.set_retries(&job, r#"{"retries": 1}"#).await.ok(200);
+        until("it goes on", async || api.number(INSTANCES).await == 2).await;
+        stop(node).await;
+        assert!(api.get(&path).await.ok(200)["nextStartAt"].is_string());
+    })
+    .await;
+}
+
 /// ADR-0077 point 8: the schedule does not need the definition.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
