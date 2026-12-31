@@ -201,6 +201,38 @@ async fn an_external_task_is_completed_once() {
     .await;
 }
 
+/// MSG-5: who is slower finds nobody any more, and still gets the first answer.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_message_is_received_once() {
+    with_two(async |one, other| {
+        let receive = r#"<bpmn:startEvent id="S"/><bpmn:receiveTask id="A" messageRef="M"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>"#;
+        let process = "<bpmn:process ";
+        let message = format!(r#"<bpmn:message id="M" name="paid"/>{process}"#);
+        let model = deployment(&document("P", receive).replace(process, &message));
+        one.post(DEPLOY, &model).await.ok(201);
+        let body = json!({"name": "paid", "variables": {"x": {"value": SECRET}}});
+        // A failed request does not use up the key.
+        one.with_key("/messages", "at-once", &body)
+            .await
+            .problem(404, "no-receiver");
+        for _ in 0..10 {
+            one.sql("DELETE FROM idempotency_key").await;
+            one.start(json!({})).await;
+            let received = at_once(one, other, "/messages", &body).await;
+            assert_eq!(received.ok(200)["state"], "completed");
+            // Another instance that waits does not get the old message.
+            let id = one.start(json!({})).await;
+            let again = one.with_key("/messages", "at-once", &body).await;
+            assert_eq!((again.status, again.body), (200, received.body));
+            assert_eq!(one.instance(&id).await["state"], "active");
+            one.with_key("/messages", "another", &body).await.ok(200);
+        }
+    })
+    .await;
+}
+
 /// The other transaction has written the key, and ends only when this request waits for it.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -486,6 +518,7 @@ async fn a_key_has_1_to_255_visible_characters_and_only_some_requests_can_have_o
             [
                 "/api/v1/deployments",
                 "/api/v1/external-tasks/{id}/complete",
+                "/api/v1/messages",
                 "/api/v1/process-instances",
                 "/api/v1/user-tasks/{id}/complete",
             ]

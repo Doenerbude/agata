@@ -23,6 +23,7 @@ test('what waits', () => {
   expect(waitingStatus(waiting({ waitsFor: 'worker' }), { retries: 2 }).label).toBe('Retrying')
   expect(waitingStatus(waiting({ waitsFor: 'worker' }), { retries: null }).label).toBe('Waiting')
   expect(waitingStatus(waiting({ waitsFor: 'worker' }))).toEqual({ label: 'Unknown' })
+  expect(waitingStatus(waiting({ waitsFor: 'message', messageName: 'paid' })).label).toBe('Waiting')
   expect(waitingStatus(waiting({ waitsFor: 'moon' })).label).toBe('Waiting')
   const timer = (job: object) => waitingStatus(waiting({ waitsFor: 'timer', job: { kind: 'timer', priority: 0, retries: 3, nextAttemptAt: 't', ...job } })).label
   expect([timer({}), timer({ error: { code: 'c', message: 'm' } }), timer({ retries: 0 }), timer({ nextAttemptAt: null })]).toEqual(['Waiting', 'Retrying', 'Failed', 'Running'])

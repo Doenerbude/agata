@@ -25,6 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agata_model::identifier::IdentifierError;
 use agata_store_pg::definition as definition_rows;
 use agata_store_pg::idempotency;
 use agata_store_pg::read as rows;
@@ -47,9 +48,14 @@ mod definitions;
 mod external_tasks;
 mod jobs;
 mod lists;
+mod messages;
 mod variables;
 
-pub use definitions::{DefinitionFile, DefinitionFilter, DefinitionView, Starts};
+pub use crate::runtime::Message;
+pub use definitions::{
+    DefinitionFile, DefinitionFilter, DefinitionView, MAX_MESSAGES_SHOWN, Messages, Starts,
+    WaitingMessage,
+};
 pub use external_tasks::{
     ChangedLock, Completion, FetchQuery, LockChange, LockedTask, MAX_ERROR_DETAILS,
     MAX_ERROR_MESSAGE, MAX_TASK_RETRIES, TopicQuery,
@@ -59,6 +65,7 @@ pub use lists::{
     ExternalTaskFilter, InstanceFilter, JobFilter, ListedExternalTask, ListedInstance, ListedJob,
     MAX_PAGE, Order, Page, Range, States, UserTaskFilter,
 };
+pub use messages::MAX_CORRELATION_VARIABLES;
 pub use variables::{VariablePage, VariableQuery};
 
 /// The longest answer of an idempotency key that is read without room for it.
@@ -124,6 +131,23 @@ pub enum ServiceError {
     /// The external task waits, but this worker does not hold its lock.
     #[error("the task {0} is not locked by this worker")]
     NotLocked(Uuid),
+    /// Nothing waits for this message, or whatever does has other values.
+    #[error("nothing waits for this message")]
+    NoReceiver,
+    /// Only one can receive it.
+    #[error("more than one receiver fits the message")]
+    SeveralReceivers,
+    /// See [`CommandOptions::max_message_candidates`](crate::runtime::CommandOptions).
+    #[error("everything that the message names is shared by more than {max}")]
+    TooManyCandidates { max: u32 },
+    #[error("the name of the message cannot be used: {0}")]
+    MessageName(IdentifierError),
+    #[error("the business key cannot be used: {0}")]
+    BusinessKey(IdentifierError),
+    #[error("the name of a variable cannot be used: {0}")]
+    VariableName(IdentifierError),
+    #[error("a message names its receiver by at most {max} variables")]
+    TooManyCorrelationVariables { max: usize },
     /// Only a lock that has not expired can be extended.
     #[error("the lock of the task {0} has expired")]
     LockExpired(Uuid),
@@ -251,6 +275,8 @@ pub enum WaitsFor {
     Job(Option<JobState>),
     /// The time of a timer. `None` as for an async boundary.
     Timer(Option<JobState>),
+    /// A message. `None` if it has no subscription, which is a mistake in the rows.
+    Message { name: Option<String> },
     /// Other paths. `None` if the missing ones are not known: too many have arrived,
     /// or this node cannot use the definition.
     Paths { missing: Option<MissingFlows> },
@@ -531,6 +557,9 @@ impl Services {
                     "user_task" => WaitsFor::User,
                     "async_before" | "async_after" => WaitsFor::Job(waiting.job.map(job_state)),
                     "timer" => WaitsFor::Timer(waiting.job.map(job_state)),
+                    "message" => WaitsFor::Message {
+                        name: waiting.message,
+                    },
                     "join" => WaitsFor::Paths {
                         missing: missing.remove(&waiting.id),
                     },
@@ -653,7 +682,18 @@ impl Services {
         guard: G,
         statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, T> + Send + 'static,
     ) -> Result<(T, G), ServiceError> {
-        let deadline = Instant::now() + READ_LIMIT;
+        self.read_until(Instant::now() + READ_LIMIT, guard, statement)
+            .await
+    }
+
+    /// The same for a request with its own `deadline`.
+    async fn read_until<T: Send + 'static, G: Send + 'static>(
+        &self,
+        deadline: Instant,
+        guard: G,
+        statement: impl for<'c> FnOnce(&'c mut PgConnection) -> Statement<'c, T> + Send + 'static,
+    ) -> Result<(T, G), ServiceError> {
+        let deadline = deadline.min(Instant::now() + READ_LIMIT);
         let place = timeout_at(deadline, self.reads.clone().acquire_owned()).await;
         let Ok(Ok(place)) = place else {
             return Err(ServiceError::Busy);

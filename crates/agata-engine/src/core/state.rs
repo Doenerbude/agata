@@ -125,7 +125,8 @@ impl ElementInstance {
             | Kind::AsyncAfter { .. }
             | Kind::ExternalTask
             | Kind::UserTask
-            | Kind::Timer => 1,
+            | Kind::Timer
+            | Kind::Message => 1,
         }
     }
 }
@@ -158,4 +159,6 @@ pub enum Kind {
     UserTask,
     /// Its job knows the time, see [`JobKind::Timer`](super::JobKind).
     Timer,
+    /// Its [`SubscriptionRow`](super::SubscriptionRow) knows the name.
+    Message,
 }

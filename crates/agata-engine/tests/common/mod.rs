@@ -25,12 +25,19 @@ pub fn parse(body: &str) -> CompiledProcess {
     parse_process("", body)
 }
 
-/// [`parse`] with more `attributes` on the process.
+/// [`parse`] with more `attributes` on the process. The elements `bpmn:message` in `body` go
+/// where they belong, before the process.
 pub fn parse_process(attributes: &str, body: &str) -> CompiledProcess {
     let mut options = ParseOptions::default();
     options.limits.max_flow_elements = 30_000;
+    let mut messages = String::new();
+    let mut body = body.to_owned();
+    while let Some(at) = body.find("<bpmn:message ") {
+        let end = at + body[at..].find("/>").expect("an empty element") + 2;
+        messages.extend(body.drain(at..end));
+    }
     let xml = format!(
-        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn">{messages}
 <bpmn:process id="P" isExecutable="true" {attributes}>{body}</bpmn:process></bpmn:definitions>"#
     );
     let mut parsed = parse_bpmn(xml.as_bytes(), &options).expect("a valid model");
@@ -167,7 +174,7 @@ fn apply(mut state: InstanceState, changes: &Changes) -> InstanceState {
     state
 }
 
-/// The rows of the tasks and jobs come and go with their elements.
+/// The rows of the tasks, jobs and subscriptions come and go with their elements.
 fn check_tasks(before: &InstanceState, changes: &Changes) {
     let of_kind = |is_kind: &dyn Fn(&Kind) -> bool| -> Vec<(Uuid, bool)> {
         let changed = |(id, change): (&Uuid, &RowChange<ElementInstance>)| {
@@ -199,6 +206,8 @@ fn check_tasks(before: &InstanceState, changes: &Changes) {
         )
     };
     assert_eq!(rows(&changes.jobs), of_kind(&with_job));
+    let messages = of_kind(&|kind| *kind == Kind::Message);
+    assert_eq!(rows(&changes.subscriptions), messages);
 }
 
 fn apply_rows<K: Ord + Clone, T: Clone>(

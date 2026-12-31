@@ -115,6 +115,7 @@ struct Waiting {
     #[serde(default)]
     waits_for: String,
     topic: Option<String>,
+    message_name: Option<String>,
     /// The activity of a boundary event.
     attached_to: Option<String>,
     job: Option<Job>,
@@ -365,6 +366,9 @@ fn read_instance(args: &InstanceArgs) -> Result<Report, Stop> {
         );
         if let Some(topic) = &waiting.topic {
             line += &format!(", topic '{topic}'");
+        }
+        if let Some(name) = &waiting.message_name {
+            line += &format!(" '{name}'");
         }
         if let Some(id) = &waiting.attached_to {
             // It can be missing if more elements wait than the server shows.

@@ -124,6 +124,8 @@ async fn definitions_are_listed_with_all_versions_or_only_the_latest() {
             let mut expected = item.clone();
             expected["nextStartAt"] = json!(null);
             expected["removedStarts"] = json!(0);
+            expected["messages"] = json!([]);
+            expected["moreMessages"] = json!(false);
             assert_eq!(test.get(&one).await.ok(200), expected);
         }
         let one = &all[2];

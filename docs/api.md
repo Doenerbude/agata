@@ -140,7 +140,7 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - A timer right after a timer, as in a loop and with no async boundary between them, waits at least one second. If `dueAt` is less than a second away, `nextAttemptAt` is later, and `dueAt` stays as it was computed. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
 - New retries do not fire a timer of tomorrow. A timer that has failed is tried again at once.
 
-**Sending a message** is the work of a worker: a send task, and a message throw or end event with `camunda:type="external"` or a Java delegate, are external tasks like any service task. Their `elementType` is `sendTask`, `intermediateThrowEvent` or `endEvent`, and an instance with such an end event ends only after a worker has completed it. Agata sends nothing itself.
+**Sending a message** is the work of a worker: a send task, and a message throw or end event with `camunda:type="external"` or a Java delegate, are external tasks like any service task. Their `elementType` is `sendTask`, `intermediateThrowEvent` or `endEvent`, and an instance with such an end event ends only after a worker has completed it. Agata sends nothing itself. How processes receive messages is [below](#messages).
 
 **A timer at the border of a task** (a boundary event with `timeDate`, `timeDuration` or `timeCycle`) waits beside its user task or external task. Under `waiting`, it is an element of its own, and `attachedTo` is the `id` of the task:
 
@@ -173,6 +173,33 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - A start that fails does not stop the schedule. It is a failed job of the kind `timer_start` in `GET /jobs?failed=true`, whose `processInstanceId` is `null`, because there is no instance yet. [New retries](#what-has-failed) try it again. The 10 latest failed starts are kept, and `removedStarts` of the definition counts the ones that were removed. A new version removes them, too, and also starts that still wait.
 
 `GET /jobs?failed=true` lists the failed jobs of all process instances. The next section says how to start one again.
+
+## Messages
+
+A message catch event, a receive task and a message boundary event wait until somebody sends them the message with their name:
+
+```sh
+curl -s "$api/messages" --json '{
+  "name": "payment received",
+  "businessKey": "order-17",
+  "variables": {"amount": {"value": 1500}}
+}'
+# {"result": "received", "processInstanceId": "019b…", "state": "active", "stuck": false}
+```
+
+- **Who receives it:** whatever waits for a message with this `name` and fits everything else that the request gives. Exactly one gets it, and its process goes on before the answer comes.
+  - `businessKey` and `processInstanceId` are those of the process instance.
+  - `correlationVariables` are equal to variables of the process instance.
+  - `localCorrelationVariables` are equal to what the waiting element sees in its own scope, such as the input parameters of its task. Variables of the process instance do not count here.
+- **Equal** means: the same type and value. `1` and `1.0` are the same number, `"1"` is a text. `null` finds only a variable that is there and is `null`. Objects are equal if their fields are also in the same order. Values of the types `date`, `datetime` and `decimal` are compared as the text that was sent: `…Z` does not find `…+00:00`, and `1.50` not `1.5`.
+- **Nobody or several:** `404 no-receiver` and `409 several-receivers`. Nothing has changed then. Agata does not keep a message for later: if its receiver can come after it, send it again after a moment.
+- **Variables:** `variables` go to the process, as from a task. `localVariables` are only for the conditions and output parameters of the element that receives the message, and are gone afterwards.
+- **If the process cannot go on,** the answer is `422 execution-failed`, and the element still waits.
+- **Repeating:** with an [`Idempotency-Key`](#repeating-a-request-safely), the same request has its effect once. Without one, the second message can find another receiver, such as the next step that waits for the same name.
+- **Too many candidates:** `422 too-many-candidates` means that more than 10,000 process instances wait for the name and share every value that the request gives. Give one that few have: the business key, the ID, or a variable. A search begins with one of the first 10 `correlationVariables` in the order of their names that have at most 256 bytes, with two more for each number in them. The others and local ones only narrow down what something else has found.
+- **Many messages at once:** on each server, the searches of one client address and its lists run one after another. A message waits up to 10 seconds for its turn, and then it is `503 busy`. Senders behind one proxy are one client.
+
+An element that waits has `"waitsFor": "message"` and its `messageName` under `waiting`. A boundary event also has `attachedTo`, the `id` of its task; if it does not interrupt the task, each message starts another path. A [process definition](#process-definitions) shows in `messages` how many elements wait for its messages.
 
 ## What has failed
 
@@ -241,6 +268,7 @@ curl -s "$api/process-definitions/$definition/xml" -o order.bpmn
 
 - **Order:** all definitions come as they were deployed, and with `key` by version, the newest first. With `latest=true`, they come by key, from the first to the last; `order=desc` begins with the last. So each process comes once, also if somebody deploys a new version while you read.
 - `startable` says whether the server that answers can start it. It cannot if a newer version of Agata has stored the process in a form that this one does not know, or if the process belongs to a tenant, which this version of Agata does not support. A tenant's definition also has no `name` and no `versionTag`, and its XML is `503 node-cannot-run`. A damaged definition is only found when it is started.
+- `messages`, only for a single definition, has the names of the messages that its elements receive, at most 20, or `moreMessages` is `true`. `waiting` is how many wait for the name in **all** processes, counted up to 1,000; with `moreWaiting`, there are more. Names that are expressions are not there. It is `null` if the server cannot read the definition.
 - A `name` or `versionTag` of more than 1 KiB is cut and ends with `…`. The XML has all of it.
 - `/xml` returns the file byte for byte, with all processes in it. It is a download (`application/octet-stream`) with the name of the file, always ending with `.bpmn` and without special characters, so a browser never shows it as a page. A script reads it as any other answer.
 - One client reads one list or file at a time; others wait for their turn.
@@ -273,7 +301,7 @@ curl -s "$api/process-instances" -H "Idempotency-Key: $key" --json '{"definition
 curl -s "$api/process-instances" -H "Idempotency-Key: $key" --json '{"definitionKey": "order"}'   # the same instance
 ```
 
-- **Where:** `POST` to `/deployments`, `/process-instances`, `/user-tasks/{id}/complete` and `/external-tasks/{id}/complete`. All other requests refuse the header with `400 idempotency-key-not-supported`, and nothing happens.
+- **Where:** `POST` to `/deployments`, `/process-instances`, `/messages`, `/user-tasks/{id}/complete` and `/external-tasks/{id}/complete`. All other requests refuse the header with `400 idempotency-key-not-supported`, and nothing happens.
 - **The key** has 1 to 255 visible ASCII characters and is valid for 24 hours. Take a random one, such as a UUID. Until there is a sign-in, all clients share their keys. Do not put personal data into it, because it is stored.
 - **The same request** has the same method, the same address with its query, and the same body, byte for byte. With anything else, a used key is `422 idempotency-key-reused`.
 - **A failed request does not use up its key.** Correct it, or try again, with the same key. This also holds for `503 unknown-result`: send the same request with the same key, and you need not look before. Keep the key for every other `503`, too: it says that this request has changed nothing, but not whether an earlier one with the key has worked.
@@ -296,15 +324,15 @@ Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a stab
 
 | Status | `code` |
 |---|---|
-| 400 | `malformed-request`, `invalid-cursor`, `filters-not-supported`, `invalid-variable`, `invalid-business-key`, `invalid-deployment`, `invalid-idempotency-key`, `idempotency-key-not-supported` |
+| 400 | `malformed-request`, `invalid-cursor`, `filters-not-supported`, `invalid-variable`, `invalid-business-key`, `invalid-message-name`, `invalid-deployment`, `invalid-idempotency-key`, `idempotency-key-not-supported` |
 | 403 | `host-not-allowed`, `origin-not-allowed` |
-| 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-job`, `no-such-route` |
+| 404 | `no-such-definition`, `no-such-instance`, `no-such-task`, `no-such-job`, `no-such-route`. `no-receiver`: nobody waits for the message |
 | 405 | `method-not-allowed` |
 | 408 | `request-timeout`: the body came too slowly |
-| 409 | `task-not-locked`: another worker has the task, or nobody. `lock-expired`: too late to extend the lock, but the task can still be completed |
+| 409 | `task-not-locked`: another worker has the task, or nobody. `lock-expired`: too late to extend the lock, but the task can still be completed. `several-receivers`: more than one waits for the message |
 | 413 | `request-too-large` |
 | 415 | `not-json`: the `Content-Type` is not `application/json`, or the body is compressed |
-| 422 | `invalid-model` with `diagnostics`, `execution-failed`, `instance-too-large`, `idempotency-key-reused`. Nothing has changed |
+| 422 | `invalid-model` with `diagnostics`, `execution-failed`, `instance-too-large`, `too-many-candidates`, `idempotency-key-reused`. Nothing has changed |
 | 500 | `internal-error`: the details are in the log of the server |
 | 503 | `busy`, `shutting-down`, `database-unavailable`, `node-cannot-run`: this request has changed nothing, try again after the seconds in `Retry-After`, with the same [`Idempotency-Key`](#repeating-a-request-safely) if it has one, because an earlier attempt may have worked. `too-many-long-polls`: there is no task now, and no place to wait for one. `unknown-result`: the change may have happened, so look before you repeat it, or repeat it with its `Idempotency-Key`; there is no `Retry-After` |
 
@@ -315,7 +343,7 @@ With `execution-failed`, `cause` says what went wrong, and `elementId` where:
 | `condition` | the condition of a sequence flow gave neither `true` nor `false` |
 | `no-matching-flow` | no condition of a gateway was `true`, and there is no default flow |
 | `mapping` | an input or output parameter cannot be set |
-| `task-field` | a field of a task, such as the assignee or the due date, cannot be used |
+| `task-field` | a field of a task, such as the assignee or the due date, or the name of a message cannot be used |
 | `variable` | a variable cannot be stored |
 | `too-many-variables` | all variables of the process instance together are too large |
 | `too-many-waiting` | too many elements of the process instance would wait at once |
@@ -343,7 +371,7 @@ If there is no room for an answer within 10 seconds, reading is `503 busy`. The 
 
 A waiting request needs a connection, but nothing else that other requests need. At most half of the connections can wait, so completing tasks and all other requests always have some. Fetching has at most 100 topics with 100 names of variables each, and 16 MiB for the answer. All topics and names of variables together can have 32 KiB, in which each one counts with its bytes in UTF-8 and 32 more. Tasks that do not fit are not locked, but there is always one; a value that is too large for it is left out, with `"omitted": "too-large"`. A lock and a pause last at most 365 days.
 
-A request has at most 16 MiB, one for `fetch-and-lock` or `extend-lock` 256 KiB, one for `retries` 1 KiB, and a deployment at most 100 files with 1,000 executable processes. Its headers have to arrive within 30 seconds, and its body, and an answer on its way to the client, may take 30 seconds and one more for every 64 KiB.
+The name of a message has at most 256 bytes, and a message at most 100 correlation variables, both kinds together. A request has at most 16 MiB, one for `fetch-and-lock` or `extend-lock` 256 KiB, one for `retries` 1 KiB, and a deployment at most 100 files with 1,000 executable processes. Its headers have to arrive within 30 seconds, and its body, and an answer on its way to the client, may take 30 seconds and one more for every 64 KiB.
 
 A browser also has to come from the right website: a request with a foreign `Origin`, or one that the browser marks with `Sec-Fetch-Site: cross-site`, is `403 origin-not-allowed`. Links to the server still work.
 
@@ -372,5 +400,16 @@ Nodes of two consecutive minor versions work together on one database, so you ca
 - **Older nodes can also start again** after that, for example on another machine. They change no tables and log one warning: `a newer version of Agata has migrated the database`. Versions from before this rule stop with `was previously applied but is missing` instead, so do not restart them during an upgrade. With `auto_migrate = false`, a node checks nothing and logs no warning.
 - **If a node stops** with `was previously applied but is missing` or `is older than the latest applied migration`, another line of versions has changed the database. Use a version that has all migrations of both.
 - **Deploy models with new elements only when all nodes are new.** A node leaves alone what needs a later version, and answers `503 node-cannot-run`.
+- **A large table `variable`** takes long to get its new index `variable_value`, and commands wait meanwhile; after 30 seconds they fail. Make it before the upgrade, while the old version runs:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS variable_value
+      ON variable (jsonb_hash_extended(value, hashtextextended(name, 0)))
+      WHERE scope_id = process_instance_id AND json_size <= 256;
+  SELECT indisvalid FROM pg_index WHERE indexrelid = 'variable_value'::regclass;
+  ```
+
+  If the last statement says `f`, making it has failed: `DROP INDEX variable_value` and do it again. The upgrade does not notice this.
+- **After a new major version of PostgreSQL,** build this index again before the nodes start: `REINDEX INDEX variable_value`. Messages find process instances by their variables with it, and it uses a function whose results PostgreSQL does not promise to keep.
 - **Rolling back** means starting the version before again. The tables stay as they are, because migrations only move forward. Instances, jobs and external tasks that need the new version wait until a node of it runs again.
 - **Do not skip a minor version, and do not go back by more than one.** A later version can remove what an older one needs. A node does not find this out: it starts with the same warning, and its requests can fail.

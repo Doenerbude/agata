@@ -8,6 +8,7 @@ mod check;
 mod deploy;
 mod exchange;
 mod feel;
+mod message;
 mod query;
 mod server;
 mod start;
@@ -28,6 +29,7 @@ use serde::Serialize;
 pub use check::CheckArgs;
 pub use deploy::DeployArgs;
 pub use feel::FeelArgs;
+pub use message::MessageArgs;
 pub use query::{InstanceArgs, InstancesArgs, TasksArgs};
 pub use start::StartArgs;
 
@@ -89,6 +91,10 @@ pub fn deploy(args: &DeployArgs) -> ExitCode {
 
 pub fn start(args: &StartArgs) -> ExitCode {
     finish(start::run(args))
+}
+
+pub fn message(args: &MessageArgs) -> ExitCode {
+    finish(message::run(args))
 }
 
 pub fn instances(args: &InstancesArgs) -> ExitCode {

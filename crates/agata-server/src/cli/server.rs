@@ -345,6 +345,28 @@ impl Server {
         body: String,
         what: &str,
     ) -> Result<T, Stop> {
+        self.post(path, key, body, 201, what)
+    }
+
+    /// Changes something, as [`create`](Self::create).
+    pub fn change<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        key: String,
+        body: String,
+        what: &str,
+    ) -> Result<T, Stop> {
+        self.post(path, key, body, 200, what)
+    }
+
+    fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        key: String,
+        body: String,
+        success: u16,
+        what: &str,
+    ) -> Result<T, Stop> {
         if body.len() > MAX_REQUEST {
             let message = format!("the request is longer than {MAX_REQUEST} bytes");
             return Err(ServerError::of_input("request-too-large", message));
@@ -355,7 +377,7 @@ impl Server {
             key: Some(key),
             body,
         };
-        Ok(self.send(&message, 201, what)?.0)
+        Ok(self.send(&message, success, what)?.0)
     }
 
     /// Sends a message until there is an answer that the next attempt would not change.

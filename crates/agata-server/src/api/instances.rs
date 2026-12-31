@@ -306,7 +306,7 @@ struct Waiting {
     element_id: String,
     /// As in BPMN, such as `userTask`.
     element_type: String,
-    /// `worker`, `user`, `job`, `timer`, or `paths` that have not arrived yet at a parallel join.
+    /// `worker`, `user`, `job`, `timer`, `message`, or `paths` that have not arrived yet at a parallel join.
     /// There can be more in later versions.
     #[schema(value_type = String)]
     waits_for: &'static str,
@@ -316,6 +316,9 @@ struct Waiting {
     /// Of an external task.
     #[serde(skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
+    /// If it waits for a `message`: the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_name: Option<String>,
     /// If it waits for a `job` or a `timer`.
     #[serde(skip_serializing_if = "Option::is_none")]
     job: Option<Job>,
@@ -330,7 +333,7 @@ struct Waiting {
 
 impl From<WaitingElement> for Waiting {
     fn from(waiting: WaitingElement) -> Self {
-        let (mut topic, mut job, mut missing) = (None, None, None);
+        let (mut topic, mut message_name, mut job, mut missing) = (None, None, None, None);
         let waits_for = match waiting.waits_for {
             WaitsFor::Worker { topic: of_task } => {
                 topic = of_task;
@@ -345,6 +348,10 @@ impl From<WaitingElement> for Waiting {
                 job = state.map(Job::from);
                 "timer"
             }
+            WaitsFor::Message { name } => {
+                message_name = name;
+                "message"
+            }
             WaitsFor::Paths { missing: flows } => {
                 missing = flows;
                 "paths"
@@ -358,6 +365,7 @@ impl From<WaitingElement> for Waiting {
             waits_for,
             attached_to: waiting.attached_to,
             topic,
+            message_name,
             job,
             more_missing_flows: missing.as_ref().map(|missing| missing.more),
             missing_flows: missing.map(|missing| missing.flows),

@@ -36,13 +36,14 @@ impl Run<'_> {
         }
         // The error belongs to this command, not to the one that continues.
         self.check_supported(idx)?;
-        self.wait_at_boundary(idx, Kind::AsyncBefore { arrived_by })
+        self.wait_at_boundary(idx, Kind::AsyncBefore { arrived_by })?;
+        Ok(())
     }
 
     /// Waits after an element that has ended, once for each chosen flow.
     pub(super) fn wait_after(&mut self, idx: ElementIdx, flows: &[FlowIdx]) -> Result<(), Cause> {
         if flows.is_empty() {
-            return self.wait_at_boundary(idx, Kind::AsyncAfter { flow: None });
+            self.wait_at_boundary(idx, Kind::AsyncAfter { flow: None })?;
         }
         for flow in flows {
             self.wait_at_boundary(idx, Kind::AsyncAfter { flow: Some(*flow) })?;
@@ -69,8 +70,10 @@ impl Run<'_> {
                 }
                 self.remove_waiting(id);
                 if is_event {
+                    // The local variables of its message have waited here.
+                    let local_variables = self.take_scope(id);
                     let id = (self.ctx.new_id)();
-                    return self.pass_event(idx, id);
+                    return self.pass_event(idx, id, local_variables);
                 }
                 self.enter(idx, arrived_by)
             }
@@ -95,17 +98,21 @@ impl Run<'_> {
                 self.remove_waiting(id);
                 self.arrive(target, Some(flow))
             }
-            Kind::Join { .. } | Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
-                Err(Cause::WrongKind {
-                    expected: "an async boundary",
-                })
-            }
+            Kind::Join { .. }
+            | Kind::ExternalTask
+            | Kind::UserTask
+            | Kind::Timer
+            | Kind::Message => Err(Cause::WrongKind {
+                expected: "an async boundary",
+            }),
         }
     }
 
-    pub(super) fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<(), Cause> {
+    /// Returns the ID of the boundary.
+    pub(super) fn wait_at_boundary(&mut self, idx: ElementIdx, kind: Kind) -> Result<Uuid, Cause> {
         let id = (self.ctx.new_id)();
         self.wait(idx, id, kind)?;
-        self.create_async_job(idx, id)
+        self.create_async_job(idx, id)?;
+        Ok(id)
     }
 }

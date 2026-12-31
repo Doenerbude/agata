@@ -1,7 +1,7 @@
 //! Process definitions and their files (DEP-2, API-2).
 
 use agata_engine::model::diagnostics::is_unsafe_char;
-use agata_engine::services::{DefinitionFilter, DefinitionView, READ_MEMORY};
+use agata_engine::services::{self, DefinitionFilter, DefinitionView, READ_MEMORY};
 use axum::Extension;
 use axum::extract::State;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -94,6 +94,32 @@ struct ProcessDefinitionDetails {
     /// there were too many. The latest ones are in the list of jobs until a later version
     /// is deployed.
     removed_starts: i32,
+    /// The messages that its elements wait for, by name, at most 20. `null` if this server
+    /// cannot use the definition. A name that is computed is not among them.
+    messages: Option<Vec<WaitingMessage>>,
+    /// Whether there are more names than those in `messages`.
+    more_messages: bool,
+}
+
+/// The name of a message.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct WaitingMessage {
+    name: String,
+    /// How many wait for a message with this name now, in all processes, counted up to 1,000.
+    waiting: u32,
+    /// Whether more wait.
+    more_waiting: bool,
+}
+
+impl From<services::WaitingMessage> for WaitingMessage {
+    fn from(message: services::WaitingMessage) -> Self {
+        Self {
+            name: message.name,
+            waiting: message.waiting,
+            more_waiting: message.more_waiting,
+        }
+    }
 }
 
 /// A part of the list of process definitions.
@@ -168,10 +194,16 @@ pub async fn read(
     let room = api.room(client, READ_MEMORY).await?;
     let definition = api.services().definition(api.caller(), id, room);
     let (definition, starts, room) = definition.await?;
+    let messages = api.services().definition_messages(api.caller(), id, room);
+    let (messages, room) = messages.await?;
+    let more_messages = messages.as_ref().is_some_and(|messages| messages.more);
+    let messages = messages.map(|all| all.messages.into_iter().map(Into::into).collect());
     let details = ProcessDefinitionDetails {
         definition: definition.into(),
         next_start_at: starts.next,
         removed_starts: starts.removed,
+        messages,
+        more_messages,
     };
     api.answer(StatusCode::OK, &details, room)
 }

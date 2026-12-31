@@ -22,7 +22,7 @@ mod tasks;
 pub(crate) use tasks::JOB_PRIORITY;
 mod variables;
 
-pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};
+pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange, SubscriptionRow};
 pub use definition::{Definition, DefinitionError};
 pub(crate) use execute::cancel;
 pub use execute::{

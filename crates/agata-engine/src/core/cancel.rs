@@ -97,7 +97,7 @@ impl Run<'_> {
                     self.joins = None;
                     HistoryEvent::ElementCanceled { id }
                 }
-                Kind::ExternalTask | Kind::UserTask | Kind::Timer => {
+                Kind::ExternalTask | Kind::UserTask | Kind::Timer | Kind::Message => {
                     HistoryEvent::ElementCanceled { id }
                 }
             };

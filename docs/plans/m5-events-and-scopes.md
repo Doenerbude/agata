@@ -82,7 +82,7 @@ New migrations, one table each, all columns with a default or `NULL` (ADR-0084).
 | `process_instance` | `required_format` (feature 1), `call_depth`, `caught_errors`, a mark that a part is stuck; the columns for parent and root exist. An index on `root_instance_id` for called instances |
 | `job` | `planned_at` for timers, `repeat_from` (start of a cycle), `caller_instance_id` for `call_start` with a partial index for `retries <= 0`, `message_id` with a partial index; `repeat` and `payload` exist. A unique index on `definition_id` and `planned_at` for `timer_start`. The index for the list of failed instances leaves out the kinds that start an instance |
 | `process_definition` | `removed_starts`, the number of failed starts that its schedule has removed (feature 2) |
-| `event_subscription` | the ID is that of the element instance, or a new one for start events; `definition_key`; indexes for waiting instances (`name`, `id`) and for start events (`name`, unique). The unused `event_subscription_lookup` goes. Autovacuum as for `job` |
+| `event_subscription` | the ID is that of the element instance, or a new one for start events; `definition_key`; indexes for waiting instances (`name`, `id`) and for start events (`name`, unique). The unused `event_subscription_lookup` goes. Autovacuum as for `job`, also for `variable` |
 | `variable` | an index on `name` and the hash of the value, for variables of the process with at most 256 bytes (ADR-0078) |
 | `message_to_all` | new, feature 19: a message for many receivers, stored once; a periodic task deletes those without a job |
 | `external_task` | `compiled_format`, `scopes` (the IDs around the task, from the inside), `error_code`, the variables of an error that nobody caught |
@@ -279,6 +279,12 @@ Send task, message throw and message end. Can come at any time after feature 1, 
 - throw and end without one pass through; a send task without one is an error, as in Camunda 7 (`parseSendTask`)
 
 ### Feature 6: receiving messages (ENG-6, ENG-7, MSG-1, MSG-5, API-4, ADR-0078)
+**Done** (#201). For later features:
+- Feature 7: rows of message start events have no `process_instance_id`. The index `event_subscription_name` leaves them out, so they need one of their own. `Services::send_message` ends with `NoReceiver` where a start comes next.
+- Feature 9: the search follows `parent_id` from the element that waits, so local variables of a subprocess are found. Tests for this need nested scopes.
+- Feature 19 and `all`: `max_message_candidates` is there, and `STILL_FITS` checks a receiver under the lock.
+- The statements in `agata-store-pg/src/message.rs` force the order of their joins. `pg_message_plans.rs` checks them with 100,000 instances and with plans from when the tables were small; a new condition belongs into this test.
+
 Catch event, receive task, boundary message; `POST /messages`, CLI.
 - by business key, variables, ID and all together; none; several; `correlationVariables` do not see a variable of a scope, `localCorrelationVariables` do, and only those
 - two equal messages at once, two different ones for one receiver, a message during a completion

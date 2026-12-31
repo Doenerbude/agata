@@ -43,10 +43,31 @@ pub enum Step {
     /// The failed job of this element gets as many attempts as it has left, and is due
     /// now. So it fails once more.
     Again(&'static str),
+    /// Somebody sends a message to the instance.
+    Message(Sent),
     Cancel,
     /// The same, but the output parameters of the tasks that wait do not count.
     CancelWithoutOutputs,
 }
+
+/// A message. The instance is always named, because those of other cases wait, too.
+#[derive(Clone, Copy)]
+pub struct Sent {
+    pub name: &'static str,
+    /// What the instance and what the element must have.
+    pub find: Vars,
+    pub find_local: Vars,
+    pub vars: Vars,
+    pub local: Vars,
+}
+
+const PAID: Sent = Sent {
+    name: "paid",
+    find: &[],
+    find_local: &[],
+    vars: &[],
+    local: &[],
+};
 
 pub struct Case {
     pub name: &'static str,
@@ -249,7 +270,246 @@ pub fn all() -> Vec<Case> {
     cases.extend(start_timers());
     cases.extend(boundary_timers());
     cases.extend(messages());
+    cases.extend(receivers());
     cases
+}
+
+/// Receiving messages (`DefaultCorrelationHandler`, `BpmnParse.parseReceiveTask`,
+/// `EventHandlerImpl`). The boundary event `B` leads to the user task `L`.
+fn receivers() -> Vec<Case> {
+    const BESIDE: &str = r#"cancelActivity="false""#;
+    const A7: Vars = &[("a", In::Int(7))];
+    const A9: Vars = &[("a", In::Int(9))];
+    const X1: Vars = &[("x", In::Int(1))];
+    const XT: Vars = &[("x", In::Text("one"))];
+    const JSON: Vars = &[("a", In::Json(r#"{"k":1}"#))];
+    const NULL: Vars = &[("a", In::Null)];
+    let root = |name: &str| format!(r#"<bpmn:message id="M" name="{name}"/>"#);
+    let receive = |id: &str, attributes: &str, content: &str| {
+        format!(
+            r#"<bpmn:receiveTask id="{id}" messageRef="M" {attributes}>{content}</bpmn:receiveTask>"#
+        )
+    };
+    let catch = |attributes: &str, content: &str| {
+        format!(
+            r#"<bpmn:intermediateCatchEvent id="R" {attributes}>{content}<bpmn:messageEventDefinition messageRef="M"/></bpmn:intermediateCatchEvent>"#
+        )
+    };
+    let boundary = |attributes: &str, content: &str| {
+        format!(
+            r#"<bpmn:boundaryEvent id="B" attachedToRef="U" {attributes}>{content}<bpmn:messageEventDefinition messageRef="M"/></bpmn:boundaryEvent>"#
+        )
+    };
+    let named = |name, message: &str, node: String, vars, steps| Case {
+        // The cases live as long as the program.
+        root: String::leak(root(message)),
+        ..case(name, model(&[node, ends("E")], "S>R R>E"), vars, steps)
+    };
+    let one = |name, node: String, steps| named(name, "paid", node, A7, steps);
+    let at_user = |name, task: String, event: String, steps| Case {
+        root: String::leak(root("paid")),
+        ..case(
+            name,
+            model(
+                &[task, event, user("L", ""), ends("E F")],
+                "S>U U>E B>L L>F",
+            ),
+            A7,
+            steps,
+        )
+    };
+    let plain = || receive("R", "", "");
+    let send = |sent: Sent| Step::Message(sent);
+    let find = |find: Vars| Step::Message(Sent { find, ..PAID });
+    let find_local = |find_local: Vars| Step::Message(Sent { find_local, ..PAID });
+    let late = || Step::User("L", &[]);
+    let with_input = || user_with("U", "", &mappings(&["in x=one"]));
+    let timer = event("B", "R", "", "timeDuration", "PT1S");
+    let two = [
+        receive("R", "", ""),
+        receive("Q", "", ""),
+        parallel("G"),
+        ends("E F"),
+    ];
+    let other = Sent {
+        name: "other",
+        ..PAID
+    };
+    vec![
+        one(
+            "receive-task",
+            plain(),
+            vec![send(other), send(Sent { vars: A9, ..PAID })],
+        ),
+        one(
+            "receive-catch",
+            catch("", ""),
+            vec![send(Sent { vars: X1, ..PAID }), send(PAID)],
+        ),
+        one("receive-canceled", plain(), vec![Step::Cancel, send(PAID)]),
+        one("receive-find", plain(), vec![find(A9), find(A7)]),
+        one(
+            "receive-find-missing",
+            plain(),
+            vec![find(X1), find(&[("x", In::Null)])],
+        ),
+        one(
+            "receive-find-text",
+            plain(),
+            vec![find(&[("a", In::Text("7"))])],
+        ),
+        one(
+            "receive-find-double",
+            plain(),
+            vec![find(&[("a", In::Double(7.0))])],
+        ),
+        one(
+            "receive-find-long",
+            plain(),
+            vec![find(&[("a", In::Long(7))])],
+        ),
+        named("receive-find-null", "paid", plain(), NULL, vec![find(NULL)]),
+        named("receive-find-json", "paid", plain(), JSON, vec![find(JSON)]),
+        one("receive-find-local-global", plain(), vec![find_local(A7)]),
+        one(
+            "receive-local",
+            catch("", &mappings(&["out y=${x}"])),
+            vec![send(Sent { local: X1, ..PAID })],
+        ),
+        one(
+            "receive-local-task",
+            receive("R", "", &mappings(&["in x=5", "out y=${x}"])),
+            vec![send(Sent { local: X1, ..PAID })],
+        ),
+        one(
+            "receive-same-input",
+            receive("R", "", &mappings(&["in a=5", "out y=${a}"])),
+            vec![send(Sent { vars: A9, ..PAID })],
+        ),
+        one(
+            "receive-async-after",
+            catch(r#"camunda:asyncAfter="true""#, ""),
+            vec![send(PAID)],
+        ),
+        Case {
+            root: String::leak(root("paid")),
+            ..case(
+                "receive-timer",
+                model(
+                    &[plain(), timer, user("L", ""), ends("E F")],
+                    "S>R R>E B>L L>F",
+                ),
+                &[],
+                vec![send(PAID), late()],
+            )
+        },
+        Case {
+            root: String::leak(root("paid")),
+            ..case(
+                "receive-several",
+                model(&two, "S>G G>R G>Q R>E Q>F"),
+                &[],
+                vec![send(PAID)],
+            )
+        },
+        named(
+            "receive-name",
+            "paid-${a}",
+            plain(),
+            A7,
+            vec![
+                send(PAID),
+                send(Sent {
+                    name: "paid-7",
+                    ..PAID
+                }),
+            ],
+        ),
+        named("receive-name-null", "${a}", plain(), NULL, vec![]),
+        named("receive-name-number", "${a}", plain(), A7, vec![]),
+        named(
+            "receive-name-blank",
+            "${a}",
+            plain(),
+            &[("a", In::Text(" "))],
+            vec![],
+        ),
+        one(
+            "receive-task-no-message",
+            r#"<bpmn:receiveTask id="R"/>"#.into(),
+            vec![send(PAID)],
+        ),
+        at_user(
+            "receive-boundary",
+            user("U", ""),
+            boundary("", ""),
+            vec![send(PAID), late()],
+        ),
+        at_user(
+            "receive-boundary-in-time",
+            user("U", ""),
+            boundary("", ""),
+            vec![Step::User("U", &[]), send(PAID)],
+        ),
+        at_user(
+            "receive-boundary-beside",
+            user("U", ""),
+            boundary(BESIDE, ""),
+            vec![send(PAID), send(PAID), late(), late(), Step::User("U", &[])],
+        ),
+        at_user(
+            "receive-boundary-find-input",
+            with_input(),
+            boundary("", ""),
+            vec![find(XT)],
+        ),
+        at_user(
+            "receive-boundary-find-local",
+            with_input(),
+            boundary("", ""),
+            vec![find_local(XT), late()],
+        ),
+        at_user(
+            "receive-boundary-same-input",
+            user_with("U", "", &mappings(&["in a=5"])),
+            boundary("", ""),
+            vec![send(Sent { vars: A9, ..PAID }), late()],
+        ),
+        at_user(
+            "receive-boundary-beside-local",
+            user_with("U", "", &mappings(&["out y=${x}"])),
+            boundary(BESIDE, ""),
+            vec![
+                send(Sent { local: X1, ..PAID }),
+                late(),
+                Step::User("U", &[]),
+            ],
+        ),
+        Case {
+            root: String::leak(root("paid")),
+            ..case(
+                "receive-boundary-local",
+                model(
+                    &[
+                        user("U", ""),
+                        boundary("", ""),
+                        when("B>L", "${x == 1}"),
+                        user("L", ""),
+                        ends("E F"),
+                    ],
+                    "S>U U>E L>F",
+                ),
+                &[],
+                vec![send(Sent { local: X1, ..PAID })],
+            )
+        },
+        at_user(
+            "receive-boundary-two",
+            user("U", ""),
+            boundary("", "") + &boundary(BESIDE, "").replace(r#"id="B""#, r#"id="C""#),
+            vec![],
+        ),
+    ]
 }
 
 /// Sending messages: with an implementation, a worker does it (`parseSendTask`,

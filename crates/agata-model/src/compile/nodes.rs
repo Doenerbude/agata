@@ -116,7 +116,7 @@ const PLANNED_ENG4: &str = "planned: ENG-4 (S)";
 /// Rejected flow nodes and their hints.
 fn rejected_element(local: &str) -> Option<Option<&'static str>> {
     match local {
-        "receiveTask" | "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
+        "subProcess" | "callActivity" => Some(Some(PLANNED_M5)),
         "scriptTask" | "complexGateway" | "transaction" | "adHocSubProcess" => Some(None),
         _ => None,
     }
@@ -262,6 +262,8 @@ fn classify<'a>(
         events::compile_start_event(node, idx, ctx, sink, process)
     } else if local == "boundaryEvent" {
         events::compile_boundary_event(node, idx, ctx, sink, process)
+    } else if local == "receiveTask" {
+        events::compile_receive_task(node, idx, ctx, sink, process)
     } else {
         Some(match local {
             "endEvent" => Behavior::EndEvent(EndResult::None),

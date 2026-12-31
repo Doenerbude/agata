@@ -8,6 +8,7 @@ mod idempotency;
 mod instances;
 mod jobs;
 mod lists;
+mod messages;
 mod types;
 mod user_tasks;
 
@@ -87,6 +88,7 @@ pub struct Api {
         external_tasks::extend_lock,
         external_tasks::unlock,
         external_tasks::set_retries,
+        messages::send,
         jobs::list,
         jobs::set_retries,
     )
@@ -156,6 +158,7 @@ fn routes() -> Vec<(&'static str, MethodRouter<Api>)> {
             "/api/v1/external-tasks/{id}/retries",
             put(external_tasks::set_retries),
         ),
+        ("/api/v1/messages", post(messages::send)),
         ("/api/v1/jobs", get(jobs::list)),
         ("/api/v1/jobs/{id}/retries", put(jobs::set_retries)),
     ]

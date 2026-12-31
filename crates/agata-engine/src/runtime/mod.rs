@@ -16,6 +16,7 @@ mod history;
 mod instance;
 mod jobs;
 mod logged;
+mod message;
 mod once;
 mod places;
 mod schedule;
@@ -43,6 +44,7 @@ pub use instance::{
 pub use jobs::JobOptions;
 pub(crate) use jobs::{Executor, KINDS};
 pub(crate) use logged::Logged;
+pub use message::Message;
 pub(crate) use once::Record;
 pub use once::{Once, RequestKey, StoredAnswer};
 pub(crate) use places::Places;

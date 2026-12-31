@@ -46,6 +46,8 @@ pub enum Target {
     UserTask(Uuid),
     /// The instance that a job belongs to.
     Job(Uuid),
+    /// The instance of whatever waits for a message.
+    Subscription(Uuid),
 }
 
 /// The columns of [`LockedRow`]. A task or job never moves to another instance, so it
@@ -84,6 +86,10 @@ pub async fn lock(
             lock_where!("(SELECT process_instance_id FROM job WHERE id = $1)"),
             id,
         ),
+        Target::Subscription(id) => (
+            lock_where!("(SELECT process_instance_id FROM event_subscription WHERE id = $1)"),
+            id,
+        ),
     };
     sqlx::query_as(statement)
         .bind(id)
@@ -104,6 +110,12 @@ pub async fn find(
         ),
         Target::UserTask(id) => (
             "SELECT process_instance_id FROM user_task WHERE id = $1",
+            id,
+        ),
+        // The row of a start event has no instance.
+        Target::Subscription(id) => (
+            "SELECT id FROM process_instance
+             WHERE id = (SELECT process_instance_id FROM event_subscription WHERE id = $1)",
             id,
         ),
         // No foreign key says that the instance of a job exists.
@@ -223,6 +235,8 @@ pub struct Write<'a> {
     pub deleted_user_tasks: Vec<Uuid>,
     pub new_jobs: Vec<Job<'a>>,
     pub deleted_jobs: Vec<Uuid>,
+    pub new_subscriptions: Vec<Subscription<'a>>,
+    pub deleted_subscriptions: Vec<Uuid>,
     /// Each with the ID of its row.
     pub new_variables: Vec<(Uuid, Variable<'a>)>,
     pub changed_variables: Vec<Variable<'a>>,
@@ -323,6 +337,14 @@ pub struct Job<'a> {
     pub repeat: Option<(&'a str, Timestamp)>,
 }
 
+/// What waits for a message (ADR-0078).
+pub struct Subscription<'a> {
+    /// Also of the element instance that waits.
+    pub id: Uuid,
+    pub element: &'a str,
+    pub name: &'a str,
+}
+
 /// The kind of a [`Job`] that goes on behind an async boundary.
 pub const ASYNC_JOB: &str = "async";
 /// The kind of a [`Job`] that fires a timer.
@@ -404,7 +426,8 @@ macro_rules! only_if_not {
 
 /// The statement that writes a command, in the shape that the flags name: whether
 /// the instance is new, and whether external tasks, user tasks, jobs and variables
-/// change. PostgreSQL sets up every part of a statement, also one without rows,
+/// change. Subscriptions count as jobs, because few commands have either, and one more flag
+/// would double the statements. PostgreSQL sets up every part of a statement, also one without rows,
 /// so the parts that a command does not need are left out. A new instance has no
 /// rows to change or delete.
 ///
@@ -525,9 +548,19 @@ macro_rules! write_statement {
                     $73::timestamptz[], $74::bigint[], $77::text[], $78::timestamptz[])
             AS n (id, retries, retry_policy, priority, kind, planned_at, pause, repeat,
                   repeat_from)
+    ), new_subscriptions AS (
+        INSERT INTO event_subscription
+            (id, kind, name, process_instance_id, element_instance_id, element_id, definition_id,
+             created_at)
+        SELECT n.id, 'message', n.name, $1, n.id, n.element_id, $3, $10
+        FROM UNNEST($79::uuid[], $80::text[], $81::text[]) AS n (id, element_id, name)
     )"),
             only_if!($jobs, only_if_not!($new, ", deleted_jobs AS (
         DELETE FROM job WHERE id = ANY($69) AND coalesce(process_instance_id = $1, false)
+        RETURNING 1
+    ), deleted_subscriptions AS (
+        DELETE FROM event_subscription
+        WHERE id = ANY($82) AND coalesce(process_instance_id = $1, false)
         RETURNING 1
     )")),
             only_if!($variables, ", new_variables AS (
@@ -582,7 +615,7 @@ macro_rules! write_statement {
             only_if!($user_tasks, only_if_not!($new, "
          + (SELECT count(*) FROM deleted_user_tasks)")),
             only_if!($jobs, only_if_not!($new, "
-         + (SELECT count(*) FROM deleted_jobs)")),
+         + (SELECT count(*) FROM deleted_jobs) + (SELECT count(*) FROM deleted_subscriptions)")),
             only_if!($variables, only_if_not!($new, "
          + (SELECT count(*) FROM changed_variables) + (SELECT count(*) FROM deleted_variables)")),
             only_if!($new, "
@@ -599,6 +632,7 @@ pub struct Shape {
     pub is_new: bool,
     pub external_tasks: bool,
     pub user_tasks: bool,
+    /// Also subscriptions.
     pub jobs: bool,
     pub variables: bool,
 }
@@ -630,6 +664,8 @@ impl Shape {
             deleted_user_tasks,
             new_jobs,
             deleted_jobs,
+            new_subscriptions,
+            deleted_subscriptions,
             new_variables,
             changed_variables,
             deleted_variables,
@@ -639,7 +675,10 @@ impl Shape {
             is_new: *is_new,
             external_tasks: !new_external_tasks.is_empty() || !deleted_external_tasks.is_empty(),
             user_tasks: !new_user_tasks.is_empty() || !deleted_user_tasks.is_empty(),
-            jobs: !new_jobs.is_empty() || !deleted_jobs.is_empty(),
+            jobs: !new_jobs.is_empty()
+                || !deleted_jobs.is_empty()
+                || !new_subscriptions.is_empty()
+                || !deleted_subscriptions.is_empty(),
             variables: !new_variables.is_empty()
                 || !changed_variables.is_empty()
                 || !deleted_variables.is_empty(),
@@ -749,6 +788,7 @@ async fn write_as(
         + write.deleted_external_tasks.len()
         + write.deleted_user_tasks.len()
         + write.deleted_jobs.len()
+        + write.deleted_subscriptions.len()
         + write.changed_variables.len()
         + write.deleted_variables.len();
     let history = &write.history;
@@ -855,6 +895,11 @@ async fn write_as(
         .bind(column(&write.new_jobs, |j| {
             time(j.repeat.map(|(_, from)| from))
         }))
+        // $79
+        .bind(column(&write.new_subscriptions, |s| s.id))
+        .bind(column(&write.new_subscriptions, |s| s.element))
+        .bind(column(&write.new_subscriptions, |s| s.name))
+        .bind(&write.deleted_subscriptions)
         .fetch_one(connection)
         .await?;
     if usize::try_from(changed) == Ok(expected) {

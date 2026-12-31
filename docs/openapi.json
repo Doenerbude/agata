@@ -784,6 +784,94 @@
         }
       }
     },
+    "/api/v1/messages": {
+      "post": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "Sends a message to the one that waits for it.",
+        "description": "A message catch event, a receive task or a message boundary event receives it, and its\nprocess instance goes on. Nothing changes if nobody fits, or several. A message that comes\nbefore its receiver waits is not kept: send it again. If the answer is lost, repeat the\nrequest with the same `Idempotency-Key`.",
+        "operationId": "sendMessage",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Makes it safe to repeat the request: the same one with the same key within 24 hours gets the same answer, and nothing happens twice. 1 to 255 visible ASCII characters",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 255,
+              "minLength": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "It was received",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no-receiver`: nothing that fits waits for it",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`several-receivers`: more than one fits",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`too-many-candidates`: too many have this name, and the business key and each of the first 10 short `correlationVariables` that it gives. `execution-failed`: the process cannot go on, and the element still waits. `idempotency-key-reused`: the key was used for another request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/process-definitions": {
       "get": {
         "tags": [
@@ -2687,6 +2775,85 @@
         },
         "additionalProperties": false
       },
+      "MessageRequest": {
+        "type": "object",
+        "description": "A message. Whatever waits for its name receives it, if it fits everything else that the\nmessage gives. Exactly one has to fit.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "businessKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The business key of the process instance."
+          },
+          "correlationVariables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Equal to variables of the process instance: the type and the value. `1` is equal to\n`1.0`, but not to `\"1\"`. A `null` is only equal to a variable that exists. At most 100,\ntogether with `localCorrelationVariables`.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "localCorrelationVariables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Equal to the variables that the element sees in its own scope and in those around it,\nsuch as its input parameters. Those of the process instance do not count.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "localVariables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Only the conditions and output parameters of the element that receives the message see\nthem. Then they are gone.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "The name in the model, at most 256 bytes."
+          },
+          "processInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "variables": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Each one changes the variable of its name, or creates one in the process instance.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NewVariable"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ModelDiagnostic": {
         "type": "object",
         "description": "A problem of a model.",
@@ -2897,9 +3064,24 @@
           {
             "type": "object",
             "required": [
-              "removedStarts"
+              "removedStarts",
+              "moreMessages"
             ],
             "properties": {
+              "messages": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/WaitingMessage"
+                },
+                "description": "The messages that its elements wait for, by name, at most 20. `null` if this server\ncannot use the definition. A name that is computed is not among them."
+              },
+              "moreMessages": {
+                "type": "boolean",
+                "description": "Whether there are more names than those in `messages`."
+              },
               "nextStartAt": {
                 "type": [
                   "string",
@@ -2917,6 +3099,35 @@
           }
         ],
         "description": "A version of a process, with its starts by a timer."
+      },
+      "SentMessage": {
+        "type": "object",
+        "description": "What has happened with a message.",
+        "required": [
+          "result",
+          "processInstanceId",
+          "state",
+          "stuck"
+        ],
+        "properties": {
+          "processInstanceId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The process instance that has received it."
+          },
+          "result": {
+            "type": "string",
+            "description": "`received`: something has waited for it. There can be more in later versions."
+          },
+          "state": {
+            "type": "string",
+            "description": "`active` or `completed`. There can be more in later versions."
+          },
+          "stuck": {
+            "type": "boolean",
+            "description": "Whether it can never go on, because only joins wait that nothing can reach."
+          }
+        }
       },
       "StartedInstance": {
         "type": "object",
@@ -3182,6 +3393,13 @@
               }
             ]
           },
+          "messageName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "If it waits for a `message`: the name."
+          },
           "missingFlows": {
             "type": [
               "array",
@@ -3208,7 +3426,31 @@
           },
           "waitsFor": {
             "type": "string",
-            "description": "`worker`, `user`, `job`, `timer`, or `paths` that have not arrived yet at a parallel join.\nThere can be more in later versions."
+            "description": "`worker`, `user`, `job`, `timer`, `message`, or `paths` that have not arrived yet at a parallel join.\nThere can be more in later versions."
+          }
+        }
+      },
+      "WaitingMessage": {
+        "type": "object",
+        "description": "The name of a message.",
+        "required": [
+          "name",
+          "waiting",
+          "moreWaiting"
+        ],
+        "properties": {
+          "moreWaiting": {
+            "type": "boolean",
+            "description": "Whether more wait."
+          },
+          "name": {
+            "type": "string"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many wait for a message with this name now, in all processes, counted up to 1,000.",
+            "minimum": 0
           }
         }
       },

@@ -1,8 +1,12 @@
 //! Process definitions and their files (API-2, DEP-2). They never change, so a file has
 //! the size that it had a moment ago.
 
+use std::collections::BTreeSet;
+
+use agata_store_pg::begin_read;
 use agata_store_pg::definition as files;
 use agata_store_pg::list as rows;
+use agata_store_pg::message as messages;
 use agata_store_pg::schedule as schedules;
 use uuid::Uuid;
 
@@ -10,6 +14,7 @@ use super::external_tasks::cut;
 use super::lists::{MAX_LISTED_NAME, short};
 use super::{Caller, Page, Range, ServiceError, Services};
 use crate::core::is_readable;
+use crate::expr::CompiledExpression;
 use crate::runtime::{CommandError, LoadError};
 
 pub use agata_store_pg::list::DefinitionFilter;
@@ -58,6 +63,32 @@ impl From<rows::Definition> for DefinitionView {
             startable: !row.has_tenant && is_readable(row.format),
         }
     }
+}
+
+/// The most names of messages of one definition that are shown. Each of them is counted.
+pub const MAX_MESSAGES_SHOWN: usize = 20;
+
+/// Up to how many that wait for a name are counted for a definition.
+const MAX_WAITING_SHOWN: u32 = 1_000;
+
+/// The messages that the elements of a definition wait for. A name that is computed is not
+/// among them, because it is only known in an instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Messages {
+    /// By name, at most [`MAX_MESSAGES_SHOWN`].
+    pub messages: Vec<WaitingMessage>,
+    /// Whether there are more names.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingMessage {
+    pub name: String,
+    /// How many wait for a message with this name now, in all processes, counted up to 1,000
+    /// or the smaller
+    /// [`CommandOptions::max_message_candidates`](crate::runtime::CommandOptions).
+    pub waiting: u32,
+    pub more_waiting: bool,
 }
 
 /// The file from which a definition was deployed, without its content.
@@ -125,6 +156,57 @@ impl Services {
         let (found, guard) = found.await?;
         let (row, starts) = found.ok_or(ServiceError::NoSuchDefinition)?;
         Ok((row.into(), starts, guard))
+    }
+
+    /// The messages of a definition. `None` if this node cannot use it. `guard` stands for
+    /// [`READ_MEMORY`](super::READ_MEMORY).
+    ///
+    /// # Errors
+    ///
+    /// A [`ServiceError`].
+    pub async fn definition_messages<G: Send + 'static>(
+        &self,
+        _caller: Caller,
+        id: Uuid,
+        guard: G,
+    ) -> Result<(Option<Messages>, G), ServiceError> {
+        let Some(definition) = self.usable_definition(id).await? else {
+            return Ok((None, guard));
+        };
+        let elements = definition.process().elements.iter();
+        let names = elements.filter_map(|element| {
+            let name = element.behavior.message()?.name;
+            match definition.expressions().get(name) {
+                Some(CompiledExpression::Literal(name)) => Some(name.trim().to_owned()),
+                _ => None,
+            }
+        });
+        let names: BTreeSet<String> = names.collect();
+        let more = names.len() > MAX_MESSAGES_SHOWN;
+        let names: Vec<_> = names.into_iter().take(MAX_MESSAGES_SHOWN).collect();
+        if names.is_empty() {
+            return Ok((Some(Messages::default()), guard));
+        }
+        let max = self.commands.max_message_candidates();
+        let max = max.min(MAX_WAITING_SHOWN);
+        let counted = self.read(guard, move |connection| {
+            Box::pin(async move {
+                let limit = i64::from(max).saturating_add(1);
+                let mut transaction = begin_read(connection).await?;
+                let counts = messages::waiting(&mut transaction, &names, limit).await?;
+                transaction.rollback().await?;
+                Ok((names, counts))
+            })
+        });
+        let ((names, counts), guard) = counted.await?;
+        let messages = names.into_iter().zip(counts);
+        let messages = messages.map(|(name, waiting)| WaitingMessage {
+            name,
+            waiting: u32::try_from(waiting).unwrap_or(max).min(max),
+            more_waiting: waiting > i64::from(max),
+        });
+        let messages = messages.collect();
+        Ok((Some(Messages { messages, more }), guard))
     }
 
     /// The file of a definition, whose content is not read yet.

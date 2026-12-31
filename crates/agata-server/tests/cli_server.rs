@@ -1,4 +1,4 @@
-//! `agata deploy`, `start`, `instances`, `instance` and `tasks` against small servers
+//! `agata deploy`, `start`, `message`, `instances`, `instance` and `tasks` against small servers
 //! that answer as a test wants (API-9, NFR-15; ADR-0076). `pg_cli.rs` has the real one.
 
 use std::fs;
@@ -205,6 +205,13 @@ fn started() -> Reply {
     )
 }
 
+fn received() -> Reply {
+    let answer = json!({
+        "result": "received", "processInstanceId": ID, "state": "active", "stuck": false,
+    });
+    ok(200, &answer)
+}
+
 fn instance(id: &str) -> Value {
     json!({
         "id": id, "definition": {"id": ID, "key": "order", "version": 3},
@@ -365,6 +372,63 @@ fn start_sends_variables_with_their_types() {
 }
 
 #[test]
+fn message_says_who_receives_it() {
+    let server = Fake::new(vec![received(), received()]);
+    let vars = file("message", "vars.json", r#"{"list": [1]}"#);
+    let output = server.run(&[
+        "message",
+        "paid",
+        "--business-key",
+        "A 1",
+        "--instance",
+        ID,
+        "--match",
+        "customer=ada",
+        "--match",
+        "amount:number=1.50",
+        "--local-match",
+        "item=x",
+        "--var",
+        "at:date=2026-01-02",
+        "--vars-file",
+        &vars,
+        "--local-var",
+        "ok:bool=true",
+    ]);
+    prints(&output, &format!("received by {ID}: active\n"));
+    let output = server.run(&["message", "paid", "--json"]);
+    let (code, stdout, _) = parts(&output);
+    assert_eq!(code, 0);
+    let printed: Value = serde_json::from_str(stdout).unwrap();
+    assert_eq!(printed["message"]["processInstanceId"], ID);
+
+    let requests = server.requests();
+    assert_eq!(line(&requests[0]), "POST /api/v1/messages");
+    assert_eq!(
+        body(&requests[0]),
+        format!(
+            concat!(
+                r#"{{"name":"paid","businessKey":"A 1","processInstanceId":"{}","#,
+                r#""correlationVariables":{{"customer":{{"type":"string","value":"ada"}},"#,
+                r#""amount":{{"type":"number","value":1.50}}}},"#,
+                r#""localCorrelationVariables":{{"item":{{"type":"string","value":"x"}}}},"#,
+                r#""variables":{{"list":{{"value":[1]}},"at":{{"type":"date","value":"2026-01-02"}}}},"#,
+                r#""localVariables":{{"ok":{{"type":"bool","value":true}}}}}}"#
+            ),
+            ID
+        )
+    );
+    assert_eq!(body(&requests[1]), r#"{"name":"paid"}"#);
+
+    for flag in ["--match", "--local-match", "--var", "--local-var"] {
+        let args = ["message", "paid", flag, "s3cr3t"];
+        let output = agata("http://127.0.0.1:1", &args);
+        fails(&output, 2, &[flag, "name=value"]);
+        assert!(!parts(&output).2.contains("s3cr3t"), "{output:?}");
+    }
+}
+
+#[test]
 fn variables_that_cannot_be_used_are_named_but_not_shown() {
     for (var, message) in [
         ("s3cr3t", "name=value"),
@@ -484,6 +548,7 @@ fn an_instance_shows_what_it_waits_for() {
          "job": {"kind": "timer", "dueAt": "2026-12-31T08:00:00Z", "retries": 1, "priority": 0}},
         {"id": TASK, "elementId": "Check", "elementType": "userTask", "waitsFor": "user"},
         {"id": ID, "elementId": "C", "elementType": "boundaryEvent", "waitsFor": "timer", "attachedTo": "not shown"},
+        {"id": ID, "elementId": "M", "elementType": "receiveTask", "waitsFor": "message", "messageName": "paid"},
         {"id": ID, "elementId": "J", "elementType": "parallelGateway", "waitsFor": "paths", "missingFlows": ["F1"]},
         {"id": ID, "elementId": "N", "elementType": "newTask", "waitsFor": "moon"},
     ]);
@@ -503,6 +568,7 @@ fn an_instance_shows_what_it_waits_for() {
              waits at 'B' (boundaryEvent) for timer, at 'Check', due 2026-12-31T08:00:00Z, 1 retry left, id {ID}\n\
              waits at 'Check' (userTask) for user, id {TASK}\n\
              waits at 'C' (boundaryEvent) for timer, id {ID}\n\
+             waits at 'M' (receiveTask) for message 'paid', id {ID}\n\
              waits at 'J' (parallelGateway) for paths, id {ID}\n\
              \x20 missing: 'F1'\n\
              waits at 'N' (newTask) for moon, id {ID}\n\
@@ -548,12 +614,13 @@ fn only_documented_requests_are_sent() {
     let api: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let model = file("documented", "a.bpmn", "<a/>");
     let list = || ok(200, &json!({"items": []}));
-    let commands: [(&[&str], Reply); 6] = [
+    let commands: [(&[&str], Reply); 7] = [
         (&["deploy", &model], ok(201, &json!({"id": ID}))),
         (
             &["start", "p", "--business-key", "b", "--var", "a=b"],
             started(),
         ),
+        (&["message", "paid"], received()),
         (
             &[
                 "instances",
@@ -604,6 +671,7 @@ fn a_server_that_is_not_there_has_its_own_exit_code() {
     for args in [
         &["deploy", &*model][..],
         &["start", "order"],
+        &["message", "paid"],
         &["instances"],
         &["instance", ID],
         &["tasks"],
@@ -631,6 +699,7 @@ fn a_lost_answer_is_asked_for_again_with_the_same_key() {
     let cut = "HTTP/1.1 201 X\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{";
     for (args, last) in [
         (&["start", "order", "--var", "a=1"][..], started()),
+        (&["message", "paid", "--match", "a=1"], received()),
         (&["deploy", &model], deployed()),
     ] {
         let server = Fake::new(vec![

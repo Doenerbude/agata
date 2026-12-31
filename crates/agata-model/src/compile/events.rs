@@ -1,5 +1,8 @@
-//! Events that wait (ENG-2, ENG-6, ENG-7, ADR-0077, ADR-0079): so far, start events and
-//! boundary events with a timer, and intermediate catch events with a date or a duration.
+//! Events that wait (ENG-2, ENG-6, ENG-7, ADR-0077, ADR-0078, ADR-0079): so far, start events
+//! with a timer, boundary events with a timer or a message, intermediate catch events with a
+//! date, a duration or a message, and receive tasks.
+
+use std::collections::{HashMap, HashSet};
 
 use roxmltree::Node;
 
@@ -9,11 +12,11 @@ use super::nodes::{Graph, PLANNED_M5};
 use super::process::Context;
 use super::tasks::{self, Content, Tc};
 use crate::diagnostics::{Code, quote};
-use crate::expr::Owner;
-use crate::ext::parse_bool;
+use crate::expr::{Dialect, Owner};
+use crate::ext::{VendorNs, parse_bool};
 use crate::model::{
     Behavior, BoundaryEventDef, BoundaryTrigger, CatchEvent, CompiledProcess, ElementIdx,
-    RepeatingTimerDef, StartEventDef, TimerDef,
+    MAX_MESSAGE_NAME, MessageDef, RepeatingTimerDef, StartEventDef, TimerDef,
 };
 use crate::ns;
 
@@ -22,6 +25,33 @@ const TIMES: &[&str] = &["timeDate", "timeDuration", "timeCycle"];
 
 const WITHOUT_DEFINITION: &str =
     "without an event definition, such as <timerEventDefinition>, is not possible";
+
+/// The most bytes that the message names of a document have together, counted at each element
+/// that waits. Otherwise, a small document could make a large process.
+const MAX_MESSAGE_NAMES: usize = 1024 * 1024;
+
+/// A `bpmn:message`. It is checked only where an element waits for it.
+#[derive(Debug, Clone)]
+pub(super) struct Message {
+    /// The name and where it starts in the document.
+    name: Option<(String, usize)>,
+}
+
+/// The messages of a document. Of those with the same ID, which is an error, the first counts.
+pub(super) fn messages(root: Node<'_, '_>) -> HashMap<String, Message> {
+    let mut messages = HashMap::new();
+    for node in root.children().filter(|n| is_bpmn(*n, "message")) {
+        let Some(id) = node.attribute("id") else {
+            continue;
+        };
+        let name = node.attribute_node("name");
+        let message = Message {
+            name: name.map(|name| (name.value().to_owned(), name.range_value().start)),
+        };
+        messages.entry(id.to_owned()).or_insert(message);
+    }
+    messages
+}
 
 /// The definitions of an event, such as `timerEventDefinition`.
 pub(super) fn definitions<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
@@ -80,10 +110,16 @@ pub(super) fn compile_catch_event<'a>(
             };
             return Some(Behavior::IntermediateCatchEvent(CatchEvent::Timer(timer)));
         }
+        [definition] if is_bpmn(definition, "messageEventDefinition") => {
+            let message = tc.message_event(definition)?;
+            return Some(Behavior::IntermediateCatchEvent(CatchEvent::Message(
+                message,
+            )));
+        }
         [definition] => {
             let name = definition.tag_name().name();
             let hint = match name {
-                "messageEventDefinition" | "linkEventDefinition" => format!(" ({PLANNED_M5})"),
+                "linkEventDefinition" => format!(" ({PLANNED_M5})"),
                 _ => String::new(),
             };
             format!("with <{}> is not supported{hint}", quote(name))
@@ -94,6 +130,18 @@ pub(super) fn compile_catch_event<'a>(
     let message = format!("<intermediateCatchEvent> {problem}");
     tc.error_at(Code::UnsupportedEventDefinition, message, tc.at());
     None
+}
+
+/// `None` if the task is refused; an error is reported then.
+pub(super) fn compile_receive_task<'a>(
+    node: Node<'a, '_>,
+    idx: ElementIdx,
+    ctx: &mut Context<'_>,
+    sink: &mut Sink,
+    process: &mut CompiledProcess,
+) -> Option<Behavior> {
+    let mut tc = Tc::new(node, Owner::Element(idx), ctx, sink, process);
+    Some(Behavior::ReceiveTask(tc.message(node)?))
 }
 
 /// `None` if the event is refused; an error is reported then. Its activity can come later
@@ -110,14 +158,15 @@ pub(super) fn compile_boundary_event<'a>(
         [definition] if is_bpmn(definition, "timerEventDefinition") => {
             BoundaryTrigger::Timer(tc.timer(definition)?)
         }
+        [definition] if is_bpmn(definition, "messageEventDefinition") => {
+            BoundaryTrigger::Message(tc.message_event(definition)?)
+        }
         ref definitions => {
             let problem = match definitions {
                 [definition] => {
                     let name = definition.tag_name().name();
                     let hint = match name {
-                        "messageEventDefinition" | "errorEventDefinition" => {
-                            format!(" ({PLANNED_M5})")
-                        }
+                        "errorEventDefinition" => format!(" ({PLANNED_M5})"),
                         _ => String::new(),
                     };
                     format!("with <{}> is not supported{hint}", quote(name))
@@ -153,6 +202,8 @@ pub(super) fn compile_boundary_event<'a>(
 pub(super) fn attach(graph: &Graph<'_, '_>, sink: &mut Sink, process: &mut CompiledProcess) {
     // Those whose outputs an event can prevent.
     let mut warned = vec![false; process.elements.len()];
+    // The messages of the boundary events that are attached so far.
+    let mut names = HashSet::new();
     for (idx, node) in graph.element_nodes.iter().enumerate() {
         if process.elements[idx].behavior.boundary().is_none() {
             continue;
@@ -191,6 +242,26 @@ pub(super) fn attach(graph: &Graph<'_, '_>, sink: &mut Sink, process: &mut Compi
             continue;
         };
         event.attached_to = activity;
+        let event = event.clone();
+        if let BoundaryTrigger::Message(message) = &event.trigger {
+            // Two equal expressions have the same value, because they are evaluated together.
+            let text = |message: &MessageDef| {
+                let name = &process.expressions[message.name.0 as usize];
+                (name.dialect, name.source.clone())
+            };
+            let own = text(message);
+            let host = &process.elements[activity.0 as usize].behavior;
+            let is_second = host.message().is_some_and(|message| text(message) == own)
+                || !names.insert((activity, own));
+            if is_second {
+                let message = format!(
+                    "the activity '{}' waits for the same message more than once",
+                    quote(&host_id)
+                );
+                sink.error(Code::DuplicateMessageName, message, Some(&id), at);
+                continue;
+            }
+        }
         if !waits {
             let message = format!(
                 "the boundary event never fires, because the activity '{}' does not wait",
@@ -217,6 +288,82 @@ pub(super) fn attach(graph: &Graph<'_, '_>, sink: &mut Sink, process: &mut Compi
 }
 
 impl<'a, 'i> Tc<'a, 'i, '_, '_> {
+    /// The message of an event that waits for it.
+    fn message_event(&mut self, definition: Node<'a, 'i>) -> Option<MessageDef> {
+        let id = self.node.attribute("id");
+        let allowed = &["id", "messageRef"];
+        check_attributes(self.sink, id, definition, allowed, &[]);
+        reject_text(self.sink, id, definition);
+        for child in definition.children().filter(|n| n.is_element()) {
+            // Only a service would use the operation.
+            let is_skipped = ["documentation", "extensionElements", "operationRef"]
+                .iter()
+                .any(|name| is_bpmn(child, name));
+            if !is_skipped && !is_foreign(child, &[]) {
+                reject_child(self.sink, id, child);
+            }
+        }
+        self.message(definition)
+    }
+
+    /// The message that the attribute `messageRef` of `node` refers to.
+    fn message(&mut self, node: Node<'a, 'i>) -> Option<MessageDef> {
+        let at = node.range().start;
+        let reference = node.attribute("messageRef").map(str::trim);
+        let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
+            let message = "messageRef is missing: it says for which <message> to wait".to_owned();
+            self.error_at(Code::MissingAttribute, message, at);
+            return None;
+        };
+        // The prefix of the document itself has no meaning (`BpmnParse.resolveName`).
+        let local = match reference.split_once(':') {
+            Some((prefix, local)) => {
+                let own = self.ctx.target_namespace.as_deref();
+                let namespace = node.lookup_namespace_uri(Some(prefix));
+                (namespace.is_some() && namespace == own).then_some(local)
+            }
+            None => Some(reference),
+        };
+        let found = local.and_then(|local| self.ctx.messages.get(local));
+        let Some(message) = found.cloned() else {
+            let name = quote(reference);
+            let message = format!("messageRef '{name}' is not a <message> of this document");
+            self.error_at(Code::UnresolvedReference, message, at);
+            return None;
+        };
+        let (name, start) = message.name.unwrap_or_default();
+        self.ctx.message_name_bytes += name.len();
+        if self.ctx.message_name_bytes > MAX_MESSAGE_NAMES {
+            // Only once, because the elements after it have the same mistake.
+            if !std::mem::replace(&mut self.ctx.expression_limit_reported, true) {
+                let message = format!(
+                    "the names of the messages have more than {MAX_MESSAGE_NAMES} bytes in total, counted at each element that waits"
+                );
+                self.error_at(Code::LimitExpressions, message, at);
+            }
+            return None;
+        }
+        let before = self.ok;
+        let what = "the name of the message";
+        let vendor = Some(VendorNs::Camunda);
+        let expression = self.classify(Content::Identifier, what, &name, start, vendor);
+        let Some(name) = expression else {
+            // Otherwise it is too long, or there are too many, which is reported.
+            if self.ok == before {
+                let message = format!("the message '{}' has no name", quote(reference));
+                self.error_at(Code::MissingAttribute, message, at);
+            }
+            return None;
+        };
+        let expression = &self.process.expressions[name.0 as usize];
+        if expression.dialect == Dialect::Literal && expression.source.len() > MAX_MESSAGE_NAME {
+            let message = format!("{what} is longer than {MAX_MESSAGE_NAME} bytes");
+            self.error_at(Code::ValueTooLong, message, start);
+            return None;
+        }
+        Some(MessageDef { name })
+    }
+
     /// When a timer fires: exactly one of [`TIMES`].
     fn timer(&mut self, definition: Node<'a, 'i>) -> Option<RepeatingTimerDef> {
         let id = self.node.attribute("id");

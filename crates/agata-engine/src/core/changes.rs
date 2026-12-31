@@ -27,6 +27,8 @@ pub struct Changes {
     pub user_tasks: BTreeMap<Uuid, RowChange<UserTaskRow>>,
     /// As [`external_tasks`](Self::external_tasks), for async boundaries.
     pub jobs: BTreeMap<Uuid, RowChange<JobRow>>,
+    /// As [`external_tasks`](Self::external_tasks), for what waits for a message.
+    pub subscriptions: BTreeMap<Uuid, RowChange<SubscriptionRow>>,
     /// By scope and name, as in the state.
     pub variables: BTreeMap<(Uuid, String), RowChange<Variable>>,
 }
@@ -56,13 +58,32 @@ impl fmt::Debug for InstanceRow {
     }
 }
 
+/// What waits for a message (ADR-0078). Its key is the ID of the element instance.
+///
+/// `Debug` does not show the name: it can come from a variable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubscriptionRow {
+    /// Without blanks around it, and at most
+    /// [`MAX_MESSAGE_NAME`](agata_model::model::MAX_MESSAGE_NAME) bytes.
+    pub name: String,
+}
+
+impl fmt::Debug for SubscriptionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubscriptionRow")
+            .field("name", &"hidden")
+            .finish()
+    }
+}
+
 /// One step of a command. All steps of a command have the same time,
 /// [`Outcome::at`](super::Outcome::at).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistoryEvent {
     InstanceStarted(InstanceRow),
     /// `scope` is the ID of the process instance or of an element instance. The
-    /// variables of an element are gone when it ends.
+    /// variables of an element are gone when it ends. A boundary event with
+    /// `asyncBefore` has the local variables of its message first at that boundary.
     VariableSet {
         scope: Uuid,
         name: String,
