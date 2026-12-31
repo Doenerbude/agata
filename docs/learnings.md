@@ -77,6 +77,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **PostgreSQL: a partial index with few rows can lose against a wider one under `LIMIT 1`.** The plan of a prepared statement stays when a small table has grown, and then reads millions of rows. An expression as the key, which no other index has, leaves the planner no choice (`job_failed_instance`, #197).
 - **Camunda 7.24.0: short cycles lose starts.** Its job executor sleeps at least 5 s when nothing is due, up to a minute when idle, and missed repetitions count, so `R3/PT1S` was over after one start in the comparison (sleep read in the source, settings of the image not verified). Compare the next due time of long cycles instead (#197).
 - **Camunda 7.24.0: cron in timers is not Quartz.** `CronTimer` uses cron-utils with the rules of Spring 5.3: six fields, no year, Sunday is 0 or 7. A send task without an implementation is an error there (#194).
+- **Camunda 7: a short cycle such as `R2/PT1S` fires once or twice,** depending on when its job executor looks, because missed repetitions count. In a comparison, let the second one be hours away (#199).
 
 ## Claude Code
 

@@ -221,6 +221,13 @@ fn user_task(id: &str, attributes: &str) -> String {
     format!(r#"<bpmn:userTask id="{id}" {attributes}/>"#)
 }
 
+/// It fires in an hour.
+fn boundary_timer(id: &str, activity: &str) -> String {
+    format!(
+        r#"<bpmn:boundaryEvent id="{id}" attachedToRef="{activity}"><bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>"#
+    )
+}
+
 fn process(elements: &str, pairs: &str) -> Definition {
     let flows = flows(pairs);
     definition(&format!(
@@ -990,7 +997,8 @@ async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
         let elements = user_task("A", "")
             + &external_task("X", "")
             + &external_task("B", "")
-            + r#"<bpmn:task id="W" camunda:asyncBefore="true"/>"#;
+            + r#"<bpmn:task id="W" camunda:asyncBefore="true"/>"#
+            + &boundary_timer("T", "A");
         let definition = process(&elements, "S>A S>X S>W S>B A>E X>E W>E B>E");
         let mut instance = Stored::start(&pool, definition, Start::default()).await;
         let mut connection = pool.acquire().await.expect("a connection");
@@ -1013,7 +1021,7 @@ async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
                 x,
             ),
             (
-                "UPDATE element_instance SET attached_to = $1 WHERE id = $2",
+                "UPDATE element_instance SET parent_id = $1 WHERE id = $2",
                 a,
                 w,
             ),
@@ -1051,7 +1059,7 @@ async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
         .execute(&mut *connection)
         .await
         .expect("another instance");
-        assert_eq!(rows(&mut connection).await, [2, 5, 3, 1, 2, 1, 0, 0]);
+        assert_eq!(rows(&mut connection).await, [2, 6, 3, 2, 2, 1, 0, 0]);
 
         let state = loaded(&pool, &instance.definition).await;
         let part = cancel_part(&instance.definition, state, a, &NOTHING).expect("canceled");
@@ -1067,7 +1075,7 @@ async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
         .await
         .expect("the history");
         let row = |id: &str, state: &str| (id.to_owned(), state.to_owned(), state == "active");
-        // `W` has never started: it waited before.
+        // `W` and `T` have never started: they waited before.
         let expected = [
             row("A", "canceled"),
             row("B", "active"),
@@ -1091,35 +1099,46 @@ async fn a_canceled_part_leaves_nothing_and_the_rest_goes_on() {
 #[ignore = "needs PostgreSQL"]
 async fn an_element_and_the_one_in_it_can_end_in_one_command() {
     with_store(async |pool| {
+        let start = |definition: &Definition| {
+            let start = Command::Start(Start::default());
+            let outcome = run(definition, InstanceState::new(INSTANCE), start).expect("it starts");
+            let ids: Vec<Uuid> = outcome.state.elements.keys().copied().collect();
+            (outcome, ids)
+        };
         let tasks = ["A", "B", "C"].map(|id| user_task(id, "")).concat();
-        let definition = process(&tasks, "S>A S>B S>C");
-        let start = Command::Start(Start::default());
-        let outcome = run(&definition, InstanceState::new(INSTANCE), start).expect("it starts");
-        let ids: Vec<Uuid> = outcome.state.elements.keys().copied().collect();
-        // Either one can be written first.
-        let orders = [(ids[0], ids[1]), (ids[1], ids[0])];
-        for ((outer, inner), attached) in orders.iter().flat_map(|o| [(*o, false), (*o, true)]) {
+        let tasks = process(&tasks, "S>A S>B S>C");
+        let with_event = ["A", "C"].map(|id| user_task(id, "")).concat();
+        let with_event = with_event + &boundary_timer("T", "A");
+        let with_event = process(&with_event, "S>A S>C");
+        // Either one can be written first. An event comes behind its activity.
+        for (definition, outer, inner) in [(&tasks, 0, 1), (&tasks, 1, 0), (&with_event, 0, 1)] {
+            let (outcome, ids) = start(definition);
+            let (outer, inner) = (ids[outer], ids[inner]);
             let mut transaction = pool.begin().await.expect("a transaction");
             let mut nested = outcome.clone();
             let element = nested.state.elements.get_mut(&inner).expect("it waits");
-            if attached {
-                element.attached_to = Some(outer);
-            } else {
+            let is_event = element.attached_to.is_some();
+            assert_eq!(is_event, std::ptr::eq(definition, &with_event));
+            if !is_event {
                 element.parent = Some(outer);
             }
             let row = RowChange::Insert(element.clone());
             nested.changes.elements.insert(inner, row);
-            store(&mut transaction, DEFINITION, &definition, &nested)
+            store(&mut transaction, DEFINITION, definition, &nested)
                 .await
                 .expect("stored");
-            let state = try_loaded(&mut transaction, &definition).await;
+            let state = try_loaded(&mut transaction, definition).await;
             assert_eq!(state.expect("loaded"), nested.state);
 
             nested.changes = Changes::default();
             for id in [outer, inner] {
                 nested.state.elements.remove(&id);
                 nested.changes.elements.insert(id, RowChange::Delete);
-                nested.changes.user_tasks.insert(id, RowChange::Delete);
+                if is_event && id == inner {
+                    nested.changes.jobs.insert(id, RowChange::Delete);
+                } else {
+                    nested.changes.user_tasks.insert(id, RowChange::Delete);
+                }
             }
             // Only what had something in it from the start can get more.
             for (to, fits) in [(ids[2], false), (outer, true)] {
@@ -1134,15 +1153,16 @@ async fn an_element_and_the_one_in_it_can_end_in_one_command() {
             let mut forgets = nested.clone();
             forgets.changes.elements.remove(&inner);
             forgets.changes.user_tasks.remove(&inner);
+            forgets.changes.jobs.remove(&inner);
             let mut savepoint = transaction.begin().await.expect("a savepoint");
-            let error = store(&mut savepoint, DEFINITION, &definition, &forgets).await;
+            let error = store(&mut savepoint, DEFINITION, definition, &forgets).await;
             assert_foreign_key(error.expect_err("the inner one is forgotten"));
             savepoint.rollback().await.expect("a rollback");
 
-            store(&mut transaction, DEFINITION, &definition, &nested)
+            store(&mut transaction, DEFINITION, definition, &nested)
                 .await
                 .expect("stored");
-            let state = try_loaded(&mut transaction, &definition).await;
+            let state = try_loaded(&mut transaction, definition).await;
             assert_eq!(state.expect("loaded"), nested.state);
             assert_eq!(rows(&mut transaction).await, [1, 1, 0, 0, 0, 1, 0, 0]);
             transaction.rollback().await.expect("a rollback");
@@ -1410,7 +1430,7 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         retries: 5,
         retry_policy: "R5/PT1M",
         priority: 0,
-        repeat: None,
+        repeat: Some(("R/PT1H", "2026-12-30T11:00:00Z".parse().expect("a time"))),
     };
     let step = |id, state| Step {
         id,
@@ -1818,6 +1838,66 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
     .await;
 }
 
+/// A boundary event waits only at its own activity, and nothing else waits like that.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn an_event_at_a_wrong_place_is_damaged_and_can_be_canceled() {
+    with_store(async |pool| {
+        let tasks = ["A", "B"].map(|id| user_task(id, "")).concat();
+        let definition = process(&(tasks + &boundary_timer("T", "A")), "S>A S>B");
+        let instance = Stored::start(&pool, definition, Start::default()).await;
+        let definition = &instance.definition;
+        let mut plain = pool.begin().await.expect("a transaction");
+        let state = try_loaded(&mut plain, definition).await;
+        assert_eq!(state.expect("loaded"), instance.last.state);
+        plain.rollback().await.expect("a rollback");
+        let to = |id: &str| format!("(SELECT id FROM element_instance WHERE element_id = '{id}')");
+        for sql in [
+            "UPDATE element_instance SET attached_to = NULL WHERE element_id = 'T'".to_owned(),
+            format!(
+                "UPDATE element_instance SET attached_to = {} WHERE element_id = 'T'",
+                to("B")
+            ),
+            format!(
+                "UPDATE element_instance SET attached_to = {} WHERE element_id = 'B'",
+                to("A")
+            ),
+            format!(
+                "UPDATE element_instance SET parent_id = {} WHERE element_id = 'T'",
+                to("B")
+            ),
+        ] {
+            let mut transaction = pool.begin().await.expect("a transaction");
+            for sql in ["UPDATE element_instance SET outer_key = id", &sql] {
+                let changed = sqlx::query(AssertSqlSafe(sql.to_owned()));
+                changed.execute(&mut *transaction).await.expect(sql);
+            }
+            let error = try_loaded(&mut transaction, definition)
+                .await
+                .expect_err(&sql);
+            assert!(
+                matches!(
+                    error,
+                    RuntimeError::Damaged {
+                        instance: INSTANCE,
+                        ..
+                    }
+                ),
+                "{sql}"
+            );
+            let locked = locked(&mut transaction).await;
+            let left = load_to_cancel(&mut transaction, &locked, definition).await;
+            let ended = canceled(definition, left.expect(&sql));
+            store(&mut transaction, DEFINITION, definition, &ended)
+                .await
+                .expect(&sql);
+            assert_eq!(rows(&mut transaction).await, [0; 8]);
+            transaction.rollback().await.expect("a rollback");
+        }
+    })
+    .await;
+}
+
 /// A variable that is deeper than the limit of this node can be loaded and
 /// written again, and does not stop a `Cancel`.
 #[tokio::test]
@@ -1948,7 +2028,7 @@ async fn canceling_a_large_instance_uses_an_index_for_every_table() {
         ending[4] = ids.to_owned();
         ending[10] = ids.to_owned();
         ending[11] = "array_fill('n'::text, ARRAY[1000])".to_owned();
-        let mut going_on = vec!["NULL".to_owned(); 76];
+        let mut going_on = vec!["NULL".to_owned(); 78];
         going_on[0] = format!("'{INSTANCE}'");
         going_on[9] = "now()".to_owned();
         going_on[63] = ids.to_owned();
@@ -2180,7 +2260,7 @@ async fn each_list_of_changes_is_read_once_in_a_large_instance() {
             .expect("the elements")
             .try_into()
             .expect("two halves");
-            let mut values = vec!["NULL".to_owned(); 76];
+            let mut values = vec!["NULL".to_owned(); 78];
             let mut set = |number: usize, value: &str| values[number - 1] = value.to_owned();
             let all = |value| format!("array_fill({value}, ARRAY[1000])");
             set(1, &format!("'{INSTANCE}'"));
