@@ -328,6 +328,36 @@ fn check_finds_wrong_timers() {
     }
 }
 
+/// ADR-0077 point 8: the timer of a process is evaluated without variables, here and in a
+/// deployment.
+#[test]
+fn check_evaluates_start_timers() {
+    for (cycle, code, problem) in [
+        ("0 0 9 * * MON-FRI", 0, None),
+        ("R/PT1H", 0, None),
+        ("0 0 9 * * 1", 0, Some("such as MON")),
+        ("R3/2020-01-01T00:00:00Z/PT1H", 0, Some("never starts")),
+        ("0 0 9 30 2 *", 1, Some("50 years")),
+        ("${every}", 1, Some("'S'")),
+    ] {
+        let path = file(
+            "start-timers",
+            "timer.bpmn",
+            format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" targetNamespace="t">
+<bpmn:process id="P" isExecutable="true"><bpmn:startEvent id="S"><bpmn:timerEventDefinition><bpmn:timeCycle>{cycle}</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent></bpmn:process></bpmn:definitions>"#
+            ),
+        );
+        let output = agata().arg("check").arg(path).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        match problem {
+            Some(problem) => assert!(text.contains(problem), "{text}"),
+            None => assert!(!text.contains("warning"), "{text}"),
+        }
+    }
+}
+
 /// `unchecked` counts only JUEL without a translation: not the text, which is
 /// translated with a warning, and not the syntax error, which was found.
 #[test]

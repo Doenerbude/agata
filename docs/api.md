@@ -126,7 +126,7 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - `retries` counts the attempts that are left. With 0, the job has failed, and nobody runs it. `nextAttemptAt` is `null` then, and also while the job runs.
 - `priority` comes from `camunda:jobPriority` of the element, or else of the process, or else it is 0. Jobs with a higher number run first, but about every tenth job is the one that has waited longest, so that all of them run. This turn does not look at process definitions, so a job of a low priority waits longer the more jobs are due. The priority can be an expression, which is evaluated when the job is created. Use values in it that the process controls, because it decides about the order of all processes. Everybody who may list jobs sees the priority.
 - By default, a job has 3 attempts, with a pause of 10 seconds and one of a minute. The setting `default_retry_cycle` (`AGATA_DEFAULT_RETRY_CYCLE`) of the server changes that, with the same forms as a model, but no expression; a value that cannot be read stops the start. A job keeps the cycle that it was created with, so set the same on every node. A model can say something else with `camunda:failedJobRetryTimeCycle`, which wins: `R5/PT10M` means 5 attempts with pauses of 10 minutes, and `PT1M,PT1H` 3 attempts with these two pauses.
-- `error` is the one of the last attempt that failed: `execution-failed` or `instance-too-large`, as below; `instance-too-slow`: loading the process instance took too long, and its variables are large; `node-cannot-run`: no server has been able to run this process, because of its version or limits; `lease-lost`: the servers that ran the job were gone or too slow, four times in a row; `internal-error`: the details are in the log of the server.
+- `error` is the one of the last attempt that failed: `execution-failed` or `instance-too-large`, as below; `instance-too-slow`: loading the process instance took too long, and its variables are large; `node-cannot-run`: no server has been able to run this process, because of its version or limits; `lease-lost`: the servers that ran the job were gone or too slow, four times in a row; `schedule-damaged`: the data of a schedule cannot be read, and a new deployment of the process begins a new one. The damaged job goes away then, unless it does not say to which process it belongs; `internal-error`: the details are in the log of the server.
 - With `busy` or `database`, no attempt has failed. The job could not run several times in a row, because the process instance or the server was busy, or because the database did not answer. It is tried again by itself, after at most a minute.
 
 **A timer** (an intermediate catch event with `timeDate` or `timeDuration`) is a job, too. Its element has `"waitsFor": "timer"`, and its `job` the `kind` `timer` and `dueAt`, when it fires:
@@ -139,6 +139,23 @@ Behind an async boundary (`camunda:asyncBefore`, `camunda:asyncAfter`), a job go
 - A timer never fires before `dueAt` by the clock of the database, but later if all servers are busy or down. The server that runs the process computes the end of a duration with its own clock. So keep the clocks of all servers and of the database in sync, for example with NTP: if that of a server is 5 seconds behind, `PT1M` ends after 55 seconds.
 - A timer right after a timer, as in a loop and with no async boundary between them, waits at least one second. If `dueAt` is less than a second away, `nextAttemptAt` is later, and `dueAt` stays as it was computed. After an attempt that failed, `nextAttemptAt` changes and `dueAt` stays.
 - New retries do not fire a timer of tomorrow. A timer that has failed is tried again at once.
+
+**A process that starts by itself** has a timer at its start event:
+
+| In the model | Starts |
+|---|---|
+| `<timeDate>2027-01-31T09:00:00</timeDate>` | once, at this time |
+| `<timeDuration>PT10M</timeDuration>` | once, 10 minutes after the deployment |
+| `<timeCycle>R/PT1H</timeCycle>` | every hour, first an hour after the deployment |
+| `<timeCycle>R4/2027-01-31T09:00:00/P1M</timeCycle>` | at this time and 4 more times, at the end of each month |
+| `<timeCycle>0 0 9 * * MON-FRI</timeCycle>` | on working days at 9:00: cron with seconds first |
+
+- Only the latest version of a process has a schedule. A deployment of a new version replaces it, also if nothing has changed: `R/PT1H` counts again from there. A new version without a timer ends it, which is the way to stop a schedule.
+- The timer is evaluated at the deployment, without variables. Mistakes are errors there, and a schedule that never starts anything is a warning. Two starts are planned at least one second apart.
+- `GET /process-definitions/{id}` shows the next time as `nextStartAt`. `POST /process-instances` starts such a process at any time, too, and does not change its schedule.
+- After an outage, the process starts once, and then at its next time. The starts that were missed count in `R4`, but do not run.
+- `PUT /jobs/{id}/retries` with 0 for the job of the next start pauses the whole schedule, and new retries continue it.
+- A start that fails does not stop the schedule. It is a failed job of the kind `timer_start` in `GET /jobs?failed=true`, whose `processInstanceId` is `null`, because there is no instance yet. [New retries](#what-has-failed) try it again. The 10 latest failed starts are kept, and `removedStarts` of the definition counts the ones that were removed. A new version removes them, too, and also starts that still wait.
 
 `GET /jobs?failed=true` lists the failed jobs of all process instances. The next section says how to start one again.
 

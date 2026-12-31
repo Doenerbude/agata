@@ -45,7 +45,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ID | Req | Prio |
 |---|---|---|
 | ENG-1 | Token-based execution model with transactional state in PG and an ACID wait state per step | M |
-| ENG-2 | Start events: none, message, timer, signal | M (none/message/timer), S (signal) |
+| ENG-2 | Start events: none, message, timer, signal *(M5: timer)* | M (none/message/timer), S (signal) |
 | ENG-3 | End events: none, terminate, error, message, escalation, signal *(M3: none and terminate in the engine core, in memory)* | M (none/terminate/error), S (rest) |
 | ENG-4 | Gateways: exclusive, parallel, inclusive, event-based *(M3: exclusive and parallel in the engine core, in memory)* | M (excl/par), S (incl/event) |
 | ENG-5 | Tasks: service (external), user, receive, send, script, business rule (DMN), manual, none *(M3: external, user, manual and none in the engine core, in memory)* | M (service/user/receive/none/BR), S (script/send) |
@@ -64,7 +64,7 @@ Priority: **M** = must (MVP), **S** = should (v1.0), **C** = could (later). IDs 
 | ENG-17 | Process instance modification: start before/after an activity, cancel activity instances | S |
 | ENG-18 | Restart historic instances | C |
 | ENG-19 | Process instance migration to a new version: mapping plan, validation, sync or batch | S |
-| ENG-20 | Business calendar and time-zone-aware timers (ISO 8601 date, duration, cycle, cron) *(M5: date and duration)* | M (ISO), S (calendars) |
+| ENG-20 | Business calendar and time-zone-aware timers (ISO 8601 date, duration, cycle, cron) *(M5: date, duration, cycle and cron; a cycle only at start events)* | M (ISO), S (calendars) |
 
 ### 3.3 Variables
 

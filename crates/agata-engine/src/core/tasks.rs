@@ -27,7 +27,7 @@ use crate::variable::{MIN_WRITTEN, Variable};
 /// Camunda 7.
 const EXTERNAL_TASK_PRIORITY: i32 = 0;
 /// The priority of a job if neither its element nor its process has one, as in Camunda 7.
-const JOB_PRIORITY: i32 = 0;
+pub(crate) const JOB_PRIORITY: i32 = 0;
 /// A timer right after a timer waits at least so long, as in cycles (ADR-0077).
 const TIMER_PAUSE: SignedDuration = SignedDuration::from_secs(1);
 /// The priority of a user task without one (`Task.PRIORITY_NORMAL` of Camunda 7).

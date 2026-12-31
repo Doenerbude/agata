@@ -218,6 +218,11 @@ Each is one issue and one pull request, and brings its own stored format with a 
 - JUEL without a translation is an error at the deployment, with a proposal
 
 ### Feature 2: timer start events (ENG-2, ENG-20, ADR-0077)
+**Done** (#197). For later features:
+- Feature 4: `agata_engine::cycle::Cycle` computes the times of a cycle at a boundary event, too. `timeCycle` at a catch event is still refused.
+- Features 7 and 10: the index `job_failed_instance` leaves out `message_start` and `call_start` already.
+- Features 7 and 10: a job that starts an instance only has a key in `process_instance_id`, and the instance gets its ID when it starts (ADR-0077 point 12, changed). A called process that has to be known before it starts needs a decision about its ID.
+
 Cycles and cron, and jobs that start an instance. Useful alone: processes on a schedule.
 - all four forms of a cycle with the times of Camunda 7: `R4/<start>/PT5M` starts 5 times, `R4/PT5M` 4 times; counted back from an end; a cycle that is over
 - January 31 plus months; the least pause; a start many years ago with a short pause is computed at once
@@ -407,7 +412,7 @@ Start events for timer, message and error, interrupting or not, in a process and
 **Read in the sources of Camunda 7.24.0** (the classes that this plan and the ADRs name): forms and cycles of timers, schedules of new versions, correlation, order of inputs and events, search for errors, call activities and their cancel, multi-instance, rules of the parser. The form of the business key comes from the Camunda Modeler (`CallActivityProps.js`).
 
 **Not checked, so assumptions until the comparison runs them:**
-- what the cron library does when the clocks change, and cron in Camunda 7 before 7.24 beyond the update guide
+- cron in Camunda 7 before 7.24 beyond the update guide. What the library of 7.24.0 does when the clocks change was run for feature 2 (ADR-0077, #197)
 - how often a repeated message reaches an event that does not interrupt: read (`EventSubscriptionEntity` is not deleted), but not run
 - which elements are common in real models: experience, not counted
 

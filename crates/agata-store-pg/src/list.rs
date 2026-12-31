@@ -409,19 +409,35 @@ macro_rules! stuck {
     };
 }
 
+macro_rules! instance_of_job {
+    () => {
+        "coalesce(j.process_instance_id, '00000000-0000-0000-0000-000000000000')"
+    };
+}
+
 /// The next instance with something that has failed, after `$after`. An instance can have
-/// thousands, so each step looks up only the next instance.
+/// thousands, so each step looks up only the next instance. The jobs that will start one
+/// are left out. The expression of their instance is that of the index `job_failed_instance`,
+/// and fits to no other one.
 macro_rules! next_failed {
     ($next:literal, $dir:literal, $first:literal, $after:literal) => {
         concat!(
             $first,
-            "((SELECT j.process_instance_id FROM job j
-                 WHERE j.retries <= 0 AND j.process_instance_id ",
+            "((SELECT ",
+            instance_of_job!(),
+            " FROM job j
+                 WHERE coalesce(j.retries <= 0, false)
+                     AND j.kind NOT IN ('timer_start', 'call_start', 'message_start')
+                     AND ",
+            instance_of_job!(),
+            " ",
             $next,
             " ",
             $after,
             "
-                 ORDER BY j.process_instance_id ",
+                 ORDER BY ",
+            instance_of_job!(),
+            " ",
             $dir,
             " LIMIT 1),
                 (SELECT t.process_instance_id FROM external_task t
@@ -809,7 +825,10 @@ pub struct ListedJob {
 macro_rules! jobs {
     ($next:literal, $bound:literal, $dir:literal, $first:literal, $source:tt) => {
         concat!(
-            "SELECT t.id, t.process_instance_id, t.definition_id, d.key, d.version, e.element_id,
+            "SELECT t.id, CASE WHEN t.kind <> 'timer_start' THEN t.process_instance_id
+                    END AS process_instance_id, t.definition_id, d.key, d.version,
+                    coalesce(e.element_id, CASE WHEN t.kind = 'timer_start'
+                        THEN t.payload ->> 'element' END) AS element_id,
                     t.kind AS job_kind, t.planned_at, t.retries, t.priority, t.due_at,
                     t.lock_expires_at IS NOT NULL AS is_leased, t.error_code, t.last_error,
                     t.created_at

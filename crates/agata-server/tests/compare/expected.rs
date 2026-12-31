@@ -27,6 +27,7 @@ const PRIORITY: &str = "An external task can have no priority";
 const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
 const TIMERS: &str = "A mistake in a timer is found at the deployment";
+const STARTS: &str = "Timers that start a process";
 const CHANGED: &str = "A few retry cycles count differently";
 
 pub const EXPECTED: &[Expected] = &[
@@ -262,6 +263,7 @@ pub const EXPECTED: &[Expected] = &[
     entry("timer-wrong", "deploy", "ok", "refused", TIMERS),
     entry("timer-method", "deploy", "ok", "refused", TIMERS),
     entry("timer-duration-minus", "deploy", "ok", "refused", TIMERS),
+    entry("start-timer-cycle-over", "deploy", "refused", "ok", STARTS),
     entry(
         "job-cycle-comma-space",
         "0 job A",
@@ -626,6 +628,31 @@ pub const MEANT: &[Meant] = &[
         "refused",
         By::Agata("invalid-model"),
     ),
+    meant(
+        "start-timer-two",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "start-timer-and-none",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "start-timer-variable",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant(
+        "start-timer-wrong",
+        "deploy",
+        "refused",
+        By::Both("invalid-model"),
+    ),
+    meant("start-timer-cycle-over", "deploy", "refused", By::Camunda),
     meant("timer-null", "start", "refused", By::Both("task-field T")),
     meant(
         "timer-wrong-text",
@@ -869,6 +896,7 @@ pub const PINS: &[Pin] = &[
         "0 job A",
         "no attempts left",
     ),
+    pin("start-timer-cycle-over", Engine::Agata, "starts", "0"),
     pin("timer-wrong", Engine::Camunda, "start", "refused"),
     pin("timer-duration-minus", Engine::Camunda, "start", "refused"),
     pin(

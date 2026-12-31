@@ -727,7 +727,7 @@
           "jobs"
         ],
         "summary": "Sets how often a job is tried from now on, and makes it due at once.",
-        "description": "This starts a job again that has no attempts left. Its last error stays until the next\none. The ID of a job is that of the waiting element in the process instance.",
+        "description": "This starts a job again that has no attempts left. Its last error stays until the next\none. The ID of a job is that of the waiting element in the process instance. Of a timer\nthat starts a process, only this one start is tried again; the next ones have jobs of\ntheir own.",
         "operationId": "setJobRetries",
         "parameters": [
           {
@@ -902,7 +902,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProcessDefinition"
+                  "$ref": "#/components/schemas/ProcessDefinitionDetails"
                 }
               }
             }
@@ -1736,7 +1736,8 @@
               "string",
               "null"
             ],
-            "format": "uuid"
+            "format": "uuid",
+            "description": "`null` for a job that will start an instance."
           },
           "retries": {
             "type": "integer",
@@ -2469,7 +2470,7 @@
       },
       "Job": {
         "type": "object",
-        "description": "The job that goes on behind an async boundary, or when a timer fires.",
+        "description": "The job that goes on behind an async boundary, or when a timer fires. In the list of jobs,\nalso one that starts a process at a time.",
         "required": [
           "kind",
           "retries",
@@ -2494,7 +2495,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`async` or `timer`. There can be more in later versions."
+            "description": "`async`, `timer` or `timer_start`. There can be more in later versions."
           },
           "nextAttemptAt": {
             "type": [
@@ -2526,7 +2527,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "`execution-failed`, `instance-too-large`, `instance-too-slow`, `node-cannot-run`,\n`lease-lost` or `internal-error`. With `busy` or `database`, no attempt has failed,\nbut the job could not run several times in a row. There can be more in later\nversions."
+            "description": "`execution-failed`, `instance-too-large`, `instance-too-slow`, `node-cannot-run`,\n`lease-lost`, `schedule-damaged` or `internal-error`. With `busy` or `database`, no attempt has failed,\nbut the job could not run several times in a row. There can be more in later\nversions."
           },
           "message": {
             "type": "string"
@@ -2537,7 +2538,7 @@
         "allOf": [
           {
             "type": "object",
-            "description": "The job that goes on behind an async boundary, or when a timer fires.",
+            "description": "The job that goes on behind an async boundary, or when a timer fires. In the list of jobs,\nalso one that starts a process at a time.",
             "required": [
               "kind",
               "retries",
@@ -2562,7 +2563,7 @@
               },
               "kind": {
                 "type": "string",
-                "description": "`async` or `timer`. There can be more in later versions."
+                "description": "`async`, `timer` or `timer_start`. There can be more in later versions."
               },
               "nextAttemptAt": {
                 "type": [
@@ -2609,19 +2610,21 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "description": "The element that waits, or the start event of a `timer_start`."
               },
               "id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "Also the ID of the waiting element in the process instance."
+                "description": "Also the ID of the waiting element in the process instance, if there is one."
               },
               "processInstanceId": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "format": "uuid"
+                "format": "uuid",
+                "description": "`null` for a job that will start an instance: `timer_start`."
               }
             }
           }
@@ -2885,6 +2888,35 @@
             "description": "Cut as the name."
           }
         }
+      },
+      "ProcessDefinitionDetails": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ProcessDefinition"
+          },
+          {
+            "type": "object",
+            "required": [
+              "removedStarts"
+            ],
+            "properties": {
+              "nextStartAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When the timer of the start event fires next. Of a cycle, it is in the past if no server\nhas got to it yet. `null` if there is no such time: also when the time of a date, a\nduration or the last repetition has come, while the schedule has no attempts left, and\nonce a later version has replaced the schedule."
+              },
+              "removedStarts": {
+                "type": "integer",
+                "format": "int32",
+                "description": "How many starts by the timer have failed or waited in vain, and were removed because\nthere were too many. The latest ones are in the list of jobs until a later version\nis deployed."
+              }
+            }
+          }
+        ],
+        "description": "A version of a process, with its starts by a timer."
       },
       "StartedInstance": {
         "type": "object",

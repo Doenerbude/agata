@@ -34,6 +34,7 @@ pub struct JobRetries {
 #[serde(rename_all = "camelCase")]
 struct ChangedJob {
     id: Uuid,
+    /// `null` for a job that will start an instance.
     process_instance_id: Option<Uuid>,
     retries: i32,
 }
@@ -41,7 +42,9 @@ struct ChangedJob {
 /// Sets how often a job is tried from now on, and makes it due at once.
 ///
 /// This starts a job again that has no attempts left. Its last error stays until the next
-/// one. The ID of a job is that of the waiting element in the process instance.
+/// one. The ID of a job is that of the waiting element in the process instance. Of a timer
+/// that starts a process, only this one start is tried again; the next ones have jobs of
+/// their own.
 #[utoipa::path(
     put, path = "/api/v1/jobs/{id}/retries", operation_id = "setJobRetries", tag = "jobs",
     params(("id" = Uuid, Path)),
@@ -108,10 +111,12 @@ pub struct WantedJobs {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct JobItem {
-    /// Also the ID of the waiting element in the process instance.
+    /// Also the ID of the waiting element in the process instance, if there is one.
     id: Uuid,
+    /// `null` for a job that will start an instance: `timer_start`.
     process_instance_id: Option<Uuid>,
     definition: Option<Definition>,
+    /// The element that waits, or the start event of a `timer_start`.
     element_id: Option<String>,
     #[schema(inline)]
     #[serde(flatten)]

@@ -10,6 +10,7 @@ pub mod instance;
 pub mod job;
 pub mod list;
 pub mod read;
+pub mod schedule;
 
 use std::collections::BTreeSet;
 use std::fmt;

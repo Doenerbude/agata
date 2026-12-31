@@ -53,13 +53,15 @@ export function failedTask({ id, elementId, topic, errorMessage, lockExpiresAt }
   }
 }
 
-export function failedJob({ id, error }: Pick<JobItem, 'id' | 'error'>, element: string): Story {
+export function failedJob({ id, kind, dueAt, error }: Pick<JobItem, 'id' | 'kind' | 'dueAt' | 'error'>, element: string): Story {
+  const isStart = kind === 'timer_start'
   return {
     status: failed,
     element,
-    title: 'The server could not go on',
-    why: `No attempts are left, so the process waits here.${error ? '' : ' The server kept no message.'}`,
+    title: isStart ? 'A timer could not start the process' : 'The server could not go on',
+    why: `No attempts are left, so ${isStart ? 'this instance was not started' : 'the process waits here'}.${error ? '' : ' The server kept no message.'}`,
     ...errorOf(error),
+    ...(isStart && dueAt && { at: { label: 'Time', time: dueAt } }),
     next: correct,
     action: { kind: 'retry', target: { kind: 'jobs', id, element } },
   }
@@ -119,7 +121,7 @@ export function instanceStory(instance: Instance, tasks: ExternalTaskItem[] | un
   const shownFailures = waiting.flatMap((w) => {
     const task = byId.get(w.id)
     if (waitingStatus(w, task).icon !== 'job-failed') return []
-    return [isJob(w) ? failedJob({ id: w.id, error: w.job?.error }, w.elementId) : failedTask({ ...task!, topic: w.topic ?? task!.topic })]
+    return [isJob(w) ? failedJob({ id: w.id, kind: w.job?.kind ?? '', error: w.job?.error }, w.elementId) : failedTask({ ...task!, topic: w.topic ?? task!.topic })]
   })
   // Also one that is too far down for the list of what waits.
   const failures = [...shownFailures, ...(tasks ?? []).filter((task) => task.retries === 0 && !shown.has(task.id)).map(failedTask)]

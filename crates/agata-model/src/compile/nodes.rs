@@ -247,9 +247,10 @@ fn classify<'a>(
     );
     let mut result = if local == "intermediateCatchEvent" {
         events::compile_catch_event(node, idx, ctx, sink, process)
+    } else if local == "startEvent" {
+        events::compile_start_event(node, idx, ctx, sink, process)
     } else {
         Some(match local {
-            "startEvent" => tasks::compile_start_event(node, idx, ctx, sink, process),
             "endEvent" => Behavior::EndEvent(EndResult::None),
             "intermediateThrowEvent" => Behavior::IntermediateThrowEvent,
             "exclusiveGateway" => Behavior::Gateway(GatewayKind::Exclusive),
@@ -339,7 +340,10 @@ fn classify<'a>(
                 result = None;
             }
             _ if name.ends_with("EventDefinition") => {
-                if local == "intermediateCatchEvent" {
+                if matches!(
+                    (local, name),
+                    ("intermediateCatchEvent", _) | ("startEvent", "timerEventDefinition")
+                ) {
                     // `events` has read or refused it.
                 } else if let Some(hint) = event_definition_rejection(local, name) {
                     reject(
@@ -371,7 +375,7 @@ fn child_of<'a, 'i>(owner: Node<'a, 'i>, _child: Node<'a, 'i>) -> Node<'a, 'i> {
 /// `Some(hint)` if the event definition is not supported on this event.
 fn event_definition_rejection(event: &str, definition: &str) -> Option<Option<&'static str>> {
     let planned = match (event, definition) {
-        ("startEvent", "messageEventDefinition" | "timerEventDefinition") => true,
+        ("startEvent", "messageEventDefinition") => true,
         ("endEvent", "errorEventDefinition" | "messageEventDefinition") => true,
         ("intermediateThrowEvent", "messageEventDefinition") => true,
         ("endEvent", "terminateEventDefinition") => return None,

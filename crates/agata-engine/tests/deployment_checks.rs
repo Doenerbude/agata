@@ -577,3 +577,176 @@ async fn checking_a_model_applies_the_limits_of_a_deployment() {
     assert_eq!(found.collect::<Vec<_>>(), last);
     assert_eq!(checked.diagnostics[199].message, refused.to_string());
 }
+
+/// `P` with this event definition and these attributes and children at its start event.
+fn with_start(timer: &str, attributes: &str, children: &str) -> String {
+    document(&[(
+        "P",
+        &format!(
+            r#"<bpmn:startEvent id="S" {attributes}>{children}
+<bpmn:timerEventDefinition><bpmn:{timer}</bpmn:timerEventDefinition></bpmn:startEvent>"#
+        ),
+    )])
+}
+
+/// ENG-2, ADR-0077 point 8: the timer is evaluated once, before there is an instance. All
+/// mistakes are found before the database is used, and by `agata check`.
+#[tokio::test]
+async fn a_start_timer_that_cannot_work_is_an_error() {
+    let retries = |text: &str| {
+        format!(
+            "<bpmn:extensionElements><camunda:failedJobRetryTimeCycle>{text}</camunda:failedJobRetryTimeCycle></bpmn:extensionElements>"
+        )
+    };
+    let good = "timeCycle>R/PT1H</bpmn:timeCycle>";
+    let cases = [
+        (
+            "timeCycle>${x}</bpmn:timeCycle>",
+            "",
+            "",
+            "sees no variables",
+        ),
+        (
+            "timeDate>= start</bpmn:timeDate>",
+            "",
+            "",
+            "sees no variables",
+        ),
+        (
+            "timeDuration>= 5</bpmn:timeDuration>",
+            "",
+            "",
+            "but got number",
+        ),
+        (
+            "timeCycle>= \"0 0 9 30 2 *\"</bpmn:timeCycle>",
+            "",
+            "",
+            "50 years",
+        ),
+        (
+            "timeCycle>0 0 9 30 2 *</bpmn:timeCycle>",
+            "",
+            "",
+            "50 years",
+        ),
+        (
+            "timeCycle>= \"R/P\"</bpmn:timeCycle>",
+            "",
+            "",
+            "the duration of the cycle",
+        ),
+        (
+            "timeCycle>R/5 minutes</bpmn:timeCycle>",
+            "",
+            "",
+            "<timeCycle> is not valid",
+        ),
+        (good, "", &retries("${x}"), "failedJobRetryTimeCycle"),
+    ];
+    for (timer, attributes, children, text) in cases {
+        let xml = with_start(timer, attributes, children);
+        let files = rejected(deploy(deployment(vec![file("f", xml.clone())])).await);
+        let [error] = &files[0].diagnostics[..] else {
+            panic!("{timer}: {files:#?}");
+        };
+        assert_eq!(error.severity, Severity::Error, "{timer}");
+        assert_eq!(error.code, Code::InvalidAttribute, "{timer}");
+        assert_eq!(error.element_id.as_deref(), Some("S"), "{timer}");
+        assert!(error.line.is_some() && error.column.is_some(), "{error:?}");
+        assert!(error.message.contains(text), "{}", error.message);
+        let checked = check_model(&file("f", xml), &DeploymentOptions::default());
+        assert_eq!(checked.expect("checked").diagnostics, files[0].diagnostics);
+    }
+}
+
+#[tokio::test]
+async fn a_start_timer_can_have_warnings_at_the_deployment() {
+    let cases = [
+        (
+            "timeCycle>R3/2020-01-01T00:00:00Z/PT1H</bpmn:timeCycle>",
+            "",
+            "never starts",
+        ),
+        ("timeCycle>0 0 9 * * 1</bpmn:timeCycle>", "", "such as MON"),
+        ("timeCycle>R/PT0.2S</bpmn:timeCycle>", "", "one second"),
+        // A date in the past starts the process now.
+        ("timeDate>2020-01-01T00:00:00Z</bpmn:timeDate>", "", ""),
+        ("timeCycle>0 0 9 * * MON</bpmn:timeCycle>", "", ""),
+        (
+            "timeCycle>R/PT1H</bpmn:timeCycle>",
+            r#"camunda:jobPriority="${x}""#,
+            "the priority 0",
+        ),
+        (
+            "timeCycle>R/PT1H</bpmn:timeCycle>",
+            r#"camunda:jobPriority="7""#,
+            "",
+        ),
+    ];
+    for (timer, of_process, text) in cases {
+        let xml = with_start(timer, "", "").replace(
+            "isExecutable=\"true\"",
+            &format!("isExecutable=\"true\" {of_process}"),
+        );
+        let checked = check_model(&file("f", xml.clone()), &DeploymentOptions::default());
+        let found = checked.expect("checked").diagnostics;
+        if text.is_empty() {
+            assert_eq!(found, [], "{timer}");
+        } else {
+            let [warning] = &found[..] else {
+                panic!("{timer}: {found:#?}");
+            };
+            assert_eq!(warning.severity, Severity::Warning, "{timer}");
+            assert_eq!(warning.element_id.as_deref(), Some("S"));
+            assert!(warning.message.contains(text), "{}", warning.message);
+        }
+        assert_accepted(&deploy(deployment(vec![file("f", xml)])).await);
+    }
+    // At the start event itself. That of the process does not count then, as in Camunda 7.
+    let xml = with_start(
+        "timeCycle>R/PT1H</bpmn:timeCycle>",
+        r#"camunda:jobPriority="${x}""#,
+        "",
+    );
+    let checked = check_model(&file("f", xml.clone()), &DeploymentOptions::default());
+    let found = checked.expect("checked").diagnostics;
+    let [warning] = &found[..] else {
+        panic!("{found:#?}");
+    };
+    assert_eq!(warning.severity, Severity::Warning);
+    assert!(
+        warning.message.contains("the priority 0"),
+        "{}",
+        warning.message
+    );
+    assert_accepted(&deploy(deployment(vec![file("f", xml)])).await);
+}
+
+/// All timers of a deployment share one budget, however many processes there are.
+#[tokio::test]
+async fn the_start_timers_of_a_deployment_share_their_steps() {
+    let timer =
+        r#"timeCycle>= "R/PT" + string(count(for i in 1..100 return i)) + "M"</bpmn:timeCycle>"#;
+    let body = |n: usize| {
+        let start = format!(
+            r#"<bpmn:startEvent id="S{n}"><bpmn:timerEventDefinition><bpmn:{timer}</bpmn:timerEventDefinition></bpmn:startEvent>"#
+        );
+        (format!("P{n}"), start)
+    };
+    let bodies: Vec<_> = (0..20).map(body).collect();
+    let bodies: Vec<_> = bodies
+        .iter()
+        .map(|(k, b)| (k.as_str(), b.as_str()))
+        .collect();
+    let mut options = DeploymentOptions::default();
+    options.expressions.max_command_steps = 6_000;
+    let one = document(&bodies[..1]);
+    assert_accepted(&deploy_with(options.clone(), deployment(vec![file("f", one)])).await);
+    let files = vec![file("f", document(&bodies))];
+    let files = rejected(deploy_with(options, deployment(files)).await);
+    assert!(
+        files[0].diagnostics[0].message.contains("steps"),
+        "{files:?}"
+    );
+}

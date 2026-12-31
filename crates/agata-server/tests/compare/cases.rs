@@ -55,6 +55,17 @@ pub struct Case {
     pub nodes: String,
     pub vars: Vars,
     pub steps: Vec<Step>,
+    /// A timer starts the process, and nobody else does.
+    pub by_timer: Option<Next>,
+}
+
+/// How to compare when a timer starts its process next.
+#[derive(Clone, Copy)]
+pub enum Next {
+    /// It is the same moment, whenever the case runs.
+    Moment,
+    /// It counts from the deployment.
+    Hours,
 }
 
 impl Case {
@@ -166,6 +177,7 @@ fn case(name: &'static str, nodes: String, vars: Vars, steps: Vec<Step>) -> Case
         nodes,
         vars,
         steps,
+        by_timer: None,
     }
 }
 
@@ -232,7 +244,73 @@ pub fn all() -> Vec<Case> {
     cases.extend(failing_boundaries());
     cases.extend(failing_jobs());
     cases.extend(timers());
+    cases.extend(start_timers());
     cases
+}
+
+/// A process that this timer at its start event `S` starts.
+fn start_timer(name: &'static str, next: Next, tag: &str, text: &str) -> Case {
+    let start = timer_at_start("S", tag, text);
+    let flow = r#"<bpmn:sequenceFlow id="S-E" sourceRef="S" targetRef="E"/>"#;
+    Case {
+        by_timer: Some(next),
+        ..case(name, start + &ends("E") + flow, &[], vec![])
+    }
+}
+
+fn timer_at_start(id: &str, tag: &str, text: &str) -> String {
+    format!(
+        r#"<bpmn:startEvent id="{id}"><bpmn:timerEventDefinition><bpmn:{tag}><![CDATA[{text}]]></bpmn:{tag}></bpmn:timerEventDefinition></bpmn:startEvent>"#
+    )
+}
+
+/// How often a timer starts its process at once, and when it does next (ADR-0077).
+fn start_timers() -> Vec<Case> {
+    const CYCLE: &str = "timeCycle";
+    use Next::{Hours, Moment};
+    let mut two = start_timer("start-timer-two", Hours, CYCLE, "R/PT5H");
+    two.nodes += &timer_at_start("S2", CYCLE, "R/PT5H");
+    two.nodes += r#"<bpmn:sequenceFlow id="S2-E" sourceRef="S2" targetRef="E"/>"#;
+    let mut none = start_timer("start-timer-and-none", Hours, CYCLE, "R/PT5H");
+    none.nodes +=
+        r#"<bpmn:startEvent id="S2"/><bpmn:sequenceFlow id="S2-E" sourceRef="S2" targetRef="E"/>"#;
+    vec![
+        start_timer(
+            "start-timer-date-past",
+            Moment,
+            "timeDate",
+            "2020-01-01T00:00:00Z",
+        ),
+        start_timer(
+            "start-timer-date",
+            Moment,
+            "timeDate",
+            "2099-01-01T00:00:00Z",
+        ),
+        start_timer("start-timer-duration", Hours, "timeDuration", "PT1S"),
+        start_timer("start-timer-cycle", Hours, CYCLE, "R/PT5H"),
+        start_timer("start-timer-cycle-counted", Hours, CYCLE, "R3/PT5H"),
+        start_timer("start-timer-cycle-once", Hours, CYCLE, "R1/PT1S"),
+        start_timer(
+            "start-timer-cycle-from",
+            Moment,
+            CYCLE,
+            "R4/2099-01-01T00:00:00Z/PT5M",
+        ),
+        start_timer(
+            "start-timer-cycle-over",
+            Moment,
+            CYCLE,
+            "R3/2020-01-01T00:00:00Z/PT1H",
+        ),
+        start_timer("start-timer-cron", Moment, CYCLE, "0 30 3 1 6 ?"),
+        start_timer("start-timer-cron-weekday", Moment, CYCLE, "0 30 3 ? 6 1#1"),
+        start_timer("start-timer-expression", Hours, CYCLE, "${'R/PT5H'}"),
+        start_timer("start-timer-wrong", Hours, CYCLE, "every day"),
+        start_timer("start-timer-variable", Hours, CYCLE, "${every}"),
+        two,
+        none,
+    ]
 }
 
 /// A timer `T` with this text, and then a user task `U`.

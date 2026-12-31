@@ -18,6 +18,7 @@ use agata_model::{
 };
 use agata_store_pg::Pool;
 use agata_store_pg::definition as rows;
+use agata_store_pg::schedule as schedules;
 use sqlx::{Connection, PgConnection, PgTransaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -26,13 +27,16 @@ use uuid::Uuid;
 use super::definitions::MAX_DEFINITION_MEMORY;
 use super::guard::Guard;
 use super::once::{NotKept, Record};
+use super::schedule::{Moment, Schedule, schedule};
 use super::slots::ComputingSlots;
-use crate::Clock;
+use super::wakes::Wakes;
 use crate::core::{DecodeError, Definition, DefinitionError, EncodeError, MAX_STORED_LEN};
 use crate::expr::{
-    CompileBudget, CompiledExpression, CompiledExpressions, ExprOptions, compile_within,
+    CompileBudget, CompiledExpression, CompiledExpressions, Evaluation, ExprOptions, compile_within,
 };
 use crate::id::new_id;
+use crate::retry::RetryCycle;
+use crate::{Clock, SystemClock};
 
 /// The most days that the history of a process can be kept, more than 2,700 years.
 /// Later dates would get out of range.
@@ -223,6 +227,10 @@ pub struct Deployments {
     /// Places for a connection, which others use, too. `None` if nobody limits them.
     connections: Option<Arc<Semaphore>>,
     slots: ComputingSlots,
+    /// Whom to tell of the first jobs of timers. `None`: nodes find them on their own.
+    wakes: Option<Wakes>,
+    /// Of the starts by timers whose models have none.
+    retry_cycle: RetryCycle,
     /// Stored with the deployment.
     record: Option<Arc<Record<Deployed>>>,
     /// Only held: [`run`](Self::run) owns a clone of all this.
@@ -240,6 +248,8 @@ impl Deployments {
             turn: Arc::new(Semaphore::new(1)),
             connections: None,
             slots: ComputingSlots::default(),
+            wakes: None,
+            retry_cycle: RetryCycle::default(),
             record: None,
             _guard: None,
         }
@@ -272,6 +282,15 @@ impl Deployments {
         self
     }
 
+    /// Tells these of the first jobs of timers. `retry_cycle` is for jobs whose models have
+    /// none, as [`CommandLimits::default_retry_cycle`](crate::core::CommandLimits).
+    #[must_use]
+    pub(crate) fn with_jobs(mut self, wakes: Wakes, retry_cycle: RetryCycle) -> Self {
+        self.wakes = Some(wakes);
+        self.retry_cycle = retry_cycle;
+        self
+    }
+
     /// Takes its connection from these places, which others use, too.
     #[must_use]
     pub(crate) fn with_connections(mut self, connections: Arc<Semaphore>) -> Self {
@@ -296,8 +315,10 @@ impl Deployments {
     /// stored.
     pub async fn deploy(&self, deployment: NewDeployment) -> Result<Deployed, DeployError> {
         self.options.check(&deployment)?;
-        let options = self.options.clone();
-        self.enqueue(move || prepare(deployment, &options)).await
+        let (options, clock) = (self.options.clone(), self.clock.clone());
+        let retry_cycle = self.retry_cycle.clone();
+        self.enqueue(move || prepare(deployment, &options, &*clock, &retry_cycle))
+            .await
     }
 
     /// Runs `prepare` when it has its turn, and stores the result.
@@ -338,16 +359,38 @@ impl Deployments {
         let prepared = tokio::task::spawn_blocking(prepare)
             .await
             .map_err(|_| DeployError::Lost)??;
-        let deployed = self.store(&prepared, max_wait).await?;
+        let stored = self.store(&prepared, max_wait).await;
+        if matches!(stored, Ok(_) | Err(DeployError::UnknownResult)) {
+            self.announce(&prepared);
+        }
+        let (deployed, removed) = stored?;
         tracing::info!(
             deployment = %deployed.id,
             definitions = deployed.definitions.len(),
             "models deployed"
         );
+        if removed.failed > 0 || removed.waiting > 0 {
+            tracing::warn!(
+                deployment = %deployed.id,
+                schedules = removed.schedules,
+                failed_starts = removed.failed,
+                waiting_starts = removed.waiting,
+                "the deployment has removed starts of timers of earlier versions, which had failed or whose time had come"
+            );
+        }
         Ok(deployed)
     }
 
-    async fn store(&self, new: &Prepared, max_wait: Duration) -> Result<Deployed, DeployError> {
+    /// Wakes who runs the first jobs of timers.
+    fn announce(&self, new: &Prepared) {
+        let starts = new.definitions.iter().filter_map(|d| d.schedule.as_ref());
+        if let (Some(wakes), Some(first)) = (&self.wakes, starts.map(|start| start.first).min()) {
+            let after = Duration::try_from(first.duration_since(self.clock.now()));
+            wakes.jobs_created(after.unwrap_or_default());
+        }
+    }
+
+    async fn store(&self, new: &Prepared, max_wait: Duration) -> Result<Stored, DeployError> {
         let deadline = Instant::now() + max_wait;
         let _place = match &self.connections {
             Some(places) => match timeout_at(deadline, places.acquire()).await {
@@ -377,9 +420,12 @@ impl Deployments {
         new: &Prepared,
         deadline: Instant,
         max_wait: Duration,
-    ) -> (bool, Result<Deployed, DeployError>) {
+    ) -> (bool, Result<Stored, DeployError>) {
         let inserted = async {
-            let mut transaction = connection.begin().await?;
+            // As in `agata_store_pg::begin`: a plan from when a table was small must not
+            // read all of it later, while the locks of a deployment are held.
+            let begin = "BEGIN; SET LOCAL enable_seqscan = off";
+            let mut transaction = connection.begin_with(begin).await?;
             let wait = deadline.saturating_duration_since(Instant::now());
             match self.insert(&mut transaction, new, wait).await {
                 Ok(deployed) => Ok((transaction, deployed)),
@@ -410,7 +456,7 @@ impl Deployments {
         transaction: &mut PgTransaction<'_>,
         new: &Prepared,
         max_wait: Duration,
-    ) -> Result<Deployed, DeployError> {
+    ) -> Result<Stored, DeployError> {
         if !rows::lock_deployments(transaction, max_wait).await? {
             return Err(DeployError::Busy);
         }
@@ -447,8 +493,20 @@ impl Deployments {
             files,
             definitions,
         };
+        // A schedule that goes on right now ends first, and then finds the new version.
+        let keys: Vec<&str> = row.definitions.iter().map(|d| d.key).collect();
+        let old = schedules::lock_old(transaction, &keys).await;
+        let old = old.map_err(of_statement)?;
         let versions = rows::insert(transaction, &row).await;
         let versions = versions.map_err(of_statement)?;
+        let removed = schedules::remove(transaction, &old).await;
+        let removed = removed.map_err(of_statement)?;
+        let starts = row.definitions.iter().zip(&new.definitions);
+        let starts: Vec<_> = starts
+            .filter_map(|(row, definition)| Some(first_job(row, definition.schedule.as_ref()?)))
+            .collect();
+        let inserted = schedules::insert(transaction, &starts).await;
+        inserted.map_err(of_statement)?;
         let versions: HashMap<Uuid, i32> = versions.into_iter().collect();
         let definitions = row
             .definitions
@@ -481,7 +539,27 @@ impl Deployments {
                 NotKept::Db(error) => of_statement(error),
             })?;
         }
-        Ok(deployed)
+        Ok((deployed, removed))
+    }
+}
+
+/// A deployment, and what it has removed of earlier versions.
+type Stored = (Deployed, schedules::Removed);
+
+/// The job of the first start.
+fn first_job<'a>(row: &rows::Definition<'_>, schedule: &'a Schedule) -> schedules::NewStart<'a> {
+    let cycle = schedule.cycle.as_ref();
+    schedules::NewStart {
+        id: new_id(),
+        definition: row.id,
+        format: row.format,
+        planned_at: schedule.first,
+        cycle: cycle.map(|(text, from)| (text.as_str(), *from)),
+        zone: &schedule.zone,
+        element: &schedule.element,
+        retries: i32::try_from(schedule.retry_cycle.attempts()).unwrap_or(i32::MAX),
+        retry_policy: schedule.retry_cycle.as_str(),
+        priority: schedule.priority,
     }
 }
 
@@ -540,6 +618,8 @@ struct PreparedDefinition {
     history_ttl_days: Option<i32>,
     format: i16,
     json: Vec<u8>,
+    /// When its timer starts it.
+    schedule: Option<Schedule>,
 }
 
 /// What [`check_model`] finds.
@@ -566,7 +646,8 @@ pub struct UncheckedExpressions {
 /// What a deployment of this one file alone finds in it, without a database
 /// (DEP-3). A file with an error here is refused by [`Deployments::deploy`].
 ///
-/// This compiles the file and can take a while.
+/// This compiles the file and can take a while. A timer that starts a process is evaluated
+/// at the current time.
 ///
 /// # Errors
 ///
@@ -576,7 +657,8 @@ pub fn check_model(
     file: &ModelFile,
     options: &DeploymentOptions,
 ) -> Result<ModelCheck, DeployError> {
-    let mut batch = Batch::new(options);
+    let (moment, retry_cycle) = (Moment(SystemClock.now()), RetryCycle::default());
+    let mut batch = Batch::new(options, &moment, &retry_cycle);
     let unchecked = match batch.add(0, file, &[]) {
         Ok(unchecked) => unchecked,
         // A deployment refuses this as a whole, not as a problem of a file.
@@ -606,9 +688,12 @@ pub fn check_model(
 fn prepare(
     deployment: NewDeployment,
     options: &DeploymentOptions,
+    clock: &dyn Clock,
+    retry_cycle: &RetryCycle,
 ) -> Result<Prepared, DeployError> {
     let NewDeployment { name, files } = deployment;
-    let mut batch = Batch::new(options);
+    let moment = Moment(clock.now());
+    let mut batch = Batch::new(options, &moment, retry_cycle);
     for (index, file) in files.iter().enumerate() {
         batch.add(index, file, &files)?;
     }
@@ -727,6 +812,10 @@ struct Batch<'o> {
     options: &'o DeploymentOptions,
     /// What all expressions may still need.
     budget: CompileBudget,
+    /// What all timers that start a process may still need together.
+    evaluation: Evaluation<'o>,
+    /// Of their jobs, if the model has none.
+    retry_cycle: &'o RetryCycle,
     /// The file and line of each process.
     keys: HashMap<String, (usize, u32)>,
     /// How many there may still be.
@@ -739,10 +828,16 @@ struct Batch<'o> {
 }
 
 impl<'o> Batch<'o> {
-    fn new(options: &'o DeploymentOptions) -> Self {
+    fn new(
+        options: &'o DeploymentOptions,
+        moment: &'o Moment,
+        retry_cycle: &'o RetryCycle,
+    ) -> Self {
         Self {
             options,
             budget: CompileBudget::new(&options.expressions),
+            evaluation: Evaluation::new(moment, &options.expressions),
+            retry_cycle,
             keys: HashMap::new(),
             processes_left: options.max_processes,
             definitions: Vec::new(),
@@ -873,6 +968,16 @@ impl<'o> Batch<'o> {
                 return Err(DeployError::NotStorable { file, error });
             }
         };
+        let mut found = Vec::new();
+        let schedule = schedule(
+            &definition,
+            self.retry_cycle,
+            &mut self.evaluation,
+            &mut found,
+        );
+        if !found.is_empty() {
+            self.report(file, found);
+        }
         self.stored_left -= stored.json.len();
         self.definitions.push(PreparedDefinition {
             file: index,
@@ -885,6 +990,7 @@ impl<'o> Batch<'o> {
                 .and_then(|days| i32::try_from(days).ok()),
             format: stored.format,
             json: stored.json,
+            schedule,
         });
         Ok(())
     }
@@ -990,6 +1096,7 @@ mod tests {
         check_model, prepare, unsupported,
     };
     use crate::SystemClock;
+    use crate::retry::RetryCycle;
 
     /// Also from a later parser that would accept them.
     #[test]
@@ -1040,7 +1147,8 @@ mod tests {
             name: "d".into(),
             files: vec![file],
         };
-        let prepared = prepare(deployment, &options).expect("accepted");
+        let cycle = RetryCycle::default();
+        let prepared = prepare(deployment, &options, &SystemClock, &cycle).expect("accepted");
         assert_eq!(prepared.warnings[0].diagnostics, checked.diagnostics);
     }
 

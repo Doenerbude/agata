@@ -78,6 +78,24 @@ impl From<DefinitionView> for ProcessDefinition {
     }
 }
 
+/// A version of a process, with its starts by a timer.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ProcessDefinitionDetails {
+    #[serde(flatten)]
+    definition: ProcessDefinition,
+    /// When the timer of the start event fires next. Of a cycle, it is in the past if no server
+    /// has got to it yet. `null` if there is no such time: also when the time of a date, a
+    /// duration or the last repetition has come, while the schedule has no attempts left, and
+    /// once a later version has replaced the schedule.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    next_start_at: Option<Timestamp>,
+    /// How many starts by the timer have failed or waited in vain, and were removed because
+    /// there were too many. The latest ones are in the list of jobs until a later version
+    /// is deployed.
+    removed_starts: i32,
+}
+
 /// A part of the list of process definitions.
 #[derive(Serialize, ToSchema)]
 struct DefinitionPage {
@@ -137,7 +155,7 @@ pub async fn list(
     get, path = "/api/v1/process-definitions/{id}", operation_id = "getProcessDefinition", tag = "process definitions",
     params(("id" = Uuid, Path)),
     responses(
-        (status = 200, description = "The definition", body = ProcessDefinition),
+        (status = 200, description = "The definition", body = ProcessDefinitionDetails),
         (status = 404, description = "`no-such-definition`", body = Details, content_type = "application/problem+json"),
         (status = "default", description = "An error", body = Details, content_type = "application/problem+json"),
     )
@@ -149,8 +167,13 @@ pub async fn read(
 ) -> Answer {
     let room = api.room(client, READ_MEMORY).await?;
     let definition = api.services().definition(api.caller(), id, room);
-    let (definition, room) = definition.await?;
-    api.answer(StatusCode::OK, &ProcessDefinition::from(definition), room)
+    let (definition, starts, room) = definition.await?;
+    let details = ProcessDefinitionDetails {
+        definition: definition.into(),
+        next_start_at: starts.next,
+        removed_starts: starts.removed,
+    };
+    api.answer(StatusCode::OK, &details, room)
 }
 
 /// The bytes of a file.

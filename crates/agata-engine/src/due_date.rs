@@ -7,7 +7,7 @@ use agata_feel::{DateTime, Now, TemporalError};
 use jiff::SignedDuration;
 
 /// Longer than every date and time, also with a zone name.
-const MAX_LEN: usize = 256;
+pub(crate) const MAX_LEN: usize = 256;
 
 /// The date and time that `text` names, seen from `now`.
 pub(crate) fn read(text: &str, now: &Now) -> Result<DateTime, TemporalError> {
@@ -69,10 +69,10 @@ fn written_out(text: &str) -> Option<String> {
 
 /// An ISO 8601 duration as Camunda 7.24.0 reads it. Unlike one of FEEL, it can have all
 /// units, and a sign for each number instead of one for the whole.
-struct Period {
-    months: i64,
-    days: i64,
-    elapsed: SignedDuration,
+pub(crate) struct Period {
+    pub months: i64,
+    pub days: i64,
+    pub elapsed: SignedDuration,
 }
 
 impl FromStr for Period {

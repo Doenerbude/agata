@@ -793,8 +793,11 @@ fn start_event_initiator_and_form_are_stored() {
 <bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="End"/>"#,
     );
     let p = parse(xml).unwrap();
-    let Behavior::StartEvent(StartEventDef { initiator, form }) =
-        behavior(&p.processes[0], "Start")
+    let Behavior::StartEvent(StartEventDef {
+        initiator,
+        form,
+        timer: None,
+    }) = behavior(&p.processes[0], "Start")
     else {
         panic!()
     };

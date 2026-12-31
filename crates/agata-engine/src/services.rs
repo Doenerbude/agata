@@ -49,7 +49,7 @@ mod jobs;
 mod lists;
 mod variables;
 
-pub use definitions::{DefinitionFile, DefinitionFilter, DefinitionView};
+pub use definitions::{DefinitionFile, DefinitionFilter, DefinitionView, Starts};
 pub use external_tasks::{
     ChangedLock, Completion, FetchQuery, LockChange, LockedTask, MAX_ERROR_DETAILS,
     MAX_ERROR_MESSAGE, MAX_TASK_RETRIES, TopicQuery,

@@ -118,10 +118,13 @@ async fn definitions_are_listed_with_all_versions_or_only_the_latest() {
         let desc = test.all(&format!("{LIST}?latest=true&order=desc")).await;
         assert_eq!(desc.into_iter().rev().collect::<Vec<_>>(), latest);
 
-        // One is the same as in a list.
+        // One is the same as in a list, and says when its timer starts it.
         for item in &all {
             let one = format!("{LIST}/{}", text(&item["id"]));
-            assert_eq!(test.get(&one).await.ok(200), *item);
+            let mut expected = item.clone();
+            expected["nextStartAt"] = json!(null);
+            expected["removedStarts"] = json!(0);
+            assert_eq!(test.get(&one).await.ok(200), expected);
         }
         let one = &all[2];
         let created: String = sqlx::query_scalar(

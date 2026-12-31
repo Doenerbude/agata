@@ -64,7 +64,8 @@ enum Kind {
 /// state `completed`, the topic `t`. The others are among the oldest: `few`, `rare`,
 /// `terminated`, stuck and unassigned ones. One instance has a tenth of all tasks and jobs,
 /// all without retries, and another tenth of the instances has a failed task. A tenth of the
-/// user tasks has candidates and no assignee.
+/// user tasks has candidates and no assignee. Between them are the jobs of failed starts, whose
+/// instances do not exist: they must not be read for the list of failed instances.
 fn rows(from: u32, to: u32, kind: Kind) -> String {
     let id = |n: &str| format!("('019b0000-0000-7000-8000-' || lpad(to_hex({n}), 12, '0'))::uuid");
     let (even, odd) = (id("2 * n"), id("2 * n + 1"));
@@ -85,6 +86,7 @@ fn rows(from: u32, to: u32, kind: Kind) -> String {
         Kind::AllFailed => ("true", "true"),
         _ => ("n % 10 IN (3, 4)", "n % 10 = 3"),
     };
+    let failed_start = kind != Kind::NothingFailed;
     // Whether a task has candidates, and whether nobody.
     let (candidates, nobody) = match kind {
         Kind::Candidates => ("n % 2 = 0", "false"),
@@ -120,7 +122,12 @@ fn rows(from: u32, to: u32, kind: Kind) -> String {
              retries)
          SELECT {even}, 'async', {instance}, {even}, {definition},
              CASE WHEN {failed_job} THEN 0 ELSE 3 END
-         FROM {all};"
+         FROM {all};
+         INSERT INTO job (id, kind, process_instance_id, definition_id, planned_at, retries,
+             payload)
+         SELECT {odd}, 'timer_start', {odd}, {definition}, now() + n * interval '1 second', 0,
+             jsonb_build_object('element', 'S')
+         FROM {all} WHERE {failed_start};"
     )
 }
 

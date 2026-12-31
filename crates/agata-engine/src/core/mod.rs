@@ -17,6 +17,7 @@ mod paths;
 mod state;
 mod stored;
 mod tasks;
+pub(crate) use tasks::JOB_PRIORITY;
 mod variables;
 
 pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};

@@ -70,6 +70,8 @@ export type Problem = { cause?: string | null; code: string; detail: string; dia
 
 export type ProcessDefinition = { createdAt: string; deploymentId: string; id: string; key: string; name?: string | null; startable: boolean; version: number; versionTag?: string | null }
 
+export type ProcessDefinitionDetails = ProcessDefinition & { nextStartAt?: string | null; removedStarts: number }
+
 export type StartedInstance = { definitionId: string; id: string; state: string; stuck: boolean }
 
 export type TaskRetries = { retries: number }
