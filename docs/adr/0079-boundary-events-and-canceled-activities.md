@@ -19,6 +19,11 @@ A boundary event waits as long as its activity does. An activity can have severa
 7. **Outputs of a canceled activity do not run,** whatever cancels it: a boundary event for a timer or message, a BPMN error of its worker, an error end event inside a subprocess that its boundary event catches, a terminate end event, a completion condition or `Cancel`. Its local variables are gone. An activity with outputs and an interrupting boundary event gives a warning at the deployment.
 8. **History:** a boundary event has an entry only when it fires. A canceled activity has the state `canceled`.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#198):
+
+- **`attached_to` refers to the column `outer_key`** of the activity and not to its ID, see ADR-0081.
+- **An event is in the same scope as its activity,** and nothing is attached to an attached event. Loading refuses anything else.
+
 ## Consequences
 
 - One rule for all canceled work, the same as the owner confirmed for tasks in #144.

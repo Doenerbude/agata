@@ -73,6 +73,7 @@ All notable changes to Agata are listed here, in the format of [Keep a Changelog
 
 ### Changed
 
+- The engine can cancel a part of a process instance while the rest goes on (ENG-7, ENG-8, ADR-0079, ADR-0081, #198): an element with everything in it and attached to it goes together with its tasks, jobs and variables, and the history names each one as `canceled`. Terminate end events and `Cancel` use it and work as before; boundary events and subprocesses will need it, and no model can use it yet. An element that is left behind by mistake is an error now and is no longer deleted without a sign. Five migrations change the table `element_instance`. Nodes of the version before go on working meanwhile; while two indexes are made, writing to this table waits. Canceling an instance with many waiting elements is a little faster.
 - CI is faster with the same tests (NFR-7, ADR-0030, #217): it builds without debug information, only pushes write the Rust caches, the test databases do not wait for the disk, and the slowest test runs in four parts.
 - `CLAUDE.md` says that the crash tests exist and that only job priorities are missing in M4 (#118).
 - The model compiler and the FEEL tests have less repeated code; nothing behaves differently (#177).

@@ -5,6 +5,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 ## Tools and tests
 
 - **`TCK_UPDATE=1` ends in a failed assertion** although it has rewritten `tck-expected-failures.txt`. Run the TCK test again without the variable to see the real result.
+- **A new file in `migrations/` is not noticed by a build that is up to date.** Touch `crates/agata-store-pg/src/lib.rs` (`sqlx::migrate!`), or the tests run without it.
 - **`cargo` is not found in Git Bash on Windows:** `export PATH="$HOME/.cargo/bin:$PATH"`.
 - **The image `camunda/camunda-bpm-platform` is gone from Docker Hub** (404, December 2026), but `downloads.camunda.cloud` still has the distributions. `scripts/compare-camunda/Dockerfile` builds an image from "Camunda 7 Run"; Camunda publishes no SHA-256 for it (#125).
 - **Camunda 7 cannot cancel an instance if an output parameter of a waiting task reads a variable that was never set.** Canceling evaluates the outputs. Use `DELETE /process-instance/{id}?skipIoMappings=true` to clean up (#125).
@@ -22,6 +23,7 @@ Non-obvious facts that cost time once. Search here before researching a problem:
 - **`CREATE SCHEMA IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` fail if two sessions run them at once** (`duplicate key value violates unique constraint "pg_namespace_nspname_index"`). Take an advisory lock first.
 - **Settings in the connection options (`-c name=value`) win over `ALTER DATABASE … SET` and `ALTER ROLE … SET`.** An unknown name ends the connection, such as `transaction_timeout` before PostgreSQL 17.
 - **`EXPLAIN` does not show the plans of foreign keys** (`ON DELETE CASCADE`), which run once for each deleted row. `pg_stat_xact_user_tables` counts the sequential scans of the current transaction, also those. Its numbers can include earlier transactions of the same connection that are not reported yet, so compare before and after.
+- **A foreign key costs one query for each deleted row that it could refer to,** also without a cascade; `NO ACTION` took twice as long as `ON DELETE CASCADE` without rows. If the key that it refers to is `NULL` in the deleted row, there is no query. So let it refer to a unique column that only rows with children have (`outer_key`, #198). `EXPLAIN (ANALYZE)` shows the time of each constraint.
 - **A server process that waits for a lock does not notice that its client is gone** (`client_connection_check_interval` is 0). Its transaction and its other locks stay until `statement_timeout` ends the statement.
 - **`SELECT` alone is a valid statement.** A test that replaces `COMMIT` on the wire to make it fail needs a word that is no statement.
 - **`ANALYZE` without tables locks every table of the database until its transaction ends**, also those in other schemas, and several statements in one `raw_sql` are one transaction. It can deadlock with the migration of another test. Name the tables.

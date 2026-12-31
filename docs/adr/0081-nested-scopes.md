@@ -19,6 +19,16 @@ ADR-0056 has open scopes in the state, but nothing creates them yet. Joins, term
 7. **Depth:** the parser limits the depth of nesting (32), and loading refuses more.
 8. **A subprocess needs exactly one start event, a none start event.** Several, or one with an event, are errors in Camunda 7, too (`parseScopeStartEvent`).
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#198):
+
+- **A part is either an element** with everything in it and attached to it, at any depth, **or everything in a scope.** Then the scope stays, and so does what is attached to it. A terminate end event cancels its scope, and `Cancel` that of the process instance.
+- **The history names the canceled elements in the order of their IDs,** not from the inside to the outside. All of them have the same time.
+- **The core checks at the end of each command** that everything that waits still has its scope and its activity. The error is `internal-error`, and nothing is stored.
+- **The foreign keys refer to a new column `outer_key`,** which is the ID of an element that has others in it or attached to it, and `NULL` for all others. For a deleted row with `NULL`, PostgreSQL checks nothing. Keys that refer to the ID would cost two searches for each deleted element, and `Cancel` with 10,000 elements would take about 1.7 times as long as before; now it takes about 0.8 times as long (PostgreSQL 17, in turns).
+- **An element gets its `outer_key` with its row,** if something in it or attached to it is stored in the same command. This is always so: a scope whose row is stored has something inside, and boundary events begin to wait together with their activity. If a later feature breaks this rule, storing the inner element is an error.
+- **Loading refuses** a scope that does not exist or is in itself, also through others. `Cancel` works all the same.
+- **No stored format changes.** The columns are `NULL` until boundary events (ADR-0079) and subprocesses come, and these have formats of their own.
+
 ## Consequences
 
 - Multi-instance bodies (ADR-0083) and event subprocesses are other uses of the same row.
