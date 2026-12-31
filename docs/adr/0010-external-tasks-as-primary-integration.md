@@ -14,8 +14,9 @@ Service tasks are executed by **external workers** that fetch and lock tasks by 
 
 **Decided during the implementation, reported to the owner on 2026-12-31** (#200):
 
-- **Send tasks, message throw events and message end events** with an implementation are external tasks, as service tasks. As in Camunda 7 (`BpmnParse.parseSendTask`, `parseIntermediateThrowEvent`, `parseEndEvents`), the implementation of an event is read at its `messageEventDefinition`, everything else at the event, and `messageRef` is not read. Without an implementation, a throw or end event passes through and a send task is an error.
-- **Agata warns** where Camunda 7 is silent: mappings and properties at the definition of an event, and implementation attributes at the event instead of the definition. It refuses an event that has a message definition and another one, of which Camunda 7 takes one.
+- **Send tasks, message throw events and message end events** with an implementation are external tasks, as service tasks. As in Camunda 7 (`BpmnParse.parseSendTask`, `parseIntermediateThrowEvent`, `parseEndEvents`), the implementation of an event is read at its `messageEventDefinition`, with its `errorEventDefinition`, `field` and `connector`, everything else at the event, and `messageRef` is not read. Without an implementation, a throw or end event passes through and a send task is an error.
+- **Agata warns** where Camunda 7 is silent: mappings and properties at the definition of an event, and implementation attributes at the event instead of the definition. It refuses an event that has a message definition and a second definition of another kind, of which Camunda 7 takes one. Two message definitions are refused by both (`Element.elementNS`).
+- **`camunda:type="external"`** is read in any case at all external tasks, as in Camunda 7 (`parseServiceTaskLike`).
 - **The type of the element** stays what the model says (`sendTask`, `intermediateThrowEvent`, `endEvent`), and an end event waits for its worker before the instance can end.
 
 ## Consequences
