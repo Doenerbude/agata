@@ -73,6 +73,14 @@ Timers have to fire once, also after a crash and with several nodes. Jobs do tha
 - **A `camunda:jobPriority` of the start event without a result** is a warning, too, and the start has the priority 0, not that of the process, as in Camunda 7.
 - **`timeCycle` stays refused at catch events,** where it could fire only once.
 
+**Decided during the implementation, reported to the owner on 2026-12-31** (#199):
+
+- **The next repetition at a boundary event is written in the transaction that fires the one before,** unlike that of a start event: if something behind the event fails, both wait for the next attempt. When no attempts are left, the cycle stops until somebody sets new retries, and the activity can still be completed.
+- **The next repetition has a new ID** and takes the retry cycle and the priority of the one before. Nothing is evaluated again. It counts from the time at which the activity began.
+- **A job that has lost too many leases is stopped** also if it has the cycle of a boundary event. Only the schedule of a start event always goes on.
+- **A cycle at an interrupting event** fires once, at its first time, with a warning at the deployment.
+- **What the text of a cycle should say in another way** is a warning at the deployment. The history has it only for a cycle that comes from an expression.
+
 ## Consequences
 
 - Jobs, their lists, retries and crash tests cover timers without a second mechanism.
