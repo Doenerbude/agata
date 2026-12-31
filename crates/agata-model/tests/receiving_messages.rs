@@ -230,12 +230,10 @@ fn one_activity_waits_for_a_name_only_once() {
 
 #[test]
 fn a_receive_task_has_what_other_activities_have() {
-    let elements = format!(
-        r#"<bpmn:receiveTask id="X" messageRef="M1" camunda:asyncBefore="true" camunda:asyncAfter="true"><bpmn:extensionElements><camunda:inputOutput><camunda:inputParameter name="i">1</camunda:inputParameter><camunda:outputParameter name="o">2</camunda:outputParameter></camunda:inputOutput></bpmn:extensionElements></bpmn:receiveTask>
+    let elements = r#"<bpmn:receiveTask id="X" messageRef="M1" camunda:asyncBefore="true" camunda:asyncAfter="true"><bpmn:extensionElements><camunda:inputOutput><camunda:inputParameter name="i">1</camunda:inputParameter><camunda:outputParameter name="o">2</camunda:outputParameter></camunda:inputOutput></bpmn:extensionElements></bpmn:receiveTask>
 <bpmn:boundaryEvent id="B" attachedToRef="X" cancelActivity="false"><bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
-<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="X"/>"#
-    );
-    let (process, warnings) = accepted(&document(PAID, &elements));
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="X"/>"#;
+    let (process, warnings) = accepted(&document(PAID, elements));
     assert!(warnings.is_empty(), "{warnings:#?}");
     let element = process.element(process.by_id["X"]);
     assert!(element.behavior.is_activity());
@@ -282,11 +280,9 @@ fn a_message_start_event_and_a_choice_of_events_are_refused() {
     let (code, _, message) = &errors(parse(start))[0];
     assert_eq!(*code, Code::UnsupportedEventDefinition);
     assert!(message.contains("planned"), "{message}");
-    let choice = format!(
-        r#"<bpmn:eventBasedGateway id="G"/><bpmn:receiveTask id="X" messageRef="M1"/>
-<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="G"/><bpmn:sequenceFlow id="F2" sourceRef="G" targetRef="X"/>"#
-    );
-    let (code, element, _) = &errors(parse(document(PAID, &choice)))[0];
+    let choice = r#"<bpmn:eventBasedGateway id="G"/><bpmn:receiveTask id="X" messageRef="M1"/>
+<bpmn:sequenceFlow id="F" sourceRef="S" targetRef="G"/><bpmn:sequenceFlow id="F2" sourceRef="G" targetRef="X"/>"#;
+    let (code, element, _) = &errors(parse(document(PAID, choice)))[0];
     assert_eq!(
         (*code, element.as_deref()),
         (Code::UnsupportedElement, Some("G"))
