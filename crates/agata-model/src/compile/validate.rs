@@ -28,6 +28,12 @@ pub(super) fn validate(
                 Some(&element.id),
                 at,
             ),
+            Behavior::BoundaryEvent(_) if !element.incoming.is_empty() => sink.error(
+                Code::BoundaryEventHasIncoming,
+                "a boundary event must not have an incoming flow".into(),
+                Some(&element.id),
+                at,
+            ),
             _ => {}
         }
     }
@@ -64,6 +70,12 @@ fn warn_unreachable(graph: &Graph<'_, '_>, sink: &mut Sink, process: &CompiledPr
     }
     let mut seen = vec![false; process.elements.len()];
     let mut stack: Vec<usize> = Vec::new();
+    let mut events: Vec<Vec<usize>> = vec![Vec::new(); process.elements.len()];
+    for (i, e) in process.elements.iter().enumerate() {
+        if let Some(event) = e.behavior.boundary() {
+            events[event.attached_to.0 as usize].push(i);
+        }
+    }
     for (i, e) in process.elements.iter().enumerate() {
         if matches!(e.behavior, Behavior::StartEvent(_)) {
             seen[i] = true;
@@ -71,8 +83,9 @@ fn warn_unreachable(graph: &Graph<'_, '_>, sink: &mut Sink, process: &CompiledPr
         }
     }
     while let Some(i) = stack.pop() {
-        for flow in &process.elements[i].outgoing {
-            let target = process.flows[flow.0 as usize].target.0 as usize;
+        let flows = process.elements[i].outgoing.iter();
+        let targets = flows.map(|flow| process.flows[flow.0 as usize].target.0 as usize);
+        for target in targets.chain(std::mem::take(&mut events[i])) {
             if !seen[target] {
                 seen[target] = true;
                 stack.push(target);

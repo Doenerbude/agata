@@ -174,8 +174,8 @@ fn unsupported_elements_rejected_with_hint() {
             Some(m5),
         ),
         (
-            r#"<bpmn:boundaryEvent id="X" attachedToRef="T"/>"#,
-            Code::UnsupportedElement,
+            r#"<bpmn:boundaryEvent id="X" attachedToRef="T"><bpmn:messageEventDefinition/></bpmn:boundaryEvent>"#,
+            Code::UnsupportedEventDefinition,
             Some(m5),
         ),
         (

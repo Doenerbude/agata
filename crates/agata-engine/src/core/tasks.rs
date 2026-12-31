@@ -97,8 +97,38 @@ impl fmt::Debug for UserTaskRow {
     }
 }
 
+/// The cycle of a timer that fires again and again (ADR-0077 point 4).
+///
+/// `Debug` does not show the text: it can come from a variable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Repeat {
+    pub cycle: String,
+    /// The time from which it counts.
+    pub from: Timestamp,
+}
+
+impl fmt::Debug for Repeat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Repeat")
+            .field("cycle", &"hidden")
+            .field("from", &self.from)
+            .finish()
+    }
+}
+
+/// What the job of a cycle hands on to the next one. No state has it, so it comes with
+/// [`Command::FireTimer`](super::Command::FireTimer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueCycle {
+    pub repeat: Repeat,
+    /// The time that is due.
+    pub planned_at: Timestamp,
+    pub retry_cycle: RetryCycle,
+    pub priority: i32,
+}
+
 /// What a job does when it is due.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobKind {
     /// Goes on behind an async boundary, at once.
     Async,
@@ -107,6 +137,8 @@ pub enum JobKind {
     Timer {
         at: Timestamp,
         pause: SignedDuration,
+        /// Only at a boundary event that does not end its activity.
+        repeat: Option<Repeat>,
     },
 }
 
@@ -194,6 +226,8 @@ pub enum Field {
     TimerDate,
     /// The same, from `timeDuration`.
     TimerDuration,
+    /// The same, from `timeCycle`.
+    TimerCycle,
 }
 
 impl fmt::Display for Field {
@@ -216,6 +250,7 @@ impl fmt::Display for Field {
             Self::ProcessJobPriority => "job priority of the process",
             Self::TimerDate => "date of the timer",
             Self::TimerDuration => "duration of the timer",
+            Self::TimerCycle => "cycle of the timer",
         })
     }
 }
@@ -229,7 +264,7 @@ type Evaluate<T> = fn(
 ) -> Result<Typed<T>, ExprError>;
 
 /// A task or job whose fields are being evaluated.
-struct Task<'s> {
+pub(super) struct Task<'s> {
     /// The instance of the element, or the boundary.
     id: Uuid,
     element: ElementIdx,
@@ -239,7 +274,7 @@ struct Task<'s> {
 }
 
 impl<'s> Task<'s> {
-    fn new(id: Uuid, element: ElementIdx, scopes: &'s [Uuid]) -> Self {
+    pub(super) fn new(id: Uuid, element: ElementIdx, scopes: &'s [Uuid]) -> Self {
         let not_set = Vec::new();
         Self {
             id,
@@ -351,17 +386,32 @@ impl Run<'_> {
         let at = self.field(task, field, |expressions, visible, evaluation| {
             expressions.timer(timer, visible, evaluation)
         })?;
-        let pause = if self.fires_timer {
+        let (pause, repeat) = (self.timer_pause(), None);
+        self.create_job(task, JobKind::Timer { at, pause, repeat })
+    }
+
+    /// How long a new timer waits at least.
+    pub(super) fn timer_pause(&self) -> SignedDuration {
+        if self.fires_timer {
             TIMER_PAUSE
         } else {
             SignedDuration::ZERO
-        };
-        self.create_job(task, JobKind::Timer { at, pause })
+        }
+    }
+
+    pub(super) fn add_job(&mut self, id: Uuid, row: JobRow) {
+        RowChange::Insert(row).add_to(&mut self.changes.jobs, id);
     }
 
     /// The priority of the process is evaluated only if the element has none (ADR-0075).
-    fn create_job(&mut self, task: &mut Task<'_>, kind: JobKind) -> Result<(), Cause> {
-        self.charge(0)?;
+    pub(super) fn create_job(&mut self, task: &mut Task<'_>, kind: JobKind) -> Result<(), Cause> {
+        self.charge(match &kind {
+            JobKind::Timer {
+                repeat: Some(repeat),
+                ..
+            } => repeat.cycle.len(),
+            JobKind::Timer { .. } | JobKind::Async => 0,
+        })?;
         let process = self.definition.process();
         let element = process.element(task.element);
         let (cycle, own, of_process) = (
@@ -395,18 +445,22 @@ impl Run<'_> {
             retry_cycle,
             priority: priority.unwrap_or(JOB_PRIORITY),
         };
-        RowChange::Insert(row).add_to(&mut self.changes.jobs, task.id);
+        self.add_job(task.id, row);
         Ok(())
     }
 
-    /// Goes on behind the timer `id`.
-    pub(super) fn fire_timer(&mut self, id: Uuid) -> Result<(), Cause> {
+    /// Goes on behind the timer `id`. `due` is the cycle of its job, if it has one.
+    pub(super) fn fire_timer(&mut self, id: Uuid, due: Option<DueCycle>) -> Result<(), Cause> {
         self.fires_timer = true;
-        match self.waiting(id)? {
-            (idx, Kind::Timer) => self.leave(idx, id),
-            _ => Err(Cause::WrongKind {
+        let (idx, Kind::Timer) = self.waiting(id)? else {
+            return Err(Cause::WrongKind {
                 expected: "a timer",
-            }),
+            });
+        };
+        let activity = self.state.elements.get(&id).and_then(|e| e.attached_to);
+        match activity {
+            Some(activity) => self.fire_event(idx, id, activity, due),
+            None => self.leave(idx, id),
         }
     }
 
@@ -465,12 +519,23 @@ impl Run<'_> {
 
     /// Adds a waiting element with one path, if there is room for one more.
     pub(super) fn wait(&mut self, element: ElementIdx, id: Uuid, kind: Kind) -> Result<(), Cause> {
+        self.wait_attached(element, id, kind, None)
+    }
+
+    /// [`wait`](Self::wait) for an event that is attached to an activity.
+    pub(super) fn wait_attached(
+        &mut self,
+        element: ElementIdx,
+        id: Uuid,
+        kind: Kind,
+        attached_to: Option<Uuid>,
+    ) -> Result<(), Cause> {
         self.add_waiting_path()?;
         self.charge(self.arrivals_len(&kind))?;
         let instance = ElementInstance {
             element,
             parent: self.scope,
-            attached_to: None,
+            attached_to,
             kind,
         };
         self.state.elements.insert(id, instance.clone());
@@ -508,7 +573,7 @@ impl Run<'_> {
     }
 
     /// The value of a field. Its warnings go to the history (ADR-0036 point 4).
-    fn field<T>(
+    pub(super) fn field<T>(
         &mut self,
         task: &Task<'_>,
         field: Field,

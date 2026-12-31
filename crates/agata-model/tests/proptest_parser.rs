@@ -5,7 +5,7 @@ mod common;
 use agata_model::expr::{ExprId, Owner};
 use agata_model::model::{
     Behavior, Binding, BusinessRule, CatchEvent, CompiledProcess, Element, ElementIdx,
-    ExternalTaskDef, FlowIdx, FormDef, MapKey, MappingValue, StartTimerDef, TimerDef,
+    ExternalTaskDef, FlowIdx, FormDef, MapKey, MappingValue, RepeatingTimerDef, TimerDef,
 };
 use agata_model::{Code, Severity};
 use common::*;
@@ -93,7 +93,11 @@ fn element_exprs(e: &Element) -> Vec<ExprId> {
         )) => out.push(*x),
         _ => {}
     }
-    out.extend(e.behavior.start_timer().map(StartTimerDef::expression));
+    out.extend(
+        e.behavior
+            .repeating_timer()
+            .map(RepeatingTimerDef::expression),
+    );
     out
 }
 
@@ -109,6 +113,10 @@ fn check_process(p: &CompiledProcess) -> Result<(), TestCaseError> {
     for e in &p.elements {
         prop_assert!(e.line >= 1);
         prop_assert!(e.parent.is_none_or(element));
+        if let Some(event) = e.behavior.boundary() {
+            prop_assert!(element(event.attached_to));
+            prop_assert!(p.element(event.attached_to).behavior.is_activity());
+        }
         prop_assert!(e.incoming.iter().chain(&e.outgoing).all(|f| flow(*f)));
         prop_assert!(e.default_flow.is_none_or(flow));
         prop_assert!(element_exprs(e).into_iter().all(expr));
@@ -237,6 +245,8 @@ fn soup_item() -> impl Strategy<Value = String> {
         r#"default="F1""#,
         r#"camunda:formKey="k" camunda:formRef="r""#,
         r#"camunda:unknown="x""#,
+        r#"attachedToRef="N1""#,
+        r#"attachedToRef="N2" cancelActivity="false""#,
     ]);
     let inner = prop::sample::select(vec![
         "",

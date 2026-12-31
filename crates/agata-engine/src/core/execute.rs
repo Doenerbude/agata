@@ -20,7 +20,7 @@ use super::definition::Definition;
 use super::joins::{Joins, Stuck, is_join};
 use super::paths::Paths;
 use super::state::{ElementInstance, InstanceState, Kind, hidden};
-use super::tasks::Field;
+use super::tasks::{DueCycle, Field};
 use super::variables::{Direction, MappingError, VariablesSize};
 use crate::Clock;
 use crate::expr::{Condition, Evaluation, ExprError};
@@ -57,7 +57,11 @@ pub enum Command {
     },
     /// Goes on behind a timer. Whether its time has come is not checked: the job is due
     /// by the clock of the database.
-    FireTimer { element_instance: Uuid },
+    FireTimer {
+        element_instance: Uuid,
+        /// The cycle that its job has. `None` for every other timer.
+        due: Option<DueCycle>,
+    },
     /// Ends the instance at once: nothing that waits goes on. The history names
     /// each element that was waiting.
     Cancel,
@@ -206,6 +210,9 @@ pub enum Cause {
     /// The state is damaged, or one of another process.
     #[error("the paths that wait at the parallel join do not fit its incoming flows")]
     DamagedJoin,
+    /// The job of a timer has lost its cycle, or has one that no version wrote.
+    #[error("the cycle of the timer is damaged")]
+    DamagedCycle,
     /// The element is the first one that was too many, or the one that is left
     /// if too many chosen flows wait to be followed.
     #[error("the command enters more than {max} elements without a wait state")]
@@ -288,7 +295,10 @@ pub fn execute(
             BTreeMap::new(),
         ),
         Command::ContinueAsync { element_instance } => run.continue_async(element_instance),
-        Command::FireTimer { element_instance } => run.fire_timer(element_instance),
+        Command::FireTimer {
+            element_instance,
+            due,
+        } => run.fire_timer(element_instance, due),
         Command::Cancel => {
             run.cancel();
             Ok(())
@@ -311,7 +321,7 @@ pub(crate) fn cancel(
 
 /// Cancels one element instance with everything in it and attached to it, and goes on
 /// with the rest of the instance. No command does only this, so it is public only for
-/// tests: boundary events (M5) cancel their activity like this.
+/// tests: a boundary event also goes on with a path of its own.
 ///
 /// # Errors
 ///
@@ -379,7 +389,8 @@ pub(super) struct Run<'a> {
     pub(super) size: VariablesSize,
     /// The scope of what runs now; `None` is the process instance.
     pub(super) scope: Option<Uuid>,
-    /// Whether [`cancel_part`](Self::cancel_part) has run.
+    /// Whether [`cancel_part`](Self::cancel_part) has run, other than for the events of an
+    /// activity that has ended.
     pub(super) canceled: bool,
     /// Whether the command is [`Command::Cancel`].
     is_cancel: bool,
@@ -513,6 +524,13 @@ impl<'a> Run<'a> {
         self.begin(idx, id)?;
         let scopes = self.scopes(element, id);
         self.run_inputs(&element.io.inputs, (idx, id), &scopes)?;
+        if matches!(
+            element.behavior,
+            Behavior::ServiceTask(_) | Behavior::BusinessRuleTask(_) | Behavior::UserTask(_)
+        ) {
+            // Not at a task that is over at once.
+            self.wait_at_events(idx, id, &scopes)?;
+        }
         match &element.behavior {
             Behavior::ServiceTask(def)
             | Behavior::BusinessRuleTask(BusinessRule::External(def)) => {
@@ -565,6 +583,9 @@ impl<'a> Run<'a> {
         let scopes = self.scopes(element, id);
         let flows = self.choose_flows(idx, id, &scopes)?;
         self.run_outputs(&element.io.outputs, (idx, id), &scopes)?;
+        if !self.definition.boundary_events(idx).is_empty() {
+            self.cancel_part(Part::AttachedTo(id));
+        }
         if scopes.first() == Some(&id) {
             self.remove_scope(id);
         }
@@ -750,6 +771,7 @@ fn unsupported(element: &Element) -> Option<&'static str> {
         | Behavior::Gateway(GatewayKind::Exclusive | GatewayKind::Parallel)
         | Behavior::IntermediateThrowEvent
         | Behavior::IntermediateCatchEvent(CatchEvent::Timer(_))
+        | Behavior::BoundaryEvent(_)
         | Behavior::ServiceTask(_)
         | Behavior::BusinessRuleTask(BusinessRule::External(_))
         | Behavior::UserTask(_)

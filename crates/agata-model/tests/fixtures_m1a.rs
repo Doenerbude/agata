@@ -187,7 +187,7 @@ fn all_errors_reported_in_one_call() {
         codes,
         [
             (Code::UnsupportedElement, Some("Script")),
-            (Code::UnsupportedElement, Some("Boundary")),
+            (Code::UnsupportedEventDefinition, Some("Boundary")),
             (Code::UnsupportedEventDefinition, Some("Signal")),
             (Code::UnsupportedElement, Some("Inclusive")),
             (Code::ServiceTaskWithoutImplementation, Some("Empty")),

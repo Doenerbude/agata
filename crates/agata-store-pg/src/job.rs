@@ -16,6 +16,8 @@ use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::types::Uuid;
 use sqlx::{FromRow, Row};
 
+use crate::read::optional_time;
+
 /// The condition of a job that waits for a node, besides its due time and its lost
 /// leases. The indexes `job_due`, `job_priority` and `job_suspect` have it, too.
 macro_rules! waiting {
@@ -787,14 +789,15 @@ macro_rules! at_once {
     };
 }
 
-/// Whether a job `j` that loses one more lease is stopped. One with a cycle goes on, always
-/// alone: otherwise its schedule would end (ADR-0077 point 8).
+/// Whether a job `j` that loses one more lease is stopped. One that carries a schedule goes
+/// on, always alone: otherwise the schedule would end (ADR-0077 point 8). The cycle of a
+/// boundary event waits for new retries (point 10).
 macro_rules! is_stopped {
     () => {
         concat!(
             "j.lost_leases + 1 >= ",
             most_lost!(),
-            " AND j.repeat IS NULL"
+            " AND (j.repeat IS NULL OR j.kind <> 'timer_start')"
         )
     };
 }
@@ -874,21 +877,63 @@ pub async fn release(connection: &mut PgConnection, tokens: &[String]) -> Result
     Ok(done.rows_affected())
 }
 
-/// Locks the row of a job until the end of the transaction, after its instance. Returns
+/// A job that [`hold`] has locked.
+pub struct Held {
+    /// Whether it still has the lease of this node.
+    pub is_leased: bool,
+    /// Only of a timer that fires again, and not if a part of it is missing.
+    pub cycle: Option<DueCycle>,
+}
+
+/// What the job of the next repetition gets from the one that is due.
+///
+/// No `Debug`: the cycle can come from an expression.
+pub struct DueCycle {
+    pub cycle: String,
+    /// The time from which it counts.
+    pub from: Timestamp,
+    pub planned_at: Timestamp,
+    pub retry_policy: Option<String>,
+    pub priority: i32,
+}
+
+/// Locks the row of a job until the end of the transaction, after its instance, and says
 /// whether it still has the lease `token`. `None` if there is no such job, or if another
 /// transaction has locked the row.
 pub async fn hold(
     connection: &mut PgConnection,
     job: Uuid,
     token: &str,
-) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT coalesce(lock_owner = $2, false) FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED",
+) -> Result<Option<Held>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT coalesce(lock_owner = $2, false) AS is_leased, repeat, repeat_from, planned_at,
+             retry_policy, priority
+         FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED",
     )
     .bind(job)
     .bind(token)
     .fetch_optional(connection)
-    .await
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let cycle: Option<String> = row.try_get("repeat")?;
+    let from = optional_time(&row, "repeat_from")?;
+    let planned_at = optional_time(&row, "planned_at")?;
+    let cycle = match (cycle, from, planned_at) {
+        (Some(cycle), Some(from), Some(planned_at)) => Some(DueCycle {
+            cycle,
+            from,
+            planned_at,
+            retry_policy: row.try_get("retry_policy")?,
+            priority: row.try_get("priority")?,
+        }),
+        _ => None,
+    };
+    Ok(Some(Held {
+        is_leased: row.try_get("is_leased")?,
+        cycle,
+    }))
 }
 
 /// From now on, a statement of this transaction that waits for a lock ends after `most`,

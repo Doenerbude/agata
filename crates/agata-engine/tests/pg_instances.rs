@@ -201,7 +201,10 @@ impl<'a> Stored<'a> {
                 element_instance,
                 variables,
             },
-            Kind::Timer => Command::FireTimer { element_instance },
+            Kind::Timer => Command::FireTimer {
+                element_instance,
+                due: None,
+            },
             _ => Command::ContinueAsync { element_instance },
         };
         self.run(command).await;
@@ -427,21 +430,17 @@ async fn replay(pool: &Pool, checker: &Checker, cancel: bool, reached: &mut Reac
     let mut transaction = pool.begin().await.expect("a transaction");
     for (number, outcome) in checker.outcomes.iter().enumerate() {
         for nested in checker.nested.iter().filter(|n| n.before == number) {
-            sqlx::query("UPDATE element_instance SET outer_key = id WHERE id IN ($1, $2)")
+            sqlx::query("UPDATE element_instance SET outer_key = id WHERE id = $1")
                 .bind(nested.parent)
-                .bind(nested.attached_to)
                 .execute(&mut *transaction)
                 .await
                 .expect("outer ones");
-            sqlx::query(
-                "UPDATE element_instance SET parent_id = $2, attached_to = $3 WHERE id = $1",
-            )
-            .bind(nested.inner)
-            .bind(nested.parent)
-            .bind(nested.attached_to)
-            .execute(&mut *transaction)
-            .await
-            .expect("nested");
+            sqlx::query("UPDATE element_instance SET parent_id = $2 WHERE id = $1")
+                .bind(nested.inner)
+                .bind(nested.parent)
+                .execute(&mut *transaction)
+                .await
+                .expect("nested");
             reached.add("nested");
         }
         store_kept(&mut transaction, definition, outcome).await;
@@ -575,7 +574,10 @@ async fn random_instances_go_on_after_any_part_was_canceled() {
         ("nested", 700),
         ("part: the instance goes on", 300),
         ("part: with others inside", 65),
-        ("part: with others attached", 70),
+        ("part: with others attached", 18),
+        ("an event interrupts", 75),
+        ("an event repeats", 30),
+        ("events in a scope", 15),
         ("part: with a grandchild", 10),
         ("compared", 1_500),
     ];
@@ -1408,6 +1410,7 @@ fn some_rows(is_new: bool, lists: u32) -> Write<'static> {
         retries: 5,
         retry_policy: "R5/PT1M",
         priority: 0,
+        repeat: None,
     };
     let step = |id, state| Step {
         id,

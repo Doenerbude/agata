@@ -441,7 +441,10 @@ async fn the_turn_of_the_oldest_job_is_not_lost() {
         let mut other = pool.acquire().await.expect("a connection");
         let mut other = begin(&mut other).await.expect("a transaction");
         assert_eq!(
-            hold(&mut other, id(1), "x").await.expect("a row"),
+            hold(&mut other, id(1), "x")
+                .await
+                .expect("a row")
+                .map(|job| job.is_leased),
             Some(false)
         );
         let found = acquire(&mut connection, TERMS, 1, taken, Cursor::default()).await;
@@ -945,12 +948,8 @@ async fn acquiring_skips_what_others_have_locked() {
         assert_eq!(numbers(&get(&mut connection, 9, &[]).await), [2]);
         let busy = set_retries(&mut connection, id(1), 5).await;
         assert_eq!(busy.expect("an answer"), SetRetries::Busy);
-        assert_eq!(
-            hold(&mut connection, id(1), "n/1")
-                .await
-                .expect("an answer"),
-            None
-        );
+        let held = hold(&mut connection, id(1), "n/1").await;
+        assert!(held.expect("an answer").is_none());
         other.rollback().await.expect("free");
         assert_eq!(numbers(&get(&mut connection, 9, &[]).await), [1]);
     })
@@ -967,14 +966,25 @@ async fn a_job_changes_only_for_the_owner_of_its_lease() {
         let connection = &mut *connection;
         get(connection, 1, &[]).await;
         assert_eq!(
-            hold(connection, job, "n/1").await.expect("a row"),
+            hold(connection, job, "n/1")
+                .await
+                .expect("a row")
+                .map(|job| job.is_leased),
             Some(true)
         );
         assert_eq!(
-            hold(connection, job, "n/2").await.expect("a row"),
+            hold(connection, job, "n/2")
+                .await
+                .expect("a row")
+                .map(|job| job.is_leased),
             Some(false)
         );
-        assert_eq!(hold(connection, id(9), "n/1").await.expect("no row"), None);
+        assert!(
+            hold(connection, id(9), "n/1")
+                .await
+                .expect("no row")
+                .is_none()
+        );
         assert_eq!(
             fail(connection, job, "n/2", WHY, 0)
                 .await

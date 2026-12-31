@@ -19,6 +19,8 @@ pub(super) enum Part {
     In(Option<Uuid>),
     /// An element instance, everything in it and everything attached to it.
     Element(Uuid),
+    /// The events that wait at an activity, which stays.
+    AttachedTo(Uuid),
 }
 
 impl ElementInstance {
@@ -57,13 +59,14 @@ impl InstanceState {
 
 impl Run<'_> {
     /// Cancels a part of the instance, for whatever reason, and drops the paths in it
-    /// that have not started. The history names each element, in the order of the IDs.
+    /// that have not started. The history names each element, in the order of the IDs, but
+    /// not the boundary events that have not fired.
     ///
     /// The steps, and the end of the instance after them, do not count as written, so
     /// that an instance can be canceled under any limits. There are at most as many as
     /// elements that wait, and one more.
     pub(super) fn cancel_part(&mut self, part: Part) {
-        self.canceled = true;
+        self.canceled |= !matches!(part, Part::AttachedTo(_));
         let canceled = match part {
             // Also those whose scope is missing in a damaged instance.
             Part::In(None) => self.state.elements.keys().copied().collect(),
@@ -71,6 +74,9 @@ impl Run<'_> {
                 .state
                 .with_inner(|_, instance| instance.parent == scope),
             Part::Element(first) => self.state.with_inner(|id, _| id == first),
+            Part::AttachedTo(activity) => self
+                .state
+                .with_inner(|_, instance| instance.attached_to == Some(activity)),
         };
         self.not_started.drop_in(|scope| match (part, scope) {
             (Part::In(None), _) => true,
@@ -95,9 +101,15 @@ impl Run<'_> {
                     HistoryEvent::ElementCanceled { id }
                 }
             };
+            // An event that has not fired has never started (ADR-0079 point 8).
+            let element = self.definition.process().get_element(instance.element);
+            let is_event = element.is_some_and(|element| element.behavior.boundary().is_some());
+            let has_started = !(is_event && instance.attached_to.is_some());
             self.remove_scope(id);
             self.remove_waiting(id);
-            self.record_charged(event);
+            if has_started {
+                self.record_charged(event);
+            }
         }
     }
 

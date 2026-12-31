@@ -137,7 +137,8 @@ pub enum HistoryEvent {
     /// The element `id` was waiting in a part of the instance that was canceled, by a
     /// terminate end event or [`Cancel`](super::Command::Cancel). Its outputs do not
     /// run (ADR-0058, ADR-0079). Each canceled element has a step of its own, in the
-    /// order of the IDs.
+    /// order of the IDs. A boundary event that has not fired has never started, and has
+    /// none.
     ElementCanceled {
         id: Uuid,
     },

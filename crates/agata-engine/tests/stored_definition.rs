@@ -1,6 +1,6 @@
 //! The stored form of a definition (ADR-0063; DEP-2, DEP-6, NFR-5).
 //!
-//! The files in `fixtures/format-1` to `format-6` are what older nodes have written.
+//! The files in `fixtures/format-1` to `format-7` are what older nodes have written.
 //! They must never change: what is stored has to stay readable. `complete` and `order`
 //! are older than format 2 and have async boundaries, which no node could deploy then.
 //! Such a definition has format 2 now, with the same bytes.
@@ -9,10 +9,12 @@ mod common;
 
 use std::path::Path;
 
+use agata_engine::Clock;
 use agata_engine::clock::ManualClock;
 use agata_engine::core::{
-    Cause, Command, CommandLimits, Ctx, DecodeError, Definition, DefinitionError, EncodeError,
-    InstanceState, Kind, MAX_STORED_LEN, MAX_STORED_SOURCE, STORED_FORMAT, Start, execute,
+    Cause, Command, CommandLimits, Ctx, DecodeError, Definition, DefinitionError, DueCycle,
+    EncodeError, InstanceState, Kind, MAX_STORED_LEN, MAX_STORED_SOURCE, Repeat, STORED_FORMAT,
+    Start, execute,
 };
 use agata_engine::expr::{CompiledExpression, Evaluation, ExprError, ExprOptions};
 use agata_engine::variable::{Variable, VariableValue};
@@ -37,6 +39,7 @@ const NAMES: &[u8] = include_bytes!("fixtures/format-3/names.json");
 const PRIORITIES: &[u8] = include_bytes!("fixtures/format-4/priorities.json");
 const TIMERS: &[u8] = include_bytes!("fixtures/format-5/timers.json");
 const START_TIMER: &[u8] = include_bytes!("fixtures/format-6/start-timer.json");
+const BOUNDARY_TIMERS: &[u8] = include_bytes!("fixtures/format-7/boundary-timers.json");
 /// Stored while `errorEventDefinition` on an external task was only ignored.
 const ERROR_DEFINITION: &[u8] = include_bytes!("fixtures/format-1/error-definition.json");
 
@@ -52,6 +55,7 @@ fn encode(definition: &Definition) -> Vec<u8> {
     let elements = definition.process().elements.iter();
     let of_process = definition.process().job_priority.map(|_| 4);
     let needed = elements.map(|e| match &e.behavior {
+        Behavior::BoundaryEvent(_) => 7,
         Behavior::StartEvent(start) if start.timer.is_some() => 6,
         Behavior::IntermediateCatchEvent(_) => 5,
         _ if e.job_priority.is_some() => 4,
@@ -190,6 +194,15 @@ fn drive(definition: &Definition, steps: usize) -> Result<usize, Cause> {
         variables: variables.clone(),
         start_user: None,
     });
+    let last_repetition = DueCycle {
+        repeat: Repeat {
+            cycle: "R1/PT1S".to_owned(),
+            from: clock.now(),
+        },
+        planned_at: clock.now() + jiff::SignedDuration::from_secs(1),
+        retry_cycle: Default::default(),
+        priority: 0,
+    };
     let mut state = run(InstanceState::new(INSTANCE), start)?;
     for step in 0..steps {
         let mut commands = state.elements.iter().filter_map(|(id, waiting)| {
@@ -207,7 +220,10 @@ fn drive(definition: &Definition, steps: usize) -> Result<usize, Cause> {
                 Kind::AsyncBefore { .. } | Kind::AsyncAfter { .. } => {
                     Command::ContinueAsync { element_instance }
                 }
-                Kind::Timer => Command::FireTimer { element_instance },
+                Kind::Timer => Command::FireTimer {
+                    element_instance,
+                    due: Some(last_repetition.clone()),
+                },
                 Kind::Join { .. } => return None,
             })
         });
@@ -481,6 +497,27 @@ fn start_timer() -> CompiledProcess {
     ))
 }
 
+/// Each kind of time once, at a user task and an external task.
+fn boundary_timers() -> CompiledProcess {
+    let event = |id: &str, attributes: &str, tag: &str, time: &str| {
+        format!(
+            r#"<bpmn:boundaryEvent id="{id}" {attributes}><bpmn:timerEventDefinition><bpmn:{tag}>{time}</bpmn:{tag}></bpmn:timerEventDefinition></bpmn:boundaryEvent>"#
+        )
+    };
+    let at_a = r#"attachedToRef="A""#;
+    let beside = r#"attachedToRef="A" cancelActivity="false" camunda:asyncBefore="true""#;
+    let events = [
+        event("Late", at_a, "timeDate", "${dueDate}"),
+        event("Remind", beside, "timeCycle", "R/P1D"),
+        event("Slow", r#"attachedToRef="B""#, "timeDuration", "PT1H"),
+    ];
+    parse(&format!(
+        r#"<bpmn:startEvent id="S"/><bpmn:userTask id="A"/><bpmn:serviceTask id="B" camunda:type="external" camunda:topic="t"/>{}<bpmn:endEvent id="E"/>{}"#,
+        events.concat(),
+        flows("S>A A>B B>E Late>B Slow>E")
+    ))
+}
+
 fn small() -> CompiledProcess {
     parse(&format!(
         r#"<bpmn:startEvent id="S"/><bpmn:userTask id="T" camunda:assignee="${{user}}"/><bpmn:endEvent id="E"/>{}"#,
@@ -531,6 +568,12 @@ fn the_samples_do_not_change() {
         ("priorities", PRIORITIES, priorities(), "Z"),
         ("timers", TIMERS, timers(), "Europe/Berlin"),
         ("start-timer", START_TIMER, start_timer(), "Europe/Berlin"),
+        (
+            "boundary-timers",
+            BOUNDARY_TIMERS,
+            boundary_timers(),
+            "Europe/Berlin",
+        ),
     ];
     for (name, sample, process, zone) in samples {
         let loaded = decode(sample).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -653,8 +696,8 @@ fn what_cannot_be_read_is_not_stored() {
 
 #[test]
 fn only_known_formats_are_read() {
-    assert_eq!(STORED_FORMAT, 6);
-    for format in [i16::MIN, -1, 0, 7, i16::MAX] {
+    assert_eq!(STORED_FORMAT, 7);
+    for format in [i16::MIN, -1, 0, 8, i16::MAX] {
         // The format is checked first: nothing is known about these bytes.
         let error = Definition::decode(format, b"?", &ExprOptions::default()).unwrap_err();
         assert!(
@@ -684,6 +727,9 @@ fn a_format_that_is_too_low_is_an_error() {
     let error = read(5, START_TIMER).unwrap_err();
     assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
     assert!(read(6, START_TIMER).is_ok());
+    let error = read(6, BOUNDARY_TIMERS).unwrap_err();
+    assert!(matches!(error, DecodeError::Damaged(_)), "{error:?}");
+    assert!(read(7, BOUNDARY_TIMERS).is_ok());
 }
 
 /// ADR-0073 point 4: such a name is only text, so the definition is stored as before.
@@ -906,6 +952,32 @@ fn a_wrong_index_is_an_error() {
     ] {
         refused(&with(COMPLETE, place, json!(index)));
     }
+}
+
+/// Else the core would look up the wrong activity.
+#[test]
+fn an_event_belongs_to_an_activity_in_its_scope() {
+    let sample: Value = serde_json::from_slice(BOUNDARY_TIMERS).expect("JSON");
+    let ids = sample["process"]["elements"].as_array().expect("elements");
+    let place = ids.iter().position(|e| e["id"] == "Late").expect("Late");
+    let place = format!("/process/elements/{place}/behavior/boundaryEvent/attachedTo");
+    let is_activity = |id: &Value| id == "A" || id == "B";
+    for (index, element) in ids.iter().enumerate() {
+        let json = with(BOUNDARY_TIMERS, &place, json!(index));
+        if is_activity(&element["id"]) {
+            assert!(decode(&json).is_ok(), "{element}");
+        } else {
+            refused(&json);
+        }
+    }
+    for index in [json!(1_000), json!(u32::MAX), json!(-1)] {
+        refused(&with(BOUNDARY_TIMERS, &place, index));
+    }
+    // A flow into an event.
+    refused(&changed(BOUNDARY_TIMERS, |json| {
+        let late = ids.iter().position(|e| e["id"] == "Late");
+        json["process"]["flows"][0]["target"] = json!(late);
+    }));
 }
 
 /// Otherwise a node without support for them would take their instances one day,
@@ -1281,6 +1353,7 @@ fn the_undamaged_samples_run_to_their_end() {
     assert_eq!(drive(&decode(ORDER).unwrap(), 20).unwrap(), 4);
     assert_eq!(drive(&decode(SMALL).unwrap(), 20).unwrap(), 1);
     assert_eq!(drive(&decode(TIMERS).unwrap(), 20).unwrap(), 3);
+    assert_eq!(drive(&decode(BOUNDARY_TIMERS).unwrap(), 20).unwrap(), 4);
 }
 
 proptest! {
@@ -1293,7 +1366,15 @@ proptest! {
         len in 0..4_usize,
         new in prop::collection::vec(prop::sample::select(br#"0123456789"{}[],:-ean\"#.to_vec()), 0..4),
     ) {
-        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES, TIMERS] {
+        for sample in [
+            COMPLETE,
+            ORDER,
+            SMALL,
+            NAMES,
+            PRIORITIES,
+            TIMERS,
+            BOUNDARY_TIMERS,
+        ] {
             let mut json = sample.to_vec();
             let at = at.index(json.len());
             let end = (at + len).min(json.len());
@@ -1306,7 +1387,15 @@ proptest! {
 
     #[test]
     fn a_changed_number_does_no_harm(at in 0..400_usize, new in 0..40_u32) {
-        for sample in [COMPLETE, ORDER, SMALL, NAMES, PRIORITIES, TIMERS] {
+        for sample in [
+            COMPLETE,
+            ORDER,
+            SMALL,
+            NAMES,
+            PRIORITIES,
+            TIMERS,
+            BOUNDARY_TIMERS,
+        ] {
             let json = changed(sample, |json| change_number(json, &mut { at }, new));
             if let Ok(definition) = decode(&json) {
                 let _ = drive(&definition, 20);

@@ -74,8 +74,9 @@ use super::turns::{Turn, Turns};
 use super::wakes::Wakes;
 use crate::Clock;
 use crate::core::{
-    Cause, Command, CommandLimits, Ctx, DecodeError, Definition, ExecutionError, InstanceState,
-    JobKind, MappingError, Outcome, RowChange, STORED_FORMAT, Start, execute,
+    Cause, Command, CommandLimits, Ctx, DecodeError, Definition, DueCycle, ExecutionError,
+    InstanceState, JobKind, MappingError, Outcome, Repeat, RowChange, STORED_FORMAT, Start,
+    execute,
 };
 use crate::expr::ExprError;
 use crate::id::new_id;
@@ -532,7 +533,8 @@ impl Work {
     }
 
     /// Large values are shared and not copied, but many small ones take a while.
-    fn command(&self) -> Command {
+    /// `due` is what [`prepare`](Commands::prepare) has found in the row of a job.
+    fn command(&self, due: Option<DueCycle>) -> Command {
         match self {
             Self::Start { start, .. } => Command::Start(start.clone()),
             Self::ExternalTask {
@@ -554,7 +556,10 @@ impl Work {
             Self::Job { id, is_timer, .. } => {
                 let element_instance = *id;
                 if *is_timer {
-                    Command::FireTimer { element_instance }
+                    Command::FireTimer {
+                        element_instance,
+                        due,
+                    }
                 } else {
                     Command::ContinueAsync { element_instance }
                 }
@@ -622,7 +627,8 @@ struct Created {
 
 /// What the core works on.
 enum Loaded {
-    Go(InstanceState),
+    /// With the cycle of the job that is due, if it has one.
+    Go(InstanceState, Option<DueCycle>),
     Cancel(ToCancel),
 }
 
@@ -1295,10 +1301,11 @@ impl Node {
                 None => return Err(work.not_found()),
             }
         }
+        let mut due = None;
         if let Work::Job { id, token, .. } = work {
             match job_rows::hold(transaction, *id, token).await? {
-                Some(true) => {}
-                Some(false) => return Err(CommandError::LeaseLost(*id)),
+                Some(job) if job.is_leased => due = job.cycle.map(due_cycle),
+                Some(_) => return Err(CommandError::LeaseLost(*id)),
                 // Somebody is setting its retries right now, which is short.
                 None if rows::find(transaction, target).await?.is_some() => {
                     return Ok(Err(Step::Locked(instance.id)));
@@ -1334,7 +1341,7 @@ impl Node {
             let state = load(transaction, &instance, &definition).await?;
             // What has received the variables is not needed any more.
             transaction.shrink_buffers();
-            Loaded::Go(state)
+            Loaded::Go(state, due)
         };
         let work = Some((definition, loaded));
         Ok(Ok(Ready { instance, work }))
@@ -1374,7 +1381,7 @@ impl Node {
             return Ok(Ok((completed, Created::default())));
         };
         let before = match loaded {
-            Loaded::Go(_) => instance.loading_memory()?,
+            Loaded::Go(..) => instance.loading_memory()?,
             Loaded::Cancel(_) => 0,
         };
         let computed = self.compute(&definition, loaded, work, before).await;
@@ -1411,7 +1418,7 @@ impl Node {
             return Ok(Step::Definition(id));
         };
         // Also for a timer: the lists of instances are in the order of the IDs.
-        let state = Loaded::Go(InstanceState::new(new_id()));
+        let state = Loaded::Go(InstanceState::new(new_id()), None);
         let computed = self.compute(&definition, state, work, 0).await;
         let (outcome, sizes) = computed.inspect_err(|error| self.log_not_compiled(error, id))?;
         let memory = sizes.writing_memory();
@@ -1446,7 +1453,7 @@ impl Node {
                 limits: &limits,
             };
             let mut outcome = match loaded {
-                Loaded::Go(state) => execute(&definition, state, work.command(), &ctx)?,
+                Loaded::Go(state, due) => execute(&definition, state, work.command(due), &ctx)?,
                 Loaded::Cancel(instance) => instance.cancel(&definition, &ctx)?,
             };
             history::keep_stored(&mut outcome);
@@ -1583,6 +1590,22 @@ async fn timeout_of<T>(
         .map_err(|_| CommandError::Timeout)
 }
 
+/// A retry cycle that no version wrote becomes the default one, as after a failure.
+fn due_cycle(row: job_rows::DueCycle) -> DueCycle {
+    DueCycle {
+        repeat: Repeat {
+            cycle: row.cycle,
+            from: row.from,
+        },
+        planned_at: row.planned_at,
+        retry_cycle: row
+            .retry_policy
+            .and_then(|text| text.parse().ok())
+            .unwrap_or_default(),
+        priority: row.priority,
+    }
+}
+
 fn completed(outcome: &Outcome) -> Completed {
     Completed {
         instance: outcome.state.id,
@@ -1595,9 +1618,9 @@ fn completed(outcome: &Outcome) -> Completed {
 fn created(outcome: &Outcome) -> Created {
     let jobs = outcome.changes.jobs.values();
     let due = jobs.filter_map(|change| match change {
-        RowChange::Insert(job) => Some(match job.kind {
+        RowChange::Insert(job) => Some(match &job.kind {
             JobKind::Async => Duration::ZERO,
-            JobKind::Timer { at, pause } => {
+            JobKind::Timer { at, pause, .. } => {
                 let until = Duration::try_from(at.duration_since(outcome.at));
                 until.unwrap_or_default().max(pause.unsigned_abs())
             }
