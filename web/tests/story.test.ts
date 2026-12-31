@@ -85,12 +85,15 @@ test('what runs normally says who is next', () => {
   expect(one({ waitsFor: 'job', job: { kind: 'async', priority: 0, retries: 3 } }).title).toBe('The server does the next step')
   expect(one({ waitsFor: 'paths' }).title).toBe('A join waits for its other paths')
   expect(one({ waitsFor: 'moon' }).title).toBe('This instance waits')
+  expect(one({ waitsFor: 'message', messageName: 'paid' })).toMatchObject({ element: 'E0', title: 'It waits for a message', why: 'The process goes on when the message “paid” arrives.' })
   const timer = { kind: 'timer', priority: 0, retries: 3, dueAt: '2026-12-31T08:00:00Z' }
   expect(one({ waitsFor: 'timer', job: timer })).toMatchObject({ title: 'A timer waits for its time', at: { label: 'Time', time: timer.dueAt } })
   // It has a job, not an external task.
   expect(one({ waitsFor: 'timer', job: { ...timer, retries: 0 } })).toMatchObject({ title: 'The server could not go on', action: { kind: 'retry', target: { kind: 'jobs', id: 'w0' } } })
   expect(instanceStory(instance([]), []).title).toBe('Nothing waits right now')
-  for (const kind of ['worker', 'job', 'timer', 'paths', 'moon']) expect(one({ waitsFor: kind }, [task('w0')]).action).toBeUndefined()
+  // A message says more than a timer that may only end the wait.
+  expect(instanceStory(instance([{ waitsFor: 'timer', job: timer }, { waitsFor: 'message' }]), []).title).toBe('It waits for a message')
+  for (const kind of ['worker', 'job', 'message', 'timer', 'paths', 'moon']) expect(one({ waitsFor: kind }, [task('w0')]).action).toBeUndefined()
 })
 
 test('a retry with the last lock of a worker does not promise more than is known', () => {
