@@ -135,7 +135,7 @@ pub(super) fn compile_boundary_event<'a>(
         Some(value) => match parse_bool(value, false) {
             Some(interrupts) => interrupts,
             None => {
-                let message = "attribute 'cancelActivity' must be a boolean".to_owned();
+                let message = "attribute 'cancelActivity' must be true or false".to_owned();
                 tc.error_at(Code::InvalidAttribute, message, tc.at());
                 return None;
             }

@@ -131,7 +131,7 @@ fn what_no_boundary_event_can_be_is_refused() {
         (
             event(&format!(r#"{a} cancelActivity="maybe""#), TIMER),
             InvalidAttribute,
-            "cancelActivity",
+            "'cancelActivity' must be true or false",
         ),
         (at_a(TIMER) + incoming, BoundaryEventHasIncoming, "incoming"),
         (

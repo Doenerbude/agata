@@ -545,4 +545,16 @@ fn a_literal_time_with_a_mistake_is_an_error_at_the_deployment() {
         steps(&definition, &start(&definition)),
         "start d= +S -S +A !A"
     );
+
+    // The deployment does not know the result of an expression, so the history says it.
+    let (definition, warnings) = Definition::new(
+        parse(&body.replace("0 0 9 * * 2", "=&quot;0 0 9 * * 2&quot;")),
+        &ExprOptions::default(),
+    )
+    .expect("valid");
+    assert_eq!(warnings, []);
+    assert_eq!(
+        steps(&definition, &start(&definition)),
+        "start d= +S -S +A ?cycle of the timer !A"
+    );
 }

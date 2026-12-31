@@ -2067,6 +2067,51 @@ async fn a_reminder_comes_every_day_until_the_task_is_done() {
     .await;
 }
 
+/// The path behind the event fails until no attempts are left: the cycle waits, and no
+/// repetition is lost. ADR-0077: new retries continue it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_path_that_fails_behind_a_boundary_event_holds_its_cycle_until_new_retries() {
+    with_api(async |config, api| {
+        let model = with_events(&[("B", BESIDE, EVERY_DAY)]);
+        let condition = "<bpmn:conditionExpression>${go}</bpmn:conditionExpression>";
+        let model = model.replace(
+            r#"sourceRef="B" targetRef="L"/>"#,
+            &format!(
+                r#"sourceRef="B" targetRef="G"/><bpmn:exclusiveGateway id="G"/>
+                <bpmn:sequenceFlow id="fG" sourceRef="G" targetRef="L">{condition}</bpmn:sequenceFlow>
+                <bpmn:sequenceFlow id="fH" sourceRef="G" targetRef="N">{condition}</bpmn:sequenceFlow>"#
+            ),
+        );
+        api.deploy(&model).await;
+        let id = api.start(json!({"go": {"value": false}})).await;
+        let job = "SELECT count(*) FROM element_instance e JOIN job j USING (id) WHERE e.element_id = 'B'";
+        api.sql("UPDATE job SET retries = 1").await;
+        api.timers_are_due().await;
+        let node = worker(config).await;
+        api.until_jobs(1, "retries = 0 AND error_code = 'execution-failed'")
+            .await;
+        // Only the job that has failed is there, with its cycle.
+        assert_eq!(api.jobs("true").await, 1);
+        assert_eq!(api.jobs("repeat = 'R/P1D' AND repeat_from IS NOT NULL").await, 1);
+        assert_eq!((api.at("L").await, api.number(job).await), (0, 1));
+
+        api.sql("UPDATE variable SET value = 'true' WHERE name = 'go'").await;
+        let waiting = api.instance(&id).await["waiting"].clone();
+        let event = waiting.as_array().expect("a list").iter().find(|w| w["elementId"] == "B");
+        let failed = text(&event.expect("the event waits")["id"]);
+        api.set_retries(&failed, r#"{"retries": 3}"#).await.ok(200);
+        until("the path goes on", async || api.at("L").await == 1).await;
+        let next = format!(
+            "id <> '{failed}' AND kind = 'timer' AND repeat = 'R/P1D' AND repeat_from IS NOT NULL
+             AND planned_at > now() + interval '23 hours'"
+        );
+        assert_eq!((api.jobs(&next).await, api.jobs("true").await), (1, 1));
+        stop(node).await;
+    })
+    .await;
+}
+
 /// A cycle that no version wrote is a failed attempt, and the task can still be done.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
@@ -2074,11 +2119,17 @@ async fn a_damaged_cycle_of_a_boundary_event_fails_and_hurts_nothing() {
     with_api(async |config, api| {
         api.deploy(&with_events(&[("B", BESIDE, EVERY_DAY)])).await;
         let id = api.start(json!({})).await;
-        for damage in ["repeat = 'secret'", "repeat = NULL", "repeat_from = NULL"] {
+        for damage in [
+            "repeat = 'secret'",
+            "planned_at = 'infinity'",
+            "repeat_from = '-infinity'",
+            "repeat_from = NULL",
+            "repeat = NULL",
+        ] {
             api.sql("UPDATE job SET repeat = 'R/P1D', repeat_from = now(), retries = 1, error_code = NULL")
             .await;
-            api.sql(&format!("UPDATE job SET {damage}")).await;
             api.timers_are_due().await;
+            api.sql(&format!("UPDATE job SET {damage}")).await;
             let node = worker(config).await;
             api.until_jobs(1, "retries = 0 AND error_code = 'execution-failed'")
                 .await;
@@ -2086,10 +2137,23 @@ async fn a_damaged_cycle_of_a_boundary_event_fails_and_hurts_nothing() {
             assert_eq!(api.jobs("last_error LIKE '%secret%'").await, 0);
             assert_eq!(api.at("L").await, 0, "{damage}");
         }
-        assert_eq!(api.instance(&id).await["waiting"].as_array().map(Vec::len), Some(2));
+        let waiting = api.instance(&id).await["waiting"].clone();
+        assert_eq!(waiting.as_array().map(Vec::len), Some(2));
+
+        // Repaired, it goes on with new retries, and the next repetition has the cycle.
+        api.timers_are_due().await;
+        api.sql("UPDATE job SET repeat = 'R/P1D', repeat_from = now()").await;
+        let job = text(&waiting[1]["id"]);
+        let node = worker(config).await;
+        api.set_retries(&job, r#"{"retries": 1}"#).await.ok(200);
+        until("it has fired", async || api.at("L").await == 1).await;
+        stop(node).await;
+        let next = "retries > 0 AND repeat = 'R/P1D' AND planned_at > now()";
+        assert_eq!((api.jobs(next).await, api.jobs("true").await), (1, 1));
+
         let task = api.fetch(1).await.remove(0);
         complete(api.address, &task).await.ok(200);
-        api.until_at(&id, "N").await;
+        assert_eq!((api.at("N").await, api.jobs("true").await), (1, 0));
     })
     .await;
 }
@@ -2103,8 +2167,10 @@ async fn started_and_fetched(api: &Test, count: usize) -> Vec<String> {
 }
 
 /// The timer and the completion at the same time, 1,000 times with two nodes: exactly one
-/// path goes on, and the worker hears which one. Nothing here depends on who is faster:
-/// in the first round the timer is first, in the last one the worker.
+/// path goes on, and the worker hears which one. Nothing here depends on who is faster.
+/// Only two rounds are sure: in the first one the timer is first, in the last one the
+/// worker. In the others, the timers are due one after another while the tasks are
+/// completed, so that both are likely to meet, but no assertion says how often.
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn the_timer_and_the_completion_at_once_let_one_path_go_on() {
@@ -2116,24 +2182,39 @@ async fn the_timer_and_the_completion_at_once_let_one_path_go_on() {
         let (mut done, mut late) = (0, 0);
         for round in 0..10 {
             let tasks = started_and_fetched(&api, EACH).await;
-            if round < 9 {
-                api.timers_are_due().await;
-            }
             if round == 0 {
+                api.timers_are_due().await;
                 until("all have fired", async || api.jobs("true").await == 0).await;
+            } else if round < 9 {
+                api.sql(
+                    "UPDATE job SET planned_at = d.at, due_at = d.at
+                     FROM (SELECT id, now() + random() * interval '300 ms' AS at FROM job) d
+                     WHERE d.id = job.id AND kind = 'timer'",
+                )
+                .await;
             }
             let mut completing = JoinSet::new();
+            let mut answers = Vec::new();
             for task in &tasks {
                 if completing.len() == 8 {
-                    completing.join_next().await;
+                    answers.extend(completing.join_next().await);
                 }
                 completing.spawn(complete(api.address, task));
-                // Counted by the rows below.
             }
-            completing.join_all().await;
+            answers.extend(completing.join_all().await.into_iter().map(Ok));
+            let mut completed = 0;
+            for answer in answers {
+                let answer = answer.expect("an answer");
+                if answer.status == 200 {
+                    completed += 1;
+                } else {
+                    answer.problem(404, "no-such-task");
+                }
+            }
             until("no timer is left", async || api.jobs("true").await == 0).await;
             let (n, l) = (api.at("N").await, api.at("L").await);
             assert_eq!(n + l, EACH as i64 * (round + 1), "exactly one path each");
+            assert_eq!(n - done, completed, "the worker hears who was first");
             if round == 0 {
                 assert_eq!((n, l), (0, EACH as i64));
             }

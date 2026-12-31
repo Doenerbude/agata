@@ -906,7 +906,9 @@ pub async fn hold(
     token: &str,
 ) -> Result<Option<Held>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT coalesce(lock_owner = $2, false) AS is_leased, repeat, repeat_from, planned_at,
+        "SELECT coalesce(lock_owner = $2, false) AS is_leased, repeat,
+             CASE WHEN isfinite(repeat_from) THEN repeat_from END AS repeat_from,
+             CASE WHEN isfinite(planned_at) THEN planned_at END AS planned_at,
              retry_policy, priority
          FROM job WHERE id = $1 FOR UPDATE SKIP LOCKED",
     )

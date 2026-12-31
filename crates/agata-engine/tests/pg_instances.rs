@@ -515,6 +515,10 @@ async fn check_other_rows(connection: &mut PgConnection) {
                     AND priority = 0 AND retry_policy = 'PT10S,PT1M' AND compiled_format = 2
                     AND definition_id = (SELECT definition_id FROM process_instance)
                     AND lock_owner IS NULL AND due_at <= now())
+         UNION ALL SELECT 'timers' WHERE
+            (SELECT array_agg(id ORDER BY id) FROM element_instance WHERE kind = 'timer')
+            IS DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM job
+                WHERE element_instance_id = id AND kind = 'timer')
          UNION ALL SELECT 'sums' WHERE
             (SELECT (variables_size, variables_json_size) FROM process_instance) IS DISTINCT FROM
             (SELECT (coalesce(sum(size), 0)::bigint, coalesce(sum(octet_length(value::text)), 0)::bigint)
@@ -1843,9 +1847,10 @@ async fn damaged_rows_are_errors_that_name_the_damage() {
 #[ignore = "needs PostgreSQL"]
 async fn an_event_at_a_wrong_place_is_damaged_and_can_be_canceled() {
     with_store(async |pool| {
-        let tasks = ["A", "B"].map(|id| user_task(id, "")).concat();
+        let tasks = user_task("A", r#"camunda:asyncBefore="true""#) + &user_task("B", "");
         let definition = process(&(tasks + &boundary_timer("T", "A")), "S>A S>B");
-        let instance = Stored::start(&pool, definition, Start::default()).await;
+        let mut instance = Stored::start(&pool, definition, Start::default()).await;
+        instance.go_on("A").await;
         let definition = &instance.definition;
         let mut plain = pool.begin().await.expect("a transaction");
         let state = try_loaded(&mut plain, definition).await;
@@ -1866,6 +1871,10 @@ async fn an_event_at_a_wrong_place_is_damaged_and_can_be_canceled() {
                 "UPDATE element_instance SET parent_id = {} WHERE element_id = 'T'",
                 to("B")
             ),
+            // Its activity waits in front of the async boundary, and has not begun.
+            "UPDATE element_instance SET kind = 'async_before', flow_id = 'f0'
+             WHERE element_id = 'A'"
+                .to_owned(),
         ] {
             let mut transaction = pool.begin().await.expect("a transaction");
             for sql in ["UPDATE element_instance SET outer_key = id", &sql] {
