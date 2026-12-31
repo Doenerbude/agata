@@ -313,7 +313,7 @@ Boundary events for messages, errors, signals, escalations and conditions are no
 
 ### Sending messages
 
-Send tasks, message throw events and message end events work as in Camunda 7: with `camunda:type="external"`, they are external tasks; the implementation of an event is read at its `messageEventDefinition`; a throw or end event without one passes through; a send task without one is refused; and `messageRef` is not read, so neither engine sends anything by itself. Java delegates at them [become external tasks](#java-delegates-become-external-tasks), and `camunda:errorEventDefinition` is [refused](#error-definitions-of-external-tasks-are-refused).
+Send tasks, message throw events and message end events work as in Camunda 7: with `camunda:type="external"`, they are external tasks; the implementation of an event is read at its `messageEventDefinition`; a throw or end event without one passes through; a send task without one is refused; and `messageRef` is not read, so neither engine sends anything by itself. Java delegates at them [become external tasks](#java-delegates-become-external-tasks): where Camunda 7 runs a `camunda:expression` itself, Agata waits for a worker. And `camunda:errorEventDefinition` is [refused](#error-definitions-of-external-tasks-are-refused).
 
 - **Another event definition beside the message** is refused by Agata. Camunda 7 takes one of them and does not say so (*not compared*).
 - **What neither engine reads,** such as input parameters or properties at the `messageEventDefinition`, or `camunda:type` at the event, gives a warning in Agata.

@@ -28,6 +28,7 @@ const PAUSES: &str = "A failed job pauses before the next attempt";
 const CYCLES: &str = "A mistake in a retry cycle is an error";
 const TIMERS: &str = "A mistake in a timer is found at the deployment";
 const STARTS: &str = "Timers that start a process";
+const SENDING: &str = "Sending messages";
 const AT_TASKS: &str = "Timers at a task";
 const CHANGED: &str = "A few retry cycles count differently";
 
@@ -236,7 +237,13 @@ pub const EXPECTED: &[Expected] = &[
         "${1 + 1}",
         JAVA,
     ),
-    entry("send-task-expression", "state", "completed", "active", JAVA),
+    entry(
+        "send-task-expression",
+        "state",
+        "completed",
+        "active",
+        SENDING,
+    ),
     entry(
         "java-listener",
         "variable seen",
