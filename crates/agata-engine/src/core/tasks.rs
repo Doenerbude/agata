@@ -438,14 +438,15 @@ impl Run<'_> {
         self.leave(idx, id)
     }
 
-    /// The element that waits with the ID `id`, and for what. An error names it
-    /// from now on.
+    /// The element that waits with the ID `id`, and for what. From now on, an error
+    /// names it, and what starts is in its scope.
     pub(super) fn waiting(&mut self, id: Uuid) -> Result<(ElementIdx, &Kind), Cause> {
         let process = self.definition.process();
         match self.state.elements.get(&id) {
             // The state can be one of another process.
             Some(instance) if process.get_element(instance.element).is_some() => {
                 self.current = Some(instance.element);
+                self.scope = instance.parent;
                 Ok((instance.element, &instance.kind))
             }
             _ => Err(Cause::NoSuchElementInstance(id)),
@@ -468,7 +469,8 @@ impl Run<'_> {
         self.charge(self.arrivals_len(&kind))?;
         let instance = ElementInstance {
             element,
-            parent: None,
+            parent: self.scope,
+            attached_to: None,
             kind,
         };
         self.state.elements.insert(id, instance.clone());

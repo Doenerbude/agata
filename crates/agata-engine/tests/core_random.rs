@@ -19,8 +19,8 @@ use agata_engine::core::Definition;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use random::{
-    REACH_CASES, any_model, assert_reached, case, check_case, check_structured, reach, structured,
-    tangled_model,
+    REACH_CASES, any_model, assert_reached, case, check_case, check_structured, nested_case, reach,
+    structured, tangled_model,
 };
 
 /// The seed of the default run, so that every run has the same cases.
@@ -52,6 +52,13 @@ proptest! {
 
     #[test]
     fn random_commands_keep_the_state_the_rows_and_the_history_together(case in case()) {
+        check_case(&case);
+    }
+
+    /// The same if any part is canceled at any time, with scopes in scopes and events
+    /// that are attached (ADR-0079, ADR-0081).
+    #[test]
+    fn canceling_any_part_keeps_them_together_and_the_rest_goes_on(case in nested_case()) {
         check_case(&case);
     }
 
@@ -117,6 +124,27 @@ fn the_random_cases_reach_everything() {
         ("error WrongKind", 180),
     ];
     assert_reached(&reach(case(), check_case), &least);
+}
+
+#[test]
+fn the_nested_cases_reach_everything() {
+    let least = [
+        ("part: a boundary", 240),
+        ("part: a join", 140),
+        ("part: a timer", 30),
+        ("part: a user task", 80),
+        ("part: an external task", 80),
+        ("part: with others inside", 65),
+        ("part: with others attached", 70),
+        ("part: with a grandchild", 10),
+        ("part: variables", 25),
+        ("part: the instance goes on", 300),
+        ("part: the instance ends", 280),
+        ("part: only joins are left", 15),
+        ("terminate leaves other scopes", 2),
+        ("error LeftBehind", 900),
+    ];
+    assert_reached(&reach(nested_case(), check_case), &least);
 }
 
 #[test]

@@ -503,6 +503,7 @@ mod tests {
             ),
             (Cause::WrongKind { expected: "a" }, "internal-error", None),
             (Cause::DamagedJoin, "internal-error", None),
+            (Cause::LeftBehind(Uuid::nil()), "internal-error", None),
         ] {
             let text = cause.to_string();
             let problem = Problem::from(ExecutionError {

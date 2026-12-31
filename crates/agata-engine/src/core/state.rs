@@ -110,6 +110,9 @@ pub struct ElementInstance {
     pub element: ElementIdx,
     /// The scope around it; `None` is the process instance.
     pub parent: Option<Uuid>,
+    /// The activity that a boundary event waits at (ADR-0079). It is in the same
+    /// scope. No event is one yet.
+    pub attached_to: Option<Uuid>,
     pub kind: Kind,
 }
 

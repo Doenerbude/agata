@@ -9,6 +9,7 @@
 //! Time and IDs come from [`Ctx`], so the same input gives the same result.
 
 mod boundaries;
+mod cancel;
 mod changes;
 mod definition;
 mod execute;
@@ -24,7 +25,8 @@ pub use changes::{Changes, HistoryEvent, InstanceRow, RowChange};
 pub use definition::{Definition, DefinitionError};
 pub(crate) use execute::cancel;
 pub use execute::{
-    Cause, Command, CommandLimits, Ctx, End, ExecutionError, Outcome, Start, execute,
+    Cause, Command, CommandLimits, Ctx, End, ExecutionError, Outcome, Start, cancel_element,
+    execute,
 };
 pub(crate) use joins::check_joins;
 pub use joins::{Stuck, StuckJoin};

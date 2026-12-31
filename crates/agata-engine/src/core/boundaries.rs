@@ -12,6 +12,7 @@
 use agata_model::model::{Behavior, ElementIdx, EndResult, FlowIdx};
 use uuid::Uuid;
 
+use super::cancel::Part;
 use super::execute::{Cause, Run};
 use super::state::Kind;
 
@@ -28,7 +29,7 @@ impl Run<'_> {
         if matches!(element.behavior, Behavior::EndEvent(EndResult::Terminate)) {
             // As in Camunda 7.24.0, also before a boundary
             // (`PvmAtomicOperationsTransitionInterruptFlowScope`).
-            self.cancel_all();
+            self.cancel_part(Part::In(self.scope));
         }
         if !element.asynchrony.before {
             return self.enter(idx, arrived_by);
